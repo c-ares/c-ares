@@ -28,15 +28,23 @@ DISTCLEANFILES = ares_config.h
 
 DIST_SUBDIRS =
 
-libcares_la_LDFLAGS = -version-info @CARES_VERSION_INFO@
+
+libcares_la_LIBADD =
+libcares_la_CPPFLAGS_EXTRA =
+libcares_la_CFLAGS_EXTRA =
+libcares_la_LDFLAGS =
+
+libcares_la_LDFLAGS += -version-info @CARES_VERSION_INFO@
 if CARES_USE_NO_UNDEFINED
 libcares_la_LDFLAGS += -no-undefined
 endif
 libcares_la_LDFLAGS += @CARES_RELRO_LDFLAG@
 
-libcares_la_CFLAGS_EXTRA = @CARES_STACK_PROTECTOR_CFLAG@ @CARES_AUTO_VAR_INIT_CFLAG@
+libcares_la_CFLAGS_EXTRA += @CARES_STACK_PROTECTOR_CFLAG@ @CARES_AUTO_VAR_INIT_CFLAG@
 
-libcares_la_CPPFLAGS_EXTRA = -DCARES_BUILDING_LIBRARY
+libcares_la_CPPFLAGS_EXTRA += -DCARES_BUILDING_LIBRARY @CARES_CRYPTO_CPPFLAGS@
+libcares_la_LIBADD += @CARES_CRYPTO_LIBS@
+libcares_la_LDFLAGS += @CARES_CRYPTO_LDFLAGS@
 
 if CARES_SYMBOL_HIDING
 libcares_la_CFLAGS_EXTRA += @CARES_SYMBOL_HIDING_CFLAG@
@@ -46,7 +54,7 @@ endif
 libcares_la_CFLAGS_EXTRA += @CARES_BRANCH_PROTECTION_CFLAG@
 
 include $(top_srcdir)/aminclude_static.am
-libcares_la_LIBS = $(CODE_COVERAGE_LIBS)
+libcares_la_LIBADD += $(CODE_COVERAGE_LIBS)
 libcares_la_CFLAGS_EXTRA += $(CODE_COVERAGE_CFLAGS)
 libcares_la_CPPFLAGS_EXTRA += $(CODE_COVERAGE_CPPFLAGS)
 

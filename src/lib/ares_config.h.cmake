@@ -501,3 +501,12 @@
  */
 #cmakedefine CARES_FORTIFY_SOURCE_LEVEL @CARES_FORTIFY_SOURCE_LEVEL@
 
+/* Define to 1 to enable cryptographic operations in c-ares */
+#cmakedefine CARES_USE_CRYPTO 1
+
+/* Define to 1 if using OpenSSL as the crypto backend */
+#cmakedefine CARES_CRYPTO_OPENSSL 1
+
+/* Define to 1 if using Windows Schannel as the crypto backend */
+#cmakedefine CARES_CRYPTO_SCHANNEL 1
+

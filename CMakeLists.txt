@@ -49,6 +49,9 @@ OPTION (CARES_FORTIFY_SOURCE "Enable _FORTIFY_SOURCE for the library in optimize
 OPTION (CARES_RELRO         "Link the shared library with full RELRO on Linux"                      ON)
 OPTION (CARES_STACK_PROTECTOR "Enable strong stack protection for the library on Linux"             ON)
 OPTION (CARES_AUTO_VAR_INIT "Zero uninitialized local variables in the library on Linux"            ON)
+OPTION (CARES_CRYPTO        "Build with crypto support (needed for DoT)"                            OFF)
+SET (CARES_CRYPTO_BACKEND "auto" CACHE STRING "TLS backend for DoT: auto (Schannel on Windows, OpenSSL elsewhere), openssl, or schannel")
+SET_PROPERTY (CACHE CARES_CRYPTO_BACKEND PROPERTY STRINGS auto openssl schannel)
 SET    (CARES_RANDOM_FILE "/dev/urandom" CACHE STRING "Suitable File / Device Path for entropy, such as /dev/urandom")
 
 # Tests require static to be enabled on Windows to be able to access otherwise hidden symbols
@@ -729,6 +732,36 @@ IF (HAVE_ARPA_NAMESER_H)
 ENDIF()
 IF (HAVE_ARPA_NAMESER_COMPAT_H)
 	SET (CARES_HAVE_ARPA_NAMESER_COMPAT_H 1)
+ENDIF()
+
+# Crypto support (needed for DoT)
+IF (CARES_CRYPTO)
+	# Select the TLS backend.  "auto" prefers the native, dependency-free
+	# Schannel backend on Windows and OpenSSL everywhere else.
+	IF (NOT CARES_CRYPTO_BACKEND OR CARES_CRYPTO_BACKEND STREQUAL "auto")
+		IF (WIN32)
+			SET (CARES_CRYPTO_BACKEND "schannel")
+		ELSE ()
+			SET (CARES_CRYPTO_BACKEND "openssl")
+		ENDIF ()
+	ENDIF ()
+
+	IF (CARES_CRYPTO_BACKEND STREQUAL "openssl")
+		FIND_PACKAGE(OpenSSL REQUIRED)
+		IF (OPENSSL_VERSION VERSION_LESS "3.0.0")
+			MESSAGE(FATAL_ERROR "OpenSSL v3 or higher required")
+		ENDIF()
+		SET (CARES_USE_CRYPTO 1)
+		SET (CARES_CRYPTO_OPENSSL 1)
+	ELSEIF (CARES_CRYPTO_BACKEND STREQUAL "schannel")
+		IF (NOT WIN32)
+			MESSAGE(FATAL_ERROR "Schannel crypto backend is only available on Windows")
+		ENDIF ()
+		SET (CARES_USE_CRYPTO 1)
+		SET (CARES_CRYPTO_SCHANNEL 1)
+	ELSE ()
+		MESSAGE(FATAL_ERROR "Unknown CARES_CRYPTO_BACKEND '${CARES_CRYPTO_BACKEND}' (expected auto, openssl, or schannel)")
+	ENDIF ()
 ENDIF()
 
 # Coverage
