@@ -95,6 +95,15 @@ Result addresses will not be sorted and no connections to resolved addresses wil
 .B ARES_AI_ENVHOSTS
 Read hosts file path from the environment variable
 .I CARES_HOSTS .
+If
+.I CARES_HOSTS
+is unset, the configured
+.RI ( ARES_OPT_HOSTS_FILE )
+or default hosts file is used.
+The variable is ignored if the channel has
+.B ARES_FLAG_NOENV
+set, or if the process is privileged as described in
+.BR ares_init_options (3).
 .PP
 When the query is complete or has failed, the ares library will invoke \fIcallback\fP.
 Completion or failure of the query may happen immediately, or may happen
