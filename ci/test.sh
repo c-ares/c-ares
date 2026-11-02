@@ -62,5 +62,8 @@ fi
 
 ./aresfuzz ${TESTDIR}/fuzzinput/*
 ./aresfuzzname ${TESTDIR}/fuzznames/*
+./aresfuzzresponse ${TESTDIR}/fuzzresponse/*
+./aresfuzzbuild ${TESTDIR}/fuzzbuild/*
+./aresfuzzconfig ${TESTDIR}/fuzzconfig/*
 ./dnsdump "${TESTDIR}/fuzzinput/answer_a" "${TESTDIR}/fuzzinput/answer_aaaa"
 cd "${PWD}"
