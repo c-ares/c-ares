@@ -4622,6 +4622,35 @@ TEST_P(MockUDPChannelTest, CancelInCallbackNoDoubleFree) {
   EXPECT_TRUE(data.done);
 }
 
+TEST_P(MockUDPChannelTest, OpcodeMismatchIgnoredAndNotCached) {
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100,
+                           {0x01, 0x02, 0x03, 0x04}));
+  // RFC 1035 section 4.1.1: this is a different operation, not a standard
+  // QUERY reply. The transaction id and question still match the request.
+  reply.opcode_ = O_UPDATE;
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &reply));
+
+  HostResult result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                     &result);
+  Process();
+  ASSERT_TRUE(result.done_);
+  ASSERT_EQ(ARES_ETIMEOUT, result.status_);
+
+  // A second lookup must not be answered from the cache by the mismatched
+  // response that was rejected above.
+  HostResult cached_result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                     &cached_result);
+  Process();
+  ASSERT_TRUE(cached_result.done_);
+  ASSERT_EQ(ARES_ETIMEOUT, cached_result.status_);
+}
+
 TEST_P(MockUDPChannelTest, GetSock) {
   DNSPacket reply;
   reply.set_response().set_aa()

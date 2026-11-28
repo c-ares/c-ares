@@ -1808,6 +1808,12 @@ static ares_bool_t same_questions(const ares_query_t      *query,
   const ares_dns_record_t *qrec    = query->query;
   const ares_channel_t    *channel = query->channel;
 
+  /* RFC 1035 section 4.1.1 defines the opcode as identifying the operation.
+   * Require replies to match the original operation, rather than accepting
+   * unrelated protocols such as UPDATE (RFC 2136 section 2.2). */
+  if (ares_dns_record_get_opcode(qrec) != ares_dns_record_get_opcode(arec)) {
+    goto done;
+  }
 
   if (ares_dns_record_query_cnt(qrec) != ares_dns_record_query_cnt(arec)) {
     goto done;
