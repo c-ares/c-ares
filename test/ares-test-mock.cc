@@ -208,6 +208,59 @@ TEST_P(MockUDPChannelTest, DNS0x20BadReply) {
   EXPECT_EQ(ARES_ETIMEOUT, result.status_);
 }
 
+TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {
+  /* A literal '.' inside a label is presented as "\.", so this 189 octet name
+   * (3 labels of 63 '.' octets) has a 380 character presentation form, which
+   * did not fit the DNS 0x20 name buffer and failed with ARES_EBADNAME before
+   * anything was sent.  It has no alpha characters, so 0x20 leaves the wire
+   * form unchanged and the canned reply's question matches. */
+  std::string label;
+  for (size_t i = 0; i < 63; i++) {
+    label += "\\.";
+  }
+  std::string name = label + "." + label + "." + label;
+  EXPECT_EQ(380U, name.size());
+
+  std::vector<byte> reply = {
+    0x00, 0x00,  // qid
+    0x84, // response + query + AA + not-TC + not-RD
+    0x00, // not-RA + not-Z + not-AD + not-CD + rc=NoError
+    0x00, 0x01,  // 1 question
+    0x00, 0x01,  // 1 answer RRs
+    0x00, 0x00,  // 0 authority RRs
+    0x00, 0x00,  // 0 additional RRs
+  };
+  // Question
+  for (size_t i = 0; i < 3; i++) {
+    reply.push_back(63);
+    reply.insert(reply.end(), 63, '.');
+  }
+  std::vector<byte> rest = {
+    0x00,
+    0x00, 0x01,  // type A
+    0x00, 0x01,  // class IN
+    // Answer
+    0xC0, 0x0C,  // pointer to question name
+    0x00, 0x01,  // type A
+    0x00, 0x01,  // class IN
+    0x00, 0x00, 0x01, 0x00,  // TTL
+    0x00, 0x04,  // rdata length
+    0x01, 0x02, 0x03, 0x04
+  };
+  reply.insert(reply.end(), rest.begin(), rest.end());
+
+  ON_CALL(server_, OnRequest(testing::_, T_A))
+    .WillByDefault(SetReplyData(&server_, reply));
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
 // UDP only so mock server doesn't get confused by concatenated requests
 TEST_P(MockUDPChannelTest, GetHostByNameParallelLookups) {
   DNSPacket rsp1;
@@ -1821,6 +1874,48 @@ TEST_P(MockTCPChannelTest, SearchOptVal) {
   EXPECT_EQ("RSP QRY AA NOERROR Q:{'example' IN A} "
             "A:{'example' IN A TTL=512 2.3.4.5}",
             ss.str());
+}
+
+// Outgoing queries are serialized with ares_dns_write_buf_tcp(), which puts a
+// 2 byte length prefix (and possibly earlier queued queries) in the buffer
+// ahead of the message.  Name compression offsets count from the start of the
+// DNS message (RFC 1035 4.1.4), so a query with an additional record owned by
+// the question name must reach the server with that owner intact.  Digits
+// carry no case, keeping the request string immune to DNS 0x20.
+TEST_P(MockTCPChannelTest, AdditionalOwnerPointerNotSkewedByTcpFraming)
+{
+  std::string exp_req = "REQ QRY RD  Q:{'1.2.3.4.5.6' IN A} "
+                        "ADD:{'1.2.3.4.5.6' IN A TTL=0 2.3.4.5}";
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("1.2.3.4.5.6", T_A))
+    .add_answer(new DNSARR("1.2.3.4.5.6", 100, { 9, 9, 9, 9 }));
+  ON_CALL(server_, OnRequest("1.2.3.4.5.6", T_A))
+    .WillByDefault(SetReplyExpRequest(&server_, &reply, exp_req));
+
+  struct in_addr     addr;
+  ares_dns_record_t *dnsrec = nullptr;
+  ares_dns_rr_t     *rr     = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "1.2.3.4.5.6", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ADDITIONAL, "1.2.3.4.5.6",
+                            ARES_REC_TYPE_A, ARES_CLASS_IN, 0));
+  EXPECT_EQ(1, ares_inet_pton(AF_INET, "2.3.4.5", &addr));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS, ares_send_dnsrec(channel_, dnsrec, QueryCallback,
+                                           &result, nullptr));
+  ares_dns_record_destroy(dnsrec);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
 TEST_P(MockChannelTest, V4WorksV6Timeout) {
