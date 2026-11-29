@@ -374,7 +374,7 @@ done:
   return status;
 }
 
-ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_llist_t **list,
+ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name)
 {
@@ -401,8 +401,8 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_llist_t **list,
   orig_name_len = name_len;
 
   /* Find longest match */
-  if (list != NULL) {
-    off = ares_nameoffset_find(*list, name_copy);
+  if (ctx != NULL) {
+    off = ares_nameoffset_find(ctx->namelist, name_copy);
     if (off != NULL && off->name_len != name_len) {
       /* truncate */
       name_len            -= (off->name_len + 1);
@@ -459,9 +459,11 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_llist_t **list,
 
   /* Store pointer for future jumps as long as its not an exact match for
    * a prior entry */
-  if (list != NULL && (off == NULL || off->name_len != orig_name_len) &&
+  if (ctx != NULL && (off == NULL || off->name_len != orig_name_len) &&
       name_len > 0) {
-    status = ares_nameoffset_create(list, name /* not truncated copy! */, pos);
+    /* Use name, not the truncated name_copy.  Compression offsets are
+     * relative to the start of the message, not the buffer (RFC 1035 4.1.4) */
+    status = ares_nameoffset_create(&ctx->namelist, name, pos - ctx->msg_start);
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
