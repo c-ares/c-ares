@@ -2847,6 +2847,124 @@ TEST_F(LibraryTest, DNSNameWriteEscapedPresentation) {
 }
 
 #ifndef CARES_SYMBOL_HIDING
+/* Build a query for 1.2.3.4.5.6 IN A with an additional A record owned by the
+ * question name, so the additional owner is written as a compression pointer
+ * to the QNAME.  Digits carry no case, so DNS 0x20 can't affect comparisons. */
+static ares_dns_record_t *BuildAdditionalOwnerQuery(void)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  struct in_addr     addr;
+
+  if (ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                             ARES_RCODE_NOERROR) != ARES_SUCCESS) {
+    return NULL;
+  }
+  if (ares_dns_record_query_add(dnsrec, "1.2.3.4.5.6", ARES_REC_TYPE_A,
+                                ARES_CLASS_IN) != ARES_SUCCESS ||
+      ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL,
+                             "1.2.3.4.5.6", ARES_REC_TYPE_A, ARES_CLASS_IN,
+                             0) != ARES_SUCCESS ||
+      ares_inet_pton(AF_INET, "2.3.4.5", &addr) != 1 ||
+      ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr) != ARES_SUCCESS) {
+    ares_dns_record_destroy(dnsrec);
+    return NULL;
+  }
+  return dnsrec;
+}
+
+/* Parse one TCP-framed message at data[off] and verify the additional
+ * section owner expanded back to the question name.  Returns the offset of
+ * the next frame. */
+static size_t CheckAdditionalOwnerFrame(const unsigned char *data, size_t len,
+                                        size_t off)
+{
+  size_t             msg_len;
+  ares_dns_record_t *parsed = NULL;
+
+  EXPECT_LE(off + 2, len);
+  if (off + 2 > len) {
+    return len;
+  }
+  msg_len = ((size_t)data[off] << 8) | data[off + 1];
+  EXPECT_LE(off + 2 + msg_len, len);
+  if (off + 2 + msg_len > len) {
+    return len;
+  }
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(data + off + 2, msg_len, 0, &parsed));
+  if (parsed != NULL) {
+    const ares_dns_rr_t *rr =
+      ares_dns_record_rr_get_const(parsed, ARES_SECTION_ADDITIONAL, 0);
+    EXPECT_NE(nullptr, rr);
+    if (rr != NULL) {
+      EXPECT_STREQ("1.2.3.4.5.6", ares_dns_rr_get_name(rr));
+    }
+    ares_dns_record_destroy(parsed);
+  }
+  return off + 2 + msg_len;
+}
+
+/* Two queries queued back to back in one connection buffer, as
+ * ares_conn_query_write() does.  Compression offsets count from the start of
+ * each DNS message (RFC 1035 4.1.4), not from the start of the buffer, so both
+ * frames must parse back with the additional owner intact. */
+TEST_F(LibraryTest, DNSWriteBufTCPBackToBackFrames)
+{
+  ares_dns_record_t *dnsrec = BuildAdditionalOwnerQuery();
+  ASSERT_NE(nullptr, dnsrec);
+
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp(dnsrec, buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp(dnsrec, buf));
+
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  size_t               off  = 0;
+
+  off = CheckAdditionalOwnerFrame(data, len, off);
+  EXPECT_LT(off, len);
+  off = CheckAdditionalOwnerFrame(data, len, off);
+  EXPECT_EQ(len, off);
+
+  ares_buf_destroy(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
+/* A buffer already holding more than 0x3FFF bytes of queued data must not
+ * prevent compression of a small message appended to it: the 14-bit pointer
+ * limit applies to the offset within the message, not within the buffer. */
+TEST_F(LibraryTest, DNSWriteBufTCPLargePrefixKeepsCompression)
+{
+  ares_dns_record_t *dnsrec = BuildAdditionalOwnerQuery();
+  ASSERT_NE(nullptr, dnsrec);
+
+  const size_t prefix_len = 0x4000 + 7;
+  ares_buf_t  *buf        = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  for (size_t i = 0; i < prefix_len; i++) {
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, 0xAA));
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp(dnsrec, buf));
+
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  EXPECT_EQ(len, CheckAdditionalOwnerFrame(data, len, prefix_len));
+
+  /* 12 byte header, 13 byte QNAME, 4 byte QTYPE/QCLASS: the additional owner
+   * starts at message offset 29 and must be a pointer to the QNAME at 12. */
+  ASSERT_GT(len, prefix_len + 2 + 30);
+  const unsigned char *msg = data + prefix_len + 2;
+  EXPECT_EQ(0xC0, msg[29]);
+  EXPECT_EQ(0x0C, msg[30]);
+
+  ares_buf_destroy(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
+#ifndef CARES_SYMBOL_HIDING
 /* Regression coverage for the zero-length salt/type-bitmap code paths in
 * NSEC3 and NSEC3PARAM (empty non-terminal / opt-out per RFC 5155 7.1),
 * which the parser represents via ares_dns_rr_set_bin_own(..., NULL, 0).

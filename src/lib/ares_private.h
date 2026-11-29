@@ -638,18 +638,19 @@ ares_status_t ares_dns_name_parse(ares_buf_t *buf, char **name,
  *  flag is set, it will strictly validate the character set.
  *
  *  \param[in,out]  buf   Initialized buffer object to write name to
- *  \param[in,out]  list  Pointer passed by reference to maintain a list of
- *                        domain name to indexes used for name compression.
- *                        Pass NULL (not by reference) if name compression isn't
- *                        desired.  Otherwise the list will be automatically
- *                        created upon first entry.
+ *  \param[in,out]  ctx   Message write context holding the list of domain
+ *                        names to message offsets used for name compression,
+ *                        and the buffer offset at which the message starts.
+ *                        Pass NULL if name compression isn't desired.
+ *                        Otherwise the list will be automatically created upon
+ *                        first entry.
  *  \param[in]      validate_hostname Validate the hostname character set.
  *  \param[in]      name              Name to write out, it may have escape
  *                                    sequences.
  *  \return ARES_SUCCESS on success, most likely ARES_EBADNAME if the name is
  *          bad.
  */
-ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_llist_t **list,
+ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
 

@@ -71,7 +71,20 @@ const ares_dns_rr_t *ares_dns_get_opt_rr_const(const ares_dns_record_t *rec);
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
                                    unsigned int       ttl_decrement);
 
-/* Same as ares_dns_write() but appends to an existing buffer object */
+/*! State shared by the DNS message writers while serializing one message. */
+typedef struct {
+  /*! List of previously written names and their offsets, used for name
+   *  compression.  Created on first use, destroyed by ares_dns_write_buf(). */
+  ares_llist_t *namelist;
+  /*! Length of the output buffer when the message began.  Name compression
+   *  offsets are relative to the start of the DNS message (RFC 1035 4.1.4),
+   *  so this is subtracted from buffer positions. */
+  size_t        msg_start;
+} ares_dns_write_ctx_t;
+
+/* Same as ares_dns_write() but appends to an existing buffer object.  The
+ * buffer need not be empty: name compression offsets are calculated relative
+ * to the start of the message being written, not the start of the buffer. */
 ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
                                  ares_buf_t              *buf);
 
