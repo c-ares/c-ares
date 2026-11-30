@@ -763,6 +763,9 @@ fi
 if test "$ac_cv_have_decl_FIONBIO" = "yes" -a "$ac_cv_have_decl_ioctlsocket" = "yes" ; then
   AC_DEFINE([HAVE_IOCTLSOCKET_FIONBIO], [ 1 ], [ ioctlsocket() with FIONBIO support ])
 fi
+if test "$ac_cv_have_decl_FIONBIO" = "yes" -a "$ac_cv_have_decl_IoctlSocket" = "yes" ; then
+  AC_DEFINE([HAVE_IOCTLSOCKET_CAMEL_FIONBIO], [ 1 ], [ IoctlSocket() with FIONBIO support ])
+fi
 if test "$ac_cv_have_decl_SO_NONBLOCK" = "yes" -a "$ac_cv_have_decl_setsockopt" = "yes" ; then
   AC_DEFINE([HAVE_SETSOCKOPT_SO_NONBLOCK], [ 1 ], [ setsockopt() with SO_NONBLOCK support ])
 fi
