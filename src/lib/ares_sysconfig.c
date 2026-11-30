@@ -189,14 +189,6 @@ static struct Node *GetHead(struct List *list)
   return res;
 }
 
-static struct Node *GetPred(struct Node *node)
-{
-  if (node->ln_Pred->ln_Pred == NULL) {
-    return NULL;
-  }
-  return node->ln_Pred;
-}
-
 static struct Node *GetSucc(struct Node *node)
 {
   if (node->ln_Succ->ln_Succ == NULL) {
@@ -209,7 +201,6 @@ static struct Node *GetSucc(struct Node *node)
 static ares_status_t ares_init_sysconfig_amiga(const ares_channel_t *channel,
                                                ares_sysconfig_t     *sysconfig)
 {
-  size_t        i;
   ares_status_t status;
 
   ULONG         dnsapi = 0;
@@ -238,7 +229,7 @@ static ares_status_t ares_init_sysconfig_amiga(const ares_channel_t *channel,
     node = (struct DomainNameServerNode *)GetHead(dnslist);
 
     do {
-      nnode = (struct DomainNameServerNode *)GetSucc((struct MinNode *)node);
+      nnode = (struct DomainNameServerNode *)GetSucc((struct Node *)node);
 
       status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig,
                                            node->dnsn_Address, ARES_TRUE);
