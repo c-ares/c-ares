@@ -143,7 +143,13 @@ ares_status_t
 static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
                            int           nonblock /* TRUE or FALSE */)
 {
-#if defined(HAVE_FCNTL_O_NONBLOCK)
+#if defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
+
+  /* Amiga */
+  long flags = nonblock ? 1L : 0L;
+  return IoctlSocket(sockfd, FIONBIO, &flags);
+  
+#elif defined(HAVE_FCNTL_O_NONBLOCK)
 
   /* most recent unix versions */
   int flags;
@@ -169,12 +175,6 @@ static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
   unsigned long flags = nonblock ? 1UL : 0UL;
 #  endif
   return ioctlsocket(sockfd, (long)FIONBIO, &flags);
-
-#elif defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
-
-  /* Amiga */
-  long flags = nonblock ? 1L : 0L;
-  return IoctlSocket(sockfd, FIONBIO, &flags);
 
 #elif defined(HAVE_SETSOCKOPT_SO_NONBLOCK)
 
