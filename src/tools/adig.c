@@ -1522,7 +1522,7 @@ int main(int argc, char **argv)
 #endif
 
 #if defined(__amigaos__) || defined(__amigaos4__)
-  struct Library *SocketBase = OpenLibrary("bsdsocket.library", 4);
+  SocketBase = OpenLibrary("bsdsocket.library", 4);
 
   if (!SocketBase) {
     return 0;
