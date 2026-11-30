@@ -2556,6 +2556,27 @@ private:
   struct ares_options opts_;
 };
 
+// Same as MockUDPSingleTryTest, but forcing TCP.
+class MockTCPSingleTryTest : public MockChannelOptsTest,
+                             public ::testing::WithParamInterface<int> {
+public:
+  MockTCPSingleTryTest()
+    : MockChannelOptsTest(1, GetParam(), true, false, FillOptions(&opts_),
+                          ARES_OPT_TRIES)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->tries = 1;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
 // ares_cancel() and ares_destroy() free a query themselves rather than going
 // through end_query().  Both used to invoke the application callback while the
 // query was still in queries_by_qid, on conn->queries_to_conn and in
@@ -2760,7 +2781,194 @@ TEST_F(LibraryTest, NewQueryInDestroyCallbackIsRefusedAndNotified) {
   EXPECT_EQ(ARES_EDESTRUCTION, data.replacement_status);
 }
 
+// Failing the allocation that grows the deferred requeue/endqueue array
+// used to strand a query: the append detached the query from its
+// connection and timeout entry before the insert that could fail, and
+// end_query() ignored the failure, so the query stayed in the channel's
+// lookup lists with nothing left to complete it and its callback never
+// ran.  The server never replies, so the single try times out and the
+// query completes through that deferred path.  The failures are armed
+// after the send, so they land on the timeout path (arming them before
+// the send only ever hits the send path, and the test passes without
+// the fix).  A query left pending by a failed reservation must still
+// complete on a later drain, so each iteration drives the channel once
+// more with failures cleared before asserting.
+TEST_P(MockUDPSingleTryTest, AllocFailEndQueueDoesNotStrandQuery)
+{
+  std::vector<byte> nothing;
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillRepeatedly(SetReplyData(&server_, nothing));
+
+  for (int ii = 1; ii <= 64; ii++) {
+    HostResult result;
+    ares_gethostbyname(channel_, "www.example.com", AF_INET, HostCallback,
+                       &result);
+    ClearFails();
+    SetAllocFail(ii);
+    Process();
+    ClearFails();
+    Process();
+    EXPECT_TRUE(result.done_) << "failed alloc #" << ii;
+    EXPECT_NE(ARES_SUCCESS, result.status_);
+    if (result.status_ == ARES_ETIMEOUT) {
+      EXPECT_EQ(1, result.timeouts_) << "failed alloc #" << ii;
+    }
+  }
+
+  // Explicitly destroy the channel now, so that the HostResult objects
+  // are still valid (in case any pending work refers to them).
+  ares_destroy(channel_);
+  channel_ = nullptr;
+}
+
+// Drive a query that no longer has a socket to completion.  Process()
+// returns once no sockets are open, so it cannot see a query left
+// behind with no connection; the timeouts have to be driven directly
+// with ares_timeout() and ares_process_fd() on bad descriptors.
+static void DriveTimeouts(ares_channel_t *channel, const QueryResult *result)
+{
+  for (int ii = 0; ii < 10 && !result->done_; ii++) {
+    struct timeval  tv;
+    struct timeval *tvp = ares_timeout(channel, NULL, &tv);
+    if (tvp == NULL) {
+      break;
+    }
+    std::this_thread::sleep_for(
+      std::chrono::microseconds((long)tv.tv_sec * 1000000 + tv.tv_usec));
+    ares_process_fd(channel, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
+  }
+}
+
+// Failing the allocation that grows the deferred requeue/endqueue array
+// on the answer path used to leave the query half-detached: the
+// reservation ran after the query had already been removed from its
+// connection's list, so on failure the query kept its connection pointer
+// and timeout entry while the connection no longer listed it.  The idle
+// connection was then reaped, and the next timeout pass read the freed
+// connection -- a heap use-after-free.  The server answers, so the
+// failure lands on the answer path; the failures are armed after the
+// send, as in AllocFailEndQueueDoesNotStrandQuery.  A query left behind
+// by a failed reservation must still complete on a later drain, so each
+// iteration drives the timeouts directly (Process() returns once no
+// sockets are open and cannot see it) before asserting.  Runs over TCP:
+// the answer path is transport-independent.
+TEST_P(MockTCPSingleTryTest, AllocFailAnswerPathDoesNotUseAfterFree)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillRepeatedly(SetReply(&server_, &rsp));
+
+  // Results are kept alive past the loop: ares_destroy() at the end runs
+  // the callback of any query still pending, and a per-iteration stack
+  // object would be gone by then.
+  std::list<QueryResult> results;
+  for (int ii = 1; ii <= 64; ii++) {
+    results.emplace_back();
+    QueryResult *result = &results.back();
+    ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, result, NULL);
+    ClearFails();
+    SetAllocFail(ii);
+    Process();
+    ClearFails();
+    DriveTimeouts(channel_, result);
+    EXPECT_TRUE(result->done_) << "failed alloc #" << ii;
+  }
+
+  ares_destroy(channel_);
+  channel_ = nullptr;
+}
+
+// Failing the allocations that grow the deferred requeue/endqueue array
+// before the first send used to strand a query: without room reserved up
+// front, a failed reservation plus a failed send left the query with no
+// connection and no timeout entry, and end_query() could not record the
+// terminal entry either, so the callback never ran.  Three consecutive
+// failures are armed before the send so they land on the reservation,
+// the send, and the fallback append together.  The query must complete
+// (with a callback) in every iteration.
+TEST_P(MockUDPSingleTryTest, AllocFailFirstSendDoesNotStrandQuery)
+{
+  std::vector<byte> nothing;
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillRepeatedly(SetReplyData(&server_, nothing));
+
+  std::list<QueryResult> results;
+  for (int ii = 1; ii <= 62; ii++) {
+    results.emplace_back();
+    QueryResult *result = &results.back();
+    ClearFails();
+    SetAllocFail(ii);
+    SetAllocFail(ii + 1);
+    SetAllocFail(ii + 2);
+    ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, result, NULL);
+    ClearFails();
+    Process();
+    DriveTimeouts(channel_, result);
+    EXPECT_TRUE(result->done_) << "failed allocs #" << ii << "-" << ii + 2;
+  }
+
+  ares_destroy(channel_);
+  channel_ = nullptr;
+}
+
+// A query retried after its connection is torn down used to strand in the
+// same way as the first send: teardown requeued through ares_send_query()
+// with a fresh list whose reservation was ignored, so a failed reservation
+// plus a failed send plus a failed endquery append left the query with no
+// connection, no timeout entry and no deferred entry, and its callback
+// never ran.  Three consecutive failures are armed after the send so
+// they land on the teardown.  The server disconnects the first request
+// and answers the retry, so the query must complete (with a callback)
+// in every iteration; a query left behind by a failed reservation
+// completes on a later timeout drain instead.
+TEST_P(MockTCPChannelTest, AllocFailConnTeardownDoesNotStrandQuery)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  // Results are kept alive past the loop: ares_destroy() at the end runs
+  // the callback of any query still pending, and a per-iteration stack
+  // object would be gone by then.
+  std::list<QueryResult> results;
+  for (int ii = 1; ii <= 62; ii++) {
+    results.emplace_back();
+    QueryResult *result = &results.back();
+    // The disconnect is expected once per iteration: a fresh expectation
+    // takes precedence over the previous iterations', so each query's
+    // first request tears its connection down and the retry is answered.
+    EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+      .Times(testing::AnyNumber())
+      .WillOnce(Disconnect(&server_))
+      .WillRepeatedly(SetReply(&server_, &rsp));
+    ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, result, NULL);
+    ClearFails();
+    SetAllocFail(ii);
+    SetAllocFail(ii + 1);
+    SetAllocFail(ii + 2);
+    Process();
+    ClearFails();
+    DriveTimeouts(channel_, result);
+    EXPECT_TRUE(result->done_) << "failed allocs #" << ii << "-" << ii + 2;
+  }
+
+  ares_destroy(channel_);
+  channel_ = nullptr;
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPSingleTryTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSingleTryTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);
 

@@ -656,18 +656,49 @@ typedef struct {
   ares_dns_record_t *dnsrec; /* endquery only: optional */
 } ares_requeue_t;
 
-static ares_status_t
-  ares_append_requeue_int(ares_array_t **requeue, requeue_type_t type,
-                          ares_query_t *query, ares_server_t *server,
-                          ares_status_t status, ares_dns_record_t *dnsrec)
+/* Reserve room for one more entry in the deferred requeue/endqueue list.
+ * See ares_private.h for the contract. */
+ares_status_t ares_requeue_reserve(ares_array_t **requeue)
 {
-  ares_requeue_t entry;
+  ares_bool_t created = ARES_FALSE;
 
   if (*requeue == NULL) {
     *requeue = ares_array_create(sizeof(ares_requeue_t), NULL);
     if (*requeue == NULL) {
       return ARES_ENOMEM;
     }
+    created = ARES_TRUE;
+  }
+
+  if (ares_array_set_size(*requeue, ares_array_len(*requeue) + 1) !=
+      ARES_SUCCESS) {
+    /* Only unwind a list this call created: a list passed in may hold
+     * live entries, so it is left untouched. */
+    if (created) {
+      ares_array_destroy(*requeue);
+      *requeue = NULL;
+    }
+    return ARES_ENOMEM;
+  }
+  return ARES_SUCCESS;
+}
+
+static ares_status_t
+  ares_append_requeue_int(ares_array_t **requeue, requeue_type_t type,
+                          ares_query_t *query, ares_server_t *server,
+                          ares_status_t status, ares_dns_record_t *dnsrec)
+{
+  ares_requeue_t entry;
+  ares_status_t  append_status;
+
+  /* Reserve room before detaching the query.  The insert below can no
+   * longer fail for capacity (the reserve already grew the buffer, and
+   * the insert itself only memmoves), so a failure here leaves the
+   * query still attached to its connection and timeout entry, where
+   * the normal machinery can still complete it. */
+  append_status = ares_requeue_reserve(requeue);
+  if (append_status != ARES_SUCCESS) {
+    return append_status;
   }
 
   ares_query_remove_from_conn(query);
@@ -964,16 +995,36 @@ static ares_status_t process_timeouts(ares_channel_t       *channel,
       break;
     }
 
+    /* Reserve room for the one deferred entry this timeout will produce
+     * (a retry, or the terminal endquery) before counting it: counting
+     * first and then failing would leave the query at the head of the
+     * timeout list with its timeout count and the server's failure count
+     * already incremented, so the next pass would count both a second
+     * time.  On failure leave the query untouched; it stays at the head
+     * of the list and is retried when the channel is driven again.  A
+     * failed reservation is still out-of-memory: keep the status so
+     * ares_process_fds() reports it, as the append it replaced did. */
+    status = ares_requeue_reserve(&requeue);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+
     query->timeouts++;
 
     conn = query->conn;
-    /* Retire this connection for NEW queries.  A timeout suggests packets are
-     * being dropped on it, so route new queries to a fresh source port while
-     * the in-flight queries here drain (it is cleaned up once idle).  This is
-     * per-connection so a transient failure doesn't stop reuse of healthy
-     * connections to the same server. */
-    conn->flags |= ARES_CONN_FLAG_NONEW;
-    server_increment_failures(conn->server, query->using_tcp);
+    /* A query left behind by a failed teardown reservation has no
+     * connection: skip the lines below for it.  The connection is gone,
+     * and handle_conn_error() already counted the server failure if the
+     * teardown was caused by one. */
+    if (conn != NULL) {
+      /* Retire this connection for NEW queries.  A timeout suggests packets are
+       * being dropped on it, so route new queries to a fresh source port while
+       * the in-flight queries here drain (it is cleaned up once idle).  This is
+       * per-connection so a transient failure doesn't stop reuse of healthy
+       * connections to the same server. */
+      conn->flags |= ARES_CONN_FLAG_NONEW;
+      server_increment_failures(conn->server, query->using_tcp);
+    }
     status =
       ares_requeue_query(query, now, ARES_ETIMEOUT, ARES_TRUE, NULL, &requeue);
     if (status == ARES_ENOMEM) {
@@ -1141,6 +1192,15 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     goto cleanup;
   }
 
+  /* Reserve room for the one deferred entry this answer will produce (a
+   * requeue or the terminal endquery) while the query is still on
+   * conn->queries_to_conn.  On failure drop this answer and leave the
+   * query fully attached: the connection cannot be reaped under it, and
+   * it is retried or ended through the deferred drain when it times out. */
+  if (requeue != NULL && ares_requeue_reserve(requeue) != ARES_SUCCESS) {
+    goto cleanup;
+  }
+
   /* At this point we know we've received an answer for this query, so we should
    * remove it from the connection's queue so we can possibly invalidate the
    * connection. Delay cleaning up the connection though as we may enqueue
@@ -1268,9 +1328,43 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
   ares_channel_t *channel   = query->channel;
   size_t          max_tries = ares_slist_len(channel->servers) * channel->tries;
   ares_server_t  *server    = NULL;
+  ares_array_t   *local_requeue = NULL;
 
   if (query->conn != NULL) {
     server = query->conn->server;
+  }
+
+  if (requeue == NULL) {
+    /* Connection teardown reaches here with no deferred list.  Reserve
+     * room on a local list before detaching the query, and pass it to
+     * ares_send_query() below, so a retry can still be recorded if the
+     * send fails.  If the reservation fails the query cannot stay on
+     * the dying connection, but it can keep its timeout entry: drop it
+     * from the connection's list only, so the teardown walk ends, and
+     * leave node_queries_by_timeout alone.  The next process_timeouts()
+     * pass retries or ends it through the normal deferred drain.
+     * Never end it inline: the callback may only run from
+     * ares_flush_requeue(). */
+    if (ares_requeue_reserve(&local_requeue) != ARES_SUCCESS) {
+      /* ares_requeue_query() takes ownership of dnsrec: the caller sets
+       * its pointer to NULL on return, so a failure here must release
+       * it, or the record leaks. */
+      ares_dns_record_destroy(dnsrec);
+      ares_llist_node_destroy(query->node_queries_to_conn);
+      query->node_queries_to_conn = NULL;
+      query->conn                 = NULL;
+      return ARES_ENOMEM;
+    }
+    requeue = &local_requeue;
+  } else if (ares_requeue_reserve(requeue) != ARES_SUCCESS) {
+    /* Reserve room for the one deferred entry this call will produce
+     * (a retry, or the terminal endquery) before detaching the query:
+     * once detached, only that entry can still complete it.  If the
+     * reservation fails, leave the query attached to its connection
+     * and timeout entry -- the timeout machinery will pick it up and
+     * retry or end it through the deferred drain. */
+    ares_dns_record_destroy(dnsrec);
+    return ARES_ENOMEM;
   }
 
   ares_query_remove_from_conn(query);
@@ -1285,10 +1379,10 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 
   if (query->try_count < max_tries && !query->no_retries) {
     ares_dns_record_destroy(dnsrec);
-    if (requeue != NULL) {
-      return ares_append_requeue(requeue, query, NULL);
+    if (local_requeue != NULL) {
+      return ares_send_query(NULL, query, now, requeue);
     }
-    return ares_send_query(NULL, query, now);
+    return ares_append_requeue(requeue, query, NULL);
   }
 
   /* If we are here, all attempts to perform query failed. */
@@ -1296,7 +1390,14 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
     query->error_status = ARES_ETIMEOUT;
   }
 
-  end_query(channel, server, query, query->error_status, dnsrec, requeue);
+  if (local_requeue != NULL) {
+    /* Tries exhausted on teardown: the reserved list is no longer
+     * needed, and the query ends synchronously as before. */
+    ares_array_destroy(local_requeue);
+    end_query(channel, server, query, query->error_status, dnsrec, NULL);
+  } else {
+    end_query(channel, server, query, query->error_status, dnsrec, requeue);
+  }
   return ARES_ETIMEOUT;
 }
 
@@ -1577,25 +1678,30 @@ static ares_status_t ares_conn_query_write(ares_conn_t          *conn,
   return ares_conn_flush(conn);
 }
 
-/* Public entrypoint.  Establishes a requeue list and drives
- * ares_send_query_int() plus any retries/deferred callbacks it produces
- * iteratively, so a chain of retryable failures can never recurse until the
- * stack is exhausted (#1043). */
+/* Public entrypoint.  Drives ares_send_query_int() plus any
+ * retries/deferred callbacks it produces iteratively, so a chain of
+ * retryable failures can never recurse until the stack is exhausted
+ * (#1043).  The caller must pass in a list with room already reserved
+ * on it: the first send, where ares_send_nolock() reserves before the
+ * query is registered; connection teardown, where ares_requeue_query()
+ * reserves before detaching; and the drain, where the entry just
+ * claimed leaves a free slot.  The list is drained and destroyed
+ * before returning. */
 ares_status_t ares_send_query(ares_server_t *requested_server,
-                              ares_query_t *query, const ares_timeval_t *now)
+                              ares_query_t *query, const ares_timeval_t *now,
+                              ares_array_t **requeue)
 {
   ares_channel_t *channel = query->channel;
-  ares_array_t   *requeue = NULL;
   unsigned short  qid     = query->qid;
   size_t          serial  = query->serial;
   ares_status_t   status;
 
-  status = ares_send_query_int(requested_server, query, now, &requeue);
+  status = ares_send_query_int(requested_server, query, now, requeue);
 
   /* Drain any retries/deferred callbacks this send produced.
    * ares_flush_requeue() always fully processes and destroys the list (even on
    * ENOMEM), and sends the empty-queue notification if needed. */
-  if (ares_flush_requeue(channel, now, &requeue) == ARES_ENOMEM) {
+  if (ares_flush_requeue(channel, now, requeue) == ARES_ENOMEM) {
     status = ARES_ENOMEM;
   }
 
@@ -1888,10 +1994,28 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
 
   ares_metrics_record(query, server, status, dnsrec);
 
-  /* Delay calling the query callback */
+  /* Delay calling the query callback: the entry is appended to the
+   * deferred list and the callback runs only when ares_flush_requeue()
+   * drains it.  Every caller reserves room for this entry before the
+   * query is detached -- process_answer(), process_timeouts() and
+   * ares_requeue_query() reserve before unlinking it (connection
+   * teardown reserves on a local list in ares_requeue_query()), and
+   * the first send reserves in ares_send_nolock() before the query is
+   * registered -- so the append below cannot fail for capacity, and
+   * the failure branch after it is unreachable.  It is kept as a guard
+   * only: a callback running from inside process_answer(),
+   * process_timeouts() or the send path can re-enter the library while
+   * the query is still in use (CVE-2025-31498, CVE-2025-62408,
+   * CVE-2026-33630 and the 1.34.9 advisories), so the callback must
+   * never be invoked here. */
   if (requeue != NULL) {
-    ares_append_endqueue(requeue, query, status, dnsrec);
+    if (ares_append_endqueue(requeue, query, status, dnsrec) == ARES_SUCCESS) {
+      return;
+    }
+    /* LCOV_EXCL_START: DefensiveCoding */
+    ares_dns_record_destroy(dnsrec);
     return;
+    /* LCOV_EXCL_STOP */
   }
 
   /* Detach from all lookup lists before the callback, otherwise a reentrant
