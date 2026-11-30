@@ -411,6 +411,17 @@ sure that the var `OSTYPE` contains the string 'linux'; set the var
 `NDKBASE` to point to the base of your Novell NDK; and then type
 `make -f Makefile.netware` from the top source directory;
 
+
+AmigaOS
+-------
+
+Applications using c-ares on AmigaOS must open bsdsocket.library themselves using the usual conventions.
+Please see the tools source code for a working example.
+
+Note that the TCP/IP stack must support `ObtainDomainNameServerList()` for c-ares to fetch the system DNS.
+This can be checked through `SocketBaseTags()` with `SBTC_HAVE_DNS_API`.
+
+
 VCPKG
 =====
 
@@ -461,6 +472,7 @@ runs on, that isn't listed, please let us know!
      - Tru64 (Alpha)
      - IRIX (MIPS)
      - Novell NetWare (i386)
+     - AmigaOS (m68k, PPC)
 
 
 Useful URLs
