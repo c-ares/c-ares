@@ -27,7 +27,6 @@
 #include "dns-proto.h"
 
 #include <algorithm>
-#include <cctype>
 #include <climits>
 #include <clocale>
 #include <cstdint>
@@ -154,37 +153,34 @@ static void CheckAsciiCaseFold()
   EXPECT_NE(0, ares_strncasecmp("\xDD", "\xFD", 1));
 }
 
-// In the Turkish and Azeri locales libc does not fold 'I' to 'i', so
-// strcasecmp("WIKI.ORG", "wiki.org") is non-zero there.  Needs one of those
-// locales to be installed; otherwise only the plain ASCII checks run.
+// The process locale must not change how names compare (RFC 4343, section 3).
+// glibc's Turkish and Azeri locales do not fold 'I' to 'i', and macOS folds
+// the Latin-1 letters 0xC0-0xDE in every UTF-8 locale, so libc strcasecmp()
+// gets both wrong.  Locales that are not installed are skipped.
 TEST_F(LibraryTest, StrCaseFoldIgnoresLocale)
 {
-  static const char * const turkic[] = { "tr_TR.UTF-8", "tr_TR.utf8", "tr_TR",
-                                         "az_AZ.UTF-8", "az_AZ.utf8", "az_AZ",
-                                         NULL };
-  const char               *current  = setlocale(LC_CTYPE, NULL);
-  std::string               saved    = (current != NULL) ? current : "C";
-  size_t                    checked  = 0;
+  static const char * const locales[] = {
+    "en_US.UTF-8", "C.UTF-8",    "tr_TR.UTF-8", "tr_TR.utf8", "tr_TR",
+    "az_AZ.UTF-8", "az_AZ.utf8", "az_AZ",       NULL
+  };
+  const char *current = setlocale(LC_CTYPE, NULL);
+  std::string saved   = (current != NULL) ? current : "C";
+  size_t      checked = 0;
 
   CheckAsciiCaseFold();
 
-  for (size_t i = 0; turkic[i] != NULL; i++) {
-    if (setlocale(LC_CTYPE, turkic[i]) == NULL) {
+  for (size_t i = 0; locales[i] != NULL; i++) {
+    if (setlocale(LC_CTYPE, locales[i]) == NULL) {
       continue;
     }
-    // Only meaningful where libc really folds differently from ASCII.
-    if (tolower('I') == 'i') {
-      continue;
-    }
-    SCOPED_TRACE(turkic[i]);
+    SCOPED_TRACE(locales[i]);
     checked++;
     CheckAsciiCaseFold();
   }
   setlocale(LC_CTYPE, saved.c_str());
 
   if (checked == 0 && verbose) {
-    std::cerr << "Skipping Turkish locale checks: no tr_TR or az_AZ locale "
-                 "installed"
+    std::cerr << "Skipping locale checks: none of the listed locales installed"
               << std::endl;
   }
 }

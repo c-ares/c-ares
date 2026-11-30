@@ -447,7 +447,8 @@ int ares_strcasecmp(const char *a, const char *b)
   }
 
   /* Fold with ares_tolower(), not libc strcasecmp()/stricmp(): those follow
-   * LC_CTYPE, and in the Turkish and Azeri locales 'I' does not fold to 'i'.
+   * LC_CTYPE.  glibc does not fold 'I' to 'i' in the Turkish and Azeri
+   * locales, and macOS folds the Latin-1 letters 0xC0-0xDE in UTF-8 locales.
    * DNS names are case-insensitive over ASCII only (RFC 4343, section 3). */
   for (i = 0; i < (size_t)-1; i++) {
     int c1 = ares_tolower((unsigned char)a[i]);
