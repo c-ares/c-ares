@@ -186,12 +186,46 @@ done:
   return status;
 }
 
+/* Whether a removal for this descriptor is queued but not yet applied.  The
+ * core queues it, under the channel lock, before closing the socket, so
+ * readiness reported for the descriptor in the current batch belongs to that
+ * closed socket, and the number may already belong to a new connection.
+ * Linear in the number of queued updates, which only hold the changes made
+ * since the event thread last applied them. */
+static ares_bool_t ares_event_removal_pending(ares_event_thread_t *e,
+                                              ares_socket_t        fd)
+{
+  ares_llist_node_t *node;
+  ares_bool_t        found = ARES_FALSE;
+
+  ares_thread_mutex_lock(e->mutex);
+  for (node = ares_llist_node_first(e->ev_updates); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_event_t *ev = ares_llist_node_val(node);
+    if (ev->fd == fd && ev->flags == ARES_EVENT_FLAG_NONE) {
+      found = ARES_TRUE;
+      break;
+    }
+  }
+  ares_thread_mutex_unlock(e->mutex);
+  return found;
+}
+
 static void ares_event_thread_process_fd(ares_event_thread_t *e,
                                          ares_socket_t fd, void *data,
                                          ares_event_flags_t flags)
 {
   ares_fd_events_t event;
   (void)data;
+
+  /* Check under the channel lock, which every close of a descriptor holds, so
+   * the descriptor cannot be closed and reused between the check and the
+   * processing.  Lock order is channel lock, then e->mutex, as in
+   * ares_event_thread_sockstate_cb(). */
+  ares_channel_lock(e->channel);
+  if (ares_event_removal_pending(e, fd)) {
+    goto done;
+  }
 
   event.fd     = fd;
   event.events = 0;
@@ -201,7 +235,10 @@ static void ares_event_thread_process_fd(ares_event_thread_t *e,
   if (flags & ARES_EVENT_FLAG_WRITE) {
     event.events |= ARES_FD_EVENT_WRITE;
   }
-  ares_process_fds(e->channel, &event, 1, ARES_PROCESS_FLAG_SKIP_NON_FD);
+  ares_process_fds_nolock(e->channel, &event, 1, ARES_PROCESS_FLAG_SKIP_NON_FD);
+
+done:
+  ares_channel_unlock(e->channel);
 }
 
 static void ares_event_thread_sockstate_cb(void *data, ares_socket_t socket_fd,
