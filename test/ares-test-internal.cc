@@ -3542,42 +3542,74 @@ TEST_F(LibraryTest, DNSWriteCompressEqualOnWire)
   ares_dns_record_destroy(dnsrec);
 }
 
-TEST_F(LibraryTest, DNSWriteValidatesCompressedName)
+TEST_F(LibraryTest, DNSWriteOwnerNameNotHostname)
 {
-  /* Owner names are written with hostname validation.  An owner that exactly
-   * matches an earlier name written without it (an NS target) must still be
-   * validated in full rather than skipping validation by compressing onto
-   * that name.  A space (\032) isn't a valid hostname character. */
-  ares_dns_record_t *dnsrec = NULL;
-  ares_dns_rr_t     *rr     = NULL;
-  struct in_addr     addr;
-  unsigned char     *msg    = NULL;
-  size_t             msglen = 0;
-  addr.s_addr               = htonl(0x7F000001);
+  /* Owner names are not necessarily hostnames: any octets may form a label
+   * (RFC 2181 section 11).  DNS Service Discovery instance names contain
+   * spaces (RFC 6763 section 4.1.1), and the SRV and TXT records for an
+   * instance are owned by that name.  The parser accepts such names, and
+   * parsed answers are written back out by ares_dns_record_duplicate() (query
+   * cache) and for the legacy ares_query()/ares_search()/ares_send()
+   * callbacks, so the writer must accept them too.  The SRV owner exactly
+   * matches the earlier PTR target; the TXT owner matches nothing earlier. */
+  static const unsigned char reply[] = {
+    /* Header: id 0x1234, response, 1 question, 1 answer, 2 additional */
+    0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
+    /* Question at 12: _ipp._tcp.example.com PTR IN */
+    4, '_', 'i', 'p', 'p', 4, '_', 't', 'c', 'p', 7, 'e', 'x', 'a', 'm', 'p',
+    'l', 'e', 3, 'c', 'o', 'm', 0, 0x00, 0x0C, 0x00, 0x01,
+    /* Answer at 39: PTR, rdata at 51 "My Printer" + pointer to question */
+    0xC0, 0x0C, 0x00, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 13, 10,
+    'M', 'y', ' ', 'P', 'r', 'i', 'n', 't', 'e', 'r', 0xC0, 0x0C,
+    /* Additional at 64: SRV owned by the PTR target (pointer to 51) */
+    0xC0, 0x33, 0x00, 0x21, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 16, 0x00,
+    0x00, 0x00, 0x00, 0x02, 0x77, 7, 'p', 'r', 'i', 'n', 't', 'e', 'r', 0xC0,
+    0x16,
+    /* Additional at 92: TXT owned by "Other Printer" + pointer to question */
+    13, 'O', 't', 'h', 'e', 'r', ' ', 'P', 'r', 'i', 'n', 't', 'e', 'r', 0xC0,
+    0x0C, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 4, 3, 'a', '=',
+    'b'
+  };
+  ares_dns_record_t *parsed  = NULL;
+  ares_dns_record_t *parsed2 = NULL;
+  ares_dns_record_t *dup     = NULL;
+  unsigned char     *msg     = NULL;
+  size_t             msglen  = 0;
+  unsigned char     *msg2    = NULL;
+  size_t             msg2len = 0;
 
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
-                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com",
-                                   ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "a\\032b.com"));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(reply, sizeof(reply), 0, &parsed));
+  EXPECT_STREQ("My Printer._ipp._tcp.example.com",
+               ares_dns_rr_get_name(ares_dns_record_rr_get_const(
+                 parsed, ARES_SECTION_ADDITIONAL, 0)));
+  EXPECT_STREQ("Other Printer._ipp._tcp.example.com",
+               ares_dns_rr_get_name(ares_dns_record_rr_get_const(
+                 parsed, ARES_SECTION_ADDITIONAL, 1)));
 
-  /* The NS target alone is fine: it isn't validated as a hostname */
-  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+  /* Query cache copies records with ares_dns_record_duplicate() */
+  dup = ares_dns_record_duplicate(parsed);
+  EXPECT_NE(nullptr, dup);
+  ares_dns_record_destroy(dup);
+
+  /* write -> parse -> write must succeed and be byte-identical */
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(parsed, &msg, &msglen));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &parsed2));
+  EXPECT_STREQ("My Printer._ipp._tcp.example.com",
+               ares_dns_rr_get_name(ares_dns_record_rr_get_const(
+                 parsed2, ARES_SECTION_ADDITIONAL, 0)));
+  EXPECT_STREQ("Other Printer._ipp._tcp.example.com",
+               ares_dns_rr_get_name(ares_dns_record_rr_get_const(
+                 parsed2, ARES_SECTION_ADDITIONAL, 1)));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(parsed2, &msg2, &msg2len));
+  EXPECT_EQ(msglen, msg2len);
+  if (msg2 != NULL && msglen == msg2len) {
+    EXPECT_EQ(0, memcmp(msg, msg2, msglen));
+  }
+
+  ares_free_string(msg2);
   ares_free_string(msg);
-  msg    = NULL;
-  msglen = 0;
-
-  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
-                            &rr, dnsrec, ARES_SECTION_ANSWER, "a\\032b.com",
-                            ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
-  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
-  EXPECT_EQ(ARES_EBADNAME, ares_dns_write(dnsrec, &msg, &msglen));
-  EXPECT_EQ(nullptr, msg);
-
-  ares_dns_record_destroy(dnsrec);
+  ares_dns_record_destroy(parsed2);
+  ares_dns_record_destroy(parsed);
 }
 
 TEST_F(LibraryTest, DNSWriteDoubleDotAfterRootRejected)
