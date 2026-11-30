@@ -26,6 +26,7 @@
 #include "ares-test.h"
 #include "dns-proto.h"
 
+#include <climits>
 #include <sstream>
 #include <vector>
 
@@ -310,6 +311,24 @@ TEST_F(LibraryTest, ParseUriReplyAllocFail) {
     SetAllocFail(ii);
     EXPECT_EQ(ARES_ENOMEM, ares_parse_uri_reply(data.data(), (int)data.size(), &uri)) << ii;
   }
+}
+
+TEST_F(LibraryTest, ParseUriReplyTtlClamp) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_URI))
+    // TTL -1 is written to the wire as 0xFFFFFFFF (high bit set)
+    .add_answer(new DNSUriRR("example.com", -1, 10, 20,
+                             "uri.example.com"));
+  std::vector<byte> data = pkt.data();
+  struct ares_uri_reply *uri = nullptr;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_parse_uri_reply(data.data(), (int)data.size(), &uri));
+  ASSERT_NE(nullptr, uri);
+  EXPECT_EQ(INT_MAX, uri->ttl);
+  EXPECT_EQ(nullptr, uri->next);
+  ares_free_data(uri);
 }
 
 }  // namespace test
