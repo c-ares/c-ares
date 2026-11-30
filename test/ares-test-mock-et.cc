@@ -461,7 +461,73 @@ TEST_P(CacheQueriesEventThreadTest, GetHostByNameCache) {
   EXPECT_EQ(1, sock_cb_count);
 }
 
-#define TCPPARALLELLOOKUPS 32
+struct QcacheEtHitCtx {
+  const unsigned short *qid;
+  int                   calls;
+  ares_status_t         status;
+  unsigned short        qid_seen;
+  unsigned short        rec_id;
+};
+
+static void QcacheEtHitCb(void *arg, ares_status_t status, size_t timeouts,
+                          const ares_dns_record_t *dnsrec)
+{
+  QcacheEtHitCtx *c = static_cast<QcacheEtHitCtx *>(arg);
+  (void)timeouts;
+  c->calls++;
+  c->status   = status;
+  c->qid_seen = *c->qid;
+  if (dnsrec != NULL) {
+    c->rec_id = ares_dns_record_get_id(dnsrec);
+  }
+}
+
+// A cache hit is delivered through the deferred delivery point, as the public
+// call that issued it unwinds.  With the event thread nothing else would ever
+// drain it, so it must already have been delivered when the call returns --
+// with the query id reported first -- and the queue must be empty.
+TEST_P(CacheQueriesEventThreadTest, CacheHitDeliveredWithoutProcessing)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  QueryResult first;
+  ares_query_dnsrec(channel_, "www.google.com.", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &first, NULL);
+  Process();
+  EXPECT_TRUE(first.done_);
+  EXPECT_EQ(ARES_SUCCESS, first.status_);
+
+  unsigned short qid1 = 0;
+  unsigned short qid2 = 0xFFFF;
+  QcacheEtHitCtx c1   = { &qid1, 0, ARES_SUCCESS, 0, 0 };
+  QcacheEtHitCtx c2   = { &qid2, 0, ARES_SUCCESS, 0, 0 };
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com.", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QcacheEtHitCb, &c1, &qid1));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com.", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QcacheEtHitCb, &c2, &qid2));
+
+  EXPECT_EQ(1, c1.calls);
+  EXPECT_EQ(ARES_SUCCESS, c1.status);
+  EXPECT_EQ(1, c2.calls);
+  EXPECT_EQ(ARES_SUCCESS, c2.status);
+  EXPECT_FALSE(qid1 == 0 && qid2 == 0xFFFF);
+  EXPECT_EQ(qid1, c1.qid_seen);
+  EXPECT_EQ(qid1, c1.rec_id);
+  EXPECT_EQ(qid2, c2.qid_seen);
+  EXPECT_EQ(qid2, c2.rec_id);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_));
+  EXPECT_EQ(ARES_SUCCESS, ares_queue_wait_empty(channel_, 0));
+}
+
+#  define TCPPARALLELLOOKUPS 32
 
 class MockTCPEventThreadStayOpenTest
     : public MockEventThreadOptsTest,

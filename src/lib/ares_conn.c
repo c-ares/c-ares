@@ -110,14 +110,17 @@ static void ares_deferred_cb_flush(ares_channel_t *channel)
   }
   channel->deferred_cb_depth++;
 
-  /* Both kinds of deferred notification share this one delivery point.  Loop
+  /* Every kind of deferred notification shares this one delivery point.  Loop
    * rather than calling each once: a socket-state callback may put the library
-   * on a path that queues a server-state notification, and the reverse, and
-   * both belong to this delivery point rather than the next one. */
+   * on a path that queues a server-state notification, a query-cache hit's
+   * callback may start a lookup that opens a connection, and so on, and all
+   * of it belongs to this delivery point rather than the next one. */
   while (ares_array_len(channel->sock_state_queue) > 0 ||
-         ares_array_len(channel->server_state_queue) > 0) {
+         ares_array_len(channel->server_state_queue) > 0 ||
+         ares_llist_len(channel->qcache_pending) > 0) {
     ares_sock_state_dispatch(channel);
     ares_server_state_dispatch(channel);
+    ares_qcache_pending_dispatch(channel);
   }
 
   /* The outermost call is unwinding and the callbacks above have run, so

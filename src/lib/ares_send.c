@@ -167,16 +167,12 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     }
   }
 
+  /* Check query cache.  A hit is not delivered here: it becomes a query like
+   * any other and is completed below, through the deferred delivery point. */
   if (qcache_key != NULL && !(flags & ARES_SEND_FLAG_NOCACHE)) {
-    /* Check query cache */
-    status = ares_qcache_fetch(channel, &now, qcache_key, &dnsrec_resp);
-    if (status != ARES_ENOTFOUND) {
-      /* ARES_SUCCESS means we retrieved the cache, anything else is a critical
-       * failure, all result in termination */
-      ares_free(qcache_key);
-      callback(arg, status, 0, dnsrec_resp);
-      ares_dns_record_destroy(dnsrec_resp);
-      return status;
+    if (ares_qcache_fetch(channel, &now, qcache_key, &dnsrec_resp) !=
+        ARES_SUCCESS) {
+      dnsrec_resp = NULL;
     }
   }
 
@@ -185,11 +181,16 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   if (!query) {
     /* LCOV_EXCL_START: OutOfMemory */
     ares_free(qcache_key);
+    ares_dns_record_destroy(dnsrec_resp);
     callback(arg, ARES_ENOMEM, 0, NULL);
     return ARES_ENOMEM;
     /* LCOV_EXCL_STOP */
   }
   memset(query, 0, sizeof(*query));
+
+  /* The query adopts the cached answer; ares_free_query() releases it. */
+  query->qcache_resp = dnsrec_resp;
+  dnsrec_resp        = NULL;
 
   query->channel      = channel;
   query->qid          = id;
@@ -204,25 +205,37 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   query->qcache_key = qcache_key;
   qcache_key        = NULL;
 
-  status = ares_dns_record_duplicate_ex(&query->query, dnsrec);
-  if (status != ARES_SUCCESS) {
-    /* Sometimes we might get a EBADRESP response from duplicate due to
-     * the way it works (write and parse), rewrite it to EBADQUERY. */
-    if (status == ARES_EBADRESP) {
-      status = ARES_EBADQUERY;
+  if (query->qcache_resp != NULL) {
+    /* A cached answer still carries the id of the response it was stored
+     * from.  Give it this query's id, as a network answer matched to it would
+     * have: callers such as ares_getaddrinfo() tell their queries apart by it.
+     *
+     * A cache hit is never put on the wire, so it needs no copy of the request
+     * and no DNS 0x20 case randomization: query->query stays NULL. */
+    ares_dns_record_set_id(query->qcache_resp, id);
+  } else {
+    status = ares_dns_record_duplicate_ex(&query->query, dnsrec);
+    if (status != ARES_SUCCESS) {
+      /* Sometimes we might get a EBADRESP response from duplicate due to
+       * the way it works (write and parse), rewrite it to EBADQUERY. */
+      if (status == ARES_EBADRESP) {
+        status = ARES_EBADQUERY;
+      }
+      /* ares_free_query() rather than ares_free(): the query was zeroed
+       * above, so detaching finds every node NULL and the qid not yet
+       * registered, and it also releases qcache_key.  Reachable without
+       * memory pressure -- a name that is not a valid hostname fails the
+       * duplicate. */
+      ares_free_query(query);
+      callback(arg, status, 0, NULL);
+      return status;
     }
-    /* ares_free_query() rather than ares_free(): the query was zeroed above,
-     * so detaching finds every node NULL and the qid not yet registered, and
-     * it also releases qcache_key.  Reachable without memory pressure -- a
-     * name that is not a valid hostname fails the duplicate. */
-    ares_free_query(query);
-    callback(arg, status, 0, NULL);
-    return status;
+
+    ares_dns_record_set_id(query->query, id);
   }
 
-  ares_dns_record_set_id(query->query, id);
-
-  if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
+  if (query->query != NULL && channel->flags & ARES_FLAG_DNS0x20 &&
+      !query->using_tcp) {
     status = ares_apply_dns0x20(channel, query->query);
     if (status != ARES_SUCCESS) {
       /* LCOV_EXCL_START: OutOfMemory */
@@ -276,6 +289,35 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     ares_free_query(query);
     return ARES_ENOMEM;
     /* LCOV_EXCL_STOP */
+  }
+
+  /* Answered from the cache.  Rather than calling back from here, queue the
+   * completion for the outermost ares_deferred_cb_leave() -- the public call
+   * that got us here, or the processing that ran the callback that did --
+   * exactly as a fast network answer would be.  Calling back from here let a
+   * lookup walking a fully cached search list recurse once per name, and
+   * ran the callback before *qid below was written.
+   *
+   * The query is already in all_queries and queries_by_qid, so until then
+   * ares_cancel() and ares_destroy() end it like any in-flight query, and
+   * ares_queue_active_queries() counts it.  This is the last allocation;
+   * once it succeeds, nothing below can fail. */
+  if (query->qcache_resp != NULL) {
+    query->node_qcache_pending =
+      ares_llist_insert_last(channel->qcache_pending, query);
+    if (query->node_qcache_pending == NULL) {
+      /* LCOV_EXCL_START: OutOfMemory */
+      ares_detach_query(query);
+      callback(arg, ARES_ENOMEM, 0, NULL);
+      ares_free_query(query);
+      return ARES_ENOMEM;
+      /* LCOV_EXCL_STOP */
+    }
+
+    if (qid) {
+      *qid = id;
+    }
+    return ARES_SUCCESS;
   }
 
   /* Perform the first query action. */

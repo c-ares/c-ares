@@ -1808,6 +1808,12 @@ static ares_bool_t same_questions(const ares_query_t      *query,
   const ares_dns_record_t *qrec    = query->query;
   const ares_channel_t    *channel = query->channel;
 
+  /* A query answered from the cache holds a qid but was never sent, so it has
+   * no request to compare against.  A network answer that happens to carry
+   * its qid is not for it. */
+  if (qrec == NULL) {
+    goto done;
+  }
 
   if (ares_dns_record_query_cnt(qrec) != ares_dns_record_query_cnt(arec)) {
     goto done;
@@ -1874,6 +1880,32 @@ void ares_detach_query(ares_query_t *query)
   }
   ares_llist_node_destroy(query->node_all_queries);
   query->node_all_queries = NULL;
+  ares_llist_node_destroy(query->node_qcache_pending);
+  query->node_qcache_pending = NULL;
+}
+
+void ares_qcache_pending_dispatch(ares_channel_t *channel)
+{
+  ares_llist_node_t *node;
+  ares_bool_t        delivered = ARES_FALSE;
+
+  /* Re-read the head every iteration: a callback may cancel, and so free,
+   * any other query still on this list, or append new ones. */
+  while ((node = ares_llist_node_first(channel->qcache_pending)) != NULL) {
+    ares_query_t *query = ares_llist_node_val(node);
+
+    /* Detach from every lookup list, this one included, before the callback,
+     * so a reentrant ares_cancel() or ares_destroy() cannot find it and end
+     * it a second time.  See ares_flush_requeue(). */
+    ares_detach_query(query);
+    query->callback(query->arg, ARES_SUCCESS, 0, query->qcache_resp);
+    ares_free_query(query);
+    delivered = ARES_TRUE;
+  }
+
+  if (delivered) {
+    ares_queue_notify_empty(channel);
+  }
 }
 
 static void end_query(ares_channel_t *channel, ares_server_t *server,
@@ -1925,6 +1957,7 @@ void ares_free_query(ares_query_t *query)
   query->arg      = NULL;
   /* Deallocate the memory associated with the query */
   ares_dns_record_destroy(query->query);
+  ares_dns_record_destroy(query->qcache_resp);
   ares_free(query->qcache_key);
 
   ares_free(query);

@@ -36,6 +36,9 @@
 #  include <fcntl.h>
 #endif
 
+#include <cstdint>
+#include <deque>
+#include <functional>
 #include <sstream>
 #include <vector>
 
@@ -6160,6 +6163,479 @@ TEST_P(ReplyConnCookieMultiMockTest, CookielessAnswerOnOtherServerDropped) {
 INSTANTIATE_TEST_SUITE_P(TransportModes, ReplyConnMultiMockTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, ReplyConnCookieMultiMockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+
+// A query-cache hit is completed through the deferred delivery point, not from
+// inside ares_send_nolock(): its callback runs only once the outermost public
+// call or processing pass that issued it unwinds, exactly as a fast network
+// answer would.  Calling back from inside the send let a lookup walking a
+// fully cached search list recurse once per name, and ran the callback before
+// the query id had been reported.
+class QcacheDeferredTest : public MockChannelOptsTest,
+                           public ::testing::WithParamInterface<int> {
+public:
+  QcacheDeferredTest()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_QUERY_CACHE)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->qcache_max_ttl = 3600;
+    return opts;
+  }
+
+  /* Answer every request dynamically: "www.third.gov" gets A/AAAA answers,
+   * names starting with "slow" and (when answer_aaaa_ is false) AAAA requests
+   * get no answer at all, and everything else gets a cacheable NXDOMAIN. */
+  void InstallResponder()
+  {
+    ON_CALL(server_, OnRequest(::testing::_, ::testing::_))
+      .WillByDefault(::testing::Invoke([this](const std::string &name,
+                                              int                type) {
+        if (type == T_AAAA) {
+          aaaa_requests_++;
+        }
+        if (name.find("slow") == 0 || (type == T_AAAA && !answer_aaaa_)) {
+          server_.SetReplyData(std::vector<byte>());
+          return;
+        }
+        pkts_.emplace_back(new DNSPacket());
+        DNSPacket &p = *pkts_.back();
+        p.set_response().set_aa().add_question(new DNSQuestion(name, type));
+        if (name == "www.third.gov") {
+          if (type == T_A) {
+            p.add_answer(new DNSARR(name, 100, { 2, 3, 4, 5 }));
+          } else {
+            p.add_answer(new DNSAaaaRR(
+              name, 100,
+              { 0x21, 0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03 }));
+          }
+        } else {
+          p.set_rcode(NXDOMAIN);
+          p.add_auth(new DNSSoaRR("example", 600, "ns1.example",
+                                  "admin.example", 1, 3600, 3600, 3600, 3600));
+        }
+        server_.SetReply(&p);
+      }));
+  }
+
+  /* Put the A record for www.third.gov in the cache. */
+  void PopulateA()
+  {
+    QueryResult r;
+    ares_query_dnsrec(channel_, "www.third.gov.", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &r, NULL);
+    Process();
+    EXPECT_TRUE(r.done_);
+    EXPECT_EQ(ARES_SUCCESS, r.status_);
+  }
+
+  std::deque<std::unique_ptr<DNSPacket>> pkts_;
+  bool                                   answer_aaaa_   = true;
+  int                                    aaaa_requests_ = 0;
+
+private:
+  struct ares_options opts_;
+};
+
+/* Records what a cache-served query's callback saw. */
+struct QcacheHitCtx {
+  const unsigned short *qid; /* the caller's qid out-parameter */
+  int                   calls;
+  ares_status_t         status;
+  unsigned short        qid_seen; /* *qid as it stood inside the callback */
+  unsigned short        rec_id;   /* id of the record handed to the callback */
+};
+
+static void QcacheHitCb(void *arg, ares_status_t status, size_t timeouts,
+                        const ares_dns_record_t *dnsrec)
+{
+  QcacheHitCtx *c = static_cast<QcacheHitCtx *>(arg);
+  (void)timeouts;
+  c->calls++;
+  c->status = status;
+  if (c->qid != NULL) {
+    c->qid_seen = *c->qid;
+  }
+  if (dnsrec != NULL) {
+    c->rec_id = ares_dns_record_get_id(dnsrec);
+  }
+}
+
+/* A callback that, on every invocation, starts another fully cache-served
+ * ares_getaddrinfo() until 50 have run, then cancels and reconfigures from
+ * inside the last one.  Tracks how deeply the callbacks nest. */
+struct QcacheGaiChainCtx {
+  ares_channel_t                          *channel;
+  int                                      calls;
+  int                                      status;
+  std::function<void(QcacheGaiChainCtx *)> action;
+};
+
+static int g_qcache_chain_depth     = 0;
+static int g_qcache_chain_max_depth = 0;
+
+static void QcacheGaiChainCb(void *arg, int status, int timeouts,
+                             struct ares_addrinfo *ai)
+{
+  QcacheGaiChainCtx *c = static_cast<QcacheGaiChainCtx *>(arg);
+  (void)timeouts;
+  c->calls++;
+  c->status = status;
+  g_qcache_chain_depth++;
+  if (g_qcache_chain_depth > g_qcache_chain_max_depth) {
+    g_qcache_chain_max_depth = g_qcache_chain_depth;
+  }
+  if (c->action) {
+    c->action(c);
+  }
+  /* Still readable after re-entering the library. */
+  for (struct ares_addrinfo_node *n = ai ? ai->nodes : NULL; n != NULL;
+       n                            = n->ai_next) {
+    EXPECT_TRUE(n->ai_family == AF_INET || n->ai_family == AF_INET6);
+  }
+  ares_freeaddrinfo(ai);
+  g_qcache_chain_depth--;
+}
+
+/* Every name in the search list is served from the cache, and each callback
+ * starts the next such lookup.  The callbacks must run one after another from
+ * the drain, not nested inside one another. */
+TEST_P(QcacheDeferredTest, GaiChainFromCallbackDoesNotNest)
+{
+  InstallResponder();
+
+  struct ares_addrinfo_hints hints = {};
+  hints.ai_family                  = AF_UNSPEC;
+  AddrInfoResult first;
+  ares_getaddrinfo(channel_, "www", NULL, &hints, AddrInfoCallback, &first);
+  Process();
+  EXPECT_TRUE(first.done_);
+  EXPECT_EQ(ARES_SUCCESS, first.status_);
+
+  /* An unrelated in-flight query, so the cancel has something to cancel. */
+  QueryResult slow;
+  ares_query_dnsrec(channel_, "slow.example.", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &slow, NULL);
+
+  std::vector<std::unique_ptr<QcacheGaiChainCtx>> ctxs;
+  std::function<void(QcacheGaiChainCtx *)>        act;
+  act = [&](QcacheGaiChainCtx *c) {
+    if (ctxs.size() < 50) {
+      ctxs.emplace_back(new QcacheGaiChainCtx{ c->channel, 0, -1, act });
+      struct ares_addrinfo_hints h = {};
+      h.ai_family                  = AF_UNSPEC;
+      ares_getaddrinfo(c->channel, "www", NULL, &h, QcacheGaiChainCb,
+                       ctxs.back().get());
+      return;
+    }
+    ares_cancel(c->channel);
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_servers_csv(c->channel, "127.0.0.1:53055"));
+  };
+
+  g_qcache_chain_depth     = 0;
+  g_qcache_chain_max_depth = 0;
+  ctxs.emplace_back(new QcacheGaiChainCtx{ channel_, 0, -1, act });
+  ares_getaddrinfo(channel_, "www", NULL, &hints, QcacheGaiChainCb,
+                   ctxs[0].get());
+
+  /* Delivered as the public call unwound, without any processing. */
+  EXPECT_EQ((size_t)50, ctxs.size());
+  for (auto &c : ctxs) {
+    EXPECT_EQ(1, c->calls);
+    EXPECT_EQ(ARES_SUCCESS, c->status);
+  }
+  EXPECT_EQ(1, g_qcache_chain_max_depth);
+  EXPECT_TRUE(slow.done_);
+  EXPECT_EQ(ARES_ECANCELLED, slow.status_);
+}
+
+/* The query id is reported before the callback runs, and the record handed to
+ * the callback carries that id, as a network answer would. */
+TEST_P(QcacheDeferredTest, QidReportedBeforeCallback)
+{
+  InstallResponder();
+  PopulateA();
+
+  unsigned short qid1 = 0;
+  unsigned short qid2 = 0xFFFF;
+  QcacheHitCtx   c1   = { &qid1, 0, ARES_SUCCESS, 0, 0 };
+  QcacheHitCtx   c2   = { &qid2, 0, ARES_SUCCESS, 0, 0 };
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.third.gov.", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QcacheHitCb, &c1, &qid1));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.third.gov.", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QcacheHitCb, &c2, &qid2));
+
+  EXPECT_EQ(1, c1.calls);
+  EXPECT_EQ(ARES_SUCCESS, c1.status);
+  EXPECT_EQ(1, c2.calls);
+  EXPECT_EQ(ARES_SUCCESS, c2.status);
+  /* Neither out-parameter can still hold its sentinel unless a freshly
+   * generated id happened to equal both, a 1 in 2^32 chance. */
+  EXPECT_FALSE(qid1 == 0 && qid2 == 0xFFFF);
+  EXPECT_EQ(qid1, c1.qid_seen);
+  EXPECT_EQ(qid1, c1.rec_id);
+  EXPECT_EQ(qid2, c2.qid_seen);
+  EXPECT_EQ(qid2, c2.rec_id);
+}
+
+/* With the A answer served from the cache and the AAAA query unanswered, the
+ * cached A success must still mark the AAAA query "no retries", exactly as a
+ * network A answer does.  That needs the AAAA query id to have been reported,
+ * and the cached record to carry the A query's id, before the A callback. */
+TEST_P(QcacheDeferredTest, CachedASuccessTerminatesAaaaRetries)
+{
+  InstallResponder();
+  answer_aaaa_                     = false;
+  struct ares_addrinfo_hints hints = {};
+  hints.ai_family                  = AF_UNSPEC;
+
+  AddrInfoResult r1;
+  ares_getaddrinfo(channel_, "www.third.gov.", NULL, &hints, AddrInfoCallback,
+                   &r1);
+  Process();
+  EXPECT_TRUE(r1.done_);
+  int network_aaaa = aaaa_requests_;
+
+  aaaa_requests_ = 0;
+  AddrInfoResult r2;
+  ares_getaddrinfo(channel_, "www.third.gov.", NULL, &hints, AddrInfoCallback,
+                   &r2);
+  Process();
+  EXPECT_TRUE(r2.done_);
+  EXPECT_EQ(network_aaaa, aaaa_requests_);
+}
+
+/* A network answer's callback starts a cache-served query and then, in the
+ * cancel case, cancels everything before the hit has been delivered. */
+struct QcacheStartHitCtx {
+  ares_channel_t *channel;
+  QcacheHitCtx   *hit;
+  bool            cancel;
+  bool            hit_done_inside;
+  size_t          active_inside;
+};
+
+static void QcacheStartHitCb(void *arg, ares_status_t status, size_t timeouts,
+                             const ares_dns_record_t *dnsrec)
+{
+  QcacheStartHitCtx *c = static_cast<QcacheStartHitCtx *>(arg);
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(c->channel, "www.third.gov.", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QcacheHitCb, c->hit, NULL));
+  c->hit_done_inside = c->hit->calls != 0;
+  c->active_inside   = ares_queue_active_queries(c->channel);
+  if (c->cancel) {
+    ares_cancel(c->channel);
+  }
+}
+
+/* The hit is cancelled like any in-flight query: one callback, with
+ * ARES_ECANCELLED, and never the cached answer as well. */
+TEST_P(QcacheDeferredTest, CancelBeforeDeliveryCancelsHitOnce)
+{
+  InstallResponder();
+  PopulateA();
+
+  QcacheHitCtx      hit = { NULL, 0, ARES_SUCCESS, 0, 0 };
+  QcacheStartHitCtx c   = { channel_, &hit, true, true, 0 };
+  ares_query_dnsrec(channel_, "q1.example.", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QcacheStartHitCb, &c, NULL);
+  Process();
+
+  EXPECT_FALSE(c.hit_done_inside);
+  EXPECT_EQ(1, hit.calls);
+  EXPECT_EQ(ARES_ECANCELLED, hit.status);
+}
+
+/* Until it is delivered, a cache hit is an active query. */
+TEST_P(QcacheDeferredTest, PendingHitIsActiveQuery)
+{
+  InstallResponder();
+  PopulateA();
+
+  QcacheHitCtx      hit = { NULL, 0, ARES_SUCCESS, 0, 0 };
+  QcacheStartHitCtx c   = { channel_, &hit, false, true, 0 };
+  ares_query_dnsrec(channel_, "q1.example.", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QcacheStartHitCb, &c, NULL);
+  Process();
+
+  EXPECT_FALSE(c.hit_done_inside);
+  /* The query whose callback is running is already detached, so the only
+   * active query is the pending hit. */
+  EXPECT_EQ((size_t)1, c.active_inside);
+  EXPECT_EQ(1, hit.calls);
+  EXPECT_EQ(ARES_SUCCESS, hit.status);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_));
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, QcacheDeferredTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+/* A long search list in which every name is negatively cached.  The walk must
+ * stay iterative: each step returns to the drain loop instead of nesting the
+ * next lookup inside the previous one's callback.  The stack in use when the
+ * final callback runs is measured against the caller's frame; nesting would
+ * add several frames per name, hundreds of kilobytes for this many names. */
+#define QCACHE_DEEP_NDOMAINS  300
+#define QCACHE_DEEP_MAX_STACK (64 * 1024)
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define QCACHE_STACK_MARK() ((uintptr_t)__builtin_frame_address(0))
+#else
+#  define QCACHE_STACK_MARK() ((uintptr_t)0)
+#endif
+
+class QcacheDeepTest : public MockChannelOptsTest,
+                       public ::testing::WithParamInterface<int> {
+public:
+  QcacheDeepTest()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_QUERY_CACHE | ARES_OPT_DOMAINS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    static std::vector<std::string> names;
+    static std::vector<char *>      ptrs;
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->qcache_max_ttl = 3600;
+    if (names.empty()) {
+      for (int i = 0; i < QCACHE_DEEP_NDOMAINS; i++) {
+        names.push_back("d" + std::to_string(i) + ".example");
+      }
+      for (auto &n : names) {
+        ptrs.push_back(&n[0]);
+      }
+    }
+    opts->domains  = ptrs.data();
+    opts->ndomains = (int)ptrs.size();
+    return opts;
+  }
+
+  void InstallNxdomainResponder()
+  {
+    ON_CALL(server_, OnRequest(::testing::_, ::testing::_))
+      .WillByDefault(
+        ::testing::Invoke([this](const std::string &name, int type) {
+          pkts_.emplace_back(new DNSPacket());
+          DNSPacket &p = *pkts_.back();
+          p.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+            new DNSQuestion(name, type));
+          p.add_auth(new DNSSoaRR("example", 600, "ns1.example",
+                                  "admin.example", 1, 3600, 3600, 3600, 3600));
+          server_.SetReply(&p);
+        }));
+  }
+
+  std::deque<std::unique_ptr<DNSPacket>> pkts_;
+
+private:
+  struct ares_options opts_;
+};
+
+struct QcacheDeepCtx {
+  int       calls;
+  int       status;
+  uintptr_t mark;
+};
+
+static void QcacheDeepGaiCb(void *arg, int status, int timeouts,
+                            struct ares_addrinfo *ai)
+{
+  QcacheDeepCtx *c = static_cast<QcacheDeepCtx *>(arg);
+  (void)timeouts;
+  c->calls++;
+  c->status = status;
+  c->mark   = QCACHE_STACK_MARK();
+  ares_freeaddrinfo(ai);
+}
+
+static void QcacheDeepSearchCb(void *arg, ares_status_t status, size_t timeouts,
+                               const ares_dns_record_t *dnsrec)
+{
+  QcacheDeepCtx *c = static_cast<QcacheDeepCtx *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  c->calls++;
+  c->status = (int)status;
+  c->mark   = QCACHE_STACK_MARK();
+}
+
+static void QcacheExpectShallow(uintptr_t top, uintptr_t bottom)
+{
+  if (top == 0 || bottom == 0) {
+    return; /* No frame address on this compiler. */
+  }
+  /* Stacks grow down on every platform the tests run on. */
+  EXPECT_GT(top, bottom);
+  EXPECT_LT(top - bottom, (uintptr_t)QCACHE_DEEP_MAX_STACK);
+}
+
+TEST_P(QcacheDeepTest, GaiAllCachedSearchListStaysIterative)
+{
+  InstallNxdomainResponder();
+  struct ares_addrinfo_hints hints = {};
+  hints.ai_family                  = AF_UNSPEC;
+
+  QcacheDeepCtx first = { 0, -1, 0 };
+  ares_getaddrinfo(channel_, "www", NULL, &hints, QcacheDeepGaiCb, &first);
+  Process();
+  EXPECT_EQ(1, first.calls);
+  EXPECT_EQ(ARES_ENOTFOUND, first.status);
+  pkts_.clear();
+
+  /* Every name is now negatively cached, so the whole walk is served from the
+   * cache and completes before ares_getaddrinfo() returns. */
+  QcacheDeepCtx cached = { 0, -1, 0 };
+  uintptr_t     top    = QCACHE_STACK_MARK();
+  ares_getaddrinfo(channel_, "www", NULL, &hints, QcacheDeepGaiCb, &cached);
+  EXPECT_EQ(1, cached.calls);
+  EXPECT_EQ(ARES_ENOTFOUND, cached.status);
+  QcacheExpectShallow(top, cached.mark);
+}
+
+TEST_P(QcacheDeepTest, SearchAllCachedSearchListStaysIterative)
+{
+  InstallNxdomainResponder();
+  ares_dns_record_t *rec = NULL;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_query_add(rec, "www", ARES_REC_TYPE_A,
+                                                    ARES_CLASS_IN));
+
+  QcacheDeepCtx first = { 0, -1, 0 };
+  ares_search_dnsrec(channel_, rec, QcacheDeepSearchCb, &first);
+  Process();
+  EXPECT_EQ(1, first.calls);
+  EXPECT_EQ(ARES_ENOTFOUND, first.status);
+  pkts_.clear();
+
+  QcacheDeepCtx cached = { 0, -1, 0 };
+  uintptr_t     top    = QCACHE_STACK_MARK();
+  ares_search_dnsrec(channel_, rec, QcacheDeepSearchCb, &cached);
+  EXPECT_EQ(1, cached.calls);
+  EXPECT_EQ(ARES_ENOTFOUND, cached.status);
+  QcacheExpectShallow(top, cached.mark);
+
+  ares_dns_record_destroy(rec);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, QcacheDeepTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 }  // namespace test
 }  // namespace ares

@@ -4267,5 +4267,148 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
+#ifndef CARES_SYMBOL_HIDING
+// A query-cache hit waits on the channel until the outermost deferred-callback
+// region unwinds.  Through the public API that is always before the public
+// call returns, so these tests call ares_send_nolock() directly, outside any
+// such region, to hold a hit undelivered and check how the rest of the
+// channel treats it in the meantime.
+class QcachePendingInternalTest : public MockChannelOptsTest,
+                                  public ::testing::WithParamInterface<int> {
+public:
+  QcachePendingInternalTest()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_QUERY_CACHE)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->qcache_max_ttl = 3600;
+    return opts;
+  }
+
+  void SetUp() override
+  {
+    rsp_.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("www.google.com", T_A))
+      .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }));
+    ON_CALL(server_, OnRequest("www.google.com", T_A))
+      .WillByDefault(SetReply(&server_, &rsp_));
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
+                              &rec_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, 0, ARES_FLAG_RD, 0));
+  }
+
+  void TearDown() override
+  {
+    ares_dns_record_destroy(rec_);
+  }
+
+  /* Put the answer for rec_ in chan's cache. */
+  void Populate(ares_channel_t *chan)
+  {
+    QueryResult r;
+    ares_send_dnsrec(chan, rec_, QueryCallback, &r, NULL);
+    ProcessAltChannel(chan);
+    EXPECT_TRUE(r.done_);
+    EXPECT_EQ(ARES_SUCCESS, r.status_);
+  }
+
+  struct Hit {
+    int           calls;
+    ares_status_t status;
+  };
+
+  static void HitCb(void *arg, ares_status_t status, size_t timeouts,
+                    const ares_dns_record_t *dnsrec)
+  {
+    Hit *h = static_cast<Hit *>(arg);
+    (void)timeouts;
+    (void)dnsrec;
+    h->calls++;
+    h->status = status;
+  }
+
+  /* Issue a cache-served send outside any deferred-callback region. */
+  void SendPendingHit(ares_channel_t *chan, Hit *hit)
+  {
+    unsigned short qid = 0;
+    ares_channel_lock(chan);
+    EXPECT_EQ(ARES_SUCCESS, ares_send_nolock(chan, NULL, (ares_send_flags_t)0,
+                                             rec_, HitCb, hit, &qid));
+    ares_channel_unlock(chan);
+    /* Not delivered from inside the send. */
+    EXPECT_EQ(0, hit->calls);
+  }
+
+  ares_dns_record_t *rec_ = NULL;
+
+private:
+  struct ares_options opts_;
+  DNSPacket           rsp_;
+};
+
+TEST_P(QcachePendingInternalTest, CancelBeforeDelivery)
+{
+  Populate(channel_);
+  Hit hit = { 0, ARES_SUCCESS };
+  SendPendingHit(channel_, &hit);
+
+  ares_cancel(channel_);
+  EXPECT_EQ(1, hit.calls);
+  EXPECT_EQ(ARES_ECANCELLED, hit.status);
+
+  /* Nothing further is delivered later. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_process_fds(channel_, NULL, 0, ARES_PROCESS_FLAG_NONE));
+  EXPECT_EQ(1, hit.calls);
+}
+
+TEST_P(QcachePendingInternalTest, DestroyBeforeDelivery)
+{
+  ares_channel_t *copy = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  Populate(copy);
+
+  Hit hit = { 0, ARES_SUCCESS };
+  SendPendingHit(copy, &hit);
+
+  ares_destroy(copy);
+  EXPECT_EQ(1, hit.calls);
+  EXPECT_EQ(ARES_EDESTRUCTION, hit.status);
+}
+
+TEST_P(QcachePendingInternalTest, QueueAccounting)
+{
+  Populate(channel_);
+  Hit hit = { 0, ARES_SUCCESS };
+  SendPendingHit(channel_, &hit);
+
+  /* Undelivered, the hit is an active query. */
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(channel_));
+  if (ares_threadsafety()) {
+    EXPECT_EQ(ARES_ETIMEOUT, ares_queue_wait_empty(channel_, 0));
+  }
+
+  /* Processing with no socket events at all delivers it: nothing waits on a
+   * socket event that is never coming. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_process_fds(channel_, NULL, 0, ARES_PROCESS_FLAG_NONE));
+  EXPECT_EQ(1, hit.calls);
+  EXPECT_EQ(ARES_SUCCESS, hit.status);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_));
+  if (ares_threadsafety()) {
+    EXPECT_EQ(ARES_SUCCESS, ares_queue_wait_empty(channel_, 0));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, QcachePendingInternalTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+#endif /* !CARES_SYMBOL_HIDING */
+
 }  // namespace test
 }  // namespace ares

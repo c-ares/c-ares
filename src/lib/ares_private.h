@@ -163,6 +163,12 @@ struct ares_query {
   ares_slist_node_t   *node_queries_by_timeout;
   ares_llist_node_t   *node_queries_to_conn;
   ares_llist_node_t   *node_all_queries;
+  /*! Node in ares_channel_t::qcache_pending while a cache hit awaits
+   *  delivery; NULL otherwise. */
+  ares_llist_node_t   *node_qcache_pending;
+  /*! The cached answer for a query satisfied from the query cache, owned by
+   *  the query until its callback has run.  NULL for any other query. */
+  ares_dns_record_t   *qcache_resp;
 
   /* connection handle query is associated with */
   ares_conn_t         *conn;
@@ -244,6 +250,11 @@ struct ares_channeldata {
   ares_llist_t        *all_queries;
   /* Queries currently being cancelled */
   ares_llist_t        *queries_being_cancelled;
+  /*! Queries answered from the query cache whose callback has not run yet.
+   *  Each is also in all_queries and queries_by_qid like any other query, so
+   *  cancellation, destruction and queue accounting treat it as in flight.
+   *  Delivered by the outermost ares_deferred_cb_leave(). */
+  ares_llist_t        *qcache_pending;
   /* Queries bucketed by qid, for quickly dispatching DNS responses: */
   ares_htable_szvp_t  *queries_by_qid;
 
@@ -695,7 +706,8 @@ void ares_conn_reap(ares_conn_t *conn);
 void ares_server_reap(ares_server_t *server);
 
 /*! Enter a region that may produce application notifications the library is
- *  not in a position to deliver yet -- socket-state and server-state changes.
+ *  not in a position to deliver yet -- socket-state and server-state changes,
+ *  and query-cache hits.
  *  Nesting is counted; queued notifications are delivered by the outermost
  *  leave.
  *
@@ -719,6 +731,16 @@ void ares_deferred_cb_enter(ares_channel_t *channel);
  *  \param[in] channel  Initialized ares channel.
  */
 void ares_deferred_cb_leave(ares_channel_t *channel);
+
+/*! Run the callback of every query answered from the query cache that has
+ *  not been delivered yet, detaching each before its callback as
+ *  ares_flush_requeue() does.  Loops until the list is empty, so a callback
+ *  that starts another cache-served lookup is picked up here rather than
+ *  recursing.  Called only from the shared deferred-callback flush.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_qcache_pending_dispatch(ares_channel_t *channel);
 
 /*! Deliver every server-state notification the channel has queued.  Called
  *  only from the shared deferred-callback flush.

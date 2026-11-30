@@ -334,6 +334,12 @@ EDNS option other than the DNS cookie and the advertised UDP payload size,
 which are both ignored.  Options are compared in the order the application
 added them.  An application that attaches its own options and varies them
 between otherwise identical lookups gets a separate cache entry for each.
+An answer served from the cache completes like one received from the network:
+the query is assigned a query id, reported through any \fIqid\fP output
+parameter before the callback runs, and the callback is invoked once the
+outermost c-ares call that issued the query has finished its own work, rather
+than from inside the lookup machinery.  The callback may therefore still run
+before that call returns.
 .br
 .TP 18
 .B ARES_OPT_EVENT_THREAD

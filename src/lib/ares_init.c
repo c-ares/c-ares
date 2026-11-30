@@ -312,6 +312,12 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  channel->qcache_pending = ares_llist_create(NULL);
+  if (channel->qcache_pending == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
   channel->queries_by_qid = ares_htable_szvp_create(NULL);
   if (channel->queries_by_qid == NULL) {
     status = ARES_ENOMEM;
