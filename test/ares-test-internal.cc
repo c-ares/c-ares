@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <clocale>
 #include <cstdint>
 #include <stdio.h>
 
@@ -122,6 +123,66 @@ TEST_F(LibraryTest, StrParseUint) {
   EXPECT_FALSE(ares_str_parse_uint("-1", UINT_MAX, &v));         // sign wrap
   EXPECT_FALSE(ares_str_parse_uint("", UINT_MAX, &v));
   EXPECT_FALSE(ares_str_parse_uint(NULL, UINT_MAX, &v));
+}
+
+// DNS names are case-insensitive over ASCII only, whatever the process locale
+// says (RFC 4343, section 3).
+static void CheckAsciiCaseFold()
+{
+  for (char c = 'A'; c <= 'Z'; c++) {
+    char upper[2] = { c, 0 };
+    char lower[2] = { (char)(c + ('a' - 'A')), 0 };
+    EXPECT_EQ(0, ares_strcasecmp(upper, lower)) << upper;
+    EXPECT_EQ(0, ares_strcasecmp(lower, upper)) << upper;
+    EXPECT_EQ(0, ares_strncasecmp(upper, lower, 1)) << upper;
+    EXPECT_TRUE(ares_strcaseeq(upper, lower)) << upper;
+  }
+  EXPECT_TRUE(ares_strcaseeq("WIKI.ORG", "wiki.org"));
+  EXPECT_TRUE(ares_strcaseeq("wiki.org", "WIKI.ORG"));
+  EXPECT_TRUE(ares_strcaseeq_max("WIKI.ORG", "wiki.xyz", 5));
+  EXPECT_EQ(0, ares_strncasecmp("WIKI.ORG", "wiki.xyz", 5));
+  EXPECT_EQ(0, ares_strncasecmp("wiki", "WIKI", 10));
+  EXPECT_FALSE(ares_strcaseeq("wiki.org", "wikj.org"));
+  EXPECT_LT(ares_strcasecmp("a", "B"), 0);
+  EXPECT_GT(ares_strcasecmp("B", "a"), 0);
+
+  // Only A-Z fold.  RFC 4343 notes that 0xDD and 0xFD do NOT match, although
+  // ISO-8859-1 treats them as a letter pair.
+  EXPECT_FALSE(ares_strcaseeq("\xDD", "\xFD"));
+  EXPECT_NE(0, ares_strcasecmp("\xDD", "\xFD"));
+  EXPECT_NE(0, ares_strncasecmp("\xDD", "\xFD", 1));
+}
+
+// The process locale must not change how names compare (RFC 4343, section 3).
+// glibc's Turkish and Azeri locales do not fold 'I' to 'i', and macOS folds
+// the Latin-1 letters 0xC0-0xDE in every UTF-8 locale, so libc strcasecmp()
+// gets both wrong.  Locales that are not installed are skipped.
+TEST_F(LibraryTest, StrCaseFoldIgnoresLocale)
+{
+  static const char * const locales[] = {
+    "en_US.UTF-8", "C.UTF-8",    "tr_TR.UTF-8", "tr_TR.utf8", "tr_TR",
+    "az_AZ.UTF-8", "az_AZ.utf8", "az_AZ",       NULL
+  };
+  const char *current = setlocale(LC_CTYPE, NULL);
+  std::string saved   = (current != NULL) ? current : "C";
+  size_t      checked = 0;
+
+  CheckAsciiCaseFold();
+
+  for (size_t i = 0; locales[i] != NULL; i++) {
+    if (setlocale(LC_CTYPE, locales[i]) == NULL) {
+      continue;
+    }
+    SCOPED_TRACE(locales[i]);
+    checked++;
+    CheckAsciiCaseFold();
+  }
+  setlocale(LC_CTYPE, saved.c_str());
+
+  if (checked == 0 && verbose) {
+    std::cerr << "Skipping locale checks: none of the listed locales installed"
+              << std::endl;
+  }
 }
 
 void CheckPtoN4(int size, unsigned int value, const char *input) {
