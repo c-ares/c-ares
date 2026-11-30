@@ -520,6 +520,32 @@ ares_status_t ares_buf_tag_fetch_constbuf(const ares_buf_t *buf,
   return ARES_SUCCESS;
 }
 
+ares_status_t ares_buf_tag_fetch_into_buf(const ares_buf_t *buf,
+                                          ares_buf_t       *dest)
+{
+  size_t               ptr_len = 0;
+  const unsigned char *ptr     = NULL;
+
+  /* Appending to the source could reallocate the data being copied */
+  if (buf == NULL || dest == NULL || buf == dest ||
+      buf->tag_offset == SIZE_MAX) {
+    return ARES_EFORMERR;
+  }
+
+  /* Empty range: nothing to append.  Checked before ares_buf_tag_fetch() as a
+   * buffer that has never held data has no data pointer to offset. */
+  if (ares_buf_tag_length(buf) == 0) {
+    return ARES_SUCCESS;
+  }
+
+  ptr = ares_buf_tag_fetch(buf, &ptr_len);
+  if (ptr == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  return ares_buf_append(dest, ptr, ptr_len);
+}
+
 static ares_status_t ares_buf_validate_charset(const unsigned char *ptr,
                                                size_t               len,
                                                ares_buf_charset_t   charset);
@@ -1369,6 +1395,33 @@ ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
   }
 
   if (memcmp(ptr, data, data_len) != 0) {
+    return ARES_FALSE;
+  }
+
+  return ARES_TRUE;
+}
+
+ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf, const ares_buf_t *other)
+{
+  size_t               len       = 0;
+  size_t               other_len = 0;
+  const unsigned char *ptr       = ares_buf_fetch(buf, &len);
+  const unsigned char *other_ptr = ares_buf_fetch(other, &other_len);
+
+  if (buf == NULL || other == NULL) {
+    return ARES_FALSE;
+  }
+
+  if (len != other_len) {
+    return ARES_FALSE;
+  }
+
+  /* Both empty */
+  if (len == 0) {
+    return ARES_TRUE;
+  }
+
+  if (memcmp(ptr, other_ptr, len) != 0) {
     return ARES_FALSE;
   }
 

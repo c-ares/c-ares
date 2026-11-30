@@ -1241,6 +1241,146 @@ TEST_F(LibraryTest, BufCharset) {
   }
 }
 
+TEST_F(LibraryTest, BufPeekEqual)
+{
+  ares_buf_t *a     = ares_buf_create();
+  ares_buf_t *b     = ares_buf_create();
+  ares_buf_t *empty = ares_buf_create();
+  ares_buf_t *c     = NULL;
+  ASSERT_NE(nullptr, a);
+  ASSERT_NE(nullptr, b);
+  ASSERT_NE(nullptr, empty);
+
+  /* Both empty */
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(a, b));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(a, a));
+
+  /* NULL handling */
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(NULL, NULL));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(a, NULL));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(NULL, a));
+
+  /* Equal */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(a, "example"));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(b, "example"));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(a, b));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(b, a));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(a, a));
+
+  /* One empty, one not */
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(a, empty));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(empty, a));
+
+  /* Different length: a is a prefix of b */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(b, "s"));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(a, b));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(b, a));
+
+  /* Same length, different content; also case-sensitive */
+  c = ares_buf_create_const((const unsigned char *)"EXAMPLE", 7);
+  ASSERT_NE(nullptr, c);
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(a, c));
+
+  /* Only unconsumed data is compared: "examples" with 2 bytes consumed equals
+   * a fresh "amples" */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(b, 2));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(empty, "amples"));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(b, empty));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(empty, 6));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(b, empty));
+
+  /* Partially consumed on both sides, and position/tag are unchanged */
+  ares_buf_tag(b);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(a, 2));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(c, 2));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(a, c)); /* "ample" vs "AMPLE" */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(b, 1));  /* "mples" */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(a, 1));  /* "mple" */
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(a, b));
+  EXPECT_EQ((size_t)1, ares_buf_tag_length(b));
+  EXPECT_EQ((size_t)5, ares_buf_len(b));
+
+  /* Fully consumed buffers compare equal to each other and to empty ones */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(a, ares_buf_len(a)));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(c, ares_buf_len(c)));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(a, c));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal(a, empty));
+
+  ares_buf_destroy(a);
+  ares_buf_destroy(b);
+  ares_buf_destroy(c);
+  ares_buf_destroy(empty);
+}
+
+TEST_F(LibraryTest, BufTagFetchIntoBuf)
+{
+  ares_buf_t          *src  = ares_buf_create();
+  ares_buf_t          *dest = ares_buf_create();
+  ares_buf_t          *none = ares_buf_create();
+  const unsigned char *ptr;
+  size_t               len = 0;
+  ASSERT_NE(nullptr, src);
+  ASSERT_NE(nullptr, dest);
+  ASSERT_NE(nullptr, none);
+
+  /* NULL arguments */
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_tag_fetch_into_buf(NULL, dest));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_tag_fetch_into_buf(src, NULL));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_tag_fetch_into_buf(NULL, NULL));
+
+  /* No tag set */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(src, "hello world"));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_tag_fetch_into_buf(src, dest));
+  EXPECT_EQ((size_t)0, ares_buf_len(dest));
+
+  /* Empty range, including on a buffer that has never held data */
+  ares_buf_tag(none);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_into_buf(none, dest));
+  EXPECT_EQ((size_t)0, ares_buf_len(dest));
+  ares_buf_tag(src);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_into_buf(src, dest));
+  EXPECT_EQ((size_t)0, ares_buf_len(dest));
+
+  /* Source and destination must differ */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(src, 5));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_tag_fetch_into_buf(src, src));
+
+  /* Normal range: "hello" */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_into_buf(src, dest));
+  ptr = ares_buf_peek(dest, &len);
+  ASSERT_EQ((size_t)5, len);
+  EXPECT_EQ(0, memcmp(ptr, "hello", 5));
+
+  /* Source position and tag are unchanged */
+  EXPECT_EQ((size_t)6, ares_buf_len(src));
+  EXPECT_EQ((size_t)5, ares_buf_tag_length(src));
+
+  /* Appends after existing data in the destination, and the tag is still
+   * usable afterwards */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(src, 6));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_into_buf(src, dest));
+  ptr = ares_buf_peek(dest, &len);
+  ASSERT_EQ((size_t)16, len);
+  EXPECT_EQ(0, memcmp(ptr, "hellohello world", 16));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_rollback(src));
+  EXPECT_EQ((size_t)11, ares_buf_len(src));
+
+  /* A tag that isn't at the start of the buffer: consume "hel", tag, consume
+   * "lo w", and exactly "lo w" must be appended */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(src, 3));
+  ares_buf_tag(src);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(src, 4));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_length(dest, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_into_buf(src, dest));
+  ptr = ares_buf_peek(dest, &len);
+  ASSERT_EQ((size_t)4, len);
+  EXPECT_EQ(0, memcmp(ptr, "lo w", 4));
+
+  ares_buf_destroy(src);
+  ares_buf_destroy(dest);
+  ares_buf_destroy(none);
+}
+
 TEST_F(LibraryTest, BufCodepoint) {
   /* Encode boundaries for each UTF-8 sequence length, plus invalid scalar
    * values, verified byte-exact and round-tripped through the decoder */
@@ -3200,6 +3340,316 @@ TEST_F(LibraryTest, DNSNameWriteEscapedPresentation) {
   EXPECT_EQ(ARES_EBADNAME, ares_dns_write(dnsrec, &msg, &msglen));
   EXPECT_EQ(nullptr, msg);
 
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, DNSWriteRootNameNotCompressed)
+{
+  /* A bare root name must always be written as the single zero octet, never
+   * as a 2-octet compression pointer to an earlier root label (RFC 1035
+   * 4.1.4).  The pointer form is legal but larger, and isn't byte-stable:
+   * parsing normalizes the name so a rewrite emits the 1-octet form.  Found
+   * by fuzzing: an NS record targeting "." followed by a record owned by
+   * ".". */
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  struct in_addr     addr;
+  addr.s_addr = htonl(0x7F000001);
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_NS,
+                                      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "."));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, ".",
+                                   ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+  /* A longer name must not have just its trailing root label replaced by a
+   * pointer either: "com." is written as 3com0, not 3com + pointer. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com.",
+                                   ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+
+  unsigned char *msg    = NULL;
+  size_t         msglen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+
+  /* header(12) + question 7example3com0 + type/class (17)
+   * + NS: owner pointer(2) + fixed(10) + rdata "." (1)
+   * + A:  owner "." (1) + fixed(10) + rdata (4)
+   * + A:  owner 3com0 (5) + fixed(10) + rdata (4) */
+  const size_t root_owner_off = 12 + 17 + 2 + 10 + 1;
+  const size_t com_owner_off  = root_owner_off + 1 + 10 + 4;
+  EXPECT_EQ(com_owner_off + 5 + 10 + 4, msglen);
+  ASSERT_GT(msglen, com_owner_off + 5);
+  EXPECT_EQ(0, msg[root_owner_off]);
+  const unsigned char com_owner[] = { 3, 'c', 'o', 'm', 0 };
+  EXPECT_EQ(0, memcmp(msg + com_owner_off, com_owner, sizeof(com_owner)));
+
+  /* write -> parse -> write must be byte-identical */
+  ares_dns_record_t *parsed = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &parsed));
+  unsigned char *msg2    = NULL;
+  size_t         msg2len = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(parsed, &msg2, &msg2len));
+  EXPECT_EQ(msglen, msg2len);
+  if (msg2 != NULL && msglen == msg2len) {
+    EXPECT_EQ(0, memcmp(msg, msg2, msglen));
+  }
+
+  ares_free_string(msg2);
+  ares_dns_record_destroy(parsed);
+  ares_free_string(msg);
+
+  /* With an earlier root label available as a compression target, a name with
+   * an empty label such as "com.." used to be written as 3com + a pointer to
+   * that root, bypassing the empty-label check.  It must be rejected exactly
+   * as it is when no compression target exists. */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "com.."));
+  msg    = NULL;
+  msglen = 0;
+  EXPECT_EQ(ARES_EBADNAME, ares_dns_write(dnsrec, &msg, &msglen));
+  EXPECT_EQ(nullptr, msg);
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, DNSWriteEscapedDotNotCompressed)
+{
+  /* A compression pointer may only replace whole labels (RFC 1035 4.1.4).
+   * In "a\.com" the "\." is an escaped dot inside the single label "a.com"
+   * (RFC 1035 5.1), so it must not be compressed onto an earlier "com".
+   * Doing so cut the name to "a\" and made the write fail.  In "a\\.com" the
+   * backslash is itself escaped and the dot is a real separator, so that
+   * name must still compress onto "com". */
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            dnsrec, "com", ARES_REC_TYPE_NS, ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com",
+                                   ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "a\\.com"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com",
+                                   ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "a\\\\.com"));
+
+  unsigned char *msg    = NULL;
+  size_t         msglen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+
+  /* header(12) + question 3com0 + type/class (9)
+   * + NS: owner pointer(2) + fixed(10) + rdata 5"a.com"0 (7)
+   * + NS: owner pointer(2) + fixed(10) + rdata 2"a\" + pointer to "com" (5) */
+  const size_t ns1_rdata_off = 12 + 9 + 2 + 10;
+  const size_t ns2_rdata_off = ns1_rdata_off + 7 + 2 + 10;
+  EXPECT_EQ(ns2_rdata_off + 5, msglen);
+  ASSERT_GE(msglen, ns2_rdata_off + 5);
+  const unsigned char ns1_rdata[] = { 5, 'a', '.', 'c', 'o', 'm', 0 };
+  EXPECT_EQ(0, memcmp(msg + ns1_rdata_off, ns1_rdata, sizeof(ns1_rdata)));
+  const unsigned char ns2_rdata[] = { 2, 'a', '\\', 0xC0, 12 };
+  EXPECT_EQ(0, memcmp(msg + ns2_rdata_off, ns2_rdata, sizeof(ns2_rdata)));
+
+  /* write -> parse -> write must be byte-identical */
+  ares_dns_record_t *parsed = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &parsed));
+  EXPECT_STREQ("a\\.com", ares_dns_rr_get_str(ares_dns_record_rr_get_const(
+                                                parsed, ARES_SECTION_ANSWER, 0),
+                                              ARES_RR_NS_NSDNAME));
+  EXPECT_STREQ("a\\\\.com",
+               ares_dns_rr_get_str(
+                 ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, 1),
+                 ARES_RR_NS_NSDNAME));
+  unsigned char *msg2    = NULL;
+  size_t         msg2len = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(parsed, &msg2, &msg2len));
+  EXPECT_EQ(msglen, msg2len);
+  if (msg2 != NULL && msglen == msg2len) {
+    EXPECT_EQ(0, memcmp(msg, msg2, msglen));
+  }
+
+  ares_free_string(msg2);
+  ares_dns_record_destroy(parsed);
+  ares_free_string(msg);
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, DNSWriteCompressEqualOnWire)
+{
+  /* Compression matches names on their wire form (RFC 1035 4.1.4), so names
+   * spelled differently in presentation format but equal on the wire share a
+   * pointer: "\099om" (a decimal escape for 'c', RFC 1035 5.1) is "com", and
+   * "com." differs from "com" only by the explicit root. */
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            dnsrec, "com", ARES_REC_TYPE_NS, ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com.",
+                                   ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "\\099om"));
+
+  unsigned char *msg    = NULL;
+  size_t         msglen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+
+  /* header(12) + question 3com0 + type/class (9)
+   * + NS: owner pointer(2) + fixed(10) + rdata pointer(2) */
+  const size_t owner_off = 12 + 9;
+  const size_t rdata_off = owner_off + 2 + 10;
+  EXPECT_EQ(rdata_off + 2, msglen);
+  ASSERT_GE(msglen, rdata_off + 2);
+  const unsigned char ptr_to_qname[] = { 0xC0, 12 };
+  EXPECT_EQ(0, memcmp(msg + owner_off, ptr_to_qname, sizeof(ptr_to_qname)));
+  EXPECT_EQ(0, memcmp(msg + rdata_off, ptr_to_qname, sizeof(ptr_to_qname)));
+
+  /* write -> parse -> write must be byte-identical */
+  ares_dns_record_t *parsed = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &parsed));
+  unsigned char *msg2    = NULL;
+  size_t         msg2len = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(parsed, &msg2, &msg2len));
+  EXPECT_EQ(msglen, msg2len);
+  if (msg2 != NULL && msglen == msg2len) {
+    EXPECT_EQ(0, memcmp(msg, msg2, msglen));
+  }
+
+  ares_free_string(msg2);
+  ares_dns_record_destroy(parsed);
+  ares_free_string(msg);
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, DNSWriteValidatesCompressedName)
+{
+  /* Owner names are written with hostname validation.  An owner that exactly
+   * matches an earlier name written without it (an NS target) must still be
+   * validated in full rather than skipping validation by compressing onto
+   * that name.  A space (\032) isn't a valid hostname character. */
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  struct in_addr     addr;
+  unsigned char     *msg    = NULL;
+  size_t             msglen = 0;
+  addr.s_addr               = htonl(0x7F000001);
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com",
+                                   ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "a\\032b.com"));
+
+  /* The NS target alone is fine: it isn't validated as a hostname */
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+  ares_free_string(msg);
+  msg    = NULL;
+  msglen = 0;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "a\\032b.com",
+                            ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+  EXPECT_EQ(ARES_EBADNAME, ares_dns_write(dnsrec, &msg, &msglen));
+  EXPECT_EQ(nullptr, msg);
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, DNSWriteDoubleDotAfterRootRejected)
+{
+  /* ".." is not a valid name.  An earlier root name must not provide a
+   * compression target that lets it be written as a pointer. */
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  unsigned char     *msg    = NULL;
+  size_t             msglen = 0;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com",
+                                   ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, "."));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "com",
+                                   ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, ".."));
+  EXPECT_EQ(ARES_EBADNAME, ares_dns_write(dnsrec, &msg, &msglen));
+  EXPECT_EQ(nullptr, msg);
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, DNSWriteCompressCaseSensitive)
+{
+  /* DNS 0x20 randomizes the capitalisation of query names, so compression
+   * must not merge names that differ only in case: "Example.com" after
+   * "example.com" is written in full, while "example.com" again is a
+   * pointer. */
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  struct in_addr     addr;
+  addr.s_addr = htonl(0x7F000001);
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "Example.com",
+                            ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+
+  unsigned char *msg    = NULL;
+  size_t         msglen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+
+  /* header(12) + question 7example3com0 + type/class (17)
+   * + A: owner 7Example3com0 (13) + fixed(10) + rdata(4)
+   * + A: owner pointer(2) + fixed(10) + rdata(4) */
+  const size_t owner1_off = 12 + 17;
+  const size_t owner2_off = owner1_off + 13 + 10 + 4;
+  EXPECT_EQ(owner2_off + 2 + 10 + 4, msglen);
+  ASSERT_GE(msglen, owner2_off + 2);
+  const unsigned char owner1[] = { 7,   'E', 'x', 'a', 'm', 'p', 'l',
+                                   'e', 3,   'c', 'o', 'm', 0 };
+  EXPECT_EQ(0, memcmp(msg + owner1_off, owner1, sizeof(owner1)));
+  const unsigned char owner2[] = { 0xC0, 12 };
+  EXPECT_EQ(0, memcmp(msg + owner2_off, owner2, sizeof(owner2)));
+
+  ares_free_string(msg);
   ares_dns_record_destroy(dnsrec);
 }
 
