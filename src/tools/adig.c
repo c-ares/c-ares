@@ -31,7 +31,6 @@
 #  include <exec/lists.h>
 #  include <exec/nodes.h>
 #  include <dos/dos.h>
-#  include <proto/bsdsocket.h>
 #  include <bsdsocket/socketbasetags.h>
 
 #  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)

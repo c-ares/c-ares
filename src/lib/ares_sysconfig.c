@@ -55,7 +55,6 @@
 #  include <proto/exec.h>
 #  include <exec/lists.h>
 #  include <exec/nodes.h>
-#  include <proto/bsdsocket.h>
 #  include <bsdsocket/socketbasetags.h>
 #endif
 
