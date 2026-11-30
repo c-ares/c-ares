@@ -153,6 +153,25 @@ static void CheckAsciiCaseFold()
   EXPECT_NE(0, ares_strncasecmp("\xDD", "\xFD", 1));
 }
 
+TEST_F(LibraryTest, StrCaseEndsWith)
+{
+  EXPECT_TRUE(ares_str_caseendswith("localhost", "localhost"));
+  EXPECT_TRUE(ares_str_caseendswith("FOO.LOCALHOST.", ".localhost."));
+  EXPECT_TRUE(ares_str_caseendswith("LOCALHOST.", "localhost."));
+  EXPECT_TRUE(ares_str_caseendswith("anything", ""));
+  EXPECT_TRUE(ares_str_caseendswith("anything", NULL));
+  EXPECT_TRUE(ares_str_caseendswith("", ""));
+  EXPECT_TRUE(ares_str_caseendswith(NULL, NULL));
+  EXPECT_TRUE(ares_str_caseendswith(NULL, ""));
+  EXPECT_TRUE(ares_str_caseendswith("", NULL));
+  EXPECT_FALSE(ares_str_caseendswith("xlocalhost", ".localhost"));
+  EXPECT_FALSE(ares_str_caseendswith("localhost..", ".localhost."));
+  EXPECT_FALSE(ares_str_caseendswith("localhost", ".localhost."));
+  EXPECT_FALSE(ares_str_caseendswith(NULL, "x"));
+  EXPECT_FALSE(ares_str_caseendswith("", "x"));
+  EXPECT_FALSE(ares_str_caseendswith("foo", "foobar"));
+}
+
 // The process locale must not change how names compare (RFC 4343, section 3).
 // glibc's Turkish and Azeri locales do not fold 'I' to 'i', and macOS folds
 // the Latin-1 letters 0xC0-0xDE in every UTF-8 locale, so libc strcasecmp()
@@ -1963,6 +1982,25 @@ TEST_F(LibraryTest, GetHostByNameHostsFile)
   ares_destroy(channel);
 }
 
+#ifndef CARES_SYMBOL_HIDING
+TEST_F(LibraryTest, IsLocalhostTrailingDot)
+{
+  EXPECT_TRUE(ares_is_localhost("localhost"));
+  EXPECT_TRUE(ares_is_localhost("localhost."));
+  EXPECT_TRUE(ares_is_localhost("FOO.LOCALHOST."));
+  EXPECT_TRUE(ares_is_localhost("LOCALHOST."));
+  EXPECT_FALSE(ares_is_localhost("localhost.."));
+  EXPECT_FALSE(ares_is_localhost("foo.localhost.."));
+  EXPECT_FALSE(ares_is_localhost("notlocalhost."));
+  EXPECT_FALSE(ares_is_localhost("xlocalhost"));
+  EXPECT_FALSE(ares_is_localhost("localhost.com"));
+  EXPECT_FALSE(ares_is_localhost("localhost.example."));
+  EXPECT_FALSE(ares_is_localhost(""));
+  EXPECT_FALSE(ares_is_localhost("."));
+  EXPECT_FALSE(ares_is_localhost(NULL));
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
 struct LocalhostHostsCase {
   const char              *name;
   const char              *hosts;
@@ -2225,6 +2263,31 @@ INSTANTIATE_TEST_SUITE_P(
       "localhost",
       { "::1", "127.0.0.1" },
       true },
+    LocalhostHostsCase{ "localhost.",
+                        "192.0.2.10 localhost.\n",
+                        AF_INET,
+                        "localhost.",
+                        { "127.0.0.1" },
+                        false },
+    LocalhostHostsCase{
+      "app.localhost.",
+      "192.0.2.10 app.localhost.\n2001:db8::10 app.localhost.\n",
+      AF_UNSPEC,
+      "app.localhost.",
+      { "::1", "127.0.0.1" },
+      false },
+    LocalhostHostsCase{ "localhost.",
+                        nullptr,
+                        AF_UNSPEC,
+                        "localhost.",
+                        { "::1", "127.0.0.1" },
+                        false },
+    LocalhostHostsCase{ "app.localhost.",
+                        "192.0.2.10 app.localhost\n",
+                        AF_INET,
+                        "app.localhost.",
+                        { "127.0.0.1" },
+                        false },
     LocalhostHostsCase{ "example.com",
                         "192.0.2.10 example.com\n",
                         AF_INET,

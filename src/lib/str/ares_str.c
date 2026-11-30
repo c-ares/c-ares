@@ -513,6 +513,22 @@ ares_bool_t ares_strcaseeq_max(const char *a, const char *b, size_t n)
   return ares_strncasecmp(a, b, n) == 0 ? ARES_TRUE : ARES_FALSE;
 }
 
+ares_bool_t ares_str_caseendswith(const char *str, const char *suffix)
+{
+  size_t str_len    = ares_strlen(str);
+  size_t suffix_len = ares_strlen(suffix);
+
+  if (suffix_len == 0) {
+    return ARES_TRUE;
+  }
+
+  if (str == NULL || suffix == NULL || suffix_len > str_len) {
+    return ARES_FALSE;
+  }
+
+  return ares_strcaseeq(str + str_len - suffix_len, suffix);
+}
+
 ares_bool_t ares_streq(const char *a, const char *b)
 {
   return ares_strcmp(a, b) == 0 ? ARES_TRUE : ARES_FALSE;
