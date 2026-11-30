@@ -579,15 +579,19 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
   if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
     /* Make sure we duplicate first then replace so even if there is
      * ARES_ENOMEM, the channel stays in a good state */
-    char **temp =
-      ares_strsplit_duplicate(sysconfig->domains, sysconfig->ndomains);
+    size_t ndomains = sysconfig->ndomains;
+    char **temp;
+    if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
+      ndomains = ARES_MAX_SEARCH_DOMAINS;
+    }
+    temp = ares_strsplit_duplicate(sysconfig->domains, ndomains);
     if (temp == NULL) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
     ares_strsplit_free(channel->domains, channel->ndomains);
     channel->domains  = temp;
-    channel->ndomains = sysconfig->ndomains;
+    channel->ndomains = ndomains;
   }
 
   if (sysconfig->lookups && !(channel->optmask & ARES_OPT_LOOKUPS)) {
@@ -602,7 +606,7 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
 
   if (sysconfig->sortlist && !(channel->optmask & ARES_OPT_SORTLIST)) {
     struct apattern *temp =
-      ares_malloc(sizeof(*channel->sortlist) * sysconfig->nsortlist);
+      ares_malloc_array(sysconfig->nsortlist, sizeof(*channel->sortlist));
     if (temp == NULL) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -657,6 +661,8 @@ ares_status_t ares_init_by_sysconfig(ares_channel_t *channel)
   status = ares_init_sysconfig_android(channel, &sysconfig);
 #elif defined(__APPLE__)
   status = ares_init_sysconfig_macos(channel, &sysconfig);
+#elif defined(__PASE__)
+  status = ares_init_sysconfig_pase(channel, &sysconfig);
 #elif defined(CARES_USE_LIBRESOLV)
   status = ares_init_sysconfig_libresolv(channel, &sysconfig);
 #elif defined(__QNX__)

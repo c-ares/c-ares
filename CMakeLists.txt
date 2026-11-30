@@ -159,7 +159,7 @@ IF (APPLE)
 return 0;
 	}
 	"
-	IOS)
+	CARES_IOS)
 
 	CHECK_C_SOURCE_COMPILES ("
 #include <stdio.h>
@@ -171,7 +171,7 @@ return 0;
 return 0;
 	}
 	"
-	IOS_V10)
+	CARES_IOS_V10)
 
 	CHECK_C_SOURCE_COMPILES ("
 #include <stdio.h>
@@ -186,7 +186,7 @@ return 0;
 return 0;
 	}
 	"
-	MACOS_V1012)
+	CARES_MACOS_V1012)
 ENDIF ()
 
 IF (ZOS AND HAVE_LIBRESOLV)
@@ -328,9 +328,20 @@ ENDIF ()
 SET (ORIG_CMAKE_REQUIRED_DEFINITIONS ${CMAKE_REQUIRED_DEEFINITIONS})
 SET (ORIG_CMAKE_REQUIRED_LIBRARIES ${CMAKE_REQUIRED_LIBRARIES})
 SET (ORIG_CMAKE_EXTRA_INCLUDE_FILES ${CMAKE_EXTRA_INCLUDE_FILES})
+SET (ORIG_CMAKE_REQUIRED_FLAGS ${CMAKE_REQUIRED_FLAGS})
 
 SET (CMAKE_REQUIRED_DEFINITIONS ${SYSFLAGS})
 LIST (APPEND CMAKE_REQUIRED_LIBRARIES ${CARES_DEPENDENT_LIBS})
+
+# Apple SDKs declare functions newer than the deployment target.  The build
+# rejects calls to them with -Werror=partial-availability, so the symbol
+# checks must too, or they report functions the build cannot use.
+IF (APPLE)
+	CHECK_C_COMPILER_FLAG (-Werror=partial-availability HAVE_WERROR_PARTIAL_AVAILABILITY)
+	IF (HAVE_WERROR_PARTIAL_AVAILABILITY)
+		SET (CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -Werror=partial-availability")
+	ENDIF ()
+ENDIF ()
 
 MACRO (CARES_EXTRAINCLUDE_IFSET var include)
 	IF (${var})
@@ -420,7 +431,7 @@ CHECK_SYMBOL_EXISTS (SO_NONBLOCK     "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_SO_NONB
 # say clock_gettime exists, it is a weak symbol that only exists in iOS10/MacOS10.12 and will
 # cause a crash at runtime when running on older versions.  Skip finding CLOCK_MONOTONIC on older
 # OS's.
-IF ((NOT APPLE) OR IOS_V10 OR MACOS_V1012)
+IF ((NOT APPLE) OR CARES_IOS_V10 OR CARES_MACOS_V1012)
 	CHECK_SYMBOL_EXISTS (CLOCK_MONOTONIC "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_CLOCK_GETTIME_MONOTONIC)
 ENDIF ()
 
@@ -498,6 +509,7 @@ CHECK_FUNCTION_EXISTS (__system_property_get HAVE___SYSTEM_PROPERTY_GET)
 SET (CMAKE_REQUIRED_DEFINITIONS ${ORIG_CMAKE_REQUIRED_DEEFINITIONS})
 SET (CMAKE_REQUIRED_LIBRARIES ${ORIG_CMAKE_REQUIRED_LIBRARIES})
 SET (CMAKE_EXTRA_INCLUDE_FILES ${ORIG_CMAKE_EXTRA_INCLUDE_FILES})
+SET (CMAKE_REQUIRED_FLAGS ${ORIG_CMAKE_REQUIRED_FLAGS})
 
 
 ################################################################################
