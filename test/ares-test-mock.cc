@@ -5863,6 +5863,60 @@ TEST_P(ServerRecoveryMultiMockTest, StickyRecoveryProbe) {
   EXPECT_EQ(ARES_SUCCESS, result3.status_);
 }
 
+// Issue 1430: a probe resends the triggering request to a failed server.  For
+// an UPDATE that would apply the change to a second server, so only QUERY
+// requests may trigger probes.
+TEST_P(ServerRecoveryMultiMockTest, UpdateDoesNotProbe)
+{
+  DNSPacket servfailrsp;
+  servfailrsp.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  DNSPacket okrsp;
+  okrsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  DNSPacket updatersp;
+  updatersp.opcode_ = O_UPDATE;
+  updatersp.set_response().set_aa().add_question(
+    new DNSQuestion("example.com", T_SOA));
+
+  // Fail server #0 so it becomes eligible for probing.
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &servfailrsp));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &okrsp));
+  HostResult result;
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+
+  ares_sleep_time(SERVER_FAILOVER_RETRY_DELAY +
+                  (SERVER_FAILOVER_RETRY_DELAY / 10));
+
+  // The UPDATE goes to healthy server #1 only; failed server #0 must not
+  // receive a probe copy of it.
+  EXPECT_CALL(*servers_[0], OnRequest("example.com", T_SOA)).Times(0);
+  EXPECT_CALL(*servers_[1], OnRequest("example.com", T_SOA))
+    .WillOnce(SetReply(servers_[1].get(), &updatersp));
+
+  ares_dns_record_t *req = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_create(&req, 0, 0, ARES_OPCODE_UPDATE,
+                                                 ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(req, "example.com", ARES_REC_TYPE_SOA,
+                                      ARES_CLASS_IN));
+  QueryResult qr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel_, req, QueryCallback, &qr, nullptr));
+  Process();
+  EXPECT_TRUE(qr.done_);
+  EXPECT_EQ(ARES_SUCCESS, qr.status_);
+  ares_dns_record_destroy(req);
+}
+
 class ServerRecoveryNoProbeMultiMockTest
   : public MockChannelOptsTest,
     public ::testing::WithParamInterface< std::pair<int, bool> > {

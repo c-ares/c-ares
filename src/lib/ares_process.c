@@ -1381,6 +1381,10 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
   ares_slist_node_t   *node;
   ares_server_t       *probe_server = NULL;
 
+  if (ares_dns_record_get_opcode(query->query) != ARES_OPCODE_QUERY) {
+    return;
+  }
+
   /* If no servers have failures, or we're not configured with a server retry
    * chance, then nothing to probe */
   if ((last_server != NULL && last_server->consec_failures == 0) ||
