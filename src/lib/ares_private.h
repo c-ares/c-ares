@@ -610,6 +610,19 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_callback_dnsrec callback, void *arg,
                                unsigned short *qid);
 
+/*! Same as ares_process_fds() except does not take a channel lock.  Use this
+ *  if a channel lock is already held.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ *  \param[in] events   Array of file descriptor events.
+ *  \param[in] nevents  Number of elements in \p events.
+ *  \param[in] flags    Flags from ares_process_flag_t.
+ *  \return ARES_SUCCESS, or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
+                                      const ares_fd_events_t *events,
+                                      size_t nevents, unsigned int flags);
+
 /* Same as ares_gethostbyaddr() except does not take a channel lock.  Use this
  * if a channel lock is already held */
 void ares_gethostbyaddr_nolock(ares_channel_t *channel, const void *addr,

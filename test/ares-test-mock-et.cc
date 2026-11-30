@@ -31,6 +31,8 @@
 #ifndef WIN32
 #include <sys/types.h>
 #include <sys/stat.h>
+#    include <fcntl.h>
+#    include <unistd.h>
 #endif
 
 #include <sstream>
@@ -1802,6 +1804,104 @@ TEST_P(ServerFailoverOptsMockEventThreadTest, ServerFailoverOpts) {
     .WillOnce(SetReply(servers_[1].get(), &okrsp));
   CheckExample();
 }
+
+#  ifndef WIN32
+struct StaleFdData {
+  ares_channel_t *channel;
+  bool            switched;
+  QueryResult     result;
+};
+
+// Runs just after the refused connection's descriptor is closed, so the
+// connection opened here reuses its number while the event thread may still
+// hold events for the old one in its current batch.
+static void StaleFdServerState(const char *, ares_bool_t success, int,
+                               void *data)
+{
+  StaleFdData *d = static_cast<StaleFdData *>(data);
+  if (!success && !d->switched) {
+    d->switched = true;
+    ares_set_servers_ports_csv(d->channel, "127.0.0.1:53");
+    ares_query_dnsrec(d->channel, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &d->result, NULL);
+  }
+}
+
+static ares_socket_t StaleFdSocket(int domain, int type, int protocol, void *)
+{
+  int fd = socket(domain, type, protocol);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  return fd;
+}
+
+// After the switch connect() never completes: the socket is left listening,
+// so it is never readable or writable, and reading it fails with ENOTCONN.
+static int StaleFdConnect(ares_socket_t sock, const struct sockaddr *addr,
+                          ares_socklen_t len, unsigned int, void *data)
+{
+  if (!static_cast<StaleFdData *>(data)->switched) {
+    return connect(sock, addr, len);
+  }
+  listen(sock, 1);
+  errno = EINPROGRESS;
+  return -1;
+}
+
+// A stale event for a closed descriptor must not reach a new connection that
+// reused the descriptor number.
+TEST_F(LibraryTest, EventThreadStaleEventAfterFdReuse)
+{
+  const ares_evsys_t all[] = { ARES_EVSYS_EPOLL, ARES_EVSYS_KQUEUE,
+                               ARES_EVSYS_POLL, ARES_EVSYS_SELECT };
+  struct ares_socket_functions_ex funcs;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version     = 1;
+  funcs.flags       = ARES_SOCKFUNC_FLAG_NONBLOCKING;
+  funcs.asocket     = StaleFdSocket;
+  funcs.aconnect    = StaleFdConnect;
+  funcs.aclose      = [](ares_socket_t s, void *) { return close(s); };
+  funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                         ares_socklen_t, void *) { return -1; };
+  funcs.arecvfrom   = [](ares_socket_t s, void *b, size_t n, int f,
+                         struct sockaddr *a, ares_socklen_t *l, void *) {
+    return (ares_ssize_t)recvfrom(s, b, n, f, a, l);
+  };
+  funcs.asendto = [](ares_socket_t s, const void *b, size_t n, int f,
+                     const struct sockaddr *a, ares_socklen_t l,
+                     void *) { return (ares_ssize_t)sendto(s, b, n, f, a, l); };
+
+  for (ares_evsys_t evsys : all) {
+    struct ares_options opts;
+    StaleFdData         data{};
+    QueryResult         result1;
+
+    SCOPED_TRACE(evsys);
+    memset(&opts, 0, sizeof(opts));
+    opts.evsys   = evsys;
+    opts.flags   = ARES_FLAG_USEVC;
+    opts.tries   = 1;
+    opts.timeout = 250;
+    if (ares_init_options(&data.channel, &opts,
+                          ARES_OPT_EVENT_THREAD | ARES_OPT_FLAGS |
+                            ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS) !=
+        ARES_SUCCESS) {
+      continue;  // backend not available on this platform
+    }
+    ares_set_socket_functions_ex(data.channel, &funcs, &data);
+    ares_set_server_state_callback(data.channel, StaleFdServerState, &data);
+    // Nothing listens on port 1, so the first connection is refused.
+    ares_set_servers_ports_csv(data.channel, "127.0.0.1:1");
+    ares_query_dnsrec(data.channel, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+    ares_queue_wait_empty(data.channel, -1);
+
+    EXPECT_EQ(ARES_ECONNREFUSED, result1.status_);
+    EXPECT_EQ(ARES_ETIMEOUT, data.result.status_);
+    ares_destroy(data.channel);
+  }
+}
+#  endif
 
 static const char *evsys_tostr(ares_evsys_t evsys)
 {
