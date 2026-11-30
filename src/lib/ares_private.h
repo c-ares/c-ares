@@ -796,6 +796,13 @@ size_t ares_metrics_server_timeout(const ares_server_t  *server,
 
 ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
                                 const ares_timeval_t *now);
+/*! Give a server a new client DNS cookie and drop the server cookie paired
+ *  with the old one, as the rotation timer does, keeping the cookie state.
+ *  Does nothing for a server that has no client cookie.
+ *
+ *  \param[in] server  Server whose cookie to reset
+ */
+void ares_cookie_reset_client(ares_server_t *server);
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
                                    ares_conn_t *conn, const ares_timeval_t *now,

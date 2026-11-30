@@ -34,6 +34,9 @@
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
+#if !defined(_WIN32) && defined(HAVE_UNISTD_H)
+#include <sys/wait.h>
+#endif
 #include <fcntl.h>
 #ifdef HAVE_SYS_IOCTL_H
 #  include <sys/ioctl.h>
@@ -1368,6 +1371,84 @@ TEST_F(LibraryTest, QcacheKeyDistinguishesQuestions) {
     }
   }
 }
+
+#if !defined(_WIN32) && defined(HAVE_UNISTD_H)
+/* A child created by fork() holds a copy of the parent's random byte cache,
+ * exactly like a process restored from a snapshot.  Without a reinit, both
+ * draw the same bytes; ares_rand_state_reinit() must make them differ. */
+static bool RandDiffersAfterFork(bool reinit_in_child)
+{
+  ares_rand_state *state = ares_init_rand_state();
+  unsigned char    warm[2];
+  unsigned char    mine[16];
+  unsigned char    theirs[16];
+  int              fds[2];
+  pid_t            pid;
+  bool             differs;
+
+  ares_rand_bytes(state, warm, sizeof(warm)); /* fill the cache */
+  EXPECT_EQ(0, pipe(fds));
+  pid = fork();
+  if (pid == 0) {
+    if (reinit_in_child) {
+      ares_rand_state_reinit(state);
+    }
+    ares_rand_bytes(state, theirs, sizeof(theirs));
+    ssize_t rv = write(fds[1], theirs, sizeof(theirs));
+    _exit(rv == (ssize_t)sizeof(theirs) ? 0 : 1);
+  }
+  ares_rand_bytes(state, mine, sizeof(mine));
+  EXPECT_EQ((ssize_t)sizeof(theirs), read(fds[0], theirs, sizeof(theirs)));
+  waitpid(pid, NULL, 0);
+  close(fds[0]);
+  close(fds[1]);
+  differs = memcmp(mine, theirs, sizeof(mine)) != 0;
+  ares_destroy_rand_state(state);
+  return differs;
+}
+
+TEST_F(LibraryTest, RandStateReinitAfterClone) {
+  EXPECT_FALSE(RandDiffersAfterFork(false));
+  EXPECT_TRUE(RandDiffersAfterFork(true));
+}
+
+/* The same through the public call: a forked child that calls
+ * ares_reinit_after_restore() must draw different bytes from the channel. */
+static bool ChannelRandDiffersAfterFork(bool reinit_in_child)
+{
+  ares_channel_t *channel = NULL;
+  unsigned char   warm[2];
+  unsigned char   mine[16];
+  unsigned char   theirs[16];
+  int             fds[2];
+  pid_t           pid;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ares_rand_bytes(channel->rand_state, warm, sizeof(warm)); /* fill the cache */
+  EXPECT_EQ(0, pipe(fds));
+  pid = fork();
+  if (pid == 0) {
+    if (reinit_in_child && ares_reinit_after_restore(channel) != ARES_SUCCESS) {
+      _exit(1);
+    }
+    ares_rand_bytes(channel->rand_state, theirs, sizeof(theirs));
+    ssize_t rv = write(fds[1], theirs, sizeof(theirs));
+    _exit(rv == (ssize_t)sizeof(theirs) ? 0 : 1);
+  }
+  ares_rand_bytes(channel->rand_state, mine, sizeof(mine));
+  EXPECT_EQ((ssize_t)sizeof(theirs), read(fds[0], theirs, sizeof(theirs)));
+  waitpid(pid, NULL, 0);
+  close(fds[0]);
+  close(fds[1]);
+  ares_destroy(channel);
+  return memcmp(mine, theirs, sizeof(mine)) != 0;
+}
+
+TEST_F(LibraryTest, ReinitAfterRestoreReseedsAfterClone) {
+  EXPECT_FALSE(ChannelRandDiffersAfterFork(false));
+  EXPECT_TRUE(ChannelRandDiffersAfterFork(true));
+}
+#endif
 
 #endif /* !CARES_SYMBOL_HIDING */
 

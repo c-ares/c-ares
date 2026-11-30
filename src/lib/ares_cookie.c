@@ -297,6 +297,21 @@ static ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
   return ARES_FALSE;
 }
 
+void ares_cookie_reset_client(ares_server_t *server)
+{
+  ares_cookie_t *cookie = &server->cookie;
+
+  /* Rotate as on the timer, keeping the state so that a server known to
+   * support cookies still has replies without one dropped. */
+  if (cookie->state == ARES_COOKIE_GENERATED ||
+      cookie->state == ARES_COOKIE_SUPPORTED) {
+    ares_cookie_clear_server(cookie);
+    ares_rand_bytes(server->channel->rand_state, cookie->client,
+                    sizeof(cookie->client));
+    ares_tvnow(&cookie->client_ts);
+  }
+}
+
 ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
                                 const ares_timeval_t *now)
 {
