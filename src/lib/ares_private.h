@@ -139,6 +139,12 @@ W32_FUNC const char *_w32_GetHostsFile(void);
  * servers once it comes back online. */
 #define SERVER_CONSEC_FAILURES_CAP 16
 
+/* Maximum number of search domains kept from any configuration source; the
+ * rest are ignored.  A lookup whose names are all answered from the query
+ * cache recurses once per search domain, so this bounds the stack depth.
+ * glibc historically allowed only 6 (MAXDNSRCH). */
+#define ARES_MAX_SEARCH_DOMAINS 64
+
 struct ares_query;
 typedef struct ares_query ares_query_t;
 
