@@ -418,6 +418,14 @@ struct ares_channeldata {
    * sure we don't take action. */
   ares_bool_t                         sys_up;
 
+  /*! Spare deferred requeue/endqueue list, kept on the channel so the
+   *  send path does not allocate one per query.  ares_requeue_reserve()
+   *  takes it when a caller needs a list and the drain hands the emptied
+   *  list back; its capacity only ever grows, so in steady state a
+   *  reservation allocates nothing.  Only ever touched with the channel
+   *  lock held, like the lists above.  Freed by ares_destroy(). */
+  ares_array_t                       *requeue_spare;
+
   /*! Set while ares_send_nolock() is running the refusal notification for a
    *  channel being destroyed.  Bounds the recursion at one frame when the
    *  application's callback responds by starting another lookup. */
@@ -440,9 +448,47 @@ struct ares_channeldata {
  */
 ares_status_t ares_is_onion_domain(const char *name, ares_bool_t *is_onion);
 
-/* Returns one of the normal ares status codes like ARES_SUCCESS */
-ares_status_t ares_send_query(ares_server_t *requested_server /* Optional */,
-                              ares_query_t *query, const ares_timeval_t *now);
+/*! Reserve room for one more entry in the deferred requeue/endqueue list.
+ * Must run before the query is detached from its connection and timeout
+ * entry: once detached, nothing but the deferred entry itself can still
+ * complete the query, so the entry has to be recordable first.  On
+ * failure the caller must leave the query exactly as it was -- still
+ * attached, so the timeout machinery can complete it later -- and must
+ * never end it inline: query callbacks may only ever run from the
+ * deferred drain in ares_flush_requeue().  A NULL *requeue takes the
+ * channel's spare list (creating one only if there is no spare), so in
+ * steady state this allocates nothing; on failure a list taken or
+ * created by this call is handed back and *requeue is NULL, while a
+ * list passed in is left untouched.  Channel lock must be held.
+ * \param[in]     channel  Channel the list belongs to.
+ * \param[in,out] requeue  List to grow by one entry.
+ * \return ARES_SUCCESS, or ARES_ENOMEM if the list cannot be created or
+ *         grown. */
+ares_status_t ares_requeue_reserve(ares_channel_t *channel,
+                                   ares_array_t  **requeue);
+
+/*! Hand an emptied deferred requeue/endqueue list back to the channel as
+ * its spare, for ares_requeue_reserve() to reuse, instead of destroying
+ * it.  If the channel already has a spare, or the list still holds
+ * entries, it is destroyed.  Sets *requeue to NULL.  Channel lock must
+ * be held.
+ * \param[in]     channel  Channel the list belongs to.
+ * \param[in,out] requeue  Emptied list to hand back. */
+void ares_requeue_release(ares_channel_t *channel, ares_array_t **requeue);
+
+/*! Send a query, then drain any retries and deferred callbacks it produced.
+ *
+ * \param[in]     requested_server  Server to send to, or NULL to select one.
+ * \param[in]     query             Query to send.
+ * \param[in]     now               Current time.
+ * \param[in,out] requeue           List the caller already reserved room on
+ *                                  with ares_requeue_reserve().  Drained and
+ *                                  handed back to the channel before
+ *                                  returning.
+ * \return ARES_SUCCESS, or the status the query failed with. */
+ares_status_t ares_send_query(ares_server_t *requested_server,
+                              ares_query_t *query, const ares_timeval_t *now,
+                              ares_array_t **requeue);
 ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_status_t      status,
                                  ares_bool_t        inc_try_count,

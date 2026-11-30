@@ -132,6 +132,10 @@ void ares_destroy(ares_channel_t *channel)
   channel->sock_state_queue = NULL;
   ares_array_destroy(channel->server_state_queue);
   channel->server_state_queue = NULL;
+  /* The spare deferred list, if a drain handed one back.  The teardown
+   * above may have produced it, so this comes after it. */
+  ares_array_destroy(channel->requeue_spare);
+  channel->requeue_spare = NULL;
 
 #ifndef NDEBUG
   assert(channel->pending_servers == NULL);
