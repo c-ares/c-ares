@@ -327,6 +327,40 @@ TEST(Misc, OnionDomain) {
   EXPECT_EQ(1, ares_is_onion_domain("YES.ONION."));
 }
 
+TEST(Math, SizeTAddOverflow)
+{
+  size_t res = 42;
+
+  EXPECT_EQ(ARES_FALSE, ares_size_t_add_overflow(1, 2, &res));
+  EXPECT_EQ((size_t)3, res);
+
+  EXPECT_EQ(ARES_FALSE, ares_size_t_add_overflow(0, 0, &res));
+  EXPECT_EQ((size_t)0, res);
+
+  EXPECT_EQ(ARES_FALSE, ares_size_t_add_overflow(SIZE_MAX, 0, &res));
+  EXPECT_EQ(SIZE_MAX, res);
+
+  EXPECT_EQ(ARES_FALSE, ares_size_t_add_overflow(SIZE_MAX - 1, 1, &res));
+  EXPECT_EQ(SIZE_MAX, res);
+
+  /* Overflow leaves *res untouched. */
+  res = 42;
+  EXPECT_EQ(ARES_TRUE, ares_size_t_add_overflow(SIZE_MAX, 1, &res));
+  EXPECT_EQ((size_t)42, res);
+
+  res = 7;
+  EXPECT_EQ(ARES_TRUE, ares_size_t_add_overflow(SIZE_MAX - 1, 2, &res));
+  EXPECT_EQ((size_t)7, res);
+
+  /* ares_cat_domain() allocates nlen + dlen + 2.  SIZE_MAX/2 + SIZE_MAX/2
+   * is SIZE_MAX - 1, and adding the two extra bytes wraps. */
+  EXPECT_EQ(ARES_FALSE,
+            ares_size_t_add_overflow(SIZE_MAX / 2, SIZE_MAX / 2, &res));
+  EXPECT_EQ(SIZE_MAX - 1, res);
+  EXPECT_EQ(ARES_TRUE, ares_size_t_add_overflow(res, 2, &res));
+  EXPECT_EQ(SIZE_MAX - 1, res);
+}
+
 TEST_F(LibraryTest, CatDomain) {
   char *s;
 
@@ -424,6 +458,32 @@ TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ(NULL, ares_htable_get(NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_remove(NULL, NULL));
   EXPECT_EQ((size_t)0, ares_htable_num_keys(NULL));
+}
+
+TEST_F(LibraryTest, URITerminalDotSegments)
+{
+  const struct {
+    const char *path;
+    const char *expected;
+  } tests[] = {
+    { "/path/.",             "/path/"        },
+    { "/path/child/..",      "/path/"        },
+    { "/path/child/../.",    "/path/"        },
+    { "/.",                  "/"             },
+    { "/path/..",            "/"             },
+    { "/path/.hidden",       "/path/.hidden" },
+    { "/path/child/../file", "/path/file"    },
+  };
+
+  ares_uri_t *uri = ares_uri_create();
+  ASSERT_NE(nullptr, uri);
+
+  for (const auto &test : tests) {
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_path(uri, test.path));
+    EXPECT_STREQ(test.expected, ares_uri_get_path(uri));
+  }
+
+  ares_uri_destroy(uri);
 }
 
 TEST_F(LibraryTest, URI) {
@@ -2756,6 +2816,180 @@ TEST_F(LibraryTest, DNSNameCompression14Bit) {
   ares_dns_record_destroy(dnsrec);
 }
 
+TEST_F(LibraryTest, DNSNameWriteEscapedPresentation) {
+  /* A name is at most 255 octets on the wire, but its presentation form
+   * escapes each non-printable octet as "\DDD" (4 chars).  A 3x63 octet name
+   * of 0xFF (192 wire octets, well under the 255 limit) therefore has a 758
+   * character presentation form, which did not fit the writer's fixed name
+   * buffer and made ares_dns_write() reject this valid name with
+   * ARES_EBADNAME.  It must round-trip. */
+  std::string label;
+  for (size_t i = 0; i < 63; i++) {
+    label += "\\255";
+  }
+  std::string name = label + "." + label + "." + label;
+  EXPECT_EQ(758U, name.size());
+
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+      ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_NS,
+      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+      ARES_REC_TYPE_NS, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, name.c_str()));
+
+  unsigned char *msg    = NULL;
+  size_t         msglen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+
+  ares_dns_record_t *parsed = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &parsed));
+  ASSERT_NE(nullptr, parsed);
+  const ares_dns_rr_t *nrr =
+    ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, nrr);
+  EXPECT_STREQ(name.c_str(), ares_dns_rr_get_str(nrr, ARES_RR_NS_NSDNAME));
+
+  ares_dns_record_destroy(parsed);
+  ares_free_string(msg);
+
+  /* A name longer than any valid escaped presentation form is rejected rather
+   * than truncated into a different name. */
+  std::string toolong(1100, 'a');
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, toolong.c_str()));
+  msg    = NULL;
+  msglen = 0;
+  EXPECT_EQ(ARES_EBADNAME, ares_dns_write(dnsrec, &msg, &msglen));
+  EXPECT_EQ(nullptr, msg);
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+#ifndef CARES_SYMBOL_HIDING
+/* Build a query for 1.2.3.4.5.6 IN A with an additional A record owned by the
+ * question name, so the additional owner is written as a compression pointer
+ * to the QNAME.  Digits carry no case, so DNS 0x20 can't affect comparisons. */
+static ares_dns_record_t *BuildAdditionalOwnerQuery(void)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  struct in_addr     addr;
+
+  if (ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                             ARES_RCODE_NOERROR) != ARES_SUCCESS) {
+    return NULL;
+  }
+  if (ares_dns_record_query_add(dnsrec, "1.2.3.4.5.6", ARES_REC_TYPE_A,
+                                ARES_CLASS_IN) != ARES_SUCCESS ||
+      ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL,
+                             "1.2.3.4.5.6", ARES_REC_TYPE_A, ARES_CLASS_IN,
+                             0) != ARES_SUCCESS ||
+      ares_inet_pton(AF_INET, "2.3.4.5", &addr) != 1 ||
+      ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr) != ARES_SUCCESS) {
+    ares_dns_record_destroy(dnsrec);
+    return NULL;
+  }
+  return dnsrec;
+}
+
+/* Parse one TCP-framed message at data[off] and verify the additional
+ * section owner expanded back to the question name.  Returns the offset of
+ * the next frame. */
+static size_t CheckAdditionalOwnerFrame(const unsigned char *data, size_t len,
+                                        size_t off)
+{
+  size_t             msg_len;
+  ares_dns_record_t *parsed = NULL;
+
+  EXPECT_LE(off + 2, len);
+  if (off + 2 > len) {
+    return len;
+  }
+  msg_len = ((size_t)data[off] << 8) | data[off + 1];
+  EXPECT_LE(off + 2 + msg_len, len);
+  if (off + 2 + msg_len > len) {
+    return len;
+  }
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(data + off + 2, msg_len, 0, &parsed));
+  if (parsed != NULL) {
+    const ares_dns_rr_t *rr =
+      ares_dns_record_rr_get_const(parsed, ARES_SECTION_ADDITIONAL, 0);
+    EXPECT_NE(nullptr, rr);
+    if (rr != NULL) {
+      EXPECT_STREQ("1.2.3.4.5.6", ares_dns_rr_get_name(rr));
+    }
+    ares_dns_record_destroy(parsed);
+  }
+  return off + 2 + msg_len;
+}
+
+/* Two queries queued back to back in one connection buffer, as
+ * ares_conn_query_write() does.  Compression offsets count from the start of
+ * each DNS message (RFC 1035 4.1.4), not from the start of the buffer, so both
+ * frames must parse back with the additional owner intact. */
+TEST_F(LibraryTest, DNSWriteBufTCPBackToBackFrames)
+{
+  ares_dns_record_t *dnsrec = BuildAdditionalOwnerQuery();
+  ASSERT_NE(nullptr, dnsrec);
+
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp(dnsrec, buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp(dnsrec, buf));
+
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  size_t               off  = 0;
+
+  off = CheckAdditionalOwnerFrame(data, len, off);
+  EXPECT_LT(off, len);
+  off = CheckAdditionalOwnerFrame(data, len, off);
+  EXPECT_EQ(len, off);
+
+  ares_buf_destroy(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
+/* A buffer already holding more than 0x3FFF bytes of queued data must not
+ * prevent compression of a small message appended to it: the 14-bit pointer
+ * limit applies to the offset within the message, not within the buffer. */
+TEST_F(LibraryTest, DNSWriteBufTCPLargePrefixKeepsCompression)
+{
+  ares_dns_record_t *dnsrec = BuildAdditionalOwnerQuery();
+  ASSERT_NE(nullptr, dnsrec);
+
+  const size_t prefix_len = 0x4000 + 7;
+  ares_buf_t  *buf        = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  for (size_t i = 0; i < prefix_len; i++) {
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, 0xAA));
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp(dnsrec, buf));
+
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  EXPECT_EQ(len, CheckAdditionalOwnerFrame(data, len, prefix_len));
+
+  /* 12 byte header, 13 byte QNAME, 4 byte QTYPE/QCLASS: the additional owner
+   * starts at message offset 29 and must be a pointer to the QNAME at 12. */
+  ASSERT_GT(len, prefix_len + 2 + 30);
+  const unsigned char *msg = data + prefix_len + 2;
+  EXPECT_EQ(0xC0, msg[29]);
+  EXPECT_EQ(0x0C, msg[30]);
+
+  ares_buf_destroy(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
 #ifndef CARES_SYMBOL_HIDING
 /* Regression coverage for the zero-length salt/type-bitmap code paths in
 * NSEC3 and NSEC3PARAM (empty non-terminal / opt-out per RFC 5155 7.1),
@@ -3123,6 +3357,112 @@ TEST_F(LibraryTest, InitSortlistCountOverflow) {
   EXPECT_TRUE(AllocSizeFailPending(wrapped));
 }
 #endif
+
+/* Const buffers store the caller's length without copying, so a length of
+ * SIZE_MAX can be set up without allocating that many bytes.  The dup helpers
+ * must reject len + 1 before they allocate or scan.  The wrapped size is 0;
+ * arming a failure for that size shows the allocator was not asked for it.
+ */
+TEST_F(LibraryTest, BufFetchDupNulOverflow)
+{
+  const unsigned char byte = 'A';
+  ares_buf_t         *buf;
+  char               *str   = reinterpret_cast<char *>(1);
+  unsigned char      *raw   = reinterpret_cast<unsigned char *>(1);
+  const unsigned char abc[] = { 'a', 'b', 'c' };
+
+  buf = ares_buf_create_const(&byte, SIZE_MAX);
+  ASSERT_NE(nullptr, buf);
+  SetAllocSizeFail(0);
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_fetch_str_dup(buf, SIZE_MAX, &str,
+                                                ARES_BUF_CHARSET_ASCII));
+  EXPECT_EQ(reinterpret_cast<char *>(1), str);
+  EXPECT_TRUE(AllocSizeFailPending(0));
+  ares_buf_destroy(buf);
+  ClearFails();
+
+  str = reinterpret_cast<char *>(1);
+  buf = ares_buf_create_const(&byte, SIZE_MAX);
+  ASSERT_NE(nullptr, buf);
+  ares_buf_tag(buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, SIZE_MAX));
+  SetAllocSizeFail(0);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_buf_tag_fetch_strdup(buf, &str, ARES_BUF_CHARSET_ASCII));
+  EXPECT_EQ(reinterpret_cast<char *>(1), str);
+  EXPECT_TRUE(AllocSizeFailPending(0));
+  ares_buf_destroy(buf);
+  ClearFails();
+
+  raw = reinterpret_cast<unsigned char *>(1);
+  buf = ares_buf_create_const(&byte, SIZE_MAX);
+  ASSERT_NE(nullptr, buf);
+  SetAllocSizeFail(0);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_buf_fetch_bytes_dup(buf, SIZE_MAX, ARES_TRUE, &raw));
+  EXPECT_EQ(reinterpret_cast<unsigned char *>(1), raw);
+  EXPECT_TRUE(AllocSizeFailPending(0));
+  ares_buf_destroy(buf);
+  ClearFails();
+
+  /* Without a NUL, len itself does not wrap, so the allocator is asked for
+   * SIZE_MAX and the out-pointer is cleared by the failed allocation. */
+  raw = reinterpret_cast<unsigned char *>(1);
+  buf = ares_buf_create_const(&byte, SIZE_MAX);
+  ASSERT_NE(nullptr, buf);
+  SetAllocSizeFail(SIZE_MAX);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_buf_fetch_bytes_dup(buf, SIZE_MAX, ARES_FALSE, &raw));
+  EXPECT_EQ(nullptr, raw);
+  EXPECT_FALSE(AllocSizeFailPending(SIZE_MAX));
+  ares_buf_destroy(buf);
+
+  buf = ares_buf_create_const(abc, sizeof(abc));
+  ASSERT_NE(nullptr, buf);
+  raw = NULL;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_buf_fetch_bytes_dup(buf, sizeof(abc), ARES_TRUE, &raw));
+  ASSERT_NE(nullptr, raw);
+  EXPECT_EQ(0, memcmp(raw, abc, sizeof(abc)));
+  EXPECT_EQ('\0', raw[sizeof(abc)]);
+  ares_free(raw);
+  ares_buf_destroy(buf);
+}
+
+TEST_F(LibraryTest, BufParseEmptyDnsBinstrAllocFail)
+{
+  const unsigned char wire[]   = { 0 };
+  unsigned char       sentinel = 42;
+  unsigned char      *out      = &sentinel;
+  size_t              len      = 99;
+  ares_buf_t         *buf      = ares_buf_create_const(wire, sizeof(wire));
+  ASSERT_NE(nullptr, buf);
+
+  SetAllocFail(2);  // Temporary buffer succeeds; finishing it fails.
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_buf_parse_dns_binstr(buf, sizeof(wire), &out, &len));
+  EXPECT_EQ(&sentinel, out);
+  EXPECT_EQ((size_t)99, len);
+  EXPECT_EQ((size_t)1, ares_buf_get_position(buf));
+  ares_buf_destroy(buf);
+}
+
+TEST_F(LibraryTest, BufParseEmptyDnsBinstr)
+{
+  const unsigned char wire[] = { 0 };
+  unsigned char      *out    = nullptr;
+  size_t              len    = 99;
+  ares_buf_t         *buf    = ares_buf_create_const(wire, sizeof(wire));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_buf_parse_dns_binstr(buf, sizeof(wire), &out, &len));
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(0, out[0]);
+  EXPECT_EQ((size_t)0, len);
+  EXPECT_EQ((size_t)1, ares_buf_get_position(buf));
+  ares_free(out);
+  ares_buf_destroy(buf);
+}
 
 TEST_F(LibraryTest, BufMisuse) {
   EXPECT_EQ(NULL, ares_buf_create_const(NULL, 0));
