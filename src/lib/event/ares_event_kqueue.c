@@ -246,6 +246,15 @@ static size_t ares_evsys_kqueue_wait(ares_event_thread_t *e,
       continue;
     }
 
+    /* Deleting the filters of a descriptor that was already closed fails, as
+     * close() removed them.  The number may now belong to a new socket, which
+     * must not see this as an event.  The flags can't tell a failed delete
+     * apart: some systems overwrite them with EV_ERROR. */
+    if (kq->eventlist[i].flags & EV_ERROR &&
+        (kq->eventlist[i].data == ENOENT || kq->eventlist[i].data == EBADF)) {
+      continue;
+    }
+
     cnt++;
 
     if (kq->eventlist[i].filter == EVFILT_READ ||

@@ -260,9 +260,9 @@ ares_bool_t ares_timedout(const ares_timeval_t *now,
            : ARES_FALSE;
 }
 
-static ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
-                                             const ares_fd_events_t *events,
-                                             size_t nevents, unsigned int flags)
+ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
+                                      const ares_fd_events_t *events,
+                                      size_t nevents, unsigned int flags)
 {
   ares_timeval_t now;
   size_t         i;
