@@ -31,6 +31,7 @@
 #  include <proto/exec.h>
 #  include <exec/lists.h>
 #  include <exec/nodes.h>
+#  include <dos/dos.h>
 #  include <proto/bsdsocket.h>
 #  include <bsdsocket/socketbasetags.h>
 
@@ -100,12 +101,12 @@ int main(int argc, char **argv)
   SocketBase = OpenLibrary("bsdsocket.library", 4);
 
   if (!SocketBase) {
-    return 0;
+    return RETURN_FAIL;
   }
 #  ifdef __amigaos4__
   ISocket = (struct SocketIFace *)GetInterface(SocketBase, "main", 1, NULL);
   if (!ISocket) {
-    return 0;
+    return RETURN_FAIL;
   }
 #  endif
 #endif
@@ -234,10 +235,10 @@ int main(int argc, char **argv)
   if (ISocket) {
     DropInterface(ISocket);
   }
+#  endif
   if (SocketBase) {
     CloseLibrary(SocketBase);
   }
-#  endif
 #endif
 
 #ifdef USE_WINSOCK
