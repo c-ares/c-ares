@@ -231,6 +231,7 @@ static ares_status_t ares_init_sysconfig_amiga(const ares_channel_t *channel,
 
     if (IsListEmpty(dnslist)) {
       /* No DNS entries */
+      ReleaseDomainNameServerList(dnslist);
       return ARES_SUCCESS;
     }
 
