@@ -306,9 +306,11 @@ typedef enum {
 #define ARES_GETSOCK_MAXNUM                       \
   16 /* ares_getsock() can return info about this \
         many sockets */
-#define ARES_GETSOCK_READABLE(bits, num) (bits & (1 << (num)))
+/* Shift an unsigned value: the last socket's writable bit is bit 31, and
+ * 1 << 31 overflows a signed int, which is undefined behavior. */
+#define ARES_GETSOCK_READABLE(bits, num) ((unsigned int)(bits) & (1U << (num)))
 #define ARES_GETSOCK_WRITABLE(bits, num) \
-  (bits & (1 << ((num) + ARES_GETSOCK_MAXNUM)))
+  ((unsigned int)(bits) & (1U << ((num) + ARES_GETSOCK_MAXNUM)))
 
 /* c-ares library initialization flag values */
 #define ARES_LIB_INIT_NONE  (0)
