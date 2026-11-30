@@ -975,6 +975,33 @@ TEST_P(CacheQueriesTest, CacheHitReportsRemainingTtl) {
   EXPECT_LT(g_qcache_hit_ttl, (unsigned int)100);
 }
 
+// A cached A answer must stop the AAAA query's retries, as a network one does
+TEST_P(CacheQueriesTest, CachedAStopsAAAARetries)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(&server_, &rsp));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_AAAA)).Times(1);
+
+  QueryResult qresult;
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &qresult, nullptr);
+  Process();
+
+  AddrInfoResult             result;
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_UNSPEC;
+  ares_getaddrinfo(channel_, "www.example.com.", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
 TEST_P(CacheQueriesTest, CookieDoesNotSplitCacheEntries) {
   DNSPacket rsp;
   rsp.set_response().set_aa()

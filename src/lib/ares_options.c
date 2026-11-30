@@ -413,13 +413,16 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
    * we can clean up in case of error.
    */
   if (optmask & ARES_OPT_DOMAINS && options->ndomains > 0) {
-    channel->domains =
-      ares_malloc_zero_array((size_t)options->ndomains, sizeof(char *));
+    size_t ndomains = (size_t)options->ndomains;
+    if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
+      ndomains = ARES_MAX_SEARCH_DOMAINS;
+    }
+    channel->domains = ares_malloc_zero_array(ndomains, sizeof(char *));
     if (!channel->domains) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    channel->ndomains = (size_t)options->ndomains;
-    for (i = 0; i < (size_t)options->ndomains; i++) {
+    channel->ndomains = ndomains;
+    for (i = 0; i < ndomains; i++) {
       channel->domains[i] = ares_strdup(options->domains[i]);
       if (!channel->domains[i]) {
         return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */

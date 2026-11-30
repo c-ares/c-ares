@@ -174,6 +174,14 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
       /* ARES_SUCCESS means we retrieved the cache, anything else is a critical
        * failure, all result in termination */
       ares_free(qcache_key);
+      /* The cached record carries the ID of the original response; report
+       * this request's unique ID instead, as the network path does. */
+      if (dnsrec_resp != NULL) {
+        ares_dns_record_set_id(dnsrec_resp, id);
+        if (qid) {
+          *qid = id;
+        }
+      }
       callback(arg, status, 0, dnsrec_resp);
       ares_dns_record_destroy(dnsrec_resp);
       return status;
