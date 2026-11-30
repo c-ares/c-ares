@@ -241,7 +241,6 @@ static ares_status_t ares_init_sysconfig_amiga(const ares_channel_t *channel,
     } while ((node = nnode));
 
     ReleaseDomainNameServerList(dnslist);
-
   }
 
   return ARES_SUCCESS;
