@@ -1253,8 +1253,12 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
       ctxptr = ctx;
     }
 
-    /* Name */
-    status = ares_dns_name_write(buf, ctx, ARES_TRUE, ares_dns_rr_get_name(rr));
+    /* Name.  Owner names aren't necessarily hostnames: any octets may form a
+     * label (RFC 2181 11), e.g. DNS Service Discovery instance names contain
+     * spaces (RFC 6763 4.1.1).  The parser accepts them, so the writer must
+     * too, or parsed answers can't be written back out. */
+    status =
+      ares_dns_name_write(buf, ctx, ARES_FALSE, ares_dns_rr_get_name(rr));
     if (status != ARES_SUCCESS) {
       return status;
     }
@@ -1461,7 +1465,7 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
   }
 
 done:
-  ares_llist_destroy(ctx.namelist);
+  ares_array_destroy(ctx.namelist);
   if (status != ARES_SUCCESS) {
     ares_buf_set_length(buf, orig_len);
   }

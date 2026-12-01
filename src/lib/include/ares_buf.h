@@ -364,6 +364,22 @@ CARES_EXTERN ares_status_t ares_buf_tag_fetch_strdup(
 CARES_EXTERN ares_status_t ares_buf_tag_fetch_constbuf(const ares_buf_t *buf,
                                                        ares_buf_t **newbuf);
 
+/*! Append the bytes starting from the tagged position up to the _current_
+ *  position to another buffer.  Like the other ares_buf_tag_fetch_*()
+ *  functions, neither the position nor the tag of the source buffer is
+ *  changed.  An empty range (current position equal to the tag) succeeds and
+ *  appends nothing.
+ *
+ *  \param[in]     buf    Initialized buffer object with a tag set
+ *  \param[in,out] dest   Initialized buffer object to append to; must not be
+ *                        the same object as buf
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR if an argument is NULL, buf
+ *          and dest are the same object, or no tag is set, or ARES_ENOMEM on
+ *          allocation failure
+ */
+CARES_EXTERN ares_status_t ares_buf_tag_fetch_into_buf(const ares_buf_t *buf,
+                                                       ares_buf_t       *dest);
+
 /*! Determine if entire remaining buffer is ASCII-printable.  If there are
  *  no remaining bytes, or buf is NULL, returns ARES_FALSE.
  *
@@ -676,6 +692,20 @@ CARES_EXTERN ares_status_t ares_buf_split_str(
 CARES_EXTERN ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
                                               const unsigned char *data,
                                               size_t               data_len);
+
+/*! Check whether the unprocessed data of two buffers is byte-for-byte
+ *  identical.  Only the data from each buffer's current position to its end
+ *  is compared; data already consumed (fetched) is ignored, and neither
+ *  buffer's position or tag is changed.  The comparison is case-sensitive.
+ *
+ *  \param[in] buf    Initialized buffer object
+ *  \param[in] other  Initialized buffer object to compare against
+ *  \return ARES_TRUE if both buffers have the same length of unprocessed data
+ *          (including both having none) and the same bytes, ARES_FALSE
+ *          otherwise or if either buffer is NULL.
+ */
+CARES_EXTERN ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf,
+                                             const ares_buf_t *other);
 
 
 /*! Size of unprocessed remaining data length

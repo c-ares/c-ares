@@ -73,9 +73,10 @@ void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
 
 /*! State shared by the DNS message writers while serializing one message. */
 typedef struct {
-  /*! List of previously written names and their offsets, used for name
-   *  compression.  Created on first use, destroyed by ares_dns_write_buf(). */
-  ares_llist_t *namelist;
+  /*! Array of previously written names (ares_nameoffset_t, private to
+   *  ares_dns_name.c) and their offsets, used for name compression.  Created
+   *  on first use, destroyed by ares_dns_write_buf(). */
+  ares_array_t *namelist;
   /*! Length of the output buffer when the message began.  Name compression
    *  offsets are relative to the start of the DNS message (RFC 1035 4.1.4),
    *  so this is subtracted from buffer positions. */
