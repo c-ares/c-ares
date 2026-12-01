@@ -415,11 +415,15 @@ sure that the var `OSTYPE` contains the string 'linux'; set the var
 AmigaOS
 -------
 
-Applications using c-ares on AmigaOS must open bsdsocket.library themselves using the usual conventions.
-Please see the tools source code for a working example.
+Applications using c-ares on AmigaOS must open bsdsocket.library themselves
+before calling `ares_library_init()`, and must define the global
+`struct Library *SocketBase`, plus `struct SocketIFace *ISocket` on AmigaOS 4,
+because c-ares calls bsdsocket.library through them.  See `src/tools/adig.c`
+for a working example.
 
-Note that the TCP/IP stack must support `ObtainDomainNameServerList()` for c-ares to fetch the system DNS.
-This can be checked through `SocketBaseTags()` with `SBTC_HAVE_DNS_API`.
+Note that the TCP/IP stack must support `ObtainDomainNameServerList()` for
+c-ares to fetch the system DNS servers.  This can be checked through
+`SocketBaseTags()` with `SBTC_HAVE_DNS_API`.
 
 
 VCPKG
