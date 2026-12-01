@@ -366,28 +366,13 @@ static void end_hquery(struct host_query *hquery, ares_status_t status)
 
 ares_bool_t ares_is_localhost(const char *name)
 {
-  /* RFC6761 6.3 says : The domain "localhost." and any names falling within
-   * ".localhost." */
-  size_t len;
-
-  if (name == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  if (ares_strcaseeq(name, "localhost")) {
+  /* RFC 6761 section 6.3: "localhost." and names within ".localhost." are
+   * localhost names.  Accept them with or without the trailing root dot. */
+  if (ares_strcaseeq(name, "localhost") || ares_strcaseeq(name, "localhost.") ||
+      ares_str_caseendswith(name, ".localhost") ||
+      ares_str_caseendswith(name, ".localhost.")) {
     return ARES_TRUE;
   }
-
-  len = ares_strlen(name);
-  if (len < 10 /* strlen(".localhost") */) {
-    return ARES_FALSE;
-  }
-
-  if (ares_strcaseeq(name + (len - 10 /* strlen(".localhost") */),
-                     ".localhost")) {
-    return ARES_TRUE;
-  }
-
   return ARES_FALSE;
 }
 

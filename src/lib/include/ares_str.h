@@ -246,6 +246,15 @@ CARES_EXTERN ares_bool_t ares_strcaseeq(const char *a, const char *b);
 CARES_EXTERN ares_bool_t ares_strcaseeq_max(const char *a, const char *b,
                                             size_t n);
 
+/*! Determine if a string ends with a suffix, compared case-insensitively.
+ *
+ *  \param[in] str    String to check, NULL is treated as ""
+ *  \param[in] suffix Suffix to look for, NULL is treated as ""
+ *  \return ARES_TRUE if str ends with suffix, ARES_FALSE otherwise
+ */
+CARES_EXTERN ares_bool_t ares_str_caseendswith(const char *str,
+                                               const char *suffix);
+
 /*! Free a C array, each element in the array will be freed by the provided
  *  free function.  Both NULL-terminated arrays and known length arrays are
  *  supported.
