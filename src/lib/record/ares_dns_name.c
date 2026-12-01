@@ -267,7 +267,7 @@ done:
  * On return `wire` is positioned at the start of the matched suffix, or at its
  * end if nothing matched.
  *
- * DNS 0x20 randomizes the capitalisation of query names, so let's not
+ * DNS 0x20 randomizes the capitalization of query names, so let's not
  * inadvertently mangle them: the byte comparison is case-sensitive.  This may
  * result in slightly larger DNS queries overall.
  */

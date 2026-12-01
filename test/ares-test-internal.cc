@@ -3640,7 +3640,7 @@ TEST_F(LibraryTest, DNSWriteDoubleDotAfterRootRejected)
 
 TEST_F(LibraryTest, DNSWriteCompressCaseSensitive)
 {
-  /* DNS 0x20 randomizes the capitalisation of query names, so compression
+  /* DNS 0x20 randomizes the capitalization of query names, so compression
    * must not merge names that differ only in case: "Example.com" after
    * "example.com" is written in full, while "example.com" again is a
    * pointer. */
