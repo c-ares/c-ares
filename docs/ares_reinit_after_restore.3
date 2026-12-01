@@ -1,0 +1,61 @@
+.\"
+.\" Copyright 2026 by The c-ares project and its contributors
+.\" SPDX-License-Identifier: MIT
+.\"
+.TH ARES_REINIT_AFTER_RESTORE 3 "30 November 2026"
+.SH NAME
+ares_reinit_after_restore \- Reset the random state of a channel after its
+process was restored from a snapshot.
+.SH SYNOPSIS
+.nf
+#include <ares.h>
+
+ares_status_t ares_reinit_after_restore(ares_channel_t *\fIchannel\fP)
+.fi
+.SH DESCRIPTION
+A process whose address space is cloned without a fork, as when a virtual
+machine is restored several times from one snapshot or a process is restored
+from a checkpoint, holds the same channel state in every copy.  Without a
+reset, every copy draws the same DNS query ids, DNS 0x20 case bits and DNS
+cookies, and sends from the same source ports.
+
+\fBares_reinit_after_restore(3)\fP resets the following, under the channel
+lock:
+.RS 4
+.IP \(bu 2
+The cache of random bytes from which query ids, DNS 0x20 case bits and client
+DNS cookies are drawn is discarded, and the channel's random source is
+reinitialized.
+.IP \(bu 2
+Each server that has a client DNS cookie (RFC 7873) gets a new one drawn from
+the reinitialized source, and the server cookie paired with the old one is
+discarded, as when the client cookie rotates on its timer.  Whether the server
+is known to support cookies is kept.
+.IP \(bu 2
+Every open connection is retired, since every copy shares its source port.
+Idle connections are closed before the call returns, and connections with
+queries in flight are closed once those queries finish.  Later queries, TCP
+ones included, are sent from new sockets.  Writes held for
+\fBares_process_pending_write(3)\fP stay on their connection and are sent by
+the next \fBares_process_pending_write(3)\fP call.
+.RE
+.PP
+Queries already sent before the snapshot keep their query ids and source
+ports.
+
+Call it after the process has learned of such a restore, before its next query.
+On Linux the VMClock page (\fI/dev/vmclock0\fP, \fIlinux/vmclock-abi.h\fP)
+carries a \fIvm_generation_counter\fP that the hypervisor changes on every
+restore.
+.SH RETURN VALUES
+.TP 14
+.B ARES_SUCCESS
+The state was reset.
+.TP 14
+.B ARES_EFORMERR
+\fIchannel\fP was NULL.
+.SH AVAILABILITY
+This function was first introduced in c-ares version 1.35.0.
+.SH SEE ALSO
+.BR ares_reinit (3),
+.BR ares_init_options (3)

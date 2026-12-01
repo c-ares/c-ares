@@ -676,6 +676,33 @@ TEST_P(MockChannelTest, ReInit) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[2.3.4.5]}", ss.str());
 }
 
+// ares_reinit_after_restore() drops the channel's cached random bytes; queries
+// keep working afterwards.
+TEST_P(MockChannelTest, ReInitAfterRestore) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {2, 3, 4, 5}));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillRepeatedly(SetReply(&server_, &rsp));
+
+  HostResult result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  EXPECT_EQ(ARES_EFORMERR, ares_reinit_after_restore(NULL));
+
+  HostResult again;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &again);
+  Process();
+  EXPECT_TRUE(again.done_);
+  std::stringstream ss;
+  ss << again.host_;
+  EXPECT_EQ("{'www.google.com' aliases=[] addrs=[2.3.4.5]}", ss.str());
+}
+
 #define MAXUDPQUERIES_TOTAL 32
 #define MAXUDPQUERIES_LIMIT 8
 
@@ -3384,7 +3411,189 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReconfigureInPendingWriteFailureCallback) {
   ares_set_pending_write_cb(channel_, NULL, NULL);
 }
 
+static int CountSocketCreate(ares_socket_t, int, void *data)
+{
+  (*static_cast<int *>(data))++;
+  return ARES_SUCCESS;
+}
+
+// After ares_reinit_after_restore() a TCP query opens a new connection, even
+// while the old one, whose source port every restored copy shares, still has
+// a query in flight, and later queries keep using the new one.
+TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreRetiresConnection) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  int created = 0;
+  ares_set_socket_callback(channel_, CountSocketCreate, &created);
+
+  QueryResult before;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &before, NULL);
+  EXPECT_EQ(1, created);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+
+  QueryResult after;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &after, NULL);
+  EXPECT_EQ(2, created);
+
+  Process();
+  EXPECT_TRUE(before.done_);
+  EXPECT_EQ(ARES_SUCCESS, before.status_);
+  EXPECT_TRUE(after.done_);
+  EXPECT_EQ(ARES_SUCCESS, after.status_);
+
+  /* Closing the old connection once idle must leave the new one in place */
+  QueryResult later;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &later, NULL);
+  Process();
+  EXPECT_TRUE(later.done_);
+  EXPECT_EQ(2, created);
+}
+
+// A write held for ares_process_pending_write() on the connection being
+// retired still goes out.
+TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreFlushesPendingWrite) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  /* Answered, so the TCP connection is connected; STAYOPEN keeps it. */
+  QueryResult first;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &first, NULL);
+  Process();
+  EXPECT_TRUE(first.done_);
+
+  bool pending = false;
+  ares_set_pending_write_cb(channel_, PendingWriteNotifyCallback, &pending);
+
+  QueryResult held;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &held, NULL);
+  EXPECT_TRUE(pending);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  ares_process_pending_write(channel_);
+  Process();
+  EXPECT_TRUE(held.done_);
+  EXPECT_EQ(ARES_SUCCESS, held.status_);
+}
+
+// A held write that fails once the connection is retired ends its query on the
+// next ares_process_pending_write() call, never inside
+// ares_reinit_after_restore(), where its callback could re-enter the library.
+TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreDefersPendingWriteFailure) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  /* Answered, so the TCP connection is connected; STAYOPEN keeps it. */
+  QueryResult first;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &first, NULL);
+  Process();
+  EXPECT_TRUE(first.done_);
+
+  bool pending = false;
+  ares_set_pending_write_cb(channel_, PendingWriteNotifyCallback, &pending);
+
+  QueryResult held;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &held, NULL);
+  EXPECT_TRUE(pending);
+
+  /* ares_set_socket_functions() stores the pointer rather than copying it. */
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+  LibraryTest::SetFailSend();
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  EXPECT_FALSE(held.done_);
+
+  ares_process_pending_write(channel_);
+  EXPECT_TRUE(held.done_);
+  EXPECT_NE(ARES_SUCCESS, held.status_);
+
+  ares_set_pending_write_cb(channel_, NULL, NULL);
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSingleTryStayOpenTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+class MockUDPStayOpenTest
+  : public MockChannelOptsTest,
+    public ::testing::WithParamInterface<int> {
+public:
+  MockUDPStayOpenTest()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    /* ARES_OPT_FLAGS replaces the defaults, which include EDNS. */
+    opts->flags = ARES_FLAG_STAYOPEN | ARES_FLAG_EDNS;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+// A restored copy shares the open sockets, and so their source ports, with
+// every other copy; after ares_reinit_after_restore() a query opens a new one
+// rather than reusing the socket STAYOPEN kept.
+TEST_P(MockUDPStayOpenTest, ReInitAfterRestoreRetiresConnections) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  int created = 0;
+  ares_set_socket_callback(channel_, CountSocketCreate, &created);
+
+  for (int i = 0; i < 2; i++) {
+    QueryResult result;
+    ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &result, NULL);
+    Process();
+    EXPECT_TRUE(result.done_);
+  }
+  EXPECT_EQ(1, created);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+
+  QueryResult result;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, NULL);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(2, created);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPStayOpenTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);
 
@@ -5454,6 +5663,46 @@ TEST_P(MockUDPChannelTest, DNSCookieMissingAfterGood) {
   EXPECT_EQ(len1, 8);
   EXPECT_EQ(len1, len2);
   EXPECT_TRUE(memcmp(client_cookie_1, client_cookie_2, len1) == 0);
+}
+
+
+TEST_P(MockUDPChannelTest, DNSCookieResetAfterRestore) {
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillRepeatedly(SetReply(&server_, &reply));
+
+  /* Establish cookie support, then reset as after a restore: the next query
+   * must carry a new client cookie, and still be answered. */
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(0, result1.timeouts_);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+
+  QueryResult result2;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result2, NULL);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(0, result2.timeouts_);
+
+  size_t len1;
+  const unsigned char *client_cookie_1 = fetch_client_cookie(result1.dnsrec_.dnsrec_, &len1);
+  size_t len2;
+  const unsigned char *client_cookie_2 = fetch_client_cookie(result2.dnsrec_.dnsrec_, &len2);
+  EXPECT_EQ(len1, 8);
+  EXPECT_EQ(len1, len2);
+  EXPECT_TRUE(client_cookie_1 != nullptr && client_cookie_2 != nullptr);
+  if (client_cookie_1 != nullptr && client_cookie_2 != nullptr) {
+    EXPECT_TRUE(memcmp(client_cookie_1, client_cookie_2, len1) != 0);
+  }
 }
 
 

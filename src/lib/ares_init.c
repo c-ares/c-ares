@@ -482,6 +482,44 @@ ares_status_t ares_reinit(ares_channel_t *channel)
   return status;
 }
 
+ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
+{
+  ares_slist_node_t *snode;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock(channel);
+
+  ares_rand_state_reinit(channel->rand_state);
+
+  ares_deferred_cb_enter(channel);
+
+  for (snode = ares_slist_node_first(channel->servers); snode != NULL;
+       snode = ares_slist_node_next(snode)) {
+    ares_server_t     *server = ares_slist_node_val(snode);
+    ares_llist_node_t *cnode;
+
+    ares_cookie_reset_client(server);
+
+    /* Every copy shares these source ports: retire them, idle ones close below
+     * and busy ones once their queries finish. */
+    for (cnode = ares_llist_node_first(server->connections); cnode != NULL;
+         cnode = ares_llist_node_next(cnode)) {
+      ares_conn_t *conn  = ares_llist_node_val(cnode);
+      conn->flags       |= ARES_CONN_FLAG_NONEW;
+    }
+    server->tcp_conn = NULL;
+  }
+
+  ares_check_cleanup_conns(channel);
+
+  ares_deferred_cb_leave(channel);
+  ares_channel_unlock(channel);
+  return ARES_SUCCESS;
+}
+
 /* ares_dup() duplicates a channel handle with all its options and returns a
    new channel handle */
 int ares_dup(ares_channel_t **dest, const ares_channel_t *src)

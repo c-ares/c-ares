@@ -506,23 +506,33 @@ void ares_process_pending_write(ares_channel_t *channel)
 
   node = ares_slist_node_first(channel->servers);
   while (node != NULL) {
-    ares_server_t *server     = ares_slist_node_val(node);
-    ares_conn_t   *conn       = server->tcp_conn;
-    size_t         generation = channel->servers_generation;
-    ares_status_t  status;
+    ares_server_t     *server     = ares_slist_node_val(node);
+    size_t             generation = channel->servers_generation;
+    ares_status_t      status     = ARES_SUCCESS;
+    ares_llist_node_t *cnode;
 
-    if (conn == NULL) {
-      node = ares_slist_node_next(node);
-      continue;
-    }
+    /* Every TCP connection, not only server->tcp_conn: one retired by
+     * ares_reinit_after_restore() can still hold buffered queries. */
+    for (cnode = ares_llist_node_first(server->connections); cnode != NULL;
+         cnode = ares_llist_node_next(cnode)) {
+      ares_conn_t *conn = ares_llist_node_val(cnode);
 
-    /* Enqueue any pending data if there is any.  The flush runs the
-     * application's send function, which may have reconfigured the servers
-     * and removed this one; its connection is then already closed, which
-     * handle_conn_error() ignores. */
-    status = ares_conn_flush(conn);
-    if (status != ARES_SUCCESS) {
-      handle_conn_error(conn, ARES_TRUE, status);
+      if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+        continue;
+      }
+
+      /* Enqueue any pending data if there is any.  The flush runs the
+       * application's send function, which may have reconfigured the servers
+       * and removed this one; its connection is then already closed, which
+       * handle_conn_error() ignores. */
+      status = ares_conn_flush(conn);
+      if (status != ARES_SUCCESS) {
+        handle_conn_error(conn, ARES_TRUE, status);
+      }
+
+      if (status != ARES_SUCCESS || channel->servers_generation != generation) {
+        break;
+      }
     }
 
     /* Tearing down a connection runs the callbacks of the queries it ends,

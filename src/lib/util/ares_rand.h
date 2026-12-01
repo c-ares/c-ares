@@ -31,6 +31,12 @@ typedef struct ares_rand_state ares_rand_state;
 
 ares_rand_state *ares_init_rand_state(void);
 void ares_destroy_rand_state(ares_rand_state *state);
+/*! Discard the cached random bytes and reinitialize the random source, as
+ *  needed after the address space was cloned without a fork.
+ *
+ *  \param[in] state  Initialized random state
+ */
+void ares_rand_state_reinit(ares_rand_state *state);
 void ares_rand_bytes(ares_rand_state *state, unsigned char *buf, size_t len);
 
 #endif

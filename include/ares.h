@@ -512,6 +512,18 @@ CARES_EXTERN int ares_dup(ares_channel_t **dest, const ares_channel_t *src);
 
 CARES_EXTERN ares_status_t ares_reinit(ares_channel_t *channel);
 
+/*! Reset the channel state that a restore from a snapshot would leave the
+ *  same in every copy: discard the cached random bytes and reinitialize the
+ *  random source, give each server a new client DNS cookie, and retire open
+ *  connections so later queries use new source ports.  Call after the address
+ *  space has been cloned without a fork (a VM restored from a snapshot, a
+ *  checkpoint restore), before the next query.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \return ARES_SUCCESS, or ARES_EFORMERR if channel is NULL
+ */
+CARES_EXTERN ares_status_t ares_reinit_after_restore(ares_channel_t *channel);
+
 CARES_EXTERN void ares_destroy(ares_channel_t *channel);
 
 CARES_EXTERN void ares_cancel(ares_channel_t *channel);
