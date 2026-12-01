@@ -200,50 +200,35 @@ static struct Node *GetSucc(struct Node *node)
 static ares_status_t ares_init_sysconfig_amiga(const ares_channel_t *channel,
                                                ares_sysconfig_t     *sysconfig)
 {
-  ares_status_t status;
-
-  ULONG         dnsapi = 0;
+  ares_status_t                status  = ARES_SUCCESS;
+  ULONG                        dnsapi  = 0;
+  struct List                 *dnslist = NULL;
+  struct DomainNameServerNode *node;
 
   SocketBaseTags(SBTM_GETREF(SBTC_HAVE_DNS_API), (ULONG)&dnsapi, TAG_DONE);
 
-  if (dnsapi) {
-    /* Use the DNS API in bsdsocket.library
-     * This exists in Roadshow
-     */
-
-    struct List                 *dnslist = ObtainDomainNameServerList();
-    struct DomainNameServerNode *node;
-    struct DomainNameServerNode *nnode;
-
-    if (dnslist == NULL) {
-      return ARES_ENOMEM;
-    }
-
-    if (IsListEmpty(dnslist)) {
-      /* No DNS entries */
-      ReleaseDomainNameServerList(dnslist);
-      return ARES_SUCCESS;
-    }
-
-    node = (struct DomainNameServerNode *)GetHead(dnslist);
-
-    do {
-      nnode = (struct DomainNameServerNode *)GetSucc((struct Node *)node);
-
-      status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig,
-                                           node->dnsn_Address, ARES_TRUE);
-
-      if (status != ARES_SUCCESS) {
-        ReleaseDomainNameServerList(dnslist);
-        return status;
-      }
-
-    } while ((node = nnode));
-
-    ReleaseDomainNameServerList(dnslist);
+  /* Only some TCP/IP stacks, such as Roadshow, provide the DNS API in
+   * bsdsocket.library */
+  if (!dnsapi) {
+    return ARES_SUCCESS;
   }
 
-  return ARES_SUCCESS;
+  dnslist = ObtainDomainNameServerList();
+  if (dnslist == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (node = (struct DomainNameServerNode *)GetHead(dnslist); node != NULL;
+       node = (struct DomainNameServerNode *)GetSucc((struct Node *)node)) {
+    status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig,
+                                         node->dnsn_Address, ARES_TRUE);
+    if (status != ARES_SUCCESS) {
+      break;
+    }
+  }
+
+  ReleaseDomainNameServerList(dnslist);
+  return status;
 }
 #endif
 
