@@ -854,6 +854,11 @@ parameter and the key/parameter to retrieve is provided in the
 .IR key
 parameter, and length is stored into the variable pointed to by
 .IR len.
+When the datatype is \fIARES_DATATYPE_ABINP\fP, the concatenation of all
+stored binary values is returned.  The returned pointer remains valid until
+the resource record is modified or destroyed.  Retrieving the value never
+modifies the resource record, so it may be called concurrently with other
+functions that only read the same resource record.
 
 The \fIares_dns_rr_get_abin_cnt(3)\fP function is used to retrieve the count
 of the array of stored binary values from the resource record when the datatype

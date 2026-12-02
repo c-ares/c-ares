@@ -1103,8 +1103,9 @@ ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
   ares_bool_t         is_nullterm =
     (datatype == ARES_DATATYPE_ABINP) ? ARES_TRUE : ARES_FALSE;
   size_t                   alloclen;
-  unsigned char           *temp;
+  unsigned char           *temp = NULL;
   ares_dns_multistring_t **strs;
+  ares_dns_multistring_t  *newstrs = NULL;
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_ABINP) {
     return ARES_EFORMERR;
@@ -1124,16 +1125,20 @@ ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     return ARES_EFORMERR;
   }
 
+  /* Only attach a new container once the first value has been added, so an
+   * unset value stays unset on failure. */
   if (*strs == NULL) {
-    *strs = ares_dns_multistring_create();
-    if (*strs == NULL) {
-      return ARES_ENOMEM;
+    newstrs = ares_dns_multistring_create();
+    if (newstrs == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
     }
   }
 
   temp = ares_malloc(alloclen);
   if (temp == NULL) {
-    return ARES_ENOMEM;
+    status = ARES_ENOMEM;
+    goto done;
   }
 
   if (len != 0) {
@@ -1145,11 +1150,21 @@ ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     temp[len] = 0;
   }
 
-  status = ares_dns_multistring_add_own(*strs, temp, len);
+  status =
+    ares_dns_multistring_add_own(newstrs != NULL ? newstrs : *strs, temp, len);
   if (status != ARES_SUCCESS) {
-    ares_free(temp);
+    goto done;
   }
 
+  temp = NULL;
+  if (newstrs != NULL) {
+    *strs   = newstrs;
+    newstrs = NULL;
+  }
+
+done:
+  ares_free(temp);
+  ares_dns_multistring_destroy(newstrs);
   return status;
 }
 
@@ -1381,21 +1396,29 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
 
   if (ares_dns_rr_key_datatype(key) == ARES_DATATYPE_ABINP) {
     ares_dns_multistring_t **strs = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+    ares_dns_multistring_t  *newstrs;
+    ares_status_t            status;
+
     if (strs == NULL) {
       return ARES_EFORMERR;
     }
 
-    if (*strs == NULL) {
-      *strs = ares_dns_multistring_create();
-      if (*strs == NULL) {
-        return ARES_ENOMEM;
-      }
+    /* This is an override.  Build the replacement before releasing the
+     * existing entries so they are left untouched on failure. */
+    newstrs = ares_dns_multistring_create();
+    if (newstrs == NULL) {
+      return ARES_ENOMEM;
     }
 
-    /* Clear all existing entries as this is an override */
-    ares_dns_multistring_clear(*strs);
+    status = ares_dns_multistring_add_own(newstrs, val, len);
+    if (status != ARES_SUCCESS) {
+      ares_dns_multistring_destroy(newstrs);
+      return status;
+    }
 
-    return ares_dns_multistring_add_own(*strs, val, len);
+    ares_dns_multistring_destroy(*strs);
+    *strs = newstrs;
+    return ARES_SUCCESS;
   }
 
   bin = ares_dns_rr_data_ptr(dns_rr, key, &bin_len);
