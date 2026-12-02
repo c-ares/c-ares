@@ -1173,6 +1173,48 @@ TEST_F(LibraryTest, SysConfigResolvInlineComments)
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, SysConfigResolvTabs)
+{
+  /* resolv.conf(5) separates values with spaces or tabs.  Any other control
+   * character still causes the line to be ignored. */
+  const char       resolvconf[] = "nameserver 1.2.3.4\t# managed nameserver\n"
+                                  "nameserver\t# no value\n"
+                                  "nameserver 2.3.4.5\x01\n"
+                                  "search first.com\tsecond.com\n"
+                                  "lookup bind\tfile\n"
+                                  "options ndots:5\ttimeout:3\n"
+                                  "sortlist 130.155.160.0/255.255.240.0\t"
+                                  "130.155.0.0\n";
+  ares_sysconfig_t sysconfig;
+  ares_channel_t  *channel = nullptr;
+  ares_buf_t      *buf;
+
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  buf = ares_buf_create_const((const unsigned char *)resolvconf,
+                              sizeof(resolvconf) - 1);
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_process_buf(channel, &sysconfig, buf,
+                                       ares_sysconfig_parse_resolv_line));
+  EXPECT_EQ((size_t)1, ares_llist_len(sysconfig.sconfig));
+  ASSERT_EQ((size_t)2, sysconfig.ndomains);
+  EXPECT_STREQ("first.com", sysconfig.domains[0]);
+  EXPECT_STREQ("second.com", sysconfig.domains[1]);
+  EXPECT_STREQ("bf", sysconfig.lookups);
+  EXPECT_EQ((size_t)5, sysconfig.ndots);
+  EXPECT_EQ(3000U, sysconfig.timeout_ms);
+  EXPECT_EQ((size_t)2, sysconfig.nsortlist);
+
+  ares_llist_destroy(sysconfig.sconfig);
+  ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  ares_free(sysconfig.sortlist);
+  ares_free(sysconfig.lookups);
+  ares_buf_destroy(buf);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, BufCharset) {
   struct {
     ares_bool_t ascii_ok;
