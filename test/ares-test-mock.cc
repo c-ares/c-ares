@@ -5733,6 +5733,217 @@ TEST_P(MockUDPChannelTest, DNSCookieBadLen) {
 }
 
 
+TEST_P(MockUDPChannelTest, DNSCookieZeroLen) {
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+  /* RFC 7873 section 5.2.2 / 5.3: a zero-length COOKIE option is illegal and
+   * must be discarded rather than treated as absent (which would also demote
+   * the server to UNSUPPORTED on an initial probe). */
+  DNSOptRR *opt_zero = new DNSOptRR(0, 0, 0, 1280, { }, { }, false);
+  opt_zero->opts_.push_back({ ARES_OPT_PARAM_COOKIE, { } });
+
+  DNSPacket reply_zerolen;
+  reply_zerolen.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(opt_zero);
+
+  DNSPacket reply_good;
+  reply_good.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+
+  DNSPacket reply_verify;
+  reply_verify.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, true));
+
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reply_zerolen))
+    .WillOnce(SetReply(&server_, &reply_good))
+    .WillOnce(SetReply(&server_, &reply_verify));
+
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_EQ(1, result1.timeouts_);
+
+  /* Verify server was not downgraded to UNSUPPORTED and echoes server cookie */
+  QueryResult result2;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result2, NULL);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
+
+TEST_P(MockUDPChannelTest, DNSCookieShortServerLen) {
+  std::vector<byte> server_cookie_1 = { 1 };
+  std::vector<byte> server_cookie_7 = { 1, 2, 3, 4, 5, 6, 7 };
+  std::vector<byte> server_cookie_8 = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+  /* RFC 7873 section 4 / 5.2.2 / 5.3: total COOKIE lengths 9..15 (1..7 byte
+   * server cookies) are illegal and must be discarded, never cached or
+   * echoed on subsequent queries. */
+  DNSPacket reply_9b;
+  reply_9b.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie_1, false));
+
+  DNSPacket reply_15b;
+  reply_15b.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie_7, false));
+
+  DNSPacket reply_16b;
+  reply_16b.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie_8, false));
+
+  DNSPacket reply_verify;
+  reply_verify.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie_8, true));
+
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reply_9b))
+    .WillOnce(SetReply(&server_, &reply_15b))
+    .WillOnce(SetReply(&server_, &reply_16b))
+    .WillOnce(SetReply(&server_, &reply_verify));
+
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_EQ(2, result1.timeouts_);
+
+  size_t len = 0;
+  const unsigned char *returned_cookie = fetch_server_cookie(result1.dnsrec_.dnsrec_, &len);
+  ASSERT_EQ(server_cookie_8.size(), len);
+  EXPECT_EQ(0, memcmp(server_cookie_8.data(), returned_cookie, len));
+
+  QueryResult result2;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result2, NULL);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
+
+TEST_P(MockUDPChannelTest, DNSCookieShortClientLenAndMaxServerLen) {
+  std::vector<byte> server_cookie_32 = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF
+  };
+
+  DNSOptRR *opt_short = new DNSOptRR(0, 0, 0, 1280, { }, { }, false);
+  opt_short->opts_.push_back({ ARES_OPT_PARAM_COOKIE, { 1, 2, 3, 4 } });
+
+  DNSPacket reply_short;
+  reply_short.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(opt_short);
+
+  DNSPacket reply_max;
+  reply_max.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie_32, false));
+
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reply_short))
+    .WillOnce(SetReply(&server_, &reply_max));
+
+  QueryResult result;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result, NULL);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(1, result.timeouts_);
+
+  size_t len = 0;
+  const unsigned char *returned_cookie = fetch_server_cookie(result.dnsrec_.dnsrec_, &len);
+  ASSERT_EQ(server_cookie_32.size(), len);
+  EXPECT_EQ(0, memcmp(server_cookie_32.data(), returned_cookie, len));
+}
+
+
+TEST_P(MockUDPChannelTest, DNSCookieBadCookieWithoutServerCookie) {
+  struct EchoClientCookieOnlyOptRR : public DNSOptRR {
+    EchoClientCookieOnlyOptRR(unsigned char extrcode, unsigned char version,
+                              unsigned short flags, int udpsize)
+      : DNSOptRR(extrcode, version, flags, udpsize, { }, { }, false)
+    {
+    }
+
+    std::vector<byte> data(const ares_dns_record_t *dnsrec) const override
+    {
+      std::vector<byte>    out               = DNSRR::data(dnsrec);
+      const ares_dns_rr_t *rr                = fetch_rr_opt(dnsrec);
+      const unsigned char *passed_cookie     = NULL;
+      size_t               passed_cookie_len = 0;
+
+      ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_COOKIE,
+                               &passed_cookie, &passed_cookie_len);
+      if (passed_cookie == NULL || passed_cookie_len < 8) {
+        out.push_back(0);
+        out.push_back(0);
+        return out;
+      }
+
+      /* RDLENGTH = 4-byte option header + 8-byte client cookie (no server cookie) */
+      out.push_back(0);
+      out.push_back(12);
+      out.push_back((byte)((ARES_OPT_PARAM_COOKIE >> 8) & 0xFF));
+      out.push_back((byte)(ARES_OPT_PARAM_COOKIE & 0xFF));
+      out.push_back(0);
+      out.push_back(8);
+      out.insert(out.end(), passed_cookie, passed_cookie + 8);
+      return out;
+    }
+  };
+
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+  /* RFC 7873 section 5.2.3 / 5.3: BADCOOKIE without a Server Cookie (only
+   * echoing the 8-byte Client Cookie) must be dropped rather than triggering
+   * an immediate requeue / TCP fallback loop. */
+  DNSPacket reply_badcookie_client_only;
+  reply_badcookie_client_only.set_response().set_aa().set_rcode(ARES_RCODE_BADCOOKIE & 0xF)
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_additional(new EchoClientCookieOnlyOptRR((ARES_RCODE_BADCOOKIE >> 4) & 0xFF, 0, 0, 1280));
+
+  DNSPacket reply_good;
+  reply_good.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reply_badcookie_client_only))
+    .WillOnce(SetReply(&server_, &reply_good));
+
+  QueryResult result;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result, NULL);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(1, result.timeouts_);
+}
+
+
 TEST_P(MockUDPChannelTest, DNSCookieServerRotate) {
   std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
   std::vector<byte> server_cookie_rotate = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF };

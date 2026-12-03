@@ -196,23 +196,20 @@
 
 #define COOKIE_RESEND_MAX 3
 
-static const unsigned char *
-  ares_dns_cookie_fetch(const ares_dns_record_t *dnsrec, size_t *len)
+static ares_bool_t ares_dns_cookie_fetch(const ares_dns_record_t *dnsrec,
+                                         const unsigned char **val, size_t *len)
 {
-  const ares_dns_rr_t *rr  = ares_dns_get_opt_rr_const(dnsrec);
-  const unsigned char *val = NULL;
-  *len                     = 0;
+  const ares_dns_rr_t *rr = ares_dns_get_opt_rr_const(dnsrec);
+
+  *val = NULL;
+  *len = 0;
 
   if (rr == NULL) {
-    return NULL;
+    return ARES_FALSE;
   }
 
-  if (!ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_COOKIE,
-                                &val, len)) {
-    return NULL;
-  }
-
-  return val;
+  return ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS,
+                                  ARES_OPT_PARAM_COOKIE, val, len);
 }
 
 static ares_bool_t timeval_is_set(const ares_timeval_t *tv)
@@ -398,30 +395,38 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
   const ares_dns_record_t *dnsreq = query->query;
   const unsigned char     *resp_cookie;
   size_t                   resp_cookie_len;
+  ares_bool_t              has_resp_cookie;
   const unsigned char     *req_cookie;
   size_t                   req_cookie_len;
+  ares_bool_t              has_req_cookie;
 
-  resp_cookie = ares_dns_cookie_fetch(dnsresp, &resp_cookie_len);
+  has_resp_cookie =
+    ares_dns_cookie_fetch(dnsresp, &resp_cookie, &resp_cookie_len);
 
-  /* Invalid cookie length, drop */
-  if (resp_cookie && (resp_cookie_len < 8 || resp_cookie_len > 40)) {
+  /* RFC 7873 section 5.2.2 and 5.3: valid COOKIE option lengths are 8
+   * (client cookie only) and 16..40 (client cookie + 8..32 byte server
+   * cookie). Drop any response carrying an illegal length (0..7, 9..15,
+   * or > 40). */
+  if (has_resp_cookie &&
+      (resp_cookie == NULL || resp_cookie_len < 8 ||
+       (resp_cookie_len > 8 && resp_cookie_len < 16) || resp_cookie_len > 40)) {
     return ARES_EBADRESP;
   }
 
-  req_cookie = ares_dns_cookie_fetch(dnsreq, &req_cookie_len);
+  has_req_cookie = ares_dns_cookie_fetch(dnsreq, &req_cookie, &req_cookie_len);
 
   /* Didn't request cookies, so we can stop evaluating */
-  if (req_cookie == NULL) {
+  if (!has_req_cookie || req_cookie == NULL || req_cookie_len < 8) {
     return ARES_SUCCESS;
   }
 
   /* If 8-byte prefix for returned cookie doesn't match the requested cookie,
    * drop for spoofing */
-  if (resp_cookie && memcmp(req_cookie, resp_cookie, 8) != 0) {
+  if (has_resp_cookie && memcmp(req_cookie, resp_cookie, 8) != 0) {
     return ARES_EBADRESP;
   }
 
-  if (resp_cookie && resp_cookie_len > 8) {
+  if (has_resp_cookie && resp_cookie_len >= 16) {
     /* Make sure we record that we successfully received a cookie response */
     cookie->state = ARES_COOKIE_SUPPORTED;
     memset(&cookie->unsupported_ts, 0, sizeof(cookie->unsupported_ts));
@@ -434,8 +439,9 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
   }
 
   if (ares_dns_record_get_rcode(dnsresp) == ARES_RCODE_BADCOOKIE) {
-    /* Illegal to return BADCOOKIE but no cookie, drop */
-    if (resp_cookie == NULL) {
+    /* Illegal to return BADCOOKIE without a server cookie (RFC 7873 section
+     * 5.2.3 and 5.3), drop */
+    if (!has_resp_cookie || resp_cookie_len < 16) {
       return ARES_EBADRESP;
     }
 
@@ -458,7 +464,7 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
   /* We've got a response with a server cookie, and we've done all the
    * evaluation we can, return success */
-  if (resp_cookie_len > 8) {
+  if (has_resp_cookie && resp_cookie_len >= 16) {
     return ARES_SUCCESS;
   }
 
