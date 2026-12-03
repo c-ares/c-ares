@@ -65,6 +65,19 @@ extern "C" {
 #endif
 }
 
+#if defined(__linux__) && defined(HAVE_GETRANDOM) &&         \
+  !defined(HAVE_ARC4RANDOM_BUF) && defined(HAVE_UNISTD_H) && \
+  defined(__has_include)
+#  if __has_include("linux/filter.h") && __has_include("linux/seccomp.h") && \
+    __has_include(<sys/prctl.h>) && __has_include(<sys/syscall.h>)
+#    include <linux/filter.h>
+#    include <linux/seccomp.h>
+#    include <sys/prctl.h>
+#    include <sys/syscall.h>
+#    define CARES_TEST_HAVE_SECCOMP_HEADERS 1
+#  endif
+#endif
+
 #include <string>
 #include <vector>
 
@@ -1710,6 +1723,78 @@ TEST_F(LibraryTest, ReinitAfterRestoreReseedsAfterClone) {
   EXPECT_FALSE(ChannelRandDiffersAfterFork(false));
   EXPECT_TRUE(ChannelRandDiffersAfterFork(true));
 }
+
+#  if defined(CARES_TEST_HAVE_SECCOMP_HEADERS) && defined(__NR_getrandom) && \
+    defined(PR_SET_SECCOMP) && defined(SECCOMP_MODE_FILTER) &&               \
+    defined(SECCOMP_RET_ERRNO)
+/* When getrandom() fails with EPERM (e.g. under a container seccomp policy),
+ * ares_rand_bytes() must fall back to another backend instead of spinning
+ * forever retrying getrandom(). */
+TEST_F(LibraryTest, RandFallbackOnGetrandomEperm)
+{
+  int           fds[2];
+  pid_t         pid;
+  int           wstatus = 0;
+  unsigned char out[32];
+  unsigned char zeros[32];
+  ssize_t       nread;
+
+  memset(out, 0, sizeof(out));
+  memset(zeros, 0, sizeof(zeros));
+
+  ASSERT_EQ(0, pipe(fds));
+  pid = fork();
+  ASSERT_NE(-1, pid);
+  if (pid == 0) {
+    struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               (unsigned int)offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getrandom, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog;
+    ares_rand_state  *state;
+    unsigned char     buf[32];
+    ssize_t           rv;
+
+    close(fds[0]);
+    alarm(3);
+
+    prog.len    = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
+    prog.filter = filter;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+      _exit(77);
+    }
+
+    state = ares_init_rand_state();
+    if (state == NULL) {
+      _exit(2);
+    }
+    ares_rand_bytes(state, buf, sizeof(buf));
+    ares_destroy_rand_state(state);
+
+    rv = write(fds[1], buf, sizeof(buf));
+    _exit(rv == (ssize_t)sizeof(buf) ? 0 : 3);
+  }
+
+  close(fds[1]);
+  nread = read(fds[0], out, sizeof(out));
+  close(fds[0]);
+  ASSERT_EQ(pid, waitpid(pid, &wstatus, 0));
+
+  if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 77) {
+    GTEST_SKIP() << "seccomp filter unavailable in this environment";
+  }
+
+  ASSERT_TRUE(WIFEXITED(wstatus))
+    << "child did not exit normally (likely spun on getrandom EPERM)";
+  EXPECT_EQ(0, WEXITSTATUS(wstatus));
+  EXPECT_EQ((ssize_t)sizeof(out), nread);
+  EXPECT_NE(0, memcmp(out, zeros, sizeof(out)));
+}
+#  endif
 #endif
 
 #endif /* !CARES_SYMBOL_HIDING */
