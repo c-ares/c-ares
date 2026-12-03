@@ -1670,6 +1670,82 @@ TEST_F(LibraryTest, ReinitAfterRestoreReseedsAfterClone) {
 }
 #endif
 
+TEST_F(LibraryTest, QcacheTimestampOverflowAndClockRollback) {
+  struct ares_options options;
+  ares_channel_t     *channel = NULL;
+  ares_dns_record_t  *req     = NULL;
+  ares_dns_record_t  *resp    = NULL;
+  ares_dns_record_t  *fetched = NULL;
+  ares_dns_rr_t      *rr      = NULL;
+  struct in_addr      addr;
+  ares_query_t        query;
+  ares_timeval_t      now;
+  ares_timeval_t      earlier;
+  ares_timeval_t      near_max;
+  ares_int64_t        max_i64 = (ares_int64_t)(~((ares_uint64_t)0) >> 1);
+
+  memset(&options, 0, sizeof(options));
+  options.qcache_max_ttl = 3600;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &options, ARES_OPT_QUERY_CACHE));
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&req, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(req, "qcache.example.net",
+                                      ARES_REC_TYPE_A, ARES_CLASS_IN));
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&resp, 0, ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(resp, "qcache.example.net",
+                                      ARES_REC_TYPE_A, ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, resp, ARES_SECTION_ANSWER,
+                                   "qcache.example.net", ARES_REC_TYPE_A,
+                                   ARES_CLASS_IN, 300));
+  ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &addr));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+
+  memset(&query, 0, sizeof(query));
+  query.qcache_key = ares_qcache_calc_key(req);
+  ASSERT_NE(nullptr, query.qcache_key);
+
+  /* Clock moving backwards must not underflow (now - insert_ts) and wipe TTL */
+  now.sec      = 1000;
+  now.usec     = 0;
+  earlier.sec  = 990;
+  earlier.usec = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_qcache_insert(channel, &now, &query, resp));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_qcache_fetch(channel, &earlier, query.qcache_key, &fetched));
+  ASSERT_NE(nullptr, fetched);
+  ASSERT_EQ(1u, ares_dns_record_rr_cnt(fetched, ARES_SECTION_ANSWER));
+  EXPECT_EQ(300u, ares_dns_rr_get_ttl(ares_dns_record_rr_get_const(
+                    fetched, ARES_SECTION_ANSWER, 0)));
+  ares_dns_record_destroy(fetched);
+  fetched = NULL;
+
+  /* Adding TTL near INT64_MAX must saturate rather than overflow negative */
+  near_max.sec  = max_i64 - 10;
+  near_max.usec = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_qcache_insert(channel, &near_max, &query, resp));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_qcache_fetch(channel, &near_max, query.qcache_key, &fetched));
+  ASSERT_NE(nullptr, fetched);
+  ASSERT_EQ(1u, ares_dns_record_rr_cnt(fetched, ARES_SECTION_ANSWER));
+  EXPECT_EQ(300u, ares_dns_rr_get_ttl(ares_dns_record_rr_get_const(
+                    fetched, ARES_SECTION_ANSWER, 0)));
+  ares_dns_record_destroy(fetched);
+
+  ares_free_string(query.qcache_key);
+  ares_dns_record_destroy(resp);
+  ares_dns_record_destroy(req);
+  ares_destroy(channel);
+}
+
 #endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, InetPtoN) {

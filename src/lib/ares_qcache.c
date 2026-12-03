@@ -24,6 +24,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include "ares_private.h"
+#include <limits.h>
+
+#define ARES_INT64_MAX ((ares_int64_t)(~((ares_uint64_t)0) >> 1))
 
 struct ares_qcache {
   ares_htable_strvp_t *cache;
@@ -34,8 +37,8 @@ struct ares_qcache {
 typedef struct {
   char              *key;
   ares_dns_record_t *dnsrec;
-  time_t             expire_ts;
-  time_t             insert_ts;
+  ares_int64_t       expire_ts;
+  ares_int64_t       insert_ts;
   /*! Node owning this entry in ares_qcache_t.expire, so a duplicate insert can
    *  drop the entry it replaces instead of orphaning it. */
   ares_slist_node_t *node;
@@ -524,9 +527,13 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  entry->dnsrec    = qresp;
-  entry->expire_ts = (time_t)now->sec + (time_t)ttl;
-  entry->insert_ts = (time_t)now->sec;
+  entry->dnsrec = qresp;
+  if (now->sec > ARES_INT64_MAX - (ares_int64_t)ttl) {
+    entry->expire_ts = ARES_INT64_MAX;
+  } else {
+    entry->expire_ts = now->sec + (ares_int64_t)ttl;
+  }
+  entry->insert_ts = now->sec;
 
   /* The key was derived from the caller's request when the query was created.
    * It must not be recomputed from query->query here: the EDNS fallback path
@@ -600,8 +607,16 @@ ares_status_t ares_qcache_fetch(ares_channel_t       *channel,
     goto done;
   }
 
-  ares_dns_record_ttl_decrement(entry->dnsrec,
-                                (unsigned int)(now->sec - entry->insert_ts));
+  {
+    unsigned int elapsed = 0;
+    if (now->sec > entry->insert_ts) {
+      ares_uint64_t diff =
+        (ares_uint64_t)now->sec - (ares_uint64_t)entry->insert_ts;
+      elapsed =
+        (diff > (ares_uint64_t)UINT_MAX) ? UINT_MAX : (unsigned int)diff;
+    }
+    ares_dns_record_ttl_decrement(entry->dnsrec, elapsed);
+  }
 
   /* Hand back a copy the caller owns rather than the cache's own record.
    * This is passed straight into an application callback, and that callback
