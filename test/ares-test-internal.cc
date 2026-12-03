@@ -1712,6 +1712,122 @@ TEST_F(LibraryTest, ReinitAfterRestoreReseedsAfterClone) {
 }
 #endif
 
+static ares_dns_record_t *MakeCookieDnsRecord(ares_dns_rcode_t     rcode,
+                                              const unsigned char *cookie,
+                                              size_t               cookie_len)
+{
+  ares_dns_record_t *rec = NULL;
+  ares_dns_rr_t     *rr  = NULL;
+
+  if (ares_dns_record_create(&rec, 0x1234, 0, ARES_OPCODE_QUERY, rcode) !=
+      ARES_SUCCESS) {
+    return NULL;
+  }
+  if (ares_dns_record_rr_add(&rr, rec, ARES_SECTION_ADDITIONAL, "",
+                             ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0) !=
+      ARES_SUCCESS) {
+    ares_dns_record_destroy(rec);
+    return NULL;
+  }
+  if (cookie != NULL &&
+      ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_COOKIE,
+                          cookie, cookie_len) != ARES_SUCCESS) {
+    ares_dns_record_destroy(rec);
+    return NULL;
+  }
+  return rec;
+}
+
+TEST_F(LibraryTest, CookieValidateBounds) {
+  ares_server_t        server;
+  ares_conn_t          conn;
+  ares_query_t         query;
+  ares_timeval_t       now;
+  ares_array_t        *requeue = NULL;
+  const unsigned char  client_cookie[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  const unsigned char  short_server_resp[12] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+  };
+  const unsigned char  valid_resp[16] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+  };
+  const unsigned char  short_req[4] = { 1, 2, 3, 4 };
+  ares_dns_record_t   *req;
+  ares_dns_record_t   *resp;
+
+  memset(&server, 0, sizeof(server));
+  memset(&conn, 0, sizeof(conn));
+  memset(&query, 0, sizeof(query));
+  memset(&now, 0, sizeof(now));
+  now.sec              = 1000;
+  conn.server          = &server;
+  server.cookie.state  = ARES_COOKIE_GENERATED;
+  memcpy(server.cookie.client, client_cookie, sizeof(client_cookie));
+
+  /* RFC 7873: 9..15 byte COOKIE option (1..7 byte server cookie) is invalid. */
+  req  = MakeCookieDnsRecord(ARES_RCODE_NOERROR, client_cookie,
+                             sizeof(client_cookie));
+  resp = MakeCookieDnsRecord(ARES_RCODE_NOERROR, short_server_resp,
+                             sizeof(short_server_resp));
+  ASSERT_NE(nullptr, req);
+  ASSERT_NE(nullptr, resp);
+  query.query = req;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_cookie_validate(&query, resp, &conn, &now, &requeue));
+  EXPECT_EQ(ARES_COOKIE_GENERATED, server.cookie.state);
+  EXPECT_EQ((size_t)0, server.cookie.server_len);
+  ares_dns_record_destroy(resp);
+
+  /* BADCOOKIE without a server cookie (client-only 8-byte option) must be
+   * dropped without requeuing or incrementing cookie_try_count. */
+  resp = MakeCookieDnsRecord(ARES_RCODE_BADCOOKIE, client_cookie,
+                             sizeof(client_cookie));
+  ASSERT_NE(nullptr, resp);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_cookie_validate(&query, resp, &conn, &now, &requeue));
+  EXPECT_EQ((size_t)0, query.cookie_try_count);
+  EXPECT_EQ(nullptr, requeue);
+  ares_dns_record_destroy(req);
+  ares_dns_record_destroy(resp);
+
+  /* A short (< 8 byte) request COOKIE option must not trigger an 8-byte
+   * over-read in memcmp(). */
+  req  = MakeCookieDnsRecord(ARES_RCODE_NOERROR, short_req, sizeof(short_req));
+  resp = MakeCookieDnsRecord(ARES_RCODE_NOERROR, valid_resp,
+                             sizeof(valid_resp));
+  ASSERT_NE(nullptr, req);
+  ASSERT_NE(nullptr, resp);
+  query.query = req;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_cookie_validate(&query, resp, &conn, &now, &requeue));
+  ares_dns_record_destroy(req);
+  ares_dns_record_destroy(resp);
+}
+
+TEST_F(LibraryTest, SysconfigAndOptionsTimeoutOverflow) {
+  ares_sysconfig_t    sysconfig;
+  struct ares_options opts;
+  struct ares_options saved;
+  int                 optmask = 0;
+  ares_channel_t     *channel = NULL;
+
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig,
+                                       "timeout:536870912 retrans:4294968"));
+  EXPECT_EQ((size_t)0, sysconfig.timeout_ms);
+
+  memset(&opts, 0, sizeof(opts));
+  opts.timeout = 536870912;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_TIMEOUT));
+  memset(&saved, 0, sizeof(saved));
+  ASSERT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &optmask));
+  EXPECT_EQ(INT_MAX, saved.timeout);
+  ares_destroy_options(&saved);
+  ares_destroy(channel);
+}
+
 #endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, InetPtoN) {

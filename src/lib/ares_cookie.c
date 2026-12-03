@@ -403,15 +403,19 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
   resp_cookie = ares_dns_cookie_fetch(dnsresp, &resp_cookie_len);
 
-  /* Invalid cookie length, drop */
-  if (resp_cookie && (resp_cookie_len < 8 || resp_cookie_len > 40)) {
+  /* Invalid cookie length, drop. Per RFC 7873 section 4, a COOKIE option is
+   * either an 8-byte client cookie or an 8-byte client cookie plus an 8-to-32
+   * byte server cookie (16-40 bytes total). */
+  if (resp_cookie && (resp_cookie_len != 8 &&
+                      (resp_cookie_len < 16 || resp_cookie_len > 40))) {
     return ARES_EBADRESP;
   }
 
   req_cookie = ares_dns_cookie_fetch(dnsreq, &req_cookie_len);
 
-  /* Didn't request cookies, so we can stop evaluating */
-  if (req_cookie == NULL) {
+  /* Didn't request cookies (or malformed request cookie), so we can stop
+   * evaluating */
+  if (req_cookie == NULL || req_cookie_len < 8) {
     return ARES_SUCCESS;
   }
 
@@ -434,8 +438,8 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
   }
 
   if (ares_dns_record_get_rcode(dnsresp) == ARES_RCODE_BADCOOKIE) {
-    /* Illegal to return BADCOOKIE but no cookie, drop */
-    if (resp_cookie == NULL) {
+    /* Illegal to return BADCOOKIE without a server cookie, drop */
+    if (resp_cookie == NULL || resp_cookie_len < 16) {
       return ARES_EBADRESP;
     }
 

@@ -5732,6 +5732,31 @@ TEST_P(MockUDPChannelTest, DNSCookieBadLen) {
   EXPECT_EQ(1, result1.timeouts_);
 }
 
+TEST_P(MockUDPChannelTest, DNSCookieShortServerLen) {
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  std::vector<byte> server_cookie_short = { 1, 2, 3, 4 };
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+  DNSPacket reply_shortcookie;
+  reply_shortcookie.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie_short, false));
+
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reply_shortcookie))
+    .WillOnce(SetReply(&server_, &reply));
+
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(1, result1.timeouts_);
+}
+
 
 TEST_P(MockUDPChannelTest, DNSCookieServerRotate) {
   std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };

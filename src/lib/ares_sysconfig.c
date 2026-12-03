@@ -27,6 +27,10 @@
 
 #include "ares_private.h"
 
+#ifdef HAVE_LIMITS_H
+#  include <limits.h>
+#endif
+
 #ifdef HAVE_SYS_PARAM_H
 #  include <sys/param.h>
 #endif
@@ -490,7 +494,11 @@ static ares_status_t
  * that is extremely high (5s) */
 #  ifndef __APPLE__
     if (res.retrans > 0) {
-      sysconfig->timeout_ms = (unsigned int)res.retrans * 1000;
+      if (res.retrans > INT_MAX / 1000) {
+        sysconfig->timeout_ms = INT_MAX;
+      } else {
+        sysconfig->timeout_ms = (unsigned int)res.retrans * 1000;
+      }
     }
 #  endif
   }
