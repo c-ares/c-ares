@@ -332,6 +332,42 @@ static ares_status_t buf_fetch_string(ares_buf_t *buf, char *str,
   return status;
 }
 
+/* Fetch the value of a resolv.conf line, which is the rest of the line up to
+ * an inline comment.  resolv.conf(5) separates values with spaces or tabs.  A
+ * tab is not printable so it fails validation, and not every option parser
+ * splits on it, so tabs are converted to spaces first. */
+static ares_status_t resolv_fetch_value(ares_buf_t *line, char *value,
+                                        size_t value_len)
+{
+  ares_status_t status;
+  ares_buf_t   *buf;
+
+  ares_buf_tag(line);
+  if (ares_buf_consume_until_charset(line, (const unsigned char *)"#;", 2,
+                                     ARES_FALSE) == 0) {
+    return ARES_ENOTFOUND;
+  }
+
+  buf = ares_buf_create();
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_tag_fetch_into_buf(line, buf);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  ares_buf_replace(buf, (const unsigned char *)"\t", 1,
+                   (const unsigned char *)" ", 1);
+
+  status = buf_fetch_string(buf, value, value_len);
+
+done:
+  ares_buf_destroy(buf);
+  return status;
+}
+
 static ares_status_t config_lookup(ares_sysconfig_t *sysconfig, ares_buf_t *buf,
                                    const char *separators)
 {
@@ -610,13 +646,9 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
 
   ares_buf_consume_whitespace(line, ARES_TRUE);
 
-  ares_buf_tag(line);
-  ares_buf_consume_until_charset(line, (const unsigned char *)"#;", 2,
-                                 ARES_FALSE);
-  status = ares_buf_tag_fetch_string(line, value, sizeof(value),
-                                     ARES_BUF_CHARSET_UTF8);
+  status = resolv_fetch_value(line, value, sizeof(value));
   if (status != ARES_SUCCESS) {
-    return ARES_SUCCESS;
+    return (status == ARES_ENOMEM) ? ARES_ENOMEM : ARES_SUCCESS;
   }
 
   ares_str_trim(value);
