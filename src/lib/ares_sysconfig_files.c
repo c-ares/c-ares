@@ -542,7 +542,10 @@ ares_status_t ares_init_by_environment(ares_sysconfig_t *sysconfig)
     if (temp == NULL) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    status = config_search(sysconfig, temp, 1);
+    /* resolv.conf(5): LOCALDOMAIN is a space-separated list of search domains
+     * that overrides the search keyword, so keep every entry (as glibc does)
+     * rather than only the first. */
+    status = config_search(sysconfig, temp, 0);
     ares_free(temp);
     if (status != ARES_SUCCESS) {
       return status;

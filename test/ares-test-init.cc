@@ -417,6 +417,28 @@ TEST_F(LibraryTest, EnvInit) {
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, EnvInitLocalDomainSearchList)
+{
+  ares_channel_t *channel = nullptr;
+  /* resolv.conf(5): LOCALDOMAIN is a space-separated list of search domains,
+   * all of which must be used, not just the first. */
+  EnvValue        v1("LOCALDOMAIN", "first.example.com second.example.com");
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  channel->optmask |= ARES_OPT_DOMAINS;
+
+  struct ares_options opts;
+  memset(&opts, 0, sizeof(opts));
+  int optmask = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+  ASSERT_EQ(2, opts.ndomains);
+  EXPECT_EQ(std::string("first.example.com"), std::string(opts.domains[0]));
+  EXPECT_EQ(std::string("second.example.com"), std::string(opts.domains[1]));
+
+  ares_destroy_options(&opts);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, EnvInitBogusAttempts)
 {
   ares_channel_t *channel = nullptr;
@@ -533,7 +555,7 @@ TEST(Init, NoLibraryInit) {
 // The first source from the following list is used:
 //  - init_by_options(): explicitly specified values in struct ares_options
 //  - init_by_environment(): values from the environment:
-//     - LOCALDOMAIN -> search (single value)
+//     - LOCALDOMAIN -> search (space-separated list)
 //     - RES_OPTIONS -> options
 //  - init_by_resolv_conf(): values from various config files:
 //     - /etc/resolv.conf -> search, lookup, servers, sortlist, options
