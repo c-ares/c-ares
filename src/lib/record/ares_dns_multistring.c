@@ -68,8 +68,9 @@ ares_dns_multistring_t *ares_dns_multistring_create(void)
   return strs;
 }
 
-/* Build the combined string from all strings except the one at skip_idx and
- * swap it in on success.  On failure the object is unchanged. */
+/* Build the combined string from all strings except the one at skip_idx
+ * (SIZE_MAX keeps all of them) and swap it in on success.  On failure the
+ * object is unchanged. */
 static ares_status_t ares_dns_multistring_combine(ares_dns_multistring_t *strs,
                                                   size_t skip_idx)
 {
@@ -128,7 +129,6 @@ void ares_dns_multistring_destroy(ares_dns_multistring_t *strs)
   }
   ares_dns_multistring_clear(strs);
   ares_array_destroy(strs->strs);
-  ares_free(strs->cache_str);
   ares_free(strs);
 }
 
