@@ -28,12 +28,7 @@
 
 #if defined(__amigaos__) || defined(__amigaos4__)
 #  include <proto/exec.h>
-#  include <exec/lists.h>
-#  include <exec/nodes.h>
 #  include <dos/dos.h>
-#  include <bsdsocket/socketbasetags.h>
-
-#  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
 
 struct Library *SocketBase = NULL;
 #  ifdef __amigaos4__
@@ -66,6 +61,10 @@ struct SocketIFace *ISocket = NULL;
 #include "ares_str.h"
 
 #include "limits.h"
+
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
+#endif
 
 #ifndef PATH_MAX
 #  define PATH_MAX 1024

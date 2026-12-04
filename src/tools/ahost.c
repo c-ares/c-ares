@@ -29,12 +29,7 @@
 
 #if defined(__amigaos__) || defined(__amigaos4__)
 #  include <proto/exec.h>
-#  include <exec/lists.h>
-#  include <exec/nodes.h>
 #  include <dos/dos.h>
-#  include <bsdsocket/socketbasetags.h>
-
-#  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
 
 struct Library *SocketBase = NULL;
 #  ifdef __amigaos4__
@@ -58,6 +53,10 @@ struct SocketIFace *ISocket = NULL;
 #include "ares_ipv6.h"
 
 #include "ares_str.h"
+
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
+#endif
 
 #define RV_OK     0 /* Success */
 #define RV_SYSERR 1 /* Internal system failure */
