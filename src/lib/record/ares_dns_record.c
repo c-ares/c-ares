@@ -1546,10 +1546,19 @@ ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
   size_t             idx;
   size_t             cnt;
   ares_status_t      status;
+  ares_bool_t        sorted;
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_OPT) {
     return ARES_EFORMERR;
   }
+
+  /* RFC 9460 section 2.2: SvcParamKeys SHALL appear in increasing numeric
+   * order, so keep SVCB/HTTPS params sorted by key and the writer emits them
+   * in order.  EDNS options have no ordering requirement and keep insertion
+   * order. */
+  sorted = (key == ARES_RR_SVCB_PARAMS || key == ARES_RR_HTTPS_PARAMS)
+             ? ARES_TRUE
+             : ARES_FALSE;
 
   options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
   if (options == NULL) {
@@ -1570,17 +1579,16 @@ ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
     if (optptr == NULL) {
       return ARES_EFORMERR;
     }
+    /* Duplicate entry, replace */
     if (optptr->opt == opt) {
+      goto done;
+    }
+    if (sorted && optptr->opt > opt) {
       break;
     }
   }
 
-  /* Duplicate entry, replace */
-  if (idx != cnt && optptr != NULL) {
-    goto done;
-  }
-
-  status = ares_array_insert_last((void **)&optptr, *options);
+  status = ares_array_insert_at((void **)&optptr, *options, idx);
   if (status != ARES_SUCCESS) {
     return status;
   }
