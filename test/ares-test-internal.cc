@@ -4077,6 +4077,62 @@ TEST_F(LibraryTest, DNSRecordNSEC3EmptyFields) {
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
+TEST_F(LibraryTest, DNSRecordCaaEmptyValue)
+{
+  ares_dns_record_t *dnsrec = nullptr;
+  ares_dns_rr_t     *rr     = nullptr;
+  unsigned char     *buf    = nullptr;
+  size_t             buflen = 0;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_CAA,
+                                      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_CAA, ARES_CLASS_IN, 3600));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u8(rr, ARES_RR_CAA_CRITICAL, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_CAA_TAG, "issue"));
+
+  /* Writing a CAA RR before ARES_RR_CAA_VALUE is set must fail. */
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+
+  /* RFC 8659 section 4.1 defines Value as the remainder of the RDATA with no
+   * minimum length, and an empty issue value is valid under section 4.2. */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_CAA_VALUE,
+                                              (const unsigned char *)"", 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+
+  ares_dns_record_t *parsed = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(buf, buflen, 0, &parsed));
+  ASSERT_NE(nullptr, parsed);
+
+  ares_dns_record_t *dup = ares_dns_record_duplicate(parsed);
+  ASSERT_NE(nullptr, dup);
+
+  for (ares_dns_record_t *rec : { parsed, dup }) {
+    size_t               len = 1;
+    const unsigned char *val;
+    rr = ares_dns_record_rr_get(rec, ARES_SECTION_ANSWER, 0);
+    ASSERT_NE(nullptr, rr);
+    EXPECT_EQ(ARES_REC_TYPE_CAA, ares_dns_rr_get_type(rr));
+    EXPECT_STREQ("issue", ares_dns_rr_get_str(rr, ARES_RR_CAA_TAG));
+    val = ares_dns_rr_get_bin(rr, ARES_RR_CAA_VALUE, &len);
+    ASSERT_NE(nullptr, val);
+    EXPECT_EQ((size_t)0, len);
+    EXPECT_STREQ("", (const char *)val);
+  }
+
+  ares_free_string(buf);
+  ares_dns_record_destroy(dup);
+  ares_dns_record_destroy(parsed);
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSRecordRejectsInvalidBinaryInput) {
   ares_dns_record_t *dnsrec = NULL;
   ares_dns_rr_t     *rr     = NULL;
@@ -4418,12 +4474,31 @@ TEST_F(LibraryTest, BufFetchDupNulOverflow)
 
   buf = ares_buf_create_const(abc, sizeof(abc));
   ASSERT_NE(nullptr, buf);
+  raw = reinterpret_cast<unsigned char *>(1);
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_fetch_bytes_dup(buf, 0, ARES_FALSE, &raw));
+  EXPECT_EQ(reinterpret_cast<unsigned char *>(1), raw);
+
+  raw = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes_dup(buf, 0, ARES_TRUE, &raw));
+  ASSERT_NE(nullptr, raw);
+  EXPECT_EQ('\0', raw[0]);
+  EXPECT_EQ(sizeof(abc), ares_buf_len(buf));
+  ares_free(raw);
+
   raw = NULL;
   EXPECT_EQ(ARES_SUCCESS,
             ares_buf_fetch_bytes_dup(buf, sizeof(abc), ARES_TRUE, &raw));
   ASSERT_NE(nullptr, raw);
   EXPECT_EQ(0, memcmp(raw, abc, sizeof(abc)));
   EXPECT_EQ('\0', raw[sizeof(abc)]);
+  ares_free(raw);
+
+  /* At EOF ares_buf_fetch() returns NULL; zero-length fetch with NUL
+   * termination must still return "" without calling memcpy on NULL. */
+  raw = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes_dup(buf, 0, ARES_TRUE, &raw));
+  ASSERT_NE(nullptr, raw);
+  EXPECT_EQ('\0', raw[0]);
   ares_free(raw);
   ares_buf_destroy(buf);
 }

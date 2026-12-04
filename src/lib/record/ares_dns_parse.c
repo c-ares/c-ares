@@ -1022,13 +1022,10 @@ static ares_status_t ares_dns_parse_rr_caa(ares_buf_t *buf, ares_dns_rr_t *rr,
     return status;
   }
 
-  /* Value - binary! (remaining buffer */
+  /* Value - binary (remaining buffer).  RFC 8659 section 4.1 defines its
+   * length as whatever is left of the RDATA, which may be 0 octets. */
   data_len = ares_dns_rr_remaining_len(buf, orig_len, rdlength);
-  if (data_len == 0) {
-    status = ARES_EBADRESP;
-    return status;
-  }
-  status = ares_buf_fetch_bytes_dup(buf, data_len, ARES_TRUE, &data);
+  status   = ares_buf_fetch_bytes_dup(buf, data_len, ARES_TRUE, &data);
   if (status != ARES_SUCCESS) {
     return status;
   }

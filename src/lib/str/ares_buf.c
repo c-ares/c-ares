@@ -790,7 +790,10 @@ ares_status_t ares_buf_fetch_bytes_dup(ares_buf_t *buf, size_t len,
   size_t               alloclen;
   const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
 
-  if (buf == NULL || bytes == NULL || len == 0 || remaining_len < len) {
+  /* Zero bytes is only meaningful when NUL terminating, since the result is
+   * then an empty string rather than a zero-byte allocation. */
+  if (buf == NULL || bytes == NULL || (len == 0 && !null_term) ||
+      remaining_len < len) {
     return ARES_EBADRESP;
   }
 
@@ -806,7 +809,9 @@ ares_status_t ares_buf_fetch_bytes_dup(ares_buf_t *buf, size_t len,
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  memcpy(*bytes, ptr, len);
+  if (len > 0) {
+    memcpy(*bytes, ptr, len);
+  }
   if (null_term) {
     (*bytes)[len] = 0;
   }

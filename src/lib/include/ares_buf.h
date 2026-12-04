@@ -444,7 +444,8 @@ CARES_EXTERN ares_status_t ares_buf_fetch_bytes(ares_buf_t    *buf,
  *  ares_free()'d by the caller.
  *
  *  \param[in]  buf       Initialized buffer object
- *  \param[in]  len       Requested number of bytes (must be > 0)
+ *  \param[in]  len       Requested number of bytes (may be 0 only when
+ *                        null_term is ARES_TRUE)
  *  \param[in]  null_term Even though this is considered binary data, the user
  *                        knows it may be a vald string, so add a null
  *                        terminator.
