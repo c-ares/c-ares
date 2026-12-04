@@ -91,7 +91,6 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
       }
     }
   }
-  ares_free(fdlist);
 
   rv = poll(pollfd, (nfds_t)num_fds, (timeout_ms == 0) ? -1 : (int)timeout_ms);
   if (rv <= 0) {
@@ -125,6 +124,7 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
   }
 
 done:
+  ares_free(fdlist);
   ares_free(pollfd);
   return cnt;
 }

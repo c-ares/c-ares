@@ -56,6 +56,7 @@ extern "C" {
 #include "ares_punycode.h"
 #include "str/ares_idnamap.h"
 #include "dsa/ares_htable.h"
+#include "event/ares_event.h"
 
 #ifdef HAVE_ARPA_INET_H
 #include <arpa/inet.h>
@@ -1711,6 +1712,70 @@ TEST_F(LibraryTest, ReinitAfterRestoreReseedsAfterClone) {
   EXPECT_TRUE(ChannelRandDiffersAfterFork(true));
 }
 #endif
+
+TEST_F(LibraryTest, TimevalDiffEqualUsec)
+{
+  ares_timeval_t start;
+  ares_timeval_t stop;
+  ares_timeval_t diff;
+
+  start.sec  = 10;
+  start.usec = 500000;
+  stop.sec   = 11;
+  stop.usec  = 500000;
+  ares_timeval_diff(&diff, &start, &stop);
+  EXPECT_EQ(1, diff.sec);
+  EXPECT_EQ(0u, diff.usec);
+
+  stop.sec  = 10;
+  stop.usec = 500000;
+  ares_timeval_diff(&diff, &start, &stop);
+  EXPECT_EQ(0, diff.sec);
+  EXPECT_EQ(0u, diff.usec);
+
+  start.sec  = 10;
+  start.usec = 750000;
+  stop.sec   = 11;
+  stop.usec  = 250000;
+  ares_timeval_diff(&diff, &start, &stop);
+  EXPECT_EQ(0, diff.sec);
+  EXPECT_EQ(500000u, diff.usec);
+}
+
+#  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
+    !defined(_WIN32)
+TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
+{
+  int                 fds[2];
+  ares_event_thread_t e;
+  ares_event_t        ev;
+  int                 fail;
+
+  ASSERT_EQ(0, pipe(fds));
+
+  memset(&e, 0, sizeof(e));
+  memset(&ev, 0, sizeof(ev));
+  e.ev_sock_handles = ares_htable_asvp_create(NULL);
+  ASSERT_NE(nullptr, e.ev_sock_handles);
+
+  ev.fd    = fds[0];
+  ev.flags = ARES_EVENT_FLAG_READ;
+  ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
+
+  /* Exercise every allocation failure path in ares_evsys_poll.wait (buckets,
+   * fdlist, and pollfd).  Failing pollfd must free fdlist instead of leaking.
+   */
+  for (fail = 1; fail <= 4; fail++) {
+    SetAllocFail(fail);
+    ares_evsys_poll.wait(&e, 1);
+  }
+  ClearFails();
+
+  ares_htable_asvp_destroy(e.ev_sock_handles);
+  close(fds[0]);
+  close(fds[1]);
+}
+#  endif
 
 #endif /* !CARES_SYMBOL_HIDING */
 
