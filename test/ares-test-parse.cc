@@ -423,6 +423,26 @@ TEST_F(LibraryTest, ParseMultipleOptRejected) {
   EXPECT_EQ(nullptr, dnsrec);
 }
 
+// RFC 6891 section 6.1.1: an OPT pseudo-record is valid only in ADDITIONAL.
+TEST_F(LibraryTest, ParseOptOutsideAdditionalRejected) {
+  const std::vector<byte> data = {
+    0x3e, 0xa7, 0x84, 0x00,  // id, response, NOERROR
+    0x00, 0x01, 0x00, 0x01,  // one question, one answer
+    0x00, 0x00, 0x00, 0x00,  // no authority/additional RRs
+    0x03, 'w', 'w', 'w', 0x00,  // question name
+    0x00, 0x01, 0x00, 0x01,     // A, IN
+    0x03, 'w', 'w', 'w', 0x00,  // answer name
+    0x00, 0x29, 0x00, 0x08,    // OPT, nominal UDP payload size
+    0x00, 0x01, 0x00, 0x00,    // extended RCODE 1, version 0, flags 0
+    0x00, 0x00,                 // empty options
+  };
+
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_EBADRESP, ares_dns_parse(data.data(), data.size(), 0,
+                                           &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+}
+
 // RFC 3597 section 4 recommends decompressing these older RR types on read,
 // while still prohibiting compression in their outgoing RDATA.
 TEST_F(LibraryTest, ParseCompressedLegacyRdataNames)
