@@ -71,6 +71,22 @@ static void ai_callback(void *arg, int status, int timeouts,
 static void usage(void);
 static void print_help_info_ahost(void);
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+static void amiga_cleanup(void)
+{
+#  ifdef __amigaos4__
+  if (ISocket) {
+    DropInterface(ISocket);
+    ISocket = NULL;
+  }
+#  endif
+  if (SocketBase) {
+    CloseLibrary(SocketBase);
+    SocketBase = NULL;
+  }
+}
+#endif
+
 int main(int argc, char **argv)
 {
   struct ares_options  options;
@@ -101,6 +117,9 @@ int main(int argc, char **argv)
   if (!SocketBase) {
     return RETURN_FAIL;
   }
+
+  atexit(amiga_cleanup);
+
 #  ifdef __amigaos4__
   ISocket = (struct SocketIFace *)GetInterface(SocketBase, "main", 1, NULL);
   if (!ISocket) {
@@ -227,17 +246,6 @@ int main(int argc, char **argv)
   ares_destroy(channel);
 
   ares_library_cleanup();
-
-#if defined(__amigaos__) || defined(__amigaos4__)
-#  ifdef __amigaos4__
-  if (ISocket) {
-    DropInterface(ISocket);
-  }
-#  endif
-  if (SocketBase) {
-    CloseLibrary(SocketBase);
-  }
-#endif
 
 #ifdef USE_WINSOCK
   WSACleanup();

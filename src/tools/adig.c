@@ -1509,6 +1509,22 @@ static void config_opts(void)
   }
 }
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+static void amiga_cleanup(void)
+{
+#  ifdef __amigaos4__
+  if (ISocket) {
+    DropInterface(ISocket);
+    ISocket = NULL;
+  }
+#  endif
+  if (SocketBase) {
+    CloseLibrary(SocketBase);
+    SocketBase = NULL;
+  }
+}
+#endif
+
 int main(int argc, char **argv)
 {
   ares_channel_t *channel = NULL;
@@ -1526,6 +1542,9 @@ int main(int argc, char **argv)
   if (!SocketBase) {
     return RETURN_FAIL;
   }
+
+  atexit(amiga_cleanup);
+
 #  ifdef __amigaos4__
   ISocket = (struct SocketIFace *)GetInterface(SocketBase, "main", 1, NULL);
   if (!ISocket) {
@@ -1611,17 +1630,6 @@ done:
   free_config();
   ares_destroy(channel);
   ares_library_cleanup();
-
-#if defined(__amigaos__) || defined(__amigaos4__)
-#  ifdef __amigaos4__
-  if (ISocket) {
-    DropInterface(ISocket);
-  }
-#  endif
-  if (SocketBase) {
-    CloseLibrary(SocketBase);
-  }
-#endif
 
 #ifdef USE_WINSOCK
   WSACleanup();
