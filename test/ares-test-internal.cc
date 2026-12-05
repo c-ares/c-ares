@@ -4390,6 +4390,70 @@ TEST_F(LibraryTest, DNSRecordNSEC3EmptyFields) {
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
+TEST_F(LibraryTest, DNSRecordCaaEmptyValue) {
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  unsigned char     *buf    = NULL;
+  size_t             buflen = 0;
+
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                           ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_CAA,
+                              ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER,
+                           "example.com", ARES_REC_TYPE_CAA, ARES_CLASS_IN,
+                           3600));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u8(rr, ARES_RR_CAA_CRITICAL, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_CAA_TAG, "issue"));
+
+  /* Writing a CAA RR before ARES_RR_CAA_VALUE is set must fail. */
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(NULL, buf);
+
+  /* RFC 8659 section 4.1 allows a 0-octet CAA Value (e.g. 0 issue ""). */
+  EXPECT_EQ(ARES_SUCCESS,
+    ares_dns_rr_set_bin(rr, ARES_RR_CAA_VALUE, (const unsigned char *)"", 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+
+  ares_dns_record_t *parsed = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(buf, buflen, 0, &parsed));
+  ASSERT_NE(nullptr, parsed);
+
+  rr = ares_dns_record_rr_get(parsed, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_REC_TYPE_CAA, ares_dns_rr_get_type(rr));
+  EXPECT_STREQ("issue", ares_dns_rr_get_str(rr, ARES_RR_CAA_TAG));
+  {
+    size_t               len = 1;
+    const unsigned char *val = ares_dns_rr_get_bin(rr, ARES_RR_CAA_VALUE, &len);
+    ASSERT_NE(nullptr, val);
+    EXPECT_EQ((size_t)0, len);
+    EXPECT_STREQ("", (const char *)val);
+  }
+
+  /* Verify duplicate round-trip preserves the 0-octet CAA Value. */
+  ares_dns_record_t *dup = ares_dns_record_duplicate(parsed);
+  ASSERT_NE(nullptr, dup);
+  rr = ares_dns_record_rr_get(dup, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  {
+    size_t               len = 1;
+    const unsigned char *val = ares_dns_rr_get_bin(rr, ARES_RR_CAA_VALUE, &len);
+    ASSERT_NE(nullptr, val);
+    EXPECT_EQ((size_t)0, len);
+    EXPECT_STREQ("", (const char *)val);
+  }
+
+  ares_free_string(buf);
+  ares_dns_record_destroy(dup);
+  ares_dns_record_destroy(parsed);
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSRecordRejectsInvalidBinaryInput) {
   ares_dns_record_t *dnsrec = NULL;
   ares_dns_rr_t     *rr     = NULL;
