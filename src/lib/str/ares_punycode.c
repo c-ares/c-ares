@@ -135,11 +135,22 @@ static ares_status_t punycode_encode(ares_buf_t *inbuf, ares_buf_t *buf)
     return status;
   }
 
+  /* Reject oversized labels upfront before quadratic encoding work */
+  if (utf8_cnt > MAX_DNS_LABEL_LEN) {
+    return ARES_EBADNAME;
+  }
+
   /* If count matches the number of bytes, it is all ASCII */
   if (utf8_cnt == ares_buf_len(inbuf)) {
     size_t               len;
     const unsigned char *ptr = ares_buf_peek(inbuf, &len);
     return ares_buf_append(buf, ptr, len);
+  }
+
+  /* Non-ASCII labels add the 4-byte "xn--" prefix plus >= 1 byte per codepoint
+   */
+  if (utf8_cnt > MAX_DNS_LABEL_LEN - 4) {
+    return ARES_EBADNAME;
   }
 
   /* Output prefix */
@@ -221,6 +232,11 @@ static ares_status_t punycode_encode(ares_buf_t *inbuf, ares_buf_t *buf)
         status = encode_var_int(bias, delta, buf);
         if (status != ARES_SUCCESS) {
           return status;
+        }
+        /* Bound incremental encoded label length (initial_len is right after
+         * "xn--") */
+        if (ares_buf_len(buf) - (initial_len - 4) > MAX_DNS_LABEL_LEN) {
+          return ARES_EBADNAME;
         }
         bias  = adapt_bias(delta, h + 1, h == b ? ARES_TRUE : ARES_FALSE);
         delta = 0;
