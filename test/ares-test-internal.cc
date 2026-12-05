@@ -687,6 +687,45 @@ TEST_F(LibraryTest, URI) {
   EXPECT_NE(ARES_SUCCESS, ares_uri_write(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_parse_buf(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_parse_buf(NULL, NULL));
+
+  // Embedded NUL in binary buffer port must be rejected, not NUL-truncated.
+  {
+    static const unsigned char raw_uri[] = "http://example.com:80\0xx";
+    ares_buf_t                *nbuf      = ares_buf_create_const(raw_uri, sizeof(raw_uri) - 1);
+    ares_uri_t                *nuri      = NULL;
+    ASSERT_NE(nullptr, nbuf);
+    EXPECT_EQ(ARES_EBADSTR, ares_uri_parse_buf(&nuri, nbuf));
+    EXPECT_EQ(nullptr, nuri);
+    ares_buf_destroy(nbuf);
+  }
+
+  // Overlong scheme (>= 16 chars) must be rejected with ARES_EBADSTR.
+  {
+    ares_uri_t *suri = ares_uri_create();
+    ASSERT_NE(nullptr, suri);
+    EXPECT_EQ(ARES_EBADSTR, ares_uri_set_scheme(suri, "abcdefghijklmnop"));
+    // IPv4-mapped IPv6 expansion + long scope ID exceeding uri->host must not silently truncate.
+    std::string long_scoped = "::ffff:ffff:ffff%";
+    long_scoped.append(238, 'a');
+    EXPECT_EQ(ARES_EBADNAME, ares_uri_set_host(suri, long_scoped.c_str()));
+    ares_uri_destroy(suri);
+
+    ares_uri_t *puri = NULL;
+    EXPECT_EQ(ARES_EBADSTR, ares_uri_parse(&puri, "abcdefghijklmnop://example.com"));
+    EXPECT_EQ(nullptr, puri);
+  }
+
+  // Oversized non-ASCII label must be rejected immediately without quadratic encoding.
+  {
+    std::string big_label;
+    for (int k = 0; k < 200; k++) {
+      big_label += "\xC3\xBC";  // U+00FC
+    }
+    big_label += ".com";
+    char *encoded = NULL;
+    EXPECT_EQ(ARES_EBADNAME, ares_punycode_encode_domain(big_label.c_str(), &encoded));
+    EXPECT_EQ(nullptr, encoded);
+  }
 }
 
 TEST_F(LibraryTest, PUNYCODE) {

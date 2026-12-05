@@ -296,7 +296,10 @@ static ares_bool_t ares_uri_str_isvalid(const char *str, size_t max_len,
     return ARES_FALSE;
   }
 
-  for (i = 0; i != max_len && str[i] != 0; i++) {
+  for (i = 0; i != max_len; i++) {
+    if (max_len == SIZE_MAX && str[i] == 0) {
+      break;
+    }
     if (!ischr(str[i])) {
       return ARES_FALSE;
     }
@@ -310,7 +313,8 @@ ares_status_t ares_uri_set_scheme(ares_uri_t *uri, const char *scheme)
     return ARES_EFORMERR;
   }
 
-  if (!ares_uri_scheme_is_valid(scheme)) {
+  if (!ares_uri_scheme_is_valid(scheme) ||
+      ares_strlen(scheme) >= sizeof(uri->scheme)) {
     return ARES_EBADSTR;
   }
 
@@ -457,14 +461,22 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
   addr.family = AF_UNSPEC;
   if (ares_dns_pton(hoststr, &addr, &addrlen) != NULL) {
     char ipaddr[INET6_ADDRSTRLEN];
-    ares_inet_ntop(addr.family, &addr.addr, ipaddr, sizeof(ipaddr));
+    if (ares_inet_ntop(addr.family, &addr.addr, ipaddr, sizeof(ipaddr)) ==
+        NULL) {
+      return ARES_EBADNAME;
+    }
     /* Only IPv6 is allowed to have a scope */
     if (ll_scope != NULL && addr.family != AF_INET6) {
       return ARES_EBADNAME;
     }
 
     if (ll_scope != NULL) {
-      snprintf(uri->host, sizeof(uri->host), "%s%%%s", ipaddr, ll_scope);
+      char tmp[sizeof(uri->host)];
+      int  ret = snprintf(tmp, sizeof(tmp), "%s%%%s", ipaddr, ll_scope);
+      if (ret < 0 || (size_t)ret >= sizeof(tmp)) {
+        return ARES_EBADNAME;
+      }
+      ares_strcpy(uri->host, tmp, sizeof(uri->host));
     } else {
       ares_strcpy(uri->host, ipaddr, sizeof(uri->host));
     }
@@ -745,7 +757,8 @@ static ares_status_t ares_uri_encode_buf(ares_buf_t *buf, const char *str,
       if (ares_buf_append_byte(buf, '%') != ARES_SUCCESS) {
         return ARES_ENOMEM;
       }
-      if (ares_buf_append_num_hex(buf, (size_t)str[i], 2) != ARES_SUCCESS) {
+      if (ares_buf_append_num_hex(buf, (size_t)(unsigned char)str[i], 2) !=
+          ARES_SUCCESS) {
         return ARES_ENOMEM;
       }
     }
@@ -1020,22 +1033,33 @@ ares_status_t ares_uri_write(char **out, const ares_uri_t *uri)
   }
 
   *out = ares_buf_finish_str(buf, NULL);
+  if (*out == NULL) {
+    ares_buf_destroy(buf);
+    return ARES_ENOMEM;
+  }
   return ARES_SUCCESS;
 }
 
-#define xdigit_val(x)     \
-  ((x >= '0' && x <= '9') \
-     ? (x - '0')          \
-     : ((x >= 'A' && x <= 'F') ? (x - 'A' + 10) : (x - 'a' + 10)))
+static unsigned char xdigit_val(char x)
+{
+  if (x >= '0' && x <= '9') {
+    return (unsigned char)(x - '0');
+  }
+  if (x >= 'A' && x <= 'F') {
+    return (unsigned char)(x - 'A' + 10);
+  }
+  return (unsigned char)(x - 'a' + 10);
+}
 
 static ares_status_t ares_uri_decode_inplace(char *str, ares_bool_t is_query,
                                              ares_bool_t must_be_printable,
                                              size_t     *out_len)
 {
   size_t i;
-  size_t len = 0;
+  size_t in_len = ares_strlen(str);
+  size_t len    = 0;
 
-  for (i = 0; str[i] != 0; i++) {
+  for (i = 0; i < in_len; i++) {
     if (is_query && str[i] == '+') {
       str[len++] = ' ';
       continue;
@@ -1046,11 +1070,12 @@ static ares_status_t ares_uri_decode_inplace(char *str, ares_bool_t is_query,
       continue;
     }
 
-    if (!ares_isxdigit(str[i + 1]) || !ares_isxdigit(str[i + 2])) {
+    if (i + 2 >= in_len || !ares_isxdigit(str[i + 1]) ||
+        !ares_isxdigit(str[i + 2])) {
       return ARES_EBADSTR;
     }
 
-    str[len] = (char)(xdigit_val(str[i + 1]) << 4 | xdigit_val(str[i + 2]));
+    str[len] = (char)((xdigit_val(str[i + 1]) << 4) | xdigit_val(str[i + 2]));
 
     if (must_be_printable && !ares_isprint(str[len])) {
       return ARES_EBADSTR;
@@ -1077,7 +1102,7 @@ static ares_status_t ares_uri_parse_scheme(ares_uri_t *uri, ares_buf_t *buf)
 
   bytes =
     ares_buf_consume_until_seq(buf, (const unsigned char *)"://", 3, ARES_TRUE);
-  if (bytes == SIZE_MAX || bytes > sizeof(uri->scheme)) {
+  if (bytes == SIZE_MAX || bytes == 0 || bytes >= sizeof(uri->scheme)) {
     return ARES_EBADSTR;
   }
 
@@ -1252,11 +1277,16 @@ static ares_status_t ares_uri_parse_hostport(ares_uri_t *uri, ares_buf_t *buf)
     return ARES_EBADSTR;
   }
 
-  status = ares_buf_fetch_bytes(buf, (unsigned char *)port, len);
+  ares_buf_tag(buf);
+  status = ares_buf_consume(buf, len);
   if (status != ARES_SUCCESS) {
     return status;
   }
-  port[len] = 0;
+  status =
+    ares_buf_tag_fetch_string(buf, port, sizeof(port), ARES_BUF_CHARSET_ASCII);
+  if (status != ARES_SUCCESS) {
+    return ARES_EBADSTR;
+  }
 
   if (!ares_parse_port(port, &parsed_port, ARES_TRUE)) {
     return ARES_EBADSTR;
