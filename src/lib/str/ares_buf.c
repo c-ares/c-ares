@@ -1665,28 +1665,38 @@ ares_status_t ares_buf_parse_dns_str(ares_buf_t *buf, size_t remaining_len,
 
 ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num, size_t len)
 {
-  size_t i;
-  size_t mod;
+  /* Each byte of size_t needs at most 3 decimal digits */
+  unsigned char digits[sizeof(size_t) * 3];
+  size_t        ndigits = 0;
+  size_t        i;
+  ares_status_t status;
 
-  if (len == 0) {
-    len = ares_count_digits(num);
+  if (buf == NULL) {
+    return ARES_EFORMERR;
   }
 
-  mod = ares_pow(10, len);
+  do {
+    digits[ndigits++]  = (unsigned char)('0' + (num % 10));
+    num               /= 10;
+  } while (num > 0);
 
-  for (i = len; i > 0; i--) {
-    size_t        digit = (num % mod);
-    ares_status_t status;
+  if (len == 0) {
+    len = ndigits;
+  }
 
-    mod /= 10;
-
-    /* Silence coverity.  Shouldn't be possible since we calculate it above */
-    if (mod == 0) {
-      return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (len > ndigits) {
+    for (i = len - ndigits; i > 0; i--) {
+      status = ares_buf_append_byte(buf, '0');
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
     }
+  } else if (len < ndigits) {
+    ndigits = len;
+  }
 
-    digit  /= mod;
-    status  = ares_buf_append_byte(buf, '0' + (unsigned char)(digit & 0xFF));
+  for (i = ndigits; i > 0; i--) {
+    status = ares_buf_append_byte(buf, digits[i - 1]);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -1697,15 +1707,24 @@ ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num, size_t len)
 ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
 {
   size_t                     i;
-  static const unsigned char hexbytes[] = "0123456789ABCDEF";
+  const size_t               max_nibbles = sizeof(num) * 2;
+  static const unsigned char hexbytes[]  = "0123456789ABCDEF";
 
   if (len == 0) {
     len = ares_count_hexdigits(num);
   }
 
   for (i = len; i > 0; i--) {
+    unsigned char ch;
     ares_status_t status;
-    status = ares_buf_append_byte(buf, hexbytes[(num >> ((i - 1) * 4)) & 0xF]);
+
+    if (i > max_nibbles) {
+      ch = '0';
+    } else {
+      ch = hexbytes[(num >> ((i - 1) * 4)) & 0xF];
+    }
+
+    status = ares_buf_append_byte(buf, ch);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
