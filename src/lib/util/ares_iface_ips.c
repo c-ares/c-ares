@@ -24,6 +24,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "ares_private.h"
+#include <stddef.h>
 
 #include <limits.h>
 
@@ -358,30 +359,46 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
   IP_ADAPTER_ADDRESSES *address   = NULL;
   ares_status_t         status    = ARES_SUCCESS;
 
-  /* Get necessary buffer size */
-  GetAdaptersAddresses(AF_UNSPEC, myflags, NULL, NULL, &outBufLen);
-  if (outBufLen == 0) {
-    status = ARES_EFILE;
-    goto done;
-  }
-
-  addresses = ares_malloc_zero(outBufLen);
-  if (addresses == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
-  }
-
-  retval =
-    GetAdaptersAddresses(AF_UNSPEC, myflags, NULL, addresses, &outBufLen);
-  if (retval != ERROR_SUCCESS) {
-    status = ARES_EFILE;
-    goto done;
+  /* Get necessary buffer size and retry on concurrent adapter table growth */
+  {
+    int attempts;
+    retval = GetAdaptersAddresses(AF_UNSPEC, myflags, NULL, NULL, &outBufLen);
+    if (retval != ERROR_BUFFER_OVERFLOW || outBufLen == 0) {
+      status = ARES_EFILE;
+      goto done;
+    }
+    for (attempts = 0; attempts < 3; attempts++) {
+      addresses = ares_malloc_zero(outBufLen);
+      if (addresses == NULL) {
+        status = ARES_ENOMEM;
+        goto done;
+      }
+      retval =
+        GetAdaptersAddresses(AF_UNSPEC, myflags, NULL, addresses, &outBufLen);
+      if (retval == ERROR_SUCCESS) {
+        break;
+      }
+      ares_free(addresses);
+      addresses = NULL;
+      if (retval != ERROR_BUFFER_OVERFLOW || outBufLen == 0) {
+        status = ARES_EFILE;
+        goto done;
+      }
+    }
+    if (retval != ERROR_SUCCESS || addresses == NULL) {
+      status = ARES_EFILE;
+      goto done;
+    }
   }
 
   for (address = addresses; address != NULL; address = address->Next) {
-    IP_ADAPTER_UNICAST_ADDRESS *ipaddr     = NULL;
-    ares_iface_ip_flags_t       addrflag   = ARES_IFACE_IP_NONE;
-    char                        ifname[64] = "";
+    IP_ADAPTER_UNICAST_ADDRESS *ipaddr   = NULL;
+    ares_iface_ip_flags_t       addrflag = ARES_IFACE_IP_NONE;
+#  ifdef IF_MAX_STRING_SIZE
+    char ifname[IF_MAX_STRING_SIZE + 1] = "";
+#  else
+    char ifname[257] = "";
+#  endif
 
 #  if defined(HAVE_CONVERTINTERFACEINDEXTOLUID) && \
     defined(HAVE_CONVERTINTERFACELUIDTONAMEA)
@@ -391,11 +408,21 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
      * That said, this doesn't appear to help us out on systems that don't
      * have if_nametoindex() or if_indextoname() as they don't have these
      * functions either! */
-    NET_LUID luid;
-    ConvertInterfaceIndexToLuid(address->IfIndex, &luid);
-    ConvertInterfaceLuidToNameA(&luid, ifname, sizeof(ifname));
+    NET_LUID    luid;
+    NET_IFINDEX ifidx =
+      (address->IfIndex != 0) ? address->IfIndex : address->Ipv6IfIndex;
+    memset(&luid, 0, sizeof(luid));
+    if (ifidx == 0 || ConvertInterfaceIndexToLuid(ifidx, &luid) != NO_ERROR ||
+        ConvertInterfaceLuidToNameA(&luid, ifname, sizeof(ifname)) !=
+          NO_ERROR) {
+      if (address->AdapterName != NULL) {
+        ares_strcpy(ifname, address->AdapterName, sizeof(ifname));
+      }
+    }
 #  else
-    ares_strcpy(ifname, address->AdapterName, sizeof(ifname));
+    if (address->AdapterName != NULL) {
+      ares_strcpy(ifname, address->AdapterName, sizeof(ifname));
+    }
 #  endif
 
     if (address->OperStatus != IfOperStatusUp) {
@@ -410,14 +437,26 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
          ipaddr = ipaddr->Next) {
       struct ares_addr addr;
 
+      if (ipaddr->Address.lpSockaddr == NULL) {
+        continue;
+      }
+
       if (ipaddr->Address.lpSockaddr->sa_family == AF_INET) {
-        const struct sockaddr_in *sockaddr_in =
+        const struct sockaddr_in *sockaddr_in;
+        if (ipaddr->Address.iSockaddrLength < (INT)sizeof(*sockaddr_in)) {
+          continue;
+        }
+        sockaddr_in =
           (const struct sockaddr_in *)((void *)ipaddr->Address.lpSockaddr);
         addr.family = AF_INET;
         memcpy(&addr.addr.addr4, &sockaddr_in->sin_addr,
                sizeof(addr.addr.addr4));
       } else if (ipaddr->Address.lpSockaddr->sa_family == AF_INET6) {
-        const struct sockaddr_in6 *sockaddr_in6 =
+        const struct sockaddr_in6 *sockaddr_in6;
+        if (ipaddr->Address.iSockaddrLength < (INT)sizeof(*sockaddr_in6)) {
+          continue;
+        }
+        sockaddr_in6 =
           (const struct sockaddr_in6 *)((void *)ipaddr->Address.lpSockaddr);
         addr.family = AF_INET6;
         memcpy(&addr.addr.addr6, &sockaddr_in6->sin6_addr,
@@ -478,8 +517,7 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
   ares_status_t   status = ARES_SUCCESS;
 
   if (getifaddrs(&ifap) != 0) {
-    status = ARES_EFILE;
-    goto done;
+    return ARES_EFILE;
   }
 
   for (ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
@@ -507,8 +545,27 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
       memcpy(&addr.addr.addr4, &sockaddr_in->sin_addr, sizeof(addr.addr.addr4));
       /* netmask */
       if (ifa->ifa_netmask != NULL) {
-        sockaddr_in = (struct sockaddr_in *)((void *)ifa->ifa_netmask);
-        netmask     = count_addr_bits((const void *)&sockaddr_in->sin_addr, 4);
+#  if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+        size_t offset = offsetof(struct sockaddr_in, sin_addr);
+        size_t avail  = (ifa->ifa_netmask->sa_len > offset)
+                          ? (size_t)(ifa->ifa_netmask->sa_len - offset)
+                          : 0;
+        if (avail > sizeof(sockaddr_in->sin_addr)) {
+          avail = sizeof(sockaddr_in->sin_addr);
+        }
+        sockaddr_in = (const struct sockaddr_in *)((void *)ifa->ifa_netmask);
+        netmask =
+          count_addr_bits((const unsigned char *)&sockaddr_in->sin_addr, avail);
+#  else
+        if (ifa->ifa_netmask->sa_family == AF_INET) {
+          sockaddr_in = (const struct sockaddr_in *)((void *)ifa->ifa_netmask);
+          netmask =
+            count_addr_bits((const unsigned char *)&sockaddr_in->sin_addr, 4);
+        } else {
+          netmask = 32;
+        }
+#  endif
       } else {
         netmask = 32;
       }
@@ -523,8 +580,28 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
 #  endif
       /* netmask */
       if (ifa->ifa_netmask != NULL) {
-        sockaddr_in6 = (struct sockaddr_in6 *)((void *)ifa->ifa_netmask);
-        netmask = count_addr_bits((const void *)&sockaddr_in6->sin6_addr, 16);
+#  if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+        size_t offset = offsetof(struct sockaddr_in6, sin6_addr);
+        size_t avail  = (ifa->ifa_netmask->sa_len > offset)
+                          ? (size_t)(ifa->ifa_netmask->sa_len - offset)
+                          : 0;
+        if (avail > sizeof(sockaddr_in6->sin6_addr)) {
+          avail = sizeof(sockaddr_in6->sin6_addr);
+        }
+        sockaddr_in6 = (const struct sockaddr_in6 *)((void *)ifa->ifa_netmask);
+        netmask      = count_addr_bits(
+          (const unsigned char *)&sockaddr_in6->sin6_addr, avail);
+#  else
+        if (ifa->ifa_netmask->sa_family == AF_INET6) {
+          sockaddr_in6 =
+            (const struct sockaddr_in6 *)((void *)ifa->ifa_netmask);
+          netmask = count_addr_bits(
+            (const unsigned char *)&sockaddr_in6->sin6_addr, 16);
+        } else {
+          netmask = 128;
+        }
+#  endif
       } else {
         netmask = 128;
       }
@@ -546,7 +623,9 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
   }
 
 done:
-  freeifaddrs(ifap);
+  if (ifap != NULL) {
+    freeifaddrs(ifap);
+  }
   return status;
 }
 
@@ -603,7 +682,7 @@ const char *ares_os_if_indextoname(unsigned int index, char *name,
                                    size_t name_len)
 {
 #ifdef HAVE_IF_INDEXTONAME
-  if (name_len < IF_NAMESIZE) {
+  if (name == NULL || name_len < IF_NAMESIZE) {
     return NULL;
   }
   return if_indextoname(index, name);
