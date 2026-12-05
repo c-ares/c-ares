@@ -1252,11 +1252,16 @@ static ares_status_t ares_uri_parse_hostport(ares_uri_t *uri, ares_buf_t *buf)
     return ARES_EBADSTR;
   }
 
-  status = ares_buf_fetch_bytes(buf, (unsigned char *)port, len);
+  ares_buf_tag(buf);
+  status = ares_buf_consume(buf, len);
   if (status != ARES_SUCCESS) {
     return status;
   }
-  port[len] = 0;
+  status =
+    ares_buf_tag_fetch_string(buf, port, sizeof(port), ARES_BUF_CHARSET_ASCII);
+  if (status != ARES_SUCCESS) {
+    return ARES_EBADSTR;
+  }
 
   if (!ares_parse_port(port, &parsed_port, ARES_TRUE)) {
     return ARES_EBADSTR;

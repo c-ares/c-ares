@@ -817,6 +817,22 @@ TEST_F(LibraryTest, PUNYCODE) {
     ares_free(encoded);
   }
 
+  // A label that can never fit in 63 octets is rejected.  Use distinct code
+  // points: a single repeated one never reaches the slow encoding path.
+  {
+    std::string big_label;
+    char       *encoded = NULL;
+    for (unsigned int cp = 0x4E00; cp < 0x4E00 + 2000; cp++) {
+      big_label += (char)(0xE0 | (cp >> 12));
+      big_label += (char)(0x80 | ((cp >> 6) & 0x3F));
+      big_label += (char)(0x80 | (cp & 0x3F));
+    }
+    big_label += ".com";
+    EXPECT_EQ(ARES_EBADNAME,
+              ares_punycode_encode_domain(big_label.c_str(), &encoded));
+    EXPECT_EQ(nullptr, encoded);
+  }
+
   /* Invalid punycode decode must error, not emit invalid unicode */
   struct {
     const char *input;

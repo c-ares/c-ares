@@ -142,6 +142,15 @@ static ares_status_t punycode_encode(ares_buf_t *inbuf, ares_buf_t *buf)
     return ares_buf_append(buf, ptr, len);
   }
 
+  /* A non-ASCII label encodes to the "xn--" prefix plus at least one output
+   * character per code point, so it can never fit in a 63-octet DNS label
+   * (RFC 1035 section 2.3.4, which limits labels to 63 octets) if it has more
+   * than 59 code points.  Reject it before the encoding loop below, whose cost
+   * grows with the square of the number of distinct code points. */
+  if (utf8_cnt > MAX_DNS_LABEL_LEN - 4) {
+    return ARES_EBADNAME;
+  }
+
   /* Output prefix */
   status = ares_buf_append_str(buf, "xn--");
   if (status != ARES_SUCCESS) {
