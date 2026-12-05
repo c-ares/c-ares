@@ -365,9 +365,33 @@ struct ares_channeldata {
 /* Does the domain end in ".onion" or ".onion."? Case-insensitive. */
 ares_bool_t ares_is_onion_domain(const char *name);
 
-/* Returns one of the normal ares status codes like ARES_SUCCESS */
-ares_status_t ares_send_query(ares_server_t *requested_server /* Optional */,
-                              ares_query_t *query, const ares_timeval_t *now);
+/*! Reserve room for one more entry in the deferred requeue/endqueue list.
+ * Must run before the query is detached from its connection and timeout
+ * entry: once detached, nothing but the deferred entry itself can still
+ * complete the query, so the entry has to be recordable first.  On
+ * failure the caller must leave the query exactly as it was -- still
+ * attached, so the timeout machinery can complete it later -- and must
+ * never end it inline: query callbacks may only ever run from the
+ * deferred drain in ares_flush_requeue().  Creates the list if needed;
+ * on failure a list created by this call is released again and *requeue
+ * is NULL, while a list passed in is left untouched.
+ * \param[in,out] requeue  List to grow by one entry.
+ * \return ARES_SUCCESS, or ARES_ENOMEM if the list cannot be created or
+ *         grown. */
+ares_status_t ares_requeue_reserve(ares_array_t **requeue);
+
+/*! Send a query, then drain any retries and deferred callbacks it produced.
+ *
+ * \param[in]     requested_server  Server to send to, or NULL to select one.
+ * \param[in]     query             Query to send.
+ * \param[in]     now               Current time.
+ * \param[in,out] requeue           List the caller already reserved room on
+ *                                  with ares_requeue_reserve().  Drained and
+ *                                  destroyed before returning.
+ * \return ARES_SUCCESS, or the status the query failed with. */
+ares_status_t ares_send_query(ares_server_t *requested_server,
+                              ares_query_t *query, const ares_timeval_t *now,
+                              ares_array_t **requeue);
 ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_status_t      status,
                                  ares_bool_t        inc_try_count,
