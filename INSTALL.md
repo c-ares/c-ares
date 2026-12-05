@@ -411,6 +411,28 @@ sure that the var `OSTYPE` contains the string 'linux'; set the var
 `NDKBASE` to point to the base of your Novell NDK; and then type
 `make -f Makefile.netware` from the top source directory;
 
+
+AmigaOS
+-------
+
+Applications using c-ares on AmigaOS must open bsdsocket.library themselves
+before calling `ares_library_init()`, and must define the global
+`struct Library *SocketBase`, plus `struct SocketIFace *ISocket` on AmigaOS 4,
+because c-ares calls bsdsocket.library through them.  See `src/tools/adig.c`
+for a working example.
+
+As bsdsocket.library cannot be shared between processes, and `socket()`
+cannot be used on bsdsocket.library sockets, c-ares must be built without
+threads support by specifying `configure --disable-cares-threads` or
+`cmake -DCARES_THREADS=OFF`.
+
+Note that the TCP/IP stack must support `ObtainDomainNameServerList()` for
+c-ares to fetch the system DNS servers.  This can be checked through
+`SocketBaseTags()` with `SBTC_HAVE_DNS_API`.  On TCP/IP stacks where this
+is not available, clients should set DNS servers themselves by calling
+`ares_set_servers_csv()`.
+
+
 VCPKG
 =====
 
@@ -461,6 +483,7 @@ runs on, that isn't listed, please let us know!
      - Tru64 (Alpha)
      - IRIX (MIPS)
      - Novell NetWare (i386)
+     - AmigaOS (m68k, PPC)
 
 
 Useful URLs

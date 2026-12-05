@@ -78,7 +78,7 @@
 #  define TFO_SUPPORTED 0
 #endif
 
-#ifndef HAVE_WRITEV
+#if !defined(HAVE_WRITEV) && !defined(__amigaos__)
 /* Structure for scatter/gather I/O. */
 struct iovec {
   void  *iov_base; /* Pointer to data. */
@@ -143,7 +143,13 @@ ares_status_t
 static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
                            int           nonblock /* TRUE or FALSE */)
 {
-#if defined(HAVE_FCNTL_O_NONBLOCK)
+#if defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
+
+  /* Amiga */
+  long flags = nonblock ? 1L : 0L;
+  return IoctlSocket(sockfd, FIONBIO, &flags);
+
+#elif defined(HAVE_FCNTL_O_NONBLOCK)
 
   /* most recent unix versions */
   int flags;
@@ -169,12 +175,6 @@ static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
   unsigned long flags = nonblock ? 1UL : 0UL;
 #  endif
   return ioctlsocket(sockfd, (long)FIONBIO, &flags);
-
-#elif defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
-
-  /* Amiga */
-  long flags = nonblock ? 1L : 0L;
-  return IoctlSocket(sockfd, FIONBIO, flags);
 
 #elif defined(HAVE_SETSOCKOPT_SO_NONBLOCK)
 
@@ -224,7 +224,9 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
     goto fail; /* LCOV_EXCL_LINE */
   }
 
-#if defined(FD_CLOEXEC) && !defined(MSDOS)
+  /* bsdsocket.library sockets on AmigaOS are not C library descriptors */
+#if defined(FD_CLOEXEC) && !defined(MSDOS) && !defined(__amigaos__) && \
+  !defined(__amigaos4__)
   /* Configure the socket fd as close-on-exec. */
   if (fcntl(s, F_SETFD, FD_CLOEXEC) != 0) {
     goto fail; /* LCOV_EXCL_LINE */
