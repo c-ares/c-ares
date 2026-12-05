@@ -78,7 +78,8 @@
 #  define TFO_SUPPORTED 0
 #endif
 
-#if !defined(HAVE_WRITEV) && !defined(__amigaos__)
+/* AmigaOS <sys/uio.h> provides struct iovec even without writev() */
+#if !defined(HAVE_WRITEV) && !defined(__amigaos__) && !defined(__amigaos4__)
 /* Structure for scatter/gather I/O. */
 struct iovec {
   void  *iov_base; /* Pointer to data. */
