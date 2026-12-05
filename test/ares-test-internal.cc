@@ -2750,6 +2750,169 @@ TEST_F(FileChannelTest, GetAddrInfoAllocFail) {
   }
 }
 
+// Build a record holding one TXT RR with the strings "ab", "cd" and "ef".
+static ares_dns_rr_t *TxtTestRecord(ares_dns_record_t **dnsrec)
+{
+  ares_dns_rr_t *rr     = nullptr;
+  const char    *strs[] = { "ab", "cd", "ef" };
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(*dnsrec, "example.com", ARES_REC_TYPE_TXT,
+                                      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, *dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_TXT, ARES_CLASS_IN, 3600));
+  for (size_t i = 0; i < 3; i++) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                   (const unsigned char *)strs[i], 2));
+  }
+  return rr;
+}
+
+static std::string TxtCombined(const ares_dns_rr_t *rr)
+{
+  size_t               len = 0;
+  const unsigned char *val = ares_dns_rr_get_bin(rr, ARES_RR_TXT_DATA, &len);
+  if (val == nullptr) {
+    return "<null>";
+  }
+  EXPECT_EQ(0, val[len]);
+  return std::string((const char *)val, len);
+}
+
+static std::string TxtMembers(const ares_dns_rr_t *rr)
+{
+  std::string s;
+  for (size_t i = 0; i < ares_dns_rr_get_abin_cnt(rr, ARES_RR_TXT_DATA); i++) {
+    size_t               len = 0;
+    const unsigned char *v =
+      ares_dns_rr_get_abin(rr, ARES_RR_TXT_DATA, i, &len);
+    if (v == nullptr) {
+      return "<null>";
+    }
+    s += (i ? " " : "") + std::string((const char *)v, len);
+  }
+  return s;
+}
+
+// Issue #1440: ares_dns_rr_get_bin() takes a const record, so reading the
+// combined TXT value must not allocate or free anything.
+TEST_F(LibraryTest, DNSRecordTxtCombinedGetterIsReadOnly)
+{
+  ares_dns_record_t   *dnsrec = nullptr;
+  ares_dns_record_t   *parsed = nullptr;
+  const ares_dns_rr_t *rr     = TxtTestRecord(&dnsrec);
+  unsigned char       *msg    = nullptr;
+  size_t               msglen = 0;
+
+  SetAllocFail(1);
+  EXPECT_EQ("abcdef", TxtCombined(rr));
+  ClearFails();
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &parsed));
+  rr = ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, 0);
+  SetAllocFail(1);
+  EXPECT_EQ("abcdef", TxtCombined(rr));
+  ClearFails();
+
+  ares_free_string(msg);
+  ares_dns_record_destroy(parsed);
+  ares_dns_record_destroy(dnsrec);
+}
+
+// The combined TXT value is correct after every kind of change, and a change
+// that fails for lack of memory leaves the value unchanged.
+TEST_F(LibraryTest, DNSRecordTxtCombinedAfterChange)
+{
+  ares_dns_record_t *dnsrec = nullptr;
+  ares_dns_rr_t     *rr     = TxtTestRecord(&dnsrec);
+
+  EXPECT_EQ("abcdef", TxtCombined(rr));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_del_abin(rr, ARES_RR_TXT_DATA, 1));
+  EXPECT_EQ("abef", TxtCombined(rr));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               (const unsigned char *)"", 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               (const unsigned char *)"g", 1));
+  EXPECT_EQ("abefg", TxtCombined(rr));
+
+  // Fail each allocation of an add and a delete in turn, on a fresh record
+  // each time: either outcome must leave strings and combined value in sync.
+  for (int ii = 1; ii <= 8; ii++) {
+    for (int del = 0; del <= 1; del++) {
+      static const char *done[2][2] = {
+        { "ab cd ef gh", "abcdefgh" },
+        { "ab ef",       "abef"     }
+      };
+      ares_dns_record_t *rec = nullptr;
+      ares_dns_rr_t     *r   = TxtTestRecord(&rec);
+      ares_status_t      status;
+      SetAllocFail(ii);
+      status = del ? ares_dns_rr_del_abin(r, ARES_RR_TXT_DATA, 1)
+                   : ares_dns_rr_add_abin(r, ARES_RR_TXT_DATA,
+                                          (const unsigned char *)"gh", 2);
+      ClearFails();
+      if (status == ARES_SUCCESS) {
+        EXPECT_EQ(done[del][0], TxtMembers(r)) << " failed alloc #" << ii;
+        EXPECT_EQ(done[del][1], TxtCombined(r)) << " failed alloc #" << ii;
+      } else {
+        EXPECT_EQ(ARES_ENOMEM, status) << " failed alloc #" << ii;
+        EXPECT_EQ("ab cd ef", TxtMembers(r)) << " failed alloc #" << ii;
+        EXPECT_EQ("abcdef", TxtCombined(r)) << " failed alloc #" << ii;
+      }
+      ares_dns_record_destroy(rec);
+    }
+  }
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_TXT_DATA,
+                                              (const unsigned char *)"xyz", 3));
+  EXPECT_EQ("xyz", TxtCombined(rr));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_del_abin(rr, ARES_RR_TXT_DATA, 0));
+  EXPECT_EQ("", TxtCombined(rr));
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+// A parse with failing allocations either fails cleanly or produces the full
+// combined value.
+TEST_F(LibraryTest, DNSRecordTxtParseAllocFail)
+{
+  ares_dns_record_t *dnsrec = nullptr;
+  unsigned char     *msg    = nullptr;
+  size_t             msglen = 0;
+  bool               done   = false;
+
+  TxtTestRecord(&dnsrec);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+
+  for (int ii = 1; ii <= 64 && !done; ii++) {
+    ares_dns_record_t *parsed = nullptr;
+    ares_status_t      status;
+
+    SetAllocFail(ii);
+    status = ares_dns_parse(msg, msglen, 0, &parsed);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      EXPECT_EQ("abcdef", TxtCombined(ares_dns_record_rr_get_const(
+                            parsed, ARES_SECTION_ANSWER, 0)));
+      done = true;
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, status) << " failed alloc #" << ii;
+      EXPECT_EQ(nullptr, parsed);
+    }
+    ares_dns_record_destroy(parsed);
+  }
+  EXPECT_TRUE(done);
+
+  ares_free_string(msg);
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSWriteOversizedRdlength)
 {
   ares_dns_record_t         *dnsrec = nullptr;

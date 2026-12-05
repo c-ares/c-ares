@@ -34,9 +34,6 @@ typedef struct ares_dns_multistring ares_dns_multistring_t;
 ares_dns_multistring_t *ares_dns_multistring_create(void);
 void ares_dns_multistring_clear(ares_dns_multistring_t *strs);
 void ares_dns_multistring_destroy(ares_dns_multistring_t *strs);
-ares_status_t ares_dns_multistring_swap_own(ares_dns_multistring_t *strs,
-                                            size_t idx, unsigned char *str,
-                                            size_t len);
 ares_status_t ares_dns_multistring_del(ares_dns_multistring_t *strs,
                                        size_t                  idx);
 ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
@@ -45,8 +42,18 @@ size_t ares_dns_multistring_cnt(const ares_dns_multistring_t *strs);
 const unsigned char *
   ares_dns_multistring_get(const ares_dns_multistring_t *strs, size_t idx,
                            size_t *len);
-const unsigned char *ares_dns_multistring_combined(ares_dns_multistring_t *strs,
-                                                   size_t                 *len);
+/*! Retrieve the concatenation of all strings.  This only reads the object.
+ *
+ *  \param[in]  strs  Multistring object
+ *  \param[out] len   Length of the returned value, not counting the NULL
+ *                    terminator
+ *  \return pointer owned by strs that remains valid until strs is modified
+ *          or destroyed.  NULL if no string has been added since strs was
+ *          created or last cleared.
+ */
+const unsigned char *
+  ares_dns_multistring_combined(const ares_dns_multistring_t *strs,
+                                size_t                       *len);
 
 /*! Parse an array of character strings as defined in RFC1035, as binary,
  *  however, for convenience this does guarantee a NULL terminator (that is
