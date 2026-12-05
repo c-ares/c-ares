@@ -243,6 +243,10 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_SYMBOL_HIDING         | Hide private symbols in shared libraries                              | Off            |
 | CARES_THREADS               | Build with thread-safety support                                      | On             |
 
+With Visual Studio 2017 or newer, CMake enables Control Flow Guard in
+`Release`, `RelWithDebInfo`, and `MinSizeRel` shared-library builds. Set
+`-DCARES_MSVC_CFG=OFF` if your toolchain configuration requires disabling it.
+
 Ninja
 -----
 
