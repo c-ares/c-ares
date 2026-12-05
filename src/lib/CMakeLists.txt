@@ -25,6 +25,19 @@ IF (CARES_SHARED)
 		endif()
 	ENDIF()
 
+	IF (CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION GREATER 1909)
+		OPTION (CARES_MSVC_CFG "Enable Control Flow Guard in optimized MSVC shared builds" ON)
+		IF (CARES_MSVC_CFG)
+			FOREACH (config Release RelWithDebInfo MinSizeRel)
+				TARGET_COMPILE_OPTIONS (${PROJECT_NAME} PRIVATE
+					"$<$<AND:$<CONFIG:${config}>,$<COMPILE_LANGUAGE:C>>:/guard:cf>")
+				STRING (TOUPPER "${config}" config_upper)
+				SET_PROPERTY (TARGET ${PROJECT_NAME} APPEND_STRING
+					PROPERTY LINK_FLAGS_${config_upper} " /GUARD:CF")
+			ENDFOREACH ()
+		ENDIF ()
+	ENDIF ()
+
 	# Convert CARES_LIB_VERSIONINFO libtool version format into VERSION and SOVERSION
 	# Convert from ":" separated into CMake list format using ";"
 	STRING (REPLACE ":" ";" CARES_LIB_VERSIONINFO ${CARES_LIB_VERSIONINFO})
