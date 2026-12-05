@@ -421,10 +421,10 @@ before calling `ares_library_init()`, and must define the global
 because c-ares calls bsdsocket.library through them.  See `src/tools/adig.c`
 for a working example.
 
-As bsdsocket.library cannot be shared between processes, and `socket()`
-cannot be used on bsdsocket.library sockets, c-ares must be built without
-threads support by specifying `configure --disable-cares-threads` or
-`cmake -DCARES_THREADS=OFF`.
+c-ares must be built without threads support, using
+`configure --disable-cares-threads` or `cmake -DCARES_THREADS=OFF`, because
+bsdsocket.library cannot be used from c-ares's own threads, and the event
+thread's `select()` does not work on bsdsocket.library sockets.
 
 Note that the TCP/IP stack must support `ObtainDomainNameServerList()` for
 c-ares to fetch the system DNS servers.  This can be checked through
