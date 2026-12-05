@@ -81,10 +81,15 @@ static int ares_inet_net_pton_ipv4(const char *src, unsigned char *dst,
   int                  tmp = 0;
   int                  dirty;
   int                  bits;
-  const unsigned char *odst = dst;
+  const unsigned char *odst      = dst;
+  size_t               max_bytes = (size > NS_INADDRSZ) ? NS_INADDRSZ : size;
+  size_t               orig_size = size;
 
-  memset(dst, 0, size);
-  ch = *src++;
+  if (orig_size > 0) {
+    memset(dst, 0, orig_size);
+  }
+  size = max_bytes;
+  ch   = *src++;
   if (ch == '0' && (src[0] == 'x' || src[0] == 'X') && ares_isascii(src[1]) &&
       ares_isxdigit(src[1])) {
     /* Hexadecimal: Eat nybble string. */
@@ -405,8 +410,12 @@ static int ares_inet_net_pton_ipv6(const char *src, unsigned char *dst,
   }
   /* Only the first (bits+7)/8 bytes carry the network, zero the remainder of
    * the caller's buffer so it never holds uninitialized data. */
-  memset(dst, 0, size);
-  memcpy(dst, &in6, bytes);
+  if (size > 0) {
+    memset(dst, 0, size);
+  }
+  if (bytes > 0) {
+    memcpy(dst, &in6, bytes);
+  }
   return (int)bits;
 }
 
@@ -417,6 +426,10 @@ static int ares_inet_net_pton_ipv6(const char *src, unsigned char *dst,
  */
 int ares_inet_net_pton(int af, const char *src, void *dst, size_t size)
 {
+  if (src == NULL || (dst == NULL && size > 0)) {
+    SET_SOCKERRNO(ENOENT);
+    return -1;
+  }
   switch (af) {
     case AF_INET:
       return ares_inet_net_pton_ipv4(src, dst, size, ARES_TRUE);
@@ -445,14 +458,19 @@ int ares_inet_pton(int af, const char *src, void *dst)
 {
   int result;
 
+  if (af != AF_INET && af != AF_INET6) {
+    SET_SOCKERRNO(EAFNOSUPPORT);
+    return -1;
+  }
+  if (src == NULL || dst == NULL) {
+    return 0;
+  }
+
   if (af == AF_INET) {
     result =
       ares_inet_net_pton_ipv4(src, dst, sizeof(struct in_addr), ARES_FALSE);
-  } else if (af == AF_INET6) {
-    result = ares_inet_pton6(src, dst);
   } else {
-    SET_SOCKERRNO(EAFNOSUPPORT);
-    return -1;
+    result = ares_inet_pton6(src, dst);
   }
   /* Neither parser can fail for a system reason: any failure (ENOENT, or
    * EMSGSIZE for too many IPv4 octets as in "1.2.3.4.5") means src is not a

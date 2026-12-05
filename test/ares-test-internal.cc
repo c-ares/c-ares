@@ -378,6 +378,28 @@ TEST_F(LibraryTest, InetNetPtoN) {
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x0xyz", &a4, 0));
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x1122334", &a4, sizeof(a4) - 1));
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "253", &a4, sizeof(a4) - 1));
+
+  // IPv4 networks must never exceed 4 octets even when dst is larger (e.g., 16B).
+  unsigned char large_buf[16];
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4.5", large_buf, sizeof(large_buf)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x1122334455", large_buf, sizeof(large_buf)));
+  EXPECT_EQ(32, ares_inet_net_pton(AF_INET, "1.2.3.4", large_buf, sizeof(large_buf)));
+
+  // NULL pointer and zero-size guards.
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, NULL, &a4, sizeof(a4)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4", NULL, sizeof(a4)));
+  EXPECT_EQ(0, ares_inet_pton(AF_INET, NULL, &a4));
+  EXPECT_EQ(0, ares_inet_pton(AF_INET, "1.2.3.4", NULL));
+  EXPECT_EQ(0, ares_inet_pton(AF_INET6, NULL, &a6));
+  EXPECT_EQ(0, ares_inet_pton(AF_INET6, "::1", NULL));
+  EXPECT_EQ(-1, ares_inet_pton(AF_INET + AF_INET6, NULL, NULL));
+
+  char ntop_buf[64];
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, NULL, ntop_buf, sizeof(ntop_buf)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, &a4, NULL, sizeof(ntop_buf)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, &a4, ntop_buf, 0));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET6, &a6, ntop_buf, 0));
+  EXPECT_EQ(nullptr, ares_os_if_indextoname(1, NULL, 64));
 }
 
 // An IPv6 network with a prefix length only carries (bits+7)/8 bytes; the

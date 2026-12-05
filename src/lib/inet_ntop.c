@@ -64,6 +64,15 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size);
 const char *ares_inet_ntop(int af, const void *src, char *dst,
                            ares_socklen_t size)
 {
+  if (src == NULL || dst == NULL) {
+    SET_SOCKERRNO(ENOENT);
+    return NULL;
+  }
+  if (size < 1) {
+    SET_SOCKERRNO(ENOSPC);
+    return NULL;
+  }
+
   switch (af) {
     case AF_INET:
       return inet_ntop4(src, dst, (size_t)size);
@@ -91,14 +100,15 @@ static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size)
 {
   static const char fmt[] = "%u.%u.%u.%u";
   char              tmp[sizeof("255.255.255.255")];
+  int               n;
 
   if (size < sizeof(tmp)) {
     SET_SOCKERRNO(ENOSPC);
     return NULL;
   }
 
-  if ((size_t)snprintf(tmp, sizeof(tmp), fmt, src[0], src[1], src[2], src[3]) >=
-      size) {
+  n = snprintf(tmp, sizeof(tmp), fmt, src[0], src[1], src[2], src[3]);
+  if (n < 0 || (size_t)n >= sizeof(tmp) || (size_t)n >= size) {
     SET_SOCKERRNO(ENOSPC);
     return NULL;
   }
@@ -198,7 +208,15 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
       tp += ares_strlen(tp);
       break;
     }
-    tp += snprintf(tp, sizeof(tmp) - (size_t)(tp - tmp), "%x", words[i]);
+    {
+      size_t remaining = sizeof(tmp) - (size_t)(tp - tmp);
+      int    n         = snprintf(tp, remaining, "%x", words[i]);
+      if (n < 0 || (size_t)n >= remaining) {
+        SET_SOCKERRNO(ENOSPC);
+        return NULL;
+      }
+      tp += (size_t)n;
+    }
   }
   /* Was it a trailing run of 0x00's? */
   if (best.base != -1 &&
