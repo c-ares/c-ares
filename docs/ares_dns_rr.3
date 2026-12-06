@@ -784,6 +784,10 @@ enumerations.  The value for the option is always provided in binary form in
 .IR val
 with length provided in
 .IR val_len.
+For \fIARES_REC_TYPE_SVCB\fP and \fIARES_REC_TYPE_HTTPS\fP records the
+parameters are kept sorted by key, as RFC 9460 section 2.2 requires the
+SvcParamKeys to be emitted in increasing numeric order; other option types
+retain insertion order.
 
 The \fIares_dns_rr_del_opt_byid(3)\fP function is used to delete option/parameter
 keys and values for the resource record when the datatype is
@@ -899,6 +903,8 @@ parameter.  The value is stored into the variable pointed to by
 .IR val
 and length is stored into the variable pointed to by
 .IR val_len.
+For \fIARES_REC_TYPE_SVCB\fP and \fIARES_REC_TYPE_HTTPS\fP records the index
+order follows the sorted SvcParamKey, not the order the parameters were added.
 
 The \fIares_dns_rr_get_opt_byid(3)\fP function is used to retrieve binary option data
 from the resource record when the datatype is \fIARES_DATATYPE_OPT\fP for the
