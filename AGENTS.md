@@ -50,6 +50,11 @@ ninja -C build
   overflow-checked (`ares_malloc_array`, `ares_realloc_array`,
   `ares_malloc_zero_array`, `ares_realloc_zero_array`, or
   `ares_size_t_mul_overflow`).  Never `malloc(0)`.
+- Safe Buffers: every library source builds with clang's
+  `-Wunsafe-buffer-usage` except those in `CARES_UNSAFE_BUFFERS_SOURCES`
+  (`src/lib/CMakeLists.txt`), so no pointer arithmetic and no indexing
+  through raw pointers in new code.  Remove a file from that list once
+  it is converted to `ares_buf`; never add one.
 - Errors: return `ares_status_t`; single-exit `goto done` cleanup.
 - Strings/ctype: `ares_str.h` helpers (`ares_streq`, `ares_strcaseeq`,
   `ares_isdigit`, `ares_str_parse_uint`, ...).  libc `str*`, `atoi`,
