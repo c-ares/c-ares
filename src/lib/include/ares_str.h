@@ -267,4 +267,12 @@ CARES_EXTERN ares_bool_t ares_str_caseendswith(const char *str,
 CARES_EXTERN void ares_free_array(void *arrp, size_t nmembers,
                                   void (*freefunc)(void *));
 
+/*! Free the string held by an array member that is an allocated string
+ *  (char *).  Meant as the ares_array_destructor_t of an ares_array_t of
+ *  strings.
+ *
+ *  \param[in] member  Pointer to the array member, i.e. a char **
+ */
+CARES_EXTERN void ares_free_str_member(void *member);
+
 #endif /* __ARES_STR_H */

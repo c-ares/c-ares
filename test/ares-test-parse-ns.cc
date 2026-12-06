@@ -142,6 +142,41 @@ TEST_F(LibraryTest, ParseNsReplyAllocFail) {
   }
 }
 
+TEST_F(LibraryTest, ParseNsReplyAllocFailMany) {
+  DNSPacket pkt;
+  pkt.set_qid(10501).set_response().set_rd().set_ra()
+    .add_question(new DNSQuestion("google.com", T_NS))
+    .add_answer(new DNSNsRR("google.com", 59, "ns1.google.com"))
+    .add_answer(new DNSNsRR("google.com", 59, "ns2.google.com"))
+    .add_answer(new DNSNsRR("google.com", 59, "ns3.google.com"))
+    .add_answer(new DNSNsRR("google.com", 59, "ns4.google.com"))
+    .add_answer(new DNSNsRR("google.com", 59, "ns5.google.com"));
+  std::vector<byte> data = pkt.data();
+  struct hostent *host = nullptr;
+  bool succeeded = false;
+
+  for (int ii = 1; ii <= 64; ii++) {
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_parse_ns_reply(data.data(), (int)data.size(), &host);
+    if (rc == ARES_ENOMEM) {
+      EXPECT_EQ(nullptr, host) << ii;
+      continue;
+    }
+    EXPECT_EQ(ARES_SUCCESS, rc) << ii;
+    ASSERT_NE(nullptr, host) << ii;
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'google.com' aliases=[ns1.google.com, ns2.google.com, "
+              "ns3.google.com, ns4.google.com, ns5.google.com] addrs=[]}",
+              ss.str()) << ii;
+    ares_free_hostent(host);
+    host = nullptr;
+    succeeded = true;
+  }
+  EXPECT_TRUE(succeeded);
+}
+
 
 }  // namespace test
 }  // namespace ares

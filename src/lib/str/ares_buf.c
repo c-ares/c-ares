@@ -1290,12 +1290,6 @@ done:
   return status;
 }
 
-static void ares_free_split_array(void *arg)
-{
-  void **ptr = arg;
-  ares_free(*ptr);
-}
-
 ares_status_t ares_buf_split_str_array(ares_buf_t          *buf,
                                        const unsigned char *delims,
                                        size_t               delims_len,
@@ -1318,7 +1312,7 @@ ares_status_t ares_buf_split_str_array(ares_buf_t          *buf,
     goto done;
   }
 
-  *arr = ares_array_create(sizeof(char *), ares_free_split_array);
+  *arr = ares_array_create(sizeof(char *), ares_free_str_member);
   if (*arr == NULL) {
     status = ARES_ENOMEM;
     goto done;
