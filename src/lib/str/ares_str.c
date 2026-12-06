@@ -562,3 +562,9 @@ void ares_free_array(void *arrp, size_t nmembers, void (*freefunc)(void *))
 
   ares_free(arr);
 }
+
+void ares_free_str_member(void *member)
+{
+  char **str = member;
+  ares_free(*str);
+}
