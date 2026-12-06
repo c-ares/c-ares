@@ -553,6 +553,96 @@ TEST_F(LibraryTest, ParseSvcbRejectsCompressedTarget) {
   EXPECT_EQ(nullptr, dnsrec);
 }
 
+// RFC 9460 section 2.2: SvcParamKeys must be emitted in strictly increasing
+// numeric order.  c-ares parses tolerantly but keeps SVCB/HTTPS params sorted
+// by key, so ares_dns_write() always serializes a compliant record regardless
+// of the order the caller added them.
+TEST_F(LibraryTest, SvcbParamsKeptSorted)
+{
+  ares_dns_record_t  *dnsrec = NULL;
+  ares_dns_rr_t      *rr     = NULL;
+  const unsigned char alpn[] = { 0x02, 0x68, 0x32 }; /* "h2" */
+  unsigned short      port   = htons(443);
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_SVCB, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, 1));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_SVCB_TARGET, ""));
+
+  // Add PORT (key 3) before ALPN (key 1): out of wire order on purpose.
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_opt(rr, ARES_RR_SVCB_PARAMS, ARES_SVCB_PARAM_PORT,
+                                (const unsigned char *)&port, sizeof(port)));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_opt(rr, ARES_RR_SVCB_PARAMS, ARES_SVCB_PARAM_ALPN,
+                                alpn, sizeof(alpn)));
+
+  // Stored sorted by key: ALPN (1) now precedes PORT (3).
+  ASSERT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_SVCB_PARAMS));
+  EXPECT_EQ(ARES_SVCB_PARAM_ALPN,
+            ares_dns_rr_get_opt(rr, ARES_RR_SVCB_PARAMS, 0, NULL, NULL));
+  EXPECT_EQ(ARES_SVCB_PARAM_PORT,
+            ares_dns_rr_get_opt(rr, ARES_RR_SVCB_PARAMS, 1, NULL, NULL));
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+// Out-of-order SvcParamKeys received from the wire are accepted, not rejected
+// (RFC 9460 section 4.3 lets recursive resolvers pass SvcParams through even
+// when invalid), and are stored and written back sorted by key.
+TEST_F(LibraryTest, HttpsParamsParsedUnsortedWrittenSorted)
+{
+  /* clang-format off */
+  const unsigned char unsorted[] = {
+    0x12, 0x34, 0x81, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    /* Question: example.com HTTPS IN */
+    0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00,
+    0x00, 0x41, 0x00, 0x01,
+    /* Answer: example.com HTTPS IN, TTL 300, RDLENGTH 16 */
+    0xC0, 0x0C, 0x00, 0x41, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x10,
+    /* Priority 1, target "." */
+    0x00, 0x01, 0x00,
+    /* port (key 3) = 443, then alpn (key 1) = "h2": out of order */
+    0x00, 0x03, 0x00, 0x02, 0x01, 0xBB,
+    0x00, 0x01, 0x00, 0x03, 0x02, 'h', '2'
+  };
+  /* clang-format on */
+  ares_dns_record_t   *dnsrec  = NULL;
+  ares_dns_record_t   *dnsrec2 = NULL;
+  const ares_dns_rr_t *rr;
+  unsigned char       *wire     = NULL;
+  size_t               wire_len = 0;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_parse(unsorted, sizeof(unsorted), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  rr = ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_HTTPS_PARAMS));
+  EXPECT_EQ(ARES_SVCB_PARAM_ALPN,
+            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 0, NULL, NULL));
+  EXPECT_EQ(ARES_SVCB_PARAM_PORT,
+            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 1, NULL, NULL));
+
+  /* Write it out and parse it back: still sorted */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &wire, &wire_len));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(wire, wire_len, 0, &dnsrec2));
+  ares_free_string(wire);
+  ares_dns_record_destroy(dnsrec);
+  ASSERT_NE(nullptr, dnsrec2);
+  rr = ares_dns_record_rr_get_const(dnsrec2, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_SVCB_PARAM_ALPN,
+            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 0, NULL, NULL));
+  EXPECT_EQ(ARES_SVCB_PARAM_PORT,
+            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 1, NULL, NULL));
+  ares_dns_record_destroy(dnsrec2);
+}
+
 TEST_F(DefaultChannelTest, ParseNameserverUriLinkLocalUninitialized) {
   // Issue #1299: parse_nameserver_uri did not zero-initialize sconfig.
   // When parsing multiple servers in a loop, if a URI server entry has a link-local
