@@ -70,7 +70,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = dumpbin /headers /loadconfig build-cfg/bin/cares.dll | Out-String
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($metadata -notmatch 'CF Instrumented' -or $metadata -notmatch 'FID table present') {
+          $metadata -split '\r?\n' | Select-String -Pattern 'Control Flow Guard|Guard Flags|CF instrumented|FID table present'
+          if ($metadata -notmatch '(?m)^\s*Control Flow Guard\s*$' -or
+              $metadata -notmatch 'CF instrumented' -or $metadata -notmatch 'FID table present') {
             throw 'The Release c-ares DLL is missing Control Flow Guard metadata.'
           }
 

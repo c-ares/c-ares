@@ -82,6 +82,7 @@ ENDFUNCTION ()
 IF (MSVC)
 	# allow linking against the static runtime library in msvc
 	OPTION (CARES_MSVC_STATIC_RUNTIME "Link against the static runtime library" OFF)
+	OPTION (CARES_MSVC_CFG "Enable Control Flow Guard in optimized MSVC library builds" ON)
 	IF (CARES_MSVC_STATIC_RUNTIME)
 		# CMAKE_CONFIGURATION_TYPES is empty on non-IDE generators (Ninja, NMake)
 		# and that's why we also use CMAKE_BUILD_TYPE to cover for those generators.

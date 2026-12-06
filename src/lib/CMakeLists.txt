@@ -25,19 +25,6 @@ IF (CARES_SHARED)
 		endif()
 	ENDIF()
 
-	IF (CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION GREATER 1909)
-		OPTION (CARES_MSVC_CFG "Enable Control Flow Guard in optimized MSVC shared builds" ON)
-		IF (CARES_MSVC_CFG)
-			FOREACH (config Release RelWithDebInfo MinSizeRel)
-				TARGET_COMPILE_OPTIONS (${PROJECT_NAME} PRIVATE
-					"$<$<AND:$<CONFIG:${config}>,$<COMPILE_LANGUAGE:C>>:/guard:cf>")
-				STRING (TOUPPER "${config}" config_upper)
-				SET_PROPERTY (TARGET ${PROJECT_NAME} APPEND_STRING
-					PROPERTY LINK_FLAGS_${config_upper} " /GUARD:CF")
-			ENDFOREACH ()
-		ENDIF ()
-	ENDIF ()
-
 	# Convert CARES_LIB_VERSIONINFO libtool version format into VERSION and SOVERSION
 	# Convert from ":" separated into CMake list format using ";"
 	STRING (REPLACE ":" ";" CARES_LIB_VERSIONINFO ${CARES_LIB_VERSIONINFO})
@@ -171,6 +158,22 @@ IF (CARES_STATIC)
 		# Only use static for the generic alias if shared lib wasn't built.
 		ADD_LIBRARY (${PROJECT_NAME}::cares ALIAS ${LIBNAME})
 	ENDIF ()
+ENDIF ()
+
+IF (CARES_MSVC_CFG AND CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND NOT MSVC_VERSION LESS 1900)
+	# Leave Debug and custom configurations under the caller's control.
+	FOREACH (config Release RelWithDebInfo MinSizeRel)
+		SET (cfg_compile_flag "$<$<AND:$<CONFIG:${config}>,$<COMPILE_LANGUAGE:C>>:/guard:cf>")
+		IF (CARES_SHARED)
+			TARGET_COMPILE_OPTIONS (${PROJECT_NAME} PRIVATE "${cfg_compile_flag}")
+			STRING (TOUPPER "${config}" config_upper)
+			SET_PROPERTY (TARGET ${PROJECT_NAME} APPEND_STRING
+				PROPERTY LINK_FLAGS_${config_upper} " /GUARD:CF")
+		ENDIF ()
+		IF (CARES_STATIC)
+			TARGET_COMPILE_OPTIONS (${LIBNAME} PRIVATE "${cfg_compile_flag}")
+		ENDIF ()
+	ENDFOREACH ()
 ENDIF ()
 
 
