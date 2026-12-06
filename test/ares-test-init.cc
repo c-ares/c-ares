@@ -502,6 +502,38 @@ TEST_F(LibraryTest, EnvInitModernOptions) {
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, EnvInitLocalDomainSearchList)
+{
+  /* resolv.conf(5): LOCALDOMAIN is a list of search domains, all of which must
+   * be used, not just the first.  glibc splits it on space or tab; LOCALDOMAIN
+   * doesn't go through the resolv.conf line handling that converts tabs. */
+  static const char *values[] = { "first.example.com second.example.com",
+                                  "first.example.com\tsecond.example.com" };
+  size_t             i;
+
+  for (i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(values[i]);
+    ares_channel_t *channel = nullptr;
+    EnvValue        v1("LOCALDOMAIN", values[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+    channel->optmask |= ARES_OPT_DOMAINS;
+
+    struct ares_options opts;
+    memset(&opts, 0, sizeof(opts));
+    int optmask = 0;
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+    EXPECT_EQ(2, opts.ndomains);
+    if (opts.ndomains == 2) {
+      EXPECT_EQ(std::string("first.example.com"), std::string(opts.domains[0]));
+      EXPECT_EQ(std::string("second.example.com"),
+                std::string(opts.domains[1]));
+    }
+    ares_destroy_options(&opts);
+    ares_destroy(channel);
+  }
+}
+
 TEST_F(LibraryTest, EnvInitAllocFail) {
   ares_channel_t *channel;
   EnvValue v1("LOCALDOMAIN", "this.is.local");
@@ -580,7 +612,7 @@ TEST(Init, NoLibraryInit) {
 // The first source from the following list is used:
 //  - init_by_options(): explicitly specified values in struct ares_options
 //  - init_by_environment(): values from the environment:
-//     - LOCALDOMAIN -> search (single value)
+//     - LOCALDOMAIN -> search (space-separated list)
 //     - RES_OPTIONS -> options
 //  - init_by_resolv_conf(): values from various config files:
 //     - /etc/resolv.conf -> search, lookup, servers, sortlist, options

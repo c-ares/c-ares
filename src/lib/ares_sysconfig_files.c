@@ -301,7 +301,9 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
     sysconfig->ndomains = 0;
   }
 
-  sysconfig->domains = ares_strsplit(str, ", ", &sysconfig->ndomains);
+  /* Tabs separate entries too: LOCALDOMAIN doesn't go through the resolv.conf
+   * line handling that converts tabs, and glibc splits it on space or tab. */
+  sysconfig->domains = ares_strsplit(str, ", \t", &sysconfig->ndomains);
   if (sysconfig->domains == NULL) {
     return ARES_ENOMEM;
   }
@@ -542,7 +544,10 @@ ares_status_t ares_init_by_environment(ares_sysconfig_t *sysconfig)
     if (temp == NULL) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    status = config_search(sysconfig, temp, 1);
+    /* resolv.conf(5): LOCALDOMAIN is a space-separated list of search domains
+     * that overrides the search keyword, so keep every entry (as glibc does)
+     * rather than only the first. */
+    status = config_search(sysconfig, temp, 0);
     ares_free(temp);
     if (status != ARES_SUCCESS) {
       return status;
