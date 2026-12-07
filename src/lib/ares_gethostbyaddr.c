@@ -152,6 +152,11 @@ static void next_lookup(struct addr_query *aquery)
           end_aquery(aquery, status, host);
           return;
         }
+        /* Out of memory is an error, not "no hosts entry" */
+        if (status == ARES_ENOMEM) {
+          end_aquery(aquery, status, NULL);
+          return;
+        }
         break;
       default:
         break;

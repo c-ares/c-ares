@@ -146,6 +146,9 @@ public:
   // Whether a failure armed by SetAllocSizeFail(size) is still pending, i.e.
   // no allocation of exactly that size has been requested since.
   static bool AllocSizeFailPending(size_t size);
+  // Whether a failure armed by SetAllocFail(nth) is still pending, i.e.
+  // fewer than nth allocations have been requested since.
+  static bool AllocFailPending();
   // Remove any pending alloc failures.
   static void  ClearFails();
 

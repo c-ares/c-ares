@@ -147,6 +147,49 @@ struct ares_hosts_entry {
   ares_llist_t *hosts;
 };
 
+ares_status_t ares_dns_pton_status(const char *ipaddr, struct ares_addr *addr,
+                                   const void **ptr_out, size_t *out_len)
+{
+  int rc;
+
+  if (ipaddr == NULL || addr == NULL || ptr_out == NULL || out_len == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  *ptr_out = NULL;
+  *out_len = 0;
+
+  /* ares_inet_pton() with a supported family returns -1 only when it could
+   * not allocate its parse buffer: report that, do not try the next family */
+  if (addr->family == AF_INET || addr->family == AF_UNSPEC) {
+    rc = ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4);
+    if (rc < 0) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (rc > 0) {
+      addr->family = AF_INET;
+      *ptr_out     = &addr->addr.addr4;
+      *out_len     = sizeof(addr->addr.addr4);
+      return ARES_SUCCESS;
+    }
+  }
+
+  if (addr->family == AF_INET6 || addr->family == AF_UNSPEC) {
+    rc = ares_inet_pton(AF_INET6, ipaddr, &addr->addr.addr6);
+    if (rc < 0) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (rc > 0) {
+      addr->family = AF_INET6;
+      *ptr_out     = &addr->addr.addr6;
+      *out_len     = sizeof(addr->addr.addr6);
+      return ARES_SUCCESS;
+    }
+  }
+
+  return ARES_EBADSTR;
+}
+
 const void *ares_dns_pton(const char *ipaddr, struct ares_addr *addr,
                           size_t *out_len)
 {
@@ -157,52 +200,37 @@ const void *ares_dns_pton(const char *ipaddr, struct ares_addr *addr,
     return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  *out_len = 0;
-
-  if (addr->family == AF_INET &&
-      ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4) > 0) {
-    ptr     = &addr->addr.addr4;
-    ptr_len = sizeof(addr->addr.addr4);
-  } else if (addr->family == AF_INET6 &&
-             ares_inet_pton(AF_INET6, ipaddr, &addr->addr.addr6) > 0) {
-    ptr     = &addr->addr.addr6;
-    ptr_len = sizeof(addr->addr.addr6);
-  } else if (addr->family == AF_UNSPEC) {
-    if (ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4) > 0) {
-      addr->family = AF_INET;
-      ptr          = &addr->addr.addr4;
-      ptr_len      = sizeof(addr->addr.addr4);
-    } else if (ares_inet_pton(AF_INET6, ipaddr, &addr->addr.addr6) > 0) {
-      addr->family = AF_INET6;
-      ptr          = &addr->addr.addr6;
-      ptr_len      = sizeof(addr->addr.addr6);
-    }
+  if (ares_dns_pton_status(ipaddr, addr, &ptr, &ptr_len) != ARES_SUCCESS) {
+    ptr     = NULL;
+    ptr_len = 0;
   }
 
   *out_len = ptr_len;
   return ptr;
 }
 
-static ares_bool_t ares_normalize_ipaddr(const char *ipaddr, char *out,
-                                         size_t out_len)
+/* Returns ARES_SUCCESS, ARES_EBADSTR (not an IP address) or ARES_ENOMEM */
+static ares_status_t ares_normalize_ipaddr(const char *ipaddr, char *out,
+                                           size_t out_len)
 {
   struct ares_addr data;
-  const void      *addr;
+  const void      *addr     = NULL;
   size_t           addr_len = 0;
+  ares_status_t    status;
 
   memset(&data, 0, sizeof(data));
   data.family = AF_UNSPEC;
 
-  addr = ares_dns_pton(ipaddr, &data, &addr_len);
-  if (addr == NULL) {
-    return ARES_FALSE;
+  status = ares_dns_pton_status(ipaddr, &data, &addr, &addr_len);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   if (!ares_inet_ntop(data.family, addr, out, (ares_socklen_t)out_len)) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+    return ARES_EBADSTR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  return ARES_TRUE;
+  return ARES_SUCCESS;
 }
 
 static void ares_hosts_entry_destroy(ares_hosts_entry_t *entry)
@@ -682,8 +710,9 @@ static ares_status_t ares_parse_hosts_ipaddr(ares_buf_t          *buf,
   }
 
   /* Validate and normalize the ip address format */
-  if (!ares_normalize_ipaddr(addr, addr, sizeof(addr))) {
-    return ARES_EBADSTR;
+  status = ares_normalize_ipaddr(addr, addr, sizeof(addr));
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   entry = ares_malloc_zero(sizeof(*entry));
@@ -1012,7 +1041,11 @@ ares_status_t ares_hosts_search_ipaddr(ares_channel_t *channel,
     return ARES_ENOTFOUND; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  if (!ares_normalize_ipaddr(ipaddr, addr, sizeof(addr))) {
+  status = ares_normalize_ipaddr(ipaddr, addr, sizeof(addr));
+  if (status == ARES_ENOMEM) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (status != ARES_SUCCESS) {
     return ARES_EBADNAME;
   }
 
@@ -1157,12 +1190,16 @@ ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,
     const void      *ptr     = NULL;
     size_t           ptr_len = 0;
     const char      *ipaddr  = ares_llist_node_val(node);
+    ares_status_t    pstatus;
 
     memset(&addr, 0, sizeof(addr));
     addr.family = family;
-    ptr         = ares_dns_pton(ipaddr, &addr, &ptr_len);
-
-    if (ptr == NULL) {
+    pstatus     = ares_dns_pton_status(ipaddr, &addr, &ptr, &ptr_len);
+    if (pstatus == ARES_ENOMEM) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (pstatus != ARES_SUCCESS) {
       continue;
     }
 

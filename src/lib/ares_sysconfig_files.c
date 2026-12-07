@@ -116,6 +116,7 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
   ares_status_t       status;
   const unsigned char ip_charset[]             = "ABCDEFabcdef0123456789.:";
   char                ipaddr[INET6_ADDRSTRLEN] = "";
+  const void         *addrptr                  = NULL;
   size_t              addrlen;
 
   memset(pat, 0, sizeof(*pat));
@@ -144,8 +145,9 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
 
   /* Parse it to make sure its valid */
   pat->addr.family = AF_UNSPEC;
-  if (ares_dns_pton(ipaddr, &pat->addr, &addrlen) == NULL) {
-    return ARES_EBADSTR;
+  status = ares_dns_pton_status(ipaddr, &pat->addr, &addrptr, &addrlen);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   /* See if there is a subnet mask */
@@ -189,8 +191,9 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
 
       memset(&maskaddr, 0, sizeof(maskaddr));
       maskaddr.family = AF_INET;
-      if (ares_dns_pton(maskstr, &maskaddr, &addrlen) == NULL) {
-        return ARES_EBADSTR;
+      status = ares_dns_pton_status(maskstr, &maskaddr, &addrptr, &addrlen);
+      if (status != ARES_SUCCESS) {
+        return status;
       }
       ptr       = (const unsigned char *)&maskaddr.addr.addr4;
       pat->mask = (unsigned char)(ares_count_bits_u8(ptr[0]) +

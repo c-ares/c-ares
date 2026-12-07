@@ -124,7 +124,9 @@ static ares_status_t
   if ((aftype == AF_UNSPEC || aftype == AF_INET6) &&
       !ares_ai_has_family(AF_INET6, *nodes)) {
     struct ares_in6_addr addr6;
-    ares_inet_pton(AF_INET6, "::1", &addr6);
+    if (ares_inet_pton(AF_INET6, "::1", &addr6) != 1) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
     status = ares_append_ai_node(AF_INET6, port, 0, &addr6, nodes);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -134,7 +136,9 @@ static ares_status_t
   if ((aftype == AF_UNSPEC || aftype == AF_INET) &&
       !ares_ai_has_family(AF_INET, *nodes)) {
     struct in_addr addr4;
-    ares_inet_pton(AF_INET, "127.0.0.1", &addr4);
+    if (ares_inet_pton(AF_INET, "127.0.0.1", &addr4) != 1) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
     status = ares_append_ai_node(AF_INET, port, 0, &addr4, nodes);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
