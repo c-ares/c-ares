@@ -363,9 +363,34 @@ static void ares_event_thread_cleanup(ares_event_thread_t *e)
   }
 }
 
+/* Run one of the per-iteration processing calls, and report whether a
+ * callback it ran called ares_destroy().  The region held around the call
+ * stops the public function from completing that teardown itself, which
+ * would join this very thread; it is claimed here instead, under the same
+ * lock hold, so no other thread can take it in between. */
+static ares_bool_t ares_event_thread_process(ares_channel_t *channel,
+                                             ares_bool_t     pending_write)
+{
+  ares_bool_t claimed;
+
+  ares_channel_lock(channel);
+  ares_deferred_cb_enter(channel);
+  if (pending_write) {
+    ares_process_pending_write(channel);
+  } else {
+    ares_process_fds(channel, NULL, 0, ARES_PROCESS_FLAG_NONE);
+  }
+  ares_deferred_cb_leave(channel);
+  claimed = ares_destroy_claim(channel);
+  ares_channel_unlock(channel);
+  return claimed;
+}
+
 static void *ares_event_thread(void *arg)
 {
-  ares_event_thread_t *e = arg;
+  ares_event_thread_t *e       = arg;
+  ares_channel_t      *channel = e->channel;
+
   ares_thread_mutex_lock(e->mutex);
 
   while (e->isup) {
@@ -394,8 +419,9 @@ static void *ares_event_thread(void *arg)
     process_pending_write    = e->process_pending_write;
     e->process_pending_write = ARES_FALSE;
     ares_thread_mutex_unlock(e->mutex);
-    if (process_pending_write) {
-      ares_process_pending_write(e->channel);
+    if (process_pending_write &&
+        ares_event_thread_process(channel, ARES_TRUE)) {
+      goto self_destroy;
     }
 
     /* Relock before we loop again */
@@ -405,7 +431,9 @@ static void *ares_event_thread(void *arg)
      * that may not have been performed */
     if (e->isup) {
       ares_thread_mutex_unlock(e->mutex);
-      ares_process_fds(e->channel, NULL, 0, ARES_PROCESS_FLAG_NONE);
+      if (ares_event_thread_process(channel, ARES_FALSE)) {
+        goto self_destroy;
+      }
       ares_thread_mutex_lock(e->mutex);
     }
   }
@@ -415,6 +443,16 @@ static void *ares_event_thread(void *arg)
 
   ares_thread_mutex_unlock(e->mutex);
 
+  return NULL;
+
+self_destroy:
+  /* A callback on this thread called ares_destroy() and the teardown is ours
+   * to finish.  It cannot join this thread, so detach it; with e->thread
+   * cleared the teardown skips the join and frees e.  Neither e nor the
+   * channel may be touched afterwards.  e->mutex is not held here. */
+  ares_thread_detach(e->thread);
+  e->thread = NULL;
+  ares_destroy_int(channel);
   return NULL;
 }
 

@@ -275,6 +275,10 @@ struct ares_channeldata {
    *  zero.  Shared by every deferred callback kind rather than one counter
    *  per kind, so the delivery rule exists in exactly one place. */
   size_t               deferred_cb_depth;
+  /*! ares_destroy() was called from within a deferred_cb_depth region, so
+   *  the teardown waits for the outermost region to unwind.  See
+   *  ares_destroy_claim(). */
+  ares_bool_t          destroy_pending;
 
   /*! Servers and connections that have been unlinked from every lookup
    *  structure but not yet freed, because a library call was in progress and
@@ -822,6 +826,32 @@ ares_status_t ares_channel_threading_init(ares_channel_t *channel);
 void ares_channel_threading_destroy(ares_channel_t *channel);
 void ares_channel_lock(const ares_channel_t *channel);
 void ares_channel_unlock(const ares_channel_t *channel);
+
+/*! Claim an ares_destroy() that was deferred because it was called from
+ *  within a callback, once the outermost deferred-callback region has
+ *  unwound.  The caller must hold the channel lock, and on ARES_TRUE must
+ *  release it and complete the teardown with ares_destroy_int() without
+ *  touching the channel in between.  At most one caller ever sees ARES_TRUE.
+ *
+ *  \param[in] channel  Initialized ares channel, lock held.
+ *  \return ARES_TRUE if the caller now owns the teardown.
+ */
+ares_bool_t ares_destroy_claim(ares_channel_t *channel);
+
+/*! Tear the channel down and free it, as ares_destroy() does when it is not
+ *  deferred.  The channel lock must not be held.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_destroy_int(ares_channel_t *channel);
+
+/*! Release the channel lock taken by a public entry point and, if a callback
+ *  run by that entry point called ares_destroy(), complete the teardown.
+ *  The channel must not be touched after this returns.
+ *
+ *  \param[in] channel  Initialized ares channel, lock held.
+ */
+void ares_channel_unlock_destroy_if_deferred(ares_channel_t *channel);
 
 struct ares_event_thread;
 typedef struct ares_event_thread ares_event_thread_t;

@@ -118,7 +118,7 @@ void ares_gethostbyaddr(ares_channel_t *channel, const void *addr, int addrlen,
   ares_deferred_cb_enter(channel);
   ares_gethostbyaddr_nolock(channel, addr, addrlen, family, callback, arg);
   ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 }
 
 static void next_lookup(struct addr_query *aquery)

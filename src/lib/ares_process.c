@@ -334,7 +334,7 @@ ares_status_t ares_process_fds(ares_channel_t         *channel,
 
   ares_channel_lock(channel);
   status = ares_process_fds_nolock(channel, events, nevents, flags);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
   return status;
 }
 
@@ -454,7 +454,7 @@ done:
   ares_process_fds_nolock(channel, events, nevents, ARES_PROCESS_FLAG_NONE);
   ares_free(events);
   ares_free(socketlist);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 }
 
 static ares_status_t process_write(ares_channel_t *channel,
@@ -550,7 +550,7 @@ void ares_process_pending_write(ares_channel_t *channel)
   }
 
   ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 }
 
 static ares_status_t read_conn_packets(ares_conn_t *conn,

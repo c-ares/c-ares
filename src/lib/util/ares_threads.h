@@ -59,4 +59,14 @@ ares_status_t ares_thread_create(ares_thread_t    **thread,
                                  ares_thread_func_t func, void *arg);
 ares_status_t ares_thread_join(ares_thread_t *thread, void **rv);
 
+/*! Detach the calling thread so it is cleaned up on exit without being
+ *  joined.  Used when a thread completes a teardown that would otherwise join
+ *  it.  The handle is invalid afterwards.  Must only be called by the thread
+ *  on itself: on Win32 the thread wrapper still writes to the handle once the
+ *  thread function returns, so it frees the handle instead.
+ *
+ *  \param[in] thread  Handle of the calling thread.
+ */
+void ares_thread_detach(ares_thread_t *thread);
+
 #endif

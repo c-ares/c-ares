@@ -84,5 +84,5 @@ void ares_cancel(ares_channel_t *channel)
 
   ares_queue_notify_empty(channel);
   ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 }

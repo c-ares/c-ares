@@ -351,8 +351,10 @@ struct ares_thread {
   DWORD  id;
 
   void *(*func)(void *arg);
-  void *arg;
-  void *rv;
+  void       *arg;
+  void       *rv;
+  /* Set by ares_thread_detach(); the wrapper frees the struct instead. */
+  ares_bool_t detached;
 };
 
 /* Wrap for pthread compatibility */
@@ -361,6 +363,9 @@ static DWORD WINAPI ares_thread_func(LPVOID lpParameter)
   ares_thread_t *thread = lpParameter;
 
   thread->rv = thread->func(thread->arg);
+  if (thread->detached) {
+    ares_free(thread);
+  }
   return 0;
 }
 
@@ -410,6 +415,14 @@ ares_status_t ares_thread_join(ares_thread_t *thread, void **rv)
   ares_free(thread);
 
   return status;
+}
+
+void ares_thread_detach(ares_thread_t *thread)
+{
+  /* Called by the thread on itself, so ares_thread_func() has yet to write
+   * ->rv: leave the free to it. */
+  CloseHandle(thread->thread);
+  thread->detached = ARES_TRUE;
 }
 
 #  else /* !WIN32 == PTHREAD */
@@ -628,6 +641,13 @@ ares_status_t ares_thread_join(ares_thread_t *thread, void **rv)
   return status;
 }
 
+void ares_thread_detach(ares_thread_t *thread)
+{
+  /* Can only fail for an invalid or already detached handle. */
+  (void)pthread_detach(thread->thread);
+  ares_free(thread);
+}
+
 #  endif
 
 ares_bool_t ares_threadsafety(void)
@@ -710,6 +730,11 @@ ares_status_t ares_thread_join(ares_thread_t *thread, void **rv)
   (void)thread;
   (void)rv;
   return ARES_ENOTIMP;
+}
+
+void ares_thread_detach(ares_thread_t *thread)
+{
+  (void)thread; /* LCOV_EXCL_LINE: UntestablePath */
 }
 
 ares_bool_t ares_threadsafety(void)

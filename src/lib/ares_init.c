@@ -406,6 +406,7 @@ static void *ares_reinit_thread(void *arg)
 {
   ares_channel_t *channel = arg;
   ares_status_t   status;
+  ares_bool_t     claimed;
 
   /* ares_init_by_sysconfig() will lock when applying the config, but not
    * when retrieving. */
@@ -423,7 +424,21 @@ static void *ares_reinit_thread(void *arg)
   }
 
   channel->reinit_pending = ARES_FALSE;
+
+  /* Applying the new servers can end queries left with nowhere to go, and
+   * their callbacks may have called ares_destroy().  When this is the reinit
+   * thread the teardown cannot join it, so detach instead.  ares_reinit()
+   * published reinit_thread under the lock before we could get here. */
+  claimed = ares_destroy_claim(channel);
+  if (claimed && channel->reinit_thread != NULL) {
+    ares_thread_detach(channel->reinit_thread);
+    channel->reinit_thread = NULL;
+  }
   ares_channel_unlock(channel);
+
+  if (claimed) {
+    ares_destroy_int(channel);
+  }
 
   return NULL;
 }
@@ -516,7 +531,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
   ares_check_cleanup_conns(channel);
 
   ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
   return ARES_SUCCESS;
 }
 
