@@ -45,8 +45,6 @@ typedef unsigned long long ares_uint64_t;
 ares_bool_t ares_is_64bit(void);
 size_t ares_round_up_pow2(size_t n);
 size_t ares_log2(size_t n);
-size_t ares_pow(size_t x, size_t y);
-size_t ares_count_digits(size_t n);
 size_t ares_count_hexdigits(size_t n);
 unsigned char ares_count_bits_u8(unsigned char x);
 

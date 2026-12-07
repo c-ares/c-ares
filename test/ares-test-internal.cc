@@ -1903,6 +1903,54 @@ TEST_F(LibraryTest, HostAliasIgnoredWithNoEnv)
 }
 #  endif
 
+TEST_F(LibraryTest, BufAppendNumDecAndHexBounds)
+{
+  ares_buf_t *buf;
+  char       *str;
+  std::string expected;
+
+  /* Full-width SIZE_MAX previously overflowed ares_pow(10, len). */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_dec(buf, SIZE_MAX, 0));
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  EXPECT_EQ(std::to_string(SIZE_MAX), std::string(str));
+  ares_free(str);
+
+  /* Zero-padding beyond the bit width of size_t previously caused
+   * ares_pow(10, 64) == 0 -> divide-by-zero SIGFPE. */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_dec(buf, 42, 64));
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  expected = std::string(62, '0') + "42";
+  EXPECT_EQ(expected, std::string(str));
+  ares_free(str);
+
+  /* Truncation when len < digit count preserves least-significant digits. */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_dec(buf, 12345, 3));
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  EXPECT_STREQ("345", str);
+  ares_free(str);
+
+  /* Hex zero-padding beyond sizeof(size_t) * 2 nibbles previously triggered
+   * shift-exponent UB. */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_buf_append_num_hex(buf, 0xAB, sizeof(size_t) * 2 + 4));
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  expected = std::string(sizeof(size_t) * 2 + 2, '0') + "AB";
+  EXPECT_EQ(expected, std::string(str));
+  ares_free(str);
+}
+
 #endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, InetPtoN) {
