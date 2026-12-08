@@ -250,7 +250,8 @@ and `MinSizeRel` builds and enables Control Flow Guard when linking the DLL.
 Applications using the static library can enable it at their own final link
 with `/GUARD:CF`. Set `-DCARES_MSVC_CFG=OFF` when using incompatible flags
 such as Edit and Continue (`/ZI`). This option applies only to MSVC CMake
-builds. The clang-cl, `Makefile.msvc`, and autotools builds use their own flags.
+builds. The clang-cl, `Makefile.msvc`, and autotools builds do not enable
+Control Flow Guard.
 
 Ninja
 -----
