@@ -1843,6 +1843,150 @@ TEST_F(LibraryTest, TimevalDiffEqualUsec)
   EXPECT_EQ(500000u, diff.usec);
 }
 
+class MockTCPEDNSChannelTest : public MockChannelOptsTest,
+                               public ::testing::WithParamInterface<int> {
+public:
+  MockTCPEDNSChannelTest()
+    : MockChannelOptsTest(1, GetParam(), true, false, Options(), ARES_OPT_FLAGS)
+  {
+  }
+
+private:
+  static ares_options *Options()
+  {
+    static ares_options opts{};
+    opts.flags = ARES_FLAG_EDNS;
+    return &opts;
+  }
+};
+
+TEST_P(MockTCPEDNSChannelTest, ConfirmedFallbackExpires)
+{
+  ASSERT_NE(nullptr, channel_);
+  auto *server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  ASSERT_NE(nullptr, server);
+  auto             &deadline        = server->tcp_edns.disabled_until;
+  const std::string opt             = " ADD:{'' MAXUDP=1232 OPT RCODE2=0 }";
+  const std::string missing_request = "REQ QRY RD  Q:{'missing.test' IN A}";
+  const auto        lookup          = [this](const char *name) {
+    HostResult result;
+    ares_gethostbyname(channel_, name, AF_INET, HostCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(0, result.timeouts_);
+    return result;
+  };
+
+  DNSPacket formerr;
+  formerr.set_response().set_rcode(FORMERR).add_question(
+    new DNSQuestion("missing.test", T_A));
+  DNSPacket missing;
+  missing.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("missing.test", T_A));
+  EXPECT_CALL(server_, OnRequest("missing.test", T_A))
+    .WillOnce(SetReplyExpRequest(&server_, &formerr, missing_request + opt))
+    .WillOnce(SetReplyExpRequest(&server_, &missing, missing_request));
+
+  ares_timeval_t earliest;
+  ares_timeval_t latest;
+  ares_tvnow(&earliest);
+  EXPECT_EQ(ARES_ENOTFOUND, lookup("missing.test.").status_);
+  ares_tvnow(&latest);
+  ares_timeval_add(&earliest, 300000);
+  ares_timeval_add(&latest, 300000);
+  ASSERT_TRUE(ares_timedout(&deadline, &earliest));
+  ASSERT_TRUE(ares_timedout(&latest, &deadline));
+
+  deadline.sec--;
+  const ares_timeval_t original = deadline;
+  DNSPacket            before;
+  before.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("before.test", T_A));
+  EXPECT_CALL(server_, OnRequest("before.test", T_A))
+    .WillOnce(SetReplyExpRequest(&server_, &before,
+                                 "REQ QRY RD  Q:{'before.test' IN A}"));
+  EXPECT_EQ(ARES_ENOTFOUND, lookup("before.test.").status_);
+  EXPECT_EQ(original.sec, deadline.sec);
+  EXPECT_EQ(original.usec, deadline.usec);
+
+  ares_tvnow(&deadline);
+  deadline.sec--;
+  DNSPacket after;
+  after.set_response()
+    .add_question(new DNSQuestion("after.test", T_A))
+    .add_answer(new DNSARR("after.test", 100, { 192, 0, 2, 1 }))
+    .add_additional(new DNSOptRR(0, 0, 0, 1232, {}, {}, false));
+  EXPECT_CALL(server_, OnRequest("after.test", T_A))
+    .WillOnce(SetReplyExpRequest(&server_, &after,
+                                 "REQ QRY RD  Q:{'after.test' IN A}" + opt));
+  const auto result = lookup("after.test.");
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.host_.addrs_, ::testing::ElementsAre("192.0.2.1"));
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPEDNSChannelTest,
+                         ::testing::ValuesIn(families), PrintFamily);
+
+TEST_F(DefaultChannelTest, TCPEDNSStateFollowsLinkLocalScope)
+{
+  ASSERT_NE(nullptr, channel_);
+  auto funcs            = channel_->sock_funcs;
+  funcs.aif_indextoname = [](unsigned int index, char *name, size_t len,
+                             void *) -> const char * {
+    switch (index) {
+      case 11:
+        ares_strcpy(name, "test-a", len);
+        return name;
+      case 12:
+        ares_strcpy(name, "test-b", len);
+        return name;
+      default:
+        return nullptr;
+    }
+  };
+  funcs.aif_nametoindex = [](const char *name, void *) {
+    if (ares_streq(name, "test-a") || ares_streq(name, "alias-a")) {
+      return 11u;
+    }
+    return ares_streq(name, "test-b") ? 12u : 0u;
+  };
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, nullptr));
+
+  const auto first_server = [this]() {
+    return static_cast<ares_server_t *>(
+      ares_slist_first_val(channel_->servers));
+  };
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "[fe80::1]:5353%11"));
+  ASSERT_NE(nullptr, first_server());
+  ASSERT_EQ(11u, first_server()->ll_scope);
+  ares_timeval_t deadline;
+  ares_tvnow(&deadline);
+  ares_timeval_add(&deadline, 300000);
+  first_server()->tcp_edns.disabled_until = deadline;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, "[fe80::1]:5353%alias-a"));
+  ASSERT_NE(nullptr, first_server());
+  EXPECT_EQ(11u, first_server()->ll_scope);
+  EXPECT_EQ(deadline.sec, first_server()->tcp_edns.disabled_until.sec);
+  EXPECT_EQ(deadline.usec, first_server()->tcp_edns.disabled_until.usec);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "[fe80::1]:5353%12"));
+  ASSERT_NE(nullptr, first_server());
+  EXPECT_EQ(12u, first_server()->ll_scope);
+  EXPECT_EQ(0, first_server()->tcp_edns.disabled_until.sec);
+  EXPECT_EQ(0u, first_server()->tcp_edns.disabled_until.usec);
+  EXPECT_EQ("[fe80::1]:5353%test-b", GetNameServers(channel_));
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel_, "[fe80::1]:5353%11,[fe80::1]:5353%12,"
+                                      "[fe80::1]:5353%alias-a"));
+  EXPECT_EQ("[fe80::1]:5353%test-a,[fe80::1]:5353%test-b",
+            GetNameServers(channel_));
+}
+
 #  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
     !defined(_WIN32)
 TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)

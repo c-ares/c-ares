@@ -528,10 +528,6 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
   entry->expire_ts = (time_t)now->sec + (time_t)ttl;
   entry->insert_ts = (time_t)now->sec;
 
-  /* The key was derived from the caller's request when the query was created.
-   * It must not be recomputed from query->query here: the EDNS fallback path
-   * strips the OPT record from that record before a successful retry, so a
-   * key derived from it would not match the one a later lookup computes. */
   entry->key = ares_strdup(key);
   if (entry->key == NULL) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */

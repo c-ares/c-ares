@@ -151,6 +151,11 @@ typedef struct {
   ares_timeval_t      unsupported_ts;
 } ares_cookie_t;
 
+typedef struct {
+  ares_timeval_t disabled_until;
+  ares_uint64_t  rejection_id;
+} ares_edns_state_t;
+
 struct ares_server {
   /* Configuration */
   size_t                idx;      /* index for server in system configuration */
@@ -176,6 +181,10 @@ struct ares_server {
 
   /*! RFC 7873/9018 DNS Cookies */
   ares_cookie_t         cookie;
+
+  /*! RFC 6891 6.2.2 temporary EDNS fallback, per transport */
+  ares_edns_state_t     udp_edns;
+  ares_edns_state_t     tcp_edns;
 
   /* Link back to owning channel */
   ares_channel_t       *channel;

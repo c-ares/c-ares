@@ -48,7 +48,9 @@ The \fBport\fP is optional, and will default to 53 or the value specified in
 \fBares_init_options(3)\fP.
 
 The \fBiface\fP is specific to IPv6 link-local servers (fe80::/10) and should
-not otherwise be used.
+not otherwise be used.  For a link-local address, the interface index is
+part of the server address.  The same address and port on two interfaces
+identify two servers.
 .RE
 
 \fInameserver\fP format examples:

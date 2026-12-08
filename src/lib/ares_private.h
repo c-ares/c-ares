@@ -145,6 +145,12 @@ W32_FUNC const char *_w32_GetHostsFile(void);
 struct ares_query;
 typedef struct ares_query ares_query_t;
 
+typedef enum {
+  ARES_EDNS_DEFAULT = 0,
+  ARES_EDNS_OMIT,
+  ARES_EDNS_CONFIRM
+} ares_edns_attempt_t;
+
 /* State to represent a DNS query */
 struct ares_query {
   /* Query ID from qbuf, for faster lookup, and current timeout */
@@ -179,6 +185,9 @@ struct ares_query {
   /* Query status */
   size_t        try_count; /* Number of times we tried this query already. */
   size_t        cookie_try_count; /* Attempt count for cookie resends */
+  ares_bool_t   edns_optional;
+  ares_edns_attempt_t edns_attempt;
+  ares_uint64_t       edns_rejection_id;
   ares_bool_t   using_tcp;
   ares_status_t error_status;
   size_t        timeouts;   /* number of timeouts we saw for this request */
@@ -253,6 +262,7 @@ struct ares_channeldata {
   /*! Monotonic source for ares_query_t.serial.  Never reused for the life of
    *  the channel, so a recycled query id cannot impersonate an older query. */
   size_t               query_serial;
+  ares_uint64_t        last_edns_rejection_id;
 
   /* Queries bucketed by timeout, for quickly handling timeouts: */
   ares_slist_t        *queries_by_timeout;
@@ -595,7 +605,8 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
 /*! Flags controlling behavior for ares_send_nolock() */
 typedef enum {
   ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
-  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_NORETRY = 1 << 1, /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_PROBE_EDNS_OPTIONAL = 1 << 2
 } ares_send_flags_t;
 
 /* Similar to ares_send_dnsrec() except does not take a channel lock, allows

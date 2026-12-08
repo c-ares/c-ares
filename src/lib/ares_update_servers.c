@@ -602,6 +602,17 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
   return port;
 }
 
+static ares_bool_t ares_server_matches_config(const ares_server_t  *server,
+                                              const ares_sconfig_t *config)
+{
+  return ares_addr_match(&server->addr, &config->addr) &&
+         server->ll_scope == config->ll_scope &&
+         server->tcp_port ==
+           ares_sconfig_get_port(server->channel, config, ARES_TRUE) &&
+         server->udp_port ==
+           ares_sconfig_get_port(server->channel, config, ARES_FALSE);
+}
+
 static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
                                            const ares_sconfig_t *s)
 {
@@ -611,19 +622,9 @@ static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
-    if (!ares_addr_match(&server->addr, &s->addr)) {
-      continue;
+    if (ares_server_matches_config(server, s)) {
+      return node;
     }
-
-    if (server->tcp_port != ares_sconfig_get_port(channel, s, ARES_TRUE)) {
-      continue;
-    }
-
-    if (server->udp_port != ares_sconfig_get_port(channel, s, ARES_FALSE)) {
-      continue;
-    }
-
-    return node;
   }
   return NULL;
 }
@@ -639,7 +640,8 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
        prev = ares_llist_node_prev(prev)) {
     const ares_sconfig_t *p = ares_llist_node_val(prev);
 
-    if (!ares_addr_match(&server->addr, &p->addr)) {
+    if (server->ll_scope != p->ll_scope ||
+        !ares_addr_match(&server->addr, &p->addr)) {
       continue;
     }
 
@@ -716,26 +718,15 @@ done:
 static ares_bool_t ares_server_in_newconfig(const ares_server_t *server,
                                             ares_llist_t        *srvlist)
 {
-  ares_llist_node_t    *node;
-  const ares_channel_t *channel = server->channel;
+  ares_llist_node_t *node;
 
   for (node = ares_llist_node_first(srvlist); node != NULL;
        node = ares_llist_node_next(node)) {
     const ares_sconfig_t *s = ares_llist_node_val(node);
 
-    if (!ares_addr_match(&server->addr, &s->addr)) {
-      continue;
+    if (ares_server_matches_config(server, s)) {
+      return ARES_TRUE;
     }
-
-    if (server->tcp_port != ares_sconfig_get_port(channel, s, ARES_TRUE)) {
-      continue;
-    }
-
-    if (server->udp_port != ares_sconfig_get_port(channel, s, ARES_FALSE)) {
-      continue;
-    }
-
-    return ARES_TRUE;
   }
 
   return ARES_FALSE;
@@ -827,12 +818,9 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
     if (snode != NULL) {
       ares_server_t *server = ares_slist_node_val(snode);
 
-      /* Copy over link-local settings.  Its possible some of this data has
-       * changed, maybe ...  */
       if (ares_strlen(sconfig->ll_iface)) {
         ares_strcpy(server->ll_iface, sconfig->ll_iface,
                     sizeof(server->ll_iface));
-        server->ll_scope = sconfig->ll_scope;
       }
 
       if (server->idx != idx) {

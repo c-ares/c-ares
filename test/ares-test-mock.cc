@@ -1292,10 +1292,6 @@ TEST_P(CacheQueriesTest, EdnsClientSubnetSeparateCacheEntries) {
   }
 }
 
-// A server answering an EDNS query with FORMERR makes c-ares strip the OPT
-// record from query->query and retry.  The cache key must not be derived from
-// that record afterwards, or the entry is stored under a key no later lookup
-// computes and the cache silently stops working for that name.
 TEST_P(CacheQueriesTest, EdnsFallbackStillCaches) {
   DNSPacket rspfail;
   rspfail.set_response().set_aa().set_rcode(FORMERR)
@@ -1890,27 +1886,348 @@ TEST_P(MockEDNSChannelTest, RetryWithoutEDNS) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+enum class EdnsOptions {
+  Any,
+  None,
+  Cookie
+};
+
+class EdnsQueryExpectation : public DNSQuestion {
+public:
+  EdnsQueryExpectation(const std::string &name, bool expect_edns,
+                       unsigned short           opt_flags     = 0,
+                       const std::vector<byte> &client_subnet = {},
+                       EdnsOptions              options = EdnsOptions::Any)
+    : DNSQuestion(name, T_A), expect_edns_(expect_edns), opt_flags_(opt_flags),
+      client_subnet_(client_subnet), options_(options)
+  {
+  }
+
+  std::vector<byte> data(const char              *request_name,
+                         const ares_dns_record_t *request) const override
+  {
+    CheckRequest(request);
+    return DNSQuestion::data(request_name, request);
+  }
+
+private:
+  void CheckRequest(const ares_dns_record_t *request) const
+  {
+    SCOPED_TRACE(name_);
+    ASSERT_NE(nullptr, request);
+    ASSERT_EQ(expect_edns_ ? 1U : 0U,
+              ares_dns_record_rr_cnt(request, ARES_SECTION_ADDITIONAL));
+    if (!expect_edns_) {
+      return;
+    }
+
+    const ares_dns_rr_t *opt =
+      ares_dns_record_rr_get_const(request, ARES_SECTION_ADDITIONAL, 0);
+    ASSERT_NE(nullptr, opt);
+    ASSERT_EQ(ARES_REC_TYPE_OPT, ares_dns_rr_get_type(opt));
+    EXPECT_EQ(0, ares_dns_rr_get_u8(opt, ARES_RR_OPT_VERSION));
+    EXPECT_EQ(opt_flags_, ares_dns_rr_get_u16(opt, ARES_RR_OPT_FLAGS));
+    if (options_ != EdnsOptions::Any) {
+      const bool expect_cookie = options_ == EdnsOptions::Cookie;
+      EXPECT_EQ(expect_cookie ? 1U : 0U,
+                ares_dns_rr_get_opt_cnt(opt, ARES_RR_OPT_OPTIONS));
+      EXPECT_EQ(expect_cookie ? ARES_TRUE : ARES_FALSE,
+                ares_dns_rr_get_opt_byid(opt, ARES_RR_OPT_OPTIONS,
+                                         ARES_OPT_PARAM_COOKIE, nullptr,
+                                         nullptr));
+    }
+    if (!client_subnet_.empty()) {
+      const unsigned char *value = nullptr;
+      size_t               len   = 0;
+      ASSERT_EQ(ARES_TRUE, ares_dns_rr_get_opt_byid(
+                             opt, ARES_RR_OPT_OPTIONS,
+                             ARES_OPT_PARAM_EDNS_CLIENT_SUBNET, &value, &len));
+      ASSERT_NE(nullptr, value);
+      EXPECT_THAT(client_subnet_, testing::ElementsAreArray(value, len));
+    }
+  }
+
+  bool              expect_edns_;
+  unsigned short    opt_flags_;
+  std::vector<byte> client_subnet_;
+  EdnsOptions       options_;
+};
+
+static DNSPacket EdnsReply(const std::string &name, bool expect_edns,
+                           int                      rcode   = NOERROR,
+                           const std::vector<byte> &address = {},
+                           EdnsOptions              options = EdnsOptions::Any)
+{
+  DNSPacket reply;
+  reply.set_response().set_rcode(rcode).add_question(
+    new EdnsQueryExpectation(name, expect_edns, 0, {}, options));
+  if (!address.empty()) {
+    reply.add_answer(new DNSARR(name, 100, address));
+  }
+  return reply;
+}
+
+static void ExpectEdnsLookup(MockChannelOptsTest &fixture,
+                             ares_channel_t *channel, const std::string &name,
+                             int status, const char *address = nullptr)
+{
+  SCOPED_TRACE(name);
+  HostResult        result;
+  const std::string absolute_name = name + ".";
+  ares_gethostbyname(channel, absolute_name.c_str(), AF_INET, HostCallback,
+                     &result);
+  fixture.Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(status, result.status_);
+  if (address != nullptr) {
+    EXPECT_THAT(result.host_.addrs_, testing::ElementsAre(address));
+  }
+}
+
+TEST_P(MockUDPChannelTest, EdnsFallbackLearnsServerCapability)
+{
+  auto formerr = EdnsReply("first.example", true, FORMERR);
+  auto retry   = EdnsReply("first.example", false, NOERROR, { 1, 2, 3, 4 });
+  auto next    = EdnsReply("second.example", false, NOERROR, { 2, 3, 4, 5 });
+
+  testing::InSequence sequence;
+  EXPECT_CALL(server_, OnRequest("first.example", T_A))
+    .WillOnce(SetReply(&server_, &formerr))
+    .WillOnce(SetReply(&server_, &retry));
+  EXPECT_CALL(server_, OnRequest("second.example", T_A))
+    .WillOnce(SetReply(&server_, &next));
+
+  ExpectEdnsLookup(*this, channel_, "first.example", ARES_SUCCESS, "1.2.3.4");
+  ExpectEdnsLookup(*this, channel_, "second.example", ARES_SUCCESS, "2.3.4.5");
+}
+
+TEST_P(MockUDPChannelTest, EdnsFallbackStaysClassicAfterServfail)
+{
+  auto formerr  = EdnsReply("first.example", true, FORMERR);
+  auto servfail = EdnsReply("first.example", false, SERVFAIL);
+  auto retry    = EdnsReply("first.example", false, NOERROR, { 1, 2, 3, 4 });
+  auto next     = EdnsReply("second.example", true, NOERROR, { 2, 3, 4, 5 });
+
+  testing::InSequence sequence;
+  EXPECT_CALL(server_, OnRequest("first.example", T_A))
+    .WillOnce(SetReply(&server_, &formerr))
+    .WillOnce(SetReply(&server_, &servfail))
+    .WillOnce(SetReply(&server_, &retry));
+  EXPECT_CALL(server_, OnRequest("second.example", T_A))
+    .WillOnce(SetReply(&server_, &next));
+
+  ExpectEdnsLookup(*this, channel_, "first.example", ARES_SUCCESS, "1.2.3.4");
+  ExpectEdnsLookup(*this, channel_, "second.example", ARES_SUCCESS, "2.3.4.5");
+}
+
+TEST_P(MockUDPChannelTest, EdnsFallbackIsSpecificToTransport)
+{
+  servers_.emplace_back(new NiceMockServer(GetParam(), 0));
+  if (server_.udpport() == servers_.back()->tcpport()) {
+    servers_.emplace_back(new NiceMockServer(GetParam(), 0));
+  }
+  auto &tcp_server = *servers_.back();
+  ASSERT_NE(server_.udpport(), tcp_server.tcpport());
+
+  struct ares_addr_port_node server = {};
+  server.family                     = GetParam();
+  server.udp_port                   = server_.udpport();
+  server.tcp_port                   = tcp_server.tcpport();
+  if (server.family == AF_INET) {
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "127.0.0.1", &server.addr.addr4));
+  } else {
+    ASSERT_EQ(1, ares_inet_pton(AF_INET6, "::1", &server.addr.addr6));
+  }
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports(channel_, &server));
+
+  auto formerr   = EdnsReply("first.example", true, FORMERR);
+  auto retry     = EdnsReply("first.example", false, NOERROR, { 1, 2, 3, 4 });
+  auto truncated = EdnsReply("second.example", false);
+  auto tcp_reply = EdnsReply("second.example", true, NOERROR, { 2, 3, 4, 5 });
+  truncated.set_tc();
+
+  testing::InSequence sequence;
+  EXPECT_CALL(server_, OnRequest("first.example", T_A))
+    .WillOnce(SetReply(&server_, &formerr))
+    .WillOnce(SetReply(&server_, &retry));
+  EXPECT_CALL(server_, OnRequest("second.example", T_A))
+    .WillOnce(SetReply(&server_, &truncated));
+  EXPECT_CALL(tcp_server, OnRequest("second.example", T_A))
+    .WillOnce(SetReply(&tcp_server, &tcp_reply));
+
+  ExpectEdnsLookup(*this, channel_, "first.example", ARES_SUCCESS, "1.2.3.4");
+  ExpectEdnsLookup(*this, channel_, "second.example", ARES_SUCCESS, "2.3.4.5");
+}
+
+TEST_P(MockUDPChannelTest, EdnsFallbackKeepsExplicitOpt)
+{
+  auto formerr = EdnsReply("first.example", true, FORMERR);
+  auto retry   = EdnsReply("first.example", false, NOERROR, { 1, 2, 3, 4 });
+  auto plain   = EdnsReply("plain.example", false, NOERROR, { 2, 3, 4, 5 });
+  auto next    = EdnsReply("next.example", true, NOERROR, { 3, 4, 5, 6 });
+  testing::InSequence sequence;
+  EXPECT_CALL(server_, OnRequest("first.example", T_A))
+    .WillOnce(SetReply(&server_, &formerr))
+    .WillOnce(SetReply(&server_, &retry));
+  EXPECT_CALL(server_, OnRequest("plain.example", T_A))
+    .WillOnce(SetReply(&server_, &plain));
+
+  ExpectEdnsLookup(*this, channel_, "first.example", ARES_SUCCESS, "1.2.3.4");
+  ExpectEdnsLookup(*this, channel_, "plain.example", ARES_SUCCESS, "2.3.4.5");
+
+  const struct {
+    const char       *name;
+    unsigned short    opt_flags;
+    std::vector<byte> client_subnet;
+    ares_dns_rcode_t  rcode;
+  } cases[] = {
+    { "dnssec.example", 0x8000, {},                         ARES_RCODE_FORMERR },
+    { "subnet.example", 0,      { 0, 1, 24, 0, 192, 0, 2 }, ARES_RCODE_NOERROR },
+  };
+
+  for (const auto &test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    DNSPacket reply;
+    reply.set_response()
+      .set_rcode(test_case.rcode)
+      .add_question(new EdnsQueryExpectation(
+        test_case.name, true, test_case.opt_flags, test_case.client_subnet));
+    const bool valid_edns = test_case.rcode == ARES_RCODE_NOERROR;
+    if (valid_edns) {
+      reply.add_answer(new DNSARR(test_case.name, 100, { 2, 3, 4, 5 }))
+        .add_additional(new DNSOptRR(0, 0, 0, 1232, {}, {}, false));
+    }
+    EXPECT_CALL(server_, OnRequest(test_case.name, T_A))
+      .Times(1)
+      .WillOnce(SetReply(&server_, &reply));
+
+    AresDnsRecord  request;
+    ares_dns_rr_t *opt = nullptr;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_record_create(&request.dnsrec_, 0, ARES_FLAG_RD,
+                                     ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_record_query_add(request.dnsrec_, test_case.name,
+                                        ARES_REC_TYPE_A, ARES_CLASS_IN));
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                              &opt, request.dnsrec_, ARES_SECTION_ADDITIONAL,
+                              "", ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_u16(opt, ARES_RR_OPT_UDP_SIZE, 1232));
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_u16(opt, ARES_RR_OPT_FLAGS, test_case.opt_flags));
+    if (!test_case.client_subnet.empty()) {
+      ASSERT_EQ(ARES_SUCCESS,
+                ares_dns_rr_set_opt(opt, ARES_RR_OPT_OPTIONS,
+                                    ARES_OPT_PARAM_EDNS_CLIENT_SUBNET,
+                                    test_case.client_subnet.data(),
+                                    test_case.client_subnet.size()));
+    }
+
+    QueryResult result;
+    ASSERT_EQ(ARES_SUCCESS, ares_send_dnsrec(channel_, request.dnsrec_,
+                                             QueryCallback, &result, nullptr));
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    server_.SetReply(nullptr);
+    ASSERT_NE(nullptr, result.dnsrec_.dnsrec_);
+    EXPECT_EQ(test_case.rcode,
+              ares_dns_record_get_rcode(result.dnsrec_.dnsrec_));
+    EXPECT_EQ(
+      valid_edns ? 1U : 0U,
+      ares_dns_record_rr_cnt(result.dnsrec_.dnsrec_, ARES_SECTION_ADDITIONAL));
+  }
+
+  EXPECT_CALL(server_, OnRequest("next.example", T_A))
+    .WillOnce(SetReply(&server_, &next));
+  ExpectEdnsLookup(*this, channel_, "next.example", ARES_SUCCESS, "3.4.5.6");
+}
+
+TEST_P(MockUDPChannelTest, EdnsFallbackKeepsNewerPositiveEvidence)
+{
+  auto formerr  = EdnsReply("first.example", true, FORMERR);
+  auto positive = EdnsReply("positive.example", true, NOERROR, { 2, 3, 4, 5 });
+  auto retry    = EdnsReply("first.example", false, NOERROR, { 1, 2, 3, 4 });
+  auto next     = EdnsReply("next.example", true, NOERROR, { 3, 4, 5, 6 });
+  positive.add_additional(new DNSOptRR(0, 0, 0, 1232, {}, {}, false));
+
+  QueryResult         positive_result;
+  testing::InSequence sequence;
+  EXPECT_CALL(server_, OnRequest("first.example", T_A))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() {
+                      EXPECT_EQ(ARES_SUCCESS,
+                                ares_query_dnsrec(
+                                  channel_, "positive.example", ARES_CLASS_IN,
+                                  ARES_REC_TYPE_A, QueryCallback,
+                                  &positive_result, nullptr));
+                    }),
+                    SetReply(&server_, &formerr)));
+  EXPECT_CALL(server_, OnRequest("positive.example", T_A))
+    .WillOnce(SetReply(&server_, &positive));
+  EXPECT_CALL(server_, OnRequest("first.example", T_A))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() {
+                      EXPECT_TRUE(positive_result.done_);
+                      EXPECT_EQ(ARES_SUCCESS, positive_result.status_);
+                    }),
+                    SetReply(&server_, &retry)));
+  EXPECT_CALL(server_, OnRequest("next.example", T_A))
+    .WillOnce(SetReply(&server_, &next));
+
+  ExpectEdnsLookup(*this, channel_, "first.example", ARES_SUCCESS, "1.2.3.4");
+  ExpectEdnsLookup(*this, channel_, "next.example", ARES_SUCCESS, "3.4.5.6");
+}
 
 // Issue #911
 TEST_P(MockUDPChannelTest, RetryWithoutEDNSNonCompliant) {
-  DNSPacket rspfail;
-  rspfail.set_response().set_aa().set_rcode(FORMERR)
-    .add_question(new DNSQuestion("www.google.com", T_A))
-    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, { }, false));
-  DNSPacket rspok;
-  rspok.set_response()
-    .add_question(new DNSQuestion("www.google.com", T_A))
-    .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}));
+  auto rspfail =
+    EdnsReply("www.google.com", true, FORMERR, {}, EdnsOptions::Cookie);
+  auto rspok = EdnsReply("www.google.com", false, NOERROR, { 1, 2, 3, 4 });
+  auto bare  = EdnsReply("bare.example", true, FORMERR, {}, EdnsOptions::None);
+  auto next =
+    EdnsReply("next.example", true, NOERROR, { 2, 3, 4, 5 }, EdnsOptions::None);
+  rspfail.set_aa().add_additional(new DNSOptRR(0, 0, 0, 1280, {}, {}, false));
+  bare.add_additional(new DNSOptRR(0, 0, 0, 1280, {}, {}, false));
+
+  testing::InSequence sequence;
   EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
     .WillOnce(SetReply(&server_, &rspfail))
     .WillOnce(SetReply(&server_, &rspok));
+  EXPECT_CALL(server_, OnRequest("bare.example", T_A))
+    .Times(1)
+    .WillOnce(SetReply(&server_, &bare));
+  EXPECT_CALL(server_, OnRequest("next.example", T_A))
+    .WillOnce(SetReply(&server_, &next));
+
   HostResult result;
   ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
   std::stringstream ss;
   ss << result.host_;
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+
+  QueryResult bare_result;
+  auto        callback = [](void *arg, ares_status_t status, size_t timeouts,
+                            const ares_dns_record_t *dnsrec) {
+    EXPECT_FALSE(static_cast<QueryResult *>(arg)->done_);
+    QueryCallback(arg, status, timeouts, dnsrec);
+  };
+  ASSERT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, "bare.example",
+                                            ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                            callback, &bare_result, nullptr));
+  Process();
+  EXPECT_TRUE(bare_result.done_);
+  EXPECT_EQ(ARES_EFORMERR, bare_result.status_);
+  EXPECT_EQ(0U, bare_result.timeouts_);
+  ASSERT_NE(nullptr, bare_result.dnsrec_.dnsrec_);
+  EXPECT_EQ(ARES_RCODE_FORMERR,
+            ares_dns_record_get_rcode(bare_result.dnsrec_.dnsrec_));
+  EXPECT_EQ(1U, ares_dns_record_rr_cnt(bare_result.dnsrec_.dnsrec_,
+                                       ARES_SECTION_ADDITIONAL));
+
+  ExpectEdnsLookup(*this, channel_, "next.example", ARES_SUCCESS, "2.3.4.5");
 }
 
 TEST_P(MockChannelTest, SearchDomains) {
@@ -3126,6 +3443,38 @@ public:
 private:
   struct ares_options opts_;
 };
+
+TEST_P(MockUDPSingleTryTest, FailedEdnsFallbackDoesNotLearnServerCapability)
+{
+  const struct {
+    const char *failed_name;
+    const char *next_name;
+    int         rcode;
+    int         status;
+  } cases[] = {
+    { "formerr.example",  "after-formerr.example",  FORMERR,  ARES_EFORMERR  },
+    { "servfail.example", "after-servfail.example", SERVFAIL, ARES_ESERVFAIL },
+  };
+
+  for (const auto &test_case : cases) {
+    SCOPED_TRACE(test_case.failed_name);
+    auto formerr = EdnsReply(test_case.failed_name, true, FORMERR);
+    auto retry   = EdnsReply(test_case.failed_name, false, test_case.rcode);
+    auto next = EdnsReply(test_case.next_name, true, NOERROR, { 2, 3, 4, 5 });
+
+    testing::InSequence sequence;
+    EXPECT_CALL(server_, OnRequest(test_case.failed_name, T_A))
+      .WillOnce(SetReply(&server_, &formerr))
+      .WillOnce(SetReply(&server_, &retry));
+    EXPECT_CALL(server_, OnRequest(test_case.next_name, T_A))
+      .WillOnce(SetReply(&server_, &next));
+
+    ExpectEdnsLookup(*this, channel_, test_case.failed_name, test_case.status);
+    ExpectEdnsLookup(*this, channel_, test_case.next_name, ARES_SUCCESS,
+                     "2.3.4.5");
+    server_.SetReply(nullptr);
+  }
+}
 
 // ares_cancel() and ares_destroy() free a query themselves rather than going
 // through end_query().  Both used to invoke the application callback while the
@@ -6702,6 +7051,26 @@ class ReplyConnMultiMockTest
  private:
   struct ares_options opts_;
 };
+
+TEST_P(ReplyConnMultiMockTest, EdnsFallbackIsSpecificToServer)
+{
+  auto formerr  = EdnsReply("first.example", true, FORMERR);
+  auto retry    = EdnsReply("first.example", false, NOERROR, { 1, 2, 3, 4 });
+  auto servfail = EdnsReply("second.example", false, SERVFAIL);
+  auto next     = EdnsReply("second.example", true, NOERROR, { 2, 3, 4, 5 });
+
+  testing::InSequence sequence;
+  EXPECT_CALL(*servers_[0], OnRequest("first.example", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &formerr))
+    .WillOnce(SetReply(servers_[0].get(), &retry));
+  EXPECT_CALL(*servers_[0], OnRequest("second.example", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &servfail));
+  EXPECT_CALL(*servers_[1], OnRequest("second.example", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &next));
+
+  ExpectEdnsLookup(*this, channel_, "first.example", ARES_SUCCESS, "1.2.3.4");
+  ExpectEdnsLookup(*this, channel_, "second.example", ARES_SUCCESS, "2.3.4.5");
+}
 
 static std::string ReplyConnFirstA(const QueryResult &result)
 {

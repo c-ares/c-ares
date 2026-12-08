@@ -93,6 +93,14 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
 ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
                                      ares_buf_t              *buf);
 
+/*! Write a length-prefixed DNS message without its additional section.
+ *  \param[in] dnsrec Message to serialize.
+ *  \param[in,out] buf Output buffer to append to.
+ *  \return ARES_SUCCESS on success, otherwise an error status. */
+ares_status_t
+  ares_dns_write_buf_tcp_no_additional(const ares_dns_record_t *dnsrec,
+                                       ares_buf_t              *buf);
+
 /*! Create a DNS record object for a query. The arguments are the same as
  *  those for ares_create_query().
  *

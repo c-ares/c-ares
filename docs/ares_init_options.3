@@ -124,8 +124,13 @@ in the request.  Primarily useful for writing clients which might be
 used to test or debug name servers.
 .TP 23
 .B ARES_FLAG_EDNS
-Include an EDNS pseudo-resource record (RFC 2671) in generated requests.  As of
+Request EDNS(0) (RFC 6891) in generated queries.  As of
 v1.22, this is on by default if flags are otherwise not set.
+If a server returns FORMERR without OPT, c-ares retries an eligible query
+using classic DNS.  A complete NOERROR or NXDOMAIN reply to that retry lets
+c-ares use classic DNS for subsequent eligible queries to that server over
+the same transport for five minutes.  A successful EDNS exchange restores
+EDNS immediately.
 .TP 23
 .B ARES_FLAG_NO_DFLT_SVR
 Do not attempt to add a default local named server if there are no other

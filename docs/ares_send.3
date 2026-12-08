@@ -152,6 +152,12 @@ Unlike other query functions in the ares library, however,
 the reply packet to determine the error status, so a callback status of
 .B ARES_SUCCESS
 does not reflect as much about the response as for other query functions.
+.PP
+If the request sets an EDNS flag such as DNSSEC OK, or includes a
+caller-supplied EDNS option, c-ares preserves its EDNS requirement.
+If the server returns FORMERR, the callback receives that DNS response
+with status
+.BR ARES_SUCCESS .
 
 .SH AVAILABILITY
 \fBares_send_dnsrec(3)\fP was introduced in c-ares 1.28.0.

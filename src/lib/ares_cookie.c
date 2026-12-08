@@ -408,7 +408,9 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     return ARES_EBADRESP;
   }
 
-  req_cookie = ares_dns_cookie_fetch(dnsreq, &req_cookie_len);
+  req_cookie = query->edns_attempt == ARES_EDNS_DEFAULT
+                 ? ares_dns_cookie_fetch(dnsreq, &req_cookie_len)
+                 : NULL;
 
   /* Didn't request cookies, so we can stop evaluating */
   if (req_cookie == NULL) {

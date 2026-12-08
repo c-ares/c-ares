@@ -1519,6 +1519,21 @@ done:
   return status;
 }
 
+ares_status_t
+  ares_dns_write_buf_tcp_no_additional(const ares_dns_record_t *dnsrec,
+                                       ares_buf_t              *buf)
+{
+  ares_dns_record_t view;
+
+  if (dnsrec == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  view    = *dnsrec;
+  view.ar = NULL;
+  return ares_dns_write_buf_tcp(&view, buf);
+}
+
 ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,
                              unsigned char **buf, size_t *buf_len)
 {

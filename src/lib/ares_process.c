@@ -1003,76 +1003,70 @@ done:
   return ARES_SUCCESS;
 }
 
-static ares_status_t rewrite_without_edns(ares_query_t *query)
+#define EDNS_UNSUPPORTED_TIMEOUT_MS (300 * 1000)
+
+static ares_edns_state_t *ares_conn_edns_state(ares_conn_t *conn)
 {
-  ares_status_t status = ARES_SUCCESS;
-  size_t        i;
-  ares_bool_t   found_opt_rr = ARES_FALSE;
-
-  /* Find and remove the OPT RR record */
-  for (i = 0; i < ares_dns_record_rr_cnt(query->query, ARES_SECTION_ADDITIONAL);
-       i++) {
-    const ares_dns_rr_t *rr;
-    rr = ares_dns_record_rr_get(query->query, ARES_SECTION_ADDITIONAL, i);
-    if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_OPT) {
-      ares_dns_record_rr_del(query->query, ARES_SECTION_ADDITIONAL, i);
-      found_opt_rr = ARES_TRUE;
-      break;
-    }
-  }
-
-  if (!found_opt_rr) {
-    status = ARES_EFORMERR;
-    goto done;
-  }
-
-done:
-  return status;
+  return (conn->flags & ARES_CONN_FLAG_TCP) ? &conn->server->tcp_edns
+                                            : &conn->server->udp_edns;
 }
 
-static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
-                                       const ares_dns_record_t *rsp)
+static ares_bool_t ares_edns_response_complete(const ares_dns_record_t *rsp)
 {
-  const ares_dns_rr_t *rr;
+  return ares_dns_record_get_opcode(rsp) == ARES_OPCODE_QUERY &&
+         (ares_dns_record_get_flags(rsp) & (ARES_FLAG_QR | ARES_FLAG_TC)) ==
+           ARES_FLAG_QR;
+}
 
-  /* If we use EDNS and server answers with FORMERR without an OPT RR, the
-   * protocol extension is not understood by the responder. We must retry the
-   * query without EDNS enabled. */
-  if (ares_dns_record_get_rcode(rsp) != ARES_RCODE_FORMERR) {
-    return ARES_FALSE;
+static ares_edns_attempt_t ares_edns_fallback(const ares_query_t      *query,
+                                              const ares_dns_record_t *rsp)
+{
+  const ares_dns_rr_t *opt;
+
+  if (!query->edns_optional || query->edns_attempt != ARES_EDNS_DEFAULT ||
+      ares_dns_record_get_rcode(rsp) != ARES_RCODE_FORMERR ||
+      !ares_edns_response_complete(rsp)) {
+    return ARES_EDNS_DEFAULT;
   }
 
-  rr = ares_dns_get_opt_rr_const(req);
-  if (rr == NULL) {
-    /* We didn't send EDNS */
-    return ARES_FALSE;
-  }
-
+  /* RFC 6891 section 7 identifies FORMERR without OPT as an EDNS rejection. */
   if (ares_dns_get_opt_rr_const(rsp) == NULL) {
-    /* Spec says EDNS won't be echo'd back on non-supporting servers, so
-     * retry without EDNS */
-    return ARES_TRUE;
+    return ARES_EDNS_CONFIRM;
   }
 
-  /* As per issue #911 some non-compliant servers that do indeed support EDNS
-   * but don't support unrecognized option codes exist.  At this point we
-   * expect them to have also returned an EDNS opt record, but we may remove
-   * that check in the future. Lets detect this situation if we're sending
-   * option codes */
-  if (ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS) == 0) {
-    /* We didn't send any option codes */
-    return ARES_FALSE;
+  /* Issue #911: a server may echo OPT and reject an unrecognized option. */
+  opt = ares_dns_get_opt_rr_const(query->query);
+  if (ares_dns_rr_get_opt_cnt(opt, ARES_RR_OPT_OPTIONS) != 0) {
+    return ARES_EDNS_OMIT;
   }
 
-  if (ares_dns_get_opt_rr_const(rsp) != NULL) {
-    /* At this time we're requiring the server to respond with EDNS opt
-     * records since that's what has been observed in the field.  We might
-     * find in the future we have to remove this, who knows. Lets go
-     * ahead and force a retry without EDNS*/
-    return ARES_TRUE;
-  }
+  return ARES_EDNS_DEFAULT;
+}
 
-  return ARES_FALSE;
+static void ares_edns_record_result(ares_conn_t             *conn,
+                                    const ares_query_t      *query,
+                                    const ares_dns_record_t *rsp,
+                                    const ares_timeval_t    *now)
+{
+  ares_edns_state_t   *state = ares_conn_edns_state(conn);
+  ares_dns_rcode_t     rcode = ares_dns_record_get_rcode(rsp);
+  const ares_dns_rr_t *opt;
+
+  if (state->rejection_id == 0 ||
+      (rcode != ARES_RCODE_NOERROR && rcode != ARES_RCODE_NXDOMAIN) ||
+      !ares_edns_response_complete(rsp)) {
+    return;
+  }
+  opt = ares_dns_get_opt_rr_const(rsp);
+  if (query->edns_attempt == ARES_EDNS_DEFAULT && opt != NULL &&
+      ares_dns_rr_get_u8(opt, ARES_RR_OPT_VERSION) == 0 &&
+      ares_dns_get_opt_rr_const(query->query) != NULL) {
+    memset(state, 0, sizeof(*state));
+  } else if (query->edns_attempt == ARES_EDNS_CONFIRM && opt == NULL &&
+             query->edns_rejection_id == state->rejection_id) {
+    state->disabled_until = *now;
+    ares_timeval_add(&state->disabled_until, EDNS_UNSUPPORTED_TIMEOUT_MS);
+  }
 }
 
 /* Handle an answer from a server. This must NEVER cleanup the
@@ -1091,6 +1085,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_dns_record_t *rdnsrec = NULL;
   ares_status_t      status;
   ares_bool_t        is_cached = ARES_FALSE;
+  ares_edns_attempt_t edns_attempt;
 
   /* UDP can have 0-byte messages, drop them to the ground */
   if (alen == 0) {
@@ -1158,18 +1153,17 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_llist_node_destroy(query->node_queries_to_conn);
   query->node_queries_to_conn = NULL;
 
-  /* There are old servers that don't understand EDNS at all, then some servers
-   * that have non-compliant implementations.  Lets try to detect this sort
-   * of thing. */
-  if (issue_might_be_edns(query->query, rdnsrec)) {
-    status = rewrite_without_edns(query);
-    if (status != ARES_SUCCESS) {
-      end_query(channel, server, query, status, NULL, requeue);
-      goto cleanup;
-    }
-
-    /* Requeue to same server */
+  edns_attempt = ares_edns_fallback(query, rdnsrec);
+  if (edns_attempt != ARES_EDNS_DEFAULT) {
     status = ares_append_requeue(requeue, query, server);
+    if (status == ARES_SUCCESS) {
+      ares_edns_state_t *state = ares_conn_edns_state(conn);
+      while (state->rejection_id == 0) {
+        state->rejection_id = ++channel->last_edns_rejection_id;
+      }
+      query->edns_attempt      = edns_attempt;
+      query->edns_rejection_id = state->rejection_id;
+    }
     goto cleanup;
   }
 
@@ -1221,6 +1215,8 @@ static ares_status_t process_answer(ares_channel_t      *channel,
       goto cleanup;
     }
   }
+
+  ares_edns_record_result(conn, query, rdnsrec, now);
 
   /* If cache insertion was successful, it took ownership.  We ignore
    * other cache insertion failures. */
@@ -1390,6 +1386,7 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
   ares_timeval_t       now;
   ares_slist_node_t   *node;
   ares_server_t       *probe_server = NULL;
+  ares_send_flags_t    flags = ARES_SEND_FLAG_NOCACHE | ARES_SEND_FLAG_NORETRY;
 
   if (ares_dns_record_get_opcode(query->query) != ARES_OPCODE_QUERY) {
     return;
@@ -1437,9 +1434,11 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
    * the cache or allowing retries.  We want to make sure it only attempts to
    * use the server in question */
   probe_server->probe_pending = ARES_TRUE;
-  ares_send_nolock(channel, probe_server,
-                   ARES_SEND_FLAG_NOCACHE | ARES_SEND_FLAG_NORETRY,
-                   query->query, server_probe_cb, NULL, NULL);
+  if (query->edns_optional) {
+    flags |= ARES_SEND_FLAG_PROBE_EDNS_OPTIONAL;
+  }
+  ares_send_nolock(channel, probe_server, flags, query->query, server_probe_cb,
+                   NULL, NULL);
 }
 
 static size_t ares_calc_query_timeout(const ares_query_t   *query,
@@ -1549,14 +1548,26 @@ static ares_status_t ares_conn_query_write(ares_conn_t          *conn,
   ares_channel_t *channel = server->channel;
   ares_status_t   status;
 
-  status = ares_cookie_apply(query->query, conn, now);
-  if (status != ARES_SUCCESS) {
-    return status;
+  if (query->edns_optional && query->edns_attempt == ARES_EDNS_DEFAULT) {
+    const ares_edns_state_t *state = ares_conn_edns_state(conn);
+    if ((query->edns_rejection_id != 0 &&
+         query->edns_rejection_id == state->rejection_id) ||
+        !ares_timedout(now, &state->disabled_until)) {
+      query->edns_attempt = ARES_EDNS_OMIT;
+    }
   }
 
   /* We write using the TCP format even for UDP, we just strip the length
    * before putting on the wire */
-  status = ares_dns_write_buf_tcp(query->query, conn->out_buf);
+  if (query->edns_attempt == ARES_EDNS_DEFAULT) {
+    status = ares_cookie_apply(query->query, conn, now);
+    if (status != ARES_SUCCESS) {
+      return status;
+    }
+    status = ares_dns_write_buf_tcp(query->query, conn->out_buf);
+  } else {
+    status = ares_dns_write_buf_tcp_no_additional(query->query, conn->out_buf);
+  }
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -1644,6 +1655,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   if (requested_server != NULL) {
     server = requested_server;
   } else {
+    query->edns_attempt = ARES_EDNS_DEFAULT;
     /* If rotate is turned on, do a random selection */
     if (channel->rotate) {
       server = ares_random_server(channel);

@@ -108,6 +108,34 @@ done:
   return status;
 }
 
+static ares_bool_t
+  ares_query_allows_edns_fallback(const ares_dns_record_t *dnsrec)
+{
+  const ares_dns_rr_t *opt;
+
+  /* RFC 6891 6.2.2 limits fallback to requests that do not require EDNS. */
+  if (ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ADDITIONAL) != 1 ||
+      ares_dns_record_get_opcode(dnsrec) != ARES_OPCODE_QUERY ||
+      ares_dns_record_get_rcode(dnsrec) != ARES_RCODE_NOERROR ||
+      (ares_dns_record_get_flags(dnsrec) & (ARES_FLAG_QR | ARES_FLAG_TC)) ||
+      ares_dns_record_query_cnt(dnsrec) != 1 ||
+      ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER) != 0 ||
+      ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_AUTHORITY) != 0) {
+    return ARES_FALSE;
+  }
+
+  opt = ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ADDITIONAL, 0);
+  if (ares_dns_rr_get_type(opt) != ARES_REC_TYPE_OPT ||
+      !ares_streq(ares_dns_rr_get_name(opt), "") ||
+      ares_dns_rr_get_u8(opt, ARES_RR_OPT_VERSION) != 0 ||
+      ares_dns_rr_get_u16(opt, ARES_RR_OPT_FLAGS) != 0 ||
+      ares_dns_rr_get_opt_cnt(opt, ARES_RR_OPT_OPTIONS) != 0) {
+    return ARES_FALSE;
+  }
+
+  return ARES_TRUE;
+}
+
 ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_send_flags_t        flags,
                                const ares_dns_record_t *dnsrec,
@@ -149,15 +177,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     return ARES_ENOSERVER;
   }
 
-  /* Derive the cache key once, from the caller's request, and only when the
-   * cache is actually on.  The send path may mutate query->query afterwards
-   * -- the EDNS fallback strips its OPT record -- and a key derived from it
-   * later would not match.  ares_init_options() always creates the cache
-   * object, so a zero maximum TTL is what "off" means.
-   *
-   * Only QUERY responses are cached.  The other opcodes are not identified by
-   * the question alone: an UPDATE (RFC 2136) also carries its prerequisites
-   * and changes in the update section. */
+  /* Only QUERY responses are cached.  A question-only key would miss the
+   * prerequisites and changes carried in separate sections of an UPDATE
+   * request (RFC 2136 section 2). */
   if (channel->qcache_max_ttl > 0 &&
       ares_dns_record_get_opcode(dnsrec) == ARES_OPCODE_QUERY) {
     qcache_key = ares_qcache_calc_key(dnsrec);
@@ -229,6 +251,12 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   }
 
   ares_dns_record_set_id(query->query, id);
+
+  if (server == NULL) {
+    query->edns_optional = ares_query_allows_edns_fallback(query->query);
+  } else if (flags & ARES_SEND_FLAG_PROBE_EDNS_OPTIONAL) {
+    query->edns_optional = ARES_TRUE;
+  }
 
   if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
     status = ares_apply_dns0x20(channel, query->query);
