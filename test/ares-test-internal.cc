@@ -5821,6 +5821,96 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
   EXPECT_EQ(nullptr, parts);
   EXPECT_EQ((size_t)0, n);
 }
+
+TEST_F(LibraryTest, DnsMultistringParseBufSliceBounds) {
+  // Intentional non-dereferenced sentinel pointer to verify entry-nulling of
+  // *strs across early-return error paths without leaking heap memory.
+  ares_dns_multistring_t * const kSentinel =
+    reinterpret_cast<ares_dns_multistring_t *>(1);
+  ares_dns_multistring_t *strs         = kSentinel;
+  ares_buf_t             *buf          = nullptr;
+  size_t                  combined_len = 0;
+  const unsigned char    *combined     = nullptr;
+
+  // NULL buffer returns ARES_EFORMERR and clears *strs.
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_dns_multistring_parse_buf(nullptr, 4, &strs, ARES_FALSE));
+  EXPECT_EQ(nullptr, strs);
+
+  // Exact full-buffer fit (remaining_len == orig_len) including an empty
+  // character-string segment (len == 0) and exact final boundary
+  // (len == remaining_len - consumed).
+  const unsigned char exact_fit[] = { 0, 2, 'o', 'k' };
+  buf = ares_buf_create_const(exact_fit, sizeof(exact_fit));
+  ASSERT_NE(nullptr, buf);
+  strs = kSentinel;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, 0, &strs, ARES_TRUE));
+  EXPECT_EQ(nullptr, strs);
+  strs = kSentinel;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, sizeof(exact_fit) + 1, &strs,
+                                           ARES_TRUE));
+  EXPECT_EQ(nullptr, strs);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, sizeof(exact_fit) + 1, nullptr,
+                                           ARES_FALSE));
+  EXPECT_EQ(sizeof(exact_fit), ares_buf_len(buf));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_multistring_parse_buf(buf, sizeof(exact_fit), &strs,
+                                           ARES_TRUE));
+  ASSERT_NE(nullptr, strs);
+  EXPECT_EQ((size_t)2, ares_dns_multistring_cnt(strs));
+  combined = ares_dns_multistring_combined(strs, &combined_len);
+  ASSERT_NE(nullptr, combined);
+  EXPECT_EQ((size_t)2, combined_len);
+  EXPECT_EQ(0, memcmp(combined, "ok", 2));
+  EXPECT_EQ((size_t)0, ares_buf_len(buf));
+  ares_dns_multistring_destroy(strs);
+  strs = nullptr;
+  ares_buf_destroy(buf);
+
+  // Valid sub-slice (remaining_len < orig_len) leaves trailing bytes intact.
+  const unsigned char valid_with_tail[] = {
+    2, 'h', 'i', 1, '!', 0xFF, 0xFE, 0xFD, 0xFC
+  };
+  buf = ares_buf_create_const(valid_with_tail, sizeof(valid_with_tail));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_multistring_parse_buf(buf, 5, &strs, ARES_TRUE));
+  ASSERT_NE(nullptr, strs);
+  EXPECT_EQ((size_t)2, ares_dns_multistring_cnt(strs));
+  combined = ares_dns_multistring_combined(strs, &combined_len);
+  ASSERT_NE(nullptr, combined);
+  EXPECT_EQ((size_t)3, combined_len);
+  EXPECT_EQ(0, memcmp(combined, "hi!", 3));
+  EXPECT_EQ((size_t)4, ares_buf_len(buf));
+  ares_dns_multistring_destroy(strs);
+  strs = nullptr;
+  ares_buf_destroy(buf);
+
+  // Off-by-one overlong segment (len == 2 when remaining_len - consumed == 1)
+  // with trailing non-printable bytes in buf must return ARES_EBADRESP without
+  // reading past remaining_len or misreporting ARES_EBADSTR.
+  const unsigned char overlong_with_tail[] = {
+    2, 'A', 0xFF, 'B', 'C', 'D'
+  };
+  buf = ares_buf_create_const(overlong_with_tail, sizeof(overlong_with_tail));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, 2, &strs, ARES_TRUE));
+  EXPECT_EQ(nullptr, strs);
+  EXPECT_EQ(sizeof(overlong_with_tail) - 1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+
+  // Same off-by-one slice check when strs == nullptr (skip/validation mode).
+  buf = ares_buf_create_const(overlong_with_tail, sizeof(overlong_with_tail));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, 2, nullptr, ARES_FALSE));
+  EXPECT_EQ(sizeof(overlong_with_tail) - 1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 }  // namespace test

@@ -251,14 +251,19 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
                                              ares_bool_t validate_printable)
 {
   unsigned char len;
-  ares_status_t status   = ARES_EBADRESP;
-  size_t        orig_len = ares_buf_len(buf);
+  ares_status_t status = ARES_EBADRESP;
+  size_t        orig_len;
+
+  if (strs != NULL) {
+    *strs = NULL;
+  }
 
   if (buf == NULL) {
     return ARES_EFORMERR;
   }
 
-  if (remaining_len == 0) {
+  orig_len = ares_buf_len(buf);
+  if (remaining_len == 0 || remaining_len > orig_len) {
     return ARES_EBADRESP;
   }
 
@@ -270,11 +275,18 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
   }
 
   while (orig_len - ares_buf_len(buf) < remaining_len) {
+    size_t consumed;
+
     status = ares_buf_fetch_bytes(buf, &len, 1);
     if (status != ARES_SUCCESS) {
       break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
+    consumed = orig_len - ares_buf_len(buf);
+    if ((size_t)len > remaining_len - consumed) {
+      status = ARES_EBADRESP;
+      break;
+    }
 
     /* When used by the _str() parser, it really needs to be validated to
      * be a valid printable ascii string.  Do that here */
