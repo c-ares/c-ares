@@ -2501,6 +2501,9 @@ static std::string PtonCallerAddrInfo(ares_channel_t *channel,
 
   memset(&hints, 0, sizeof(hints));
   hints.ai_family = family;
+  /* ares_sortaddrinfo() allocates and its failure is ignored, which leaves
+   * the addresses in hosts file order: compare unsorted results. */
+  hints.ai_flags = ARES_AI_NOSORT;
   ares_getaddrinfo(channel, name, NULL, &hints, AddrInfoCallback, &result);
   if (!result.done_) {
     ProcessWork(channel, NoExtraFDs, nullptr);
