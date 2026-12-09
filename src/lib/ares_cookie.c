@@ -315,11 +315,13 @@ void ares_cookie_reset_client(ares_server_t *server)
 ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
                                 const ares_timeval_t *now)
 {
-  ares_server_t *server = conn->server;
-  ares_cookie_t *cookie = &server->cookie;
-  ares_dns_rr_t *rr     = ares_dns_get_opt_rr(dnsrec);
-  unsigned char  c[40];
-  size_t         c_len;
+  ares_server_t       *server = conn->server;
+  ares_cookie_t       *cookie = &server->cookie;
+  ares_dns_rr_t       *rr     = ares_dns_get_opt_rr(dnsrec);
+  ares_buf_t          *cbuf   = NULL;
+  const unsigned char *c;
+  size_t               c_len;
+  ares_status_t        status;
 
   /* If there is no OPT record, then EDNS isn't supported, and therefore
    * cookies can't be supported */
@@ -378,14 +380,30 @@ ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
 
   /* Generate the full cookie which is the client cookie concatenated with the
    * server cookie (if there is one) and apply it. */
-  memcpy(c, cookie->client, sizeof(cookie->client));
-  if (cookie->server_len) {
-    memcpy(c + sizeof(cookie->client), cookie->server, cookie->server_len);
+  cbuf = ares_buf_create();
+  if (cbuf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
-  c_len = sizeof(cookie->client) + cookie->server_len;
 
-  return ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_COOKIE, c,
-                             c_len);
+  status = ares_buf_append(cbuf, cookie->client, sizeof(cookie->client));
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (cookie->server_len) {
+    status = ares_buf_append(cbuf, cookie->server, cookie->server_len);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  c      = ares_buf_peek(cbuf, &c_len);
+  status = ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_COOKIE,
+                               c, c_len);
+
+done:
+  ares_buf_destroy(cbuf);
+  return status;
 }
 
 ares_status_t ares_cookie_validate(ares_query_t            *query,
@@ -428,8 +446,16 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
     /* If client cookie hasn't been rotated, save the returned server cookie */
     if (memcmp(cookie->client, req_cookie, sizeof(cookie->client)) == 0) {
-      cookie->server_len = resp_cookie_len - 8;
-      memcpy(cookie->server, resp_cookie + 8, cookie->server_len);
+      ares_buf_t *rbuf = ares_buf_create_const(resp_cookie, resp_cookie_len);
+      size_t      srv_len = resp_cookie_len - sizeof(cookie->client);
+      if (rbuf == NULL) {
+        return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      if (ares_buf_consume(rbuf, sizeof(cookie->client)) == ARES_SUCCESS &&
+          ares_buf_fetch_bytes(rbuf, cookie->server, srv_len) == ARES_SUCCESS) {
+        cookie->server_len = srv_len;
+      }
+      ares_buf_destroy(rbuf);
     }
   }
 
