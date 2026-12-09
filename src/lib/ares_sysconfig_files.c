@@ -294,6 +294,9 @@ done:
 static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
                                    size_t max_domains)
 {
+  ares_buf_t   *buf = NULL;
+  ares_status_t status;
+
   if (sysconfig->domains && sysconfig->ndomains > 0) {
     /* if we already have some domains present, free them first */
     ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
@@ -302,10 +305,33 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
   }
 
   /* Tabs separate entries too: LOCALDOMAIN doesn't go through the resolv.conf
-   * line handling that converts tabs, and glibc splits it on space or tab. */
-  sysconfig->domains = ares_strsplit(str, ", \t", &sysconfig->ndomains);
-  if (sysconfig->domains == NULL) {
-    return ARES_ENOMEM;
+   * line handling that converts tabs, and glibc splits it on space or tab.
+   *
+   * This is what ares_strsplit() does, except that the status is kept.  A
+   * value with no entry (empty, only delimiters, or not valid UTF8) leaves no
+   * search list; it must not pass for an allocation failure, because that
+   * makes ares_init_by_sysconfig() discard the entire system configuration
+   * and the channel silently falls back to 127.0.0.1.  UTF8 is permitted
+   * since search domains may be unicode (IDN) entries.  An empty value is
+   * caught first: a zero length buffer cannot be created. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)str, ares_strlen(str));
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status =
+    ares_buf_split_str(buf, (const unsigned char *)", \t", 3,
+                       ARES_BUF_SPLIT_NO_DUPLICATES |
+                         ARES_BUF_SPLIT_CASE_INSENSITIVE | ARES_BUF_SPLIT_UTF8,
+                       0, &sysconfig->domains, &sysconfig->ndomains);
+  ares_buf_destroy(buf);
+
+  if (status == ARES_ENOMEM) {
+    return status;
   }
 
   /* Truncate if necessary */

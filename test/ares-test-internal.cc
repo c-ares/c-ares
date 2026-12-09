@@ -1168,6 +1168,82 @@ TEST_F(LibraryTest, SysConfigDomainsIDNA) {
   }
 }
 
+TEST_F(LibraryTest, SysConfigEmptySearchValue)
+{
+  /* An empty, delimiter only or invalid search value holds no domain.  That is
+   * not an allocation failure: ares_init_by_sysconfig() abandons the whole
+   * system configuration on any error from the environment step and the
+   * channel silently ends up with the loopback fallback server. */
+  static const char *values[] = { "", " ", ",", " ,\t ", "\xff\xfe", "a\x01b" };
+  ares_sysconfig_t   sysconfig;
+  size_t             i;
+
+  for (i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(i);
+    memset(&sysconfig, 0, sizeof(sysconfig));
+    /* Stands in for configuration gathered from the system before this */
+    sysconfig.timeout_ms = 1234;
+    sysconfig.ndots      = 5;
+
+    EnvValue v1("LOCALDOMAIN", values[i]);
+    EnvValue v2("RES_OPTIONS", "options ndots:9");
+    EXPECT_EQ(ARES_SUCCESS, ares_init_by_environment(&sysconfig));
+    EXPECT_EQ(nullptr, sysconfig.domains);
+    EXPECT_EQ((size_t)0, sysconfig.ndomains);
+    /* The rest of the environment was still read, the rest left alone */
+    EXPECT_EQ((size_t)9, sysconfig.ndots);
+    EXPECT_EQ((size_t)1234, sysconfig.timeout_ms);
+    ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  }
+
+  /* A real allocation failure anywhere in the environment step is still
+   * reported.  The first four allocations are the copy of LOCALDOMAIN, the
+   * split buffer, the token array and the first token. */
+  EnvValue v1("LOCALDOMAIN", "example.com");
+  EnvValue v2("RES_OPTIONS", "options ndots:9");
+  for (i = 1; i <= 4; i++) {
+    SCOPED_TRACE(i);
+    memset(&sysconfig, 0, sizeof(sysconfig));
+    SetAllocFail((int)i);
+    EXPECT_EQ(ARES_ENOMEM, ares_init_by_environment(&sysconfig));
+    ClearFails();
+    ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  }
+}
+
+TEST_F(LibraryTest, SysConfigResolvEmptySearch)
+{
+  /* The same for a resolv.conf "search" or "domain" line: the rest of the
+   * file used to be dropped, including the nameserver parsed before it. */
+  const char       resolvconf[] = "nameserver 1.2.3.4\n"
+                                  "search first.com\n"
+                                  "search ,\n"
+                                  "domain ,\n"
+                                  "options ndots:5\n";
+  ares_sysconfig_t sysconfig;
+  ares_channel_t  *channel = nullptr;
+  ares_buf_t      *buf;
+
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  buf = ares_buf_create_const((const unsigned char *)resolvconf,
+                              sizeof(resolvconf) - 1);
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_process_buf(channel, &sysconfig, buf,
+                                       ares_sysconfig_parse_resolv_line));
+  EXPECT_EQ((size_t)1, ares_llist_len(sysconfig.sconfig));
+  EXPECT_EQ((size_t)0, sysconfig.ndomains);
+  EXPECT_EQ(nullptr, sysconfig.domains);
+  EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+  ares_llist_destroy(sysconfig.sconfig);
+  ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  ares_buf_destroy(buf);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, SysConfigResolvInlineComments)
 {
   const char resolvconf[] = "nameserver 1.2.3.4 # managed nameserver\n"
