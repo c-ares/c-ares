@@ -117,20 +117,20 @@ static ares_status_t inet_ntop6_buf(ares_buf_t *in, ares_buf_t *out)
   cur.len   = 0;
 
   for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
-    unsigned short word = 0;
+    unsigned short u16 = 0;
 
-    status = ares_buf_fetch_be16(in, &word);
+    status = ares_buf_fetch_be16(in, &u16);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
     if (i == 5) {
-      word5 = word;
+      word5 = u16;
     } else if (i == 7) {
-      word7 = word;
+      word7 = u16;
     }
 
-    if (word == 0) {
+    if (u16 == 0) {
       if (cur.base == -1) {
         cur.base = (ares_ssize_t)i;
         cur.len  = 1;
@@ -163,7 +163,7 @@ static ares_status_t inet_ntop6_buf(ares_buf_t *in, ares_buf_t *out)
   }
 
   for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
-    unsigned short word = 0;
+    unsigned short u16 = 0;
 
     /* Are we inside the best run of 0x00's? */
     if (best.base != -1 && i >= (size_t)best.base &&
@@ -200,12 +200,12 @@ static ares_status_t inet_ntop6_buf(ares_buf_t *in, ares_buf_t *out)
       break;
     }
 
-    status = ares_buf_fetch_be16(in, &word);
+    status = ares_buf_fetch_be16(in, &u16);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
-    status = append_hex_lower(out, word);
+    status = append_hex_lower(out, u16);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
