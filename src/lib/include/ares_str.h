@@ -60,6 +60,17 @@ CARES_EXTERN size_t ares_strcpy(char *dest, const char *src, size_t dest_size);
 CARES_EXTERN ares_bool_t ares_str_isnum(const char *str);
 CARES_EXTERN ares_bool_t ares_str_isalnum(const char *str);
 
+/*! Determine if a string is not empty and made up only of characters that
+ *  appear in a given character set.
+ *
+ *  \param[in] str      NUL terminated string to check
+ *  \param[in] charset  NUL terminated string holding every allowed character
+ *  \return ARES_TRUE if str is not empty and every character in it appears in
+ *          charset, ARES_FALSE otherwise
+ */
+CARES_EXTERN ares_bool_t ares_str_ischarset(const char *str,
+                                            const char *charset);
+
 /*! Parse a base-10 unsigned integer from a NULL-terminated string.  Unlike
  *  atoi(), this rejects overflow, leading or trailing garbage (a sign,
  *  whitespace, or non-digit characters), and any value that does not fit

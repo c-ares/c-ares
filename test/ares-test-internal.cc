@@ -590,54 +590,78 @@ TEST_F(LibraryTest, URI) {
     const char *uri;
     const char *alt_match_uri;
   } tests[] = {
-    { ARES_TRUE,  "https://www.example.com",                                                               NULL },
-    { ARES_TRUE,  "https://www.example.com:8443",                                                          NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com",                                                 NULL },
-    { ARES_TRUE,  "https://user%25:password@www.example.com",                                              NULL },
-    { ARES_TRUE,  "https://user:password%25@www.example.com",                                              NULL },
-    { ARES_TRUE,  "https://user@www.example.com",                                                          NULL },
-    { ARES_TRUE,  "https://user@www.example.com:8443",                                                     NULL },
-    { ARES_TRUE,  "dns://user@[fe80::1]:53",                                                               NULL },
-    { ARES_FALSE, "https://user@www.example.com:8443@evil.example.com",                                    NULL }, /* ambiguous authority, '@' not valid in host */
-    { ARES_TRUE,  "https://www.example.com/path",                                                          NULL },
-    { ARES_TRUE,  "https://www.example.com/path/",                                                         NULL },
-    { ARES_TRUE,  "https://www.example.com/a/../",                                                         "https://www.example.com/" },
-    { ARES_TRUE,  "https://www.example.com/../a/",                                                         "https://www.example.com/a/" },
-    { ARES_TRUE,  "https://www.example.com/.././../a/",                                                    "https://www.example.com/a/" },
-    { ARES_TRUE,  "https://www.example.com/.././../a//b/c/d/../../",                                       "https://www.example.com/a/b/" },
-    { ARES_TRUE,  "https://www.example.com?key=val",                                                       NULL },
-    { ARES_TRUE,  "https://www.example.com?key",                                                           NULL },
-    { ARES_TRUE,  "https://www.example.com?key=",                                                          "https://www.example.com?key" },
-    { ARES_TRUE,  "https://www.example.com#fragment",                                                      NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path",                                            NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path#fragment",                                   NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val",                                    NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val#fragment",                           NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val#fragment/with?chars",                NULL },
-    { ARES_TRUE,  "HTTPS://www.example.com",                                                               "https://www.example.com" },
-    { ARES_TRUE,  "https://www.example.com?key=hello+world",                                               "https://www.example.com?key=hello%20world" },
-    { ARES_TRUE,  "https://www.example.com?key=val%26",                                                    NULL },
-    { ARES_TRUE,  "https://www.example.com?key%26=val",                                                    NULL },
-    { ARES_TRUE,  "https://www.example.com?key=Aa2-._~/?!$'()*,;:@",                                       NULL },
-    { ARES_TRUE,  "https://www.example.com?key1=val1&key2=val2&key3=val3&key4=val4",                       "ignore" }, /* keys get randomized, can't match */
-    { ARES_TRUE,  "https://www.example.com?key=%41%61%32%2D%2E%5f%7e%2F%3F%21%24%27%28%29%2a%2C%3b%3a%40", "https://www.example.com?key=Aa2-._~/?!$'()*,;:@" },
-    { ARES_TRUE,  "dns+tls://192.168.1.1:53",                                                              NULL },
-    { ARES_TRUE,  "dns+tls://[fe80::1]:53",                                                                NULL },
-    { ARES_TRUE,  "dns://[fe80::b542:84df:1719:65e3%en0]",                                                 NULL },
-    { ARES_TRUE,  "dns+tls://[fe80:00::00:1]:53",                                                          "dns+tls://[fe80::1]:53" },
-    { ARES_TRUE,  "d.n+s-tls://www.example.com",                                                           NULL },
-    { ARES_FALSE, "dns*tls://www.example.com",                                                             NULL }, /* invalid scheme character */
-    { ARES_FALSE, "0dns://www.example.com",                                                                NULL }, /* dns can't start with digits */
-    { ARES_FALSE, "https://www.example.com?key=val%01",                                                    NULL }, /* non-printable character */
-    { ARES_FALSE, "abcdef0123456789://www.example.com",                                                    NULL }, /* scheme too long */
-    { ARES_FALSE, "www.example.com",                                                                       NULL }, /* missing scheme */
-    { ARES_FALSE, "https://www.example.com?key=val%0",                                                     NULL }, /* truncated uri-encoding */
-    { ARES_FALSE, "https://www.example.com?key=val%AZ",                                                    NULL }, /* invalid uri-encoding sequence */
-    { ARES_FALSE, "https://www.example.com?key=hello world",                                               NULL }, /* invalid character in query value */
-    { ARES_FALSE, "https://:password@www.example.com",                                                     NULL }, /* can't have password without username */
-    { ARES_FALSE, "dns+tls://[fe8G::1]",                                                                   NULL }, /* invalid ipv6 address */
+    { ARES_TRUE,  "https://www.example.com",                                     NULL                                              },
+    { ARES_TRUE,  "https://www.example.com:8443",                                NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com",                       NULL                                              },
+    { ARES_TRUE,  "https://user%25:password@www.example.com",                    NULL                                              },
+    { ARES_TRUE,  "https://user:password%25@www.example.com",                    NULL                                              },
+    { ARES_TRUE,  "https://user@www.example.com",                                NULL                                              },
+    { ARES_TRUE,  "https://user@www.example.com:8443",                           NULL                                              },
+    { ARES_TRUE,  "dns://user@[fe80::1]:53",                                     NULL                                              },
+    { ARES_FALSE, "https://user@www.example.com:8443@evil.example.com",
+     NULL                                                                                                                          }, /* ambiguous authority, '@' not valid in host */
+    { ARES_TRUE,  "https://www.example.com/path",                                NULL                                              },
+    { ARES_TRUE,  "https://www.example.com/path/",                               NULL                                              },
+    { ARES_TRUE,  "https://www.example.com/a/../",                               "https://www.example.com/"                        },
+    { ARES_TRUE,  "https://www.example.com/../a/",
+     "https://www.example.com/a/"                                                                                                  },
+    { ARES_TRUE,  "https://www.example.com/.././../a/",
+     "https://www.example.com/a/"                                                                                                  },
+    { ARES_TRUE,  "https://www.example.com/.././../a//b/c/d/../../",
+     "https://www.example.com/a/b/"                                                                                                },
+    { ARES_TRUE,  "https://www.example.com?key=val",                             NULL                                              },
+    { ARES_TRUE,  "https://www.example.com?key",                                 NULL                                              },
+    { ARES_TRUE,
+     "https://www.example.com?key=",                                             "https://www.example.com?key"                     },
+    { ARES_TRUE,  "https://www.example.com#fragment",                            NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path",                  NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path#fragment",         NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val",          NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val#fragment",
+     NULL                                                                                                                          },
+    { ARES_TRUE,
+     "https://user:password@www.example.com/path?key=val#fragment/with?chars",   NULL                                              },
+    { ARES_TRUE,  "HTTPS://www.example.com",                                     "https://www.example.com"                         },
+    { ARES_TRUE,  "https://www.example.com?key=hello+world",
+     "https://www.example.com?key=hello%20world"                                                                                   },
+    { ARES_TRUE,  "https://www.example.com?key=val%26",                          NULL                                              },
+    { ARES_TRUE,  "https://www.example.com?key%26=val",                          NULL                                              },
+    { ARES_TRUE,  "https://www.example.com?key=Aa2-._~/?!$'()*,;:@",             NULL                                              },
+    { ARES_TRUE,
+     "https://www.example.com?key1=val1&key2=val2&key3=val3&key4=val4",          "ignore"                                          }, /* keys get randomized, can't match */
+    { ARES_TRUE,
+     "https://"
+      "www.example.com?key=%41%61%32%2D%2E%5f%7e%2F%3F%21%24%27%28%29%2a%2C%3b%"
+      "3a%40",                                                                   "https://www.example.com?key=Aa2-._~/?!$'()*,;:@" },
+    { ARES_TRUE,  "dns+tls://192.168.1.1:53",                                    NULL                                              },
+    { ARES_TRUE,  "dns+tls://[fe80::1]:53",                                      NULL                                              },
+    { ARES_TRUE,  "dns://[fe80::b542:84df:1719:65e3%en0]",                       NULL                                              },
+    /* The interface name taken by the server list parser */
+    { ARES_TRUE,  "dns://[fe80::1%br-test0]:53",                                 NULL                                              },
+    /* A space is not an interface character */
+    { ARES_FALSE, "dns://[fe80::1%br test0]",                                    NULL                                              },
+    { ARES_TRUE,  "dns+tls://[fe80:00::00:1]:53",                                "dns+tls://[fe80::1]:53"                          },
+    { ARES_TRUE,  "d.n+s-tls://www.example.com",                                 NULL                                              },
+    { ARES_FALSE, "dns*tls://www.example.com",
+     NULL                                                                                                                          }, /* invalid scheme character */
+    { ARES_FALSE, "0dns://www.example.com",
+     NULL                                                                                                                          }, /* dns can't start with digits */
+    { ARES_FALSE, "https://www.example.com?key=val%01",
+     NULL                                                                                                                          }, /* non-printable character */
+    { ARES_FALSE, "abcdef0123456789://www.example.com",
+     NULL                                                                                                                          }, /* scheme too long */
+    { ARES_FALSE, "www.example.com",                                             NULL                                              }, /* missing scheme */
+    { ARES_FALSE, "https://www.example.com?key=val%0",
+     NULL                                                                                                                          }, /* truncated uri-encoding */
+    { ARES_FALSE, "https://www.example.com?key=val%AZ",
+     NULL                                                                                                                          }, /* invalid uri-encoding sequence */
+    { ARES_FALSE, "https://www.example.com?key=hello world",
+     NULL                                                                                                                          }, /* invalid character in query value */
+    { ARES_FALSE, "https://:password@www.example.com",
+     NULL                                                                                                                          }, /* can't have password without username */
+    { ARES_FALSE, "dns+tls://[fe8G::1]",                                         NULL                                              }, /* invalid ipv6 address */
 
-    { ARES_FALSE, NULL, NULL }
+    { ARES_FALSE, NULL,                                                          NULL                                              }
   };
   size_t i;
 
@@ -687,6 +711,52 @@ TEST_F(LibraryTest, URI) {
   EXPECT_NE(ARES_SUCCESS, ares_uri_write(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_parse_buf(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_parse_buf(NULL, NULL));
+}
+
+TEST_F(LibraryTest, URIScopeIdCharset)
+{
+  /* RFC 6874 section 2: a zone identifier may follow an IPv6 literal.  The
+   * server list parser (ares_sconfig_append_fromstr()) takes letters, digits
+   * and "-._\:{}" for it and ares_uri_set_host() must accept the same class:
+   * ares_get_servers_csv() writes link local servers through it, so a name it
+   * rejected made that function return NULL and broke ares_dup(). */
+  static const char iface_charset[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_\\:{}";
+  static const char *bad[] = {
+    "fe80::1%",         /* empty */
+    "fe80::1%br test0", /* space */
+    "fe80::1%br/test0", /* path delimiter */
+    "fe80::1%br%test0", /* second % */
+    "fe80::1%br,test0", /* server delimiter */
+    "fe80::1%br]test0", /* closes the address */
+  };
+  ares_uri_t *uri = ares_uri_create();
+  size_t      i;
+  char        host[64];
+
+  ASSERT_NE(nullptr, uri);
+
+  /* Every character of the class, on its own and all together */
+  for (i = 0; iface_charset[i] != 0; i++) {
+    snprintf(host, sizeof(host), "fe80::1%%x%cx", iface_charset[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, host))
+      << "character " << iface_charset[i];
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%az09.-_\\:{}"));
+  EXPECT_STREQ("fe80::1%az09.-_\\:{}", ares_uri_get_host(uri));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%br-test0"));
+  EXPECT_STREQ("fe80::1%br-test0", ares_uri_get_host(uri));
+
+  /* Nothing outside the class */
+  for (i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+    SCOPED_TRACE(bad[i]);
+    EXPECT_NE(ARES_SUCCESS, ares_uri_set_host(uri, bad[i]));
+  }
+
+  /* A zone identifier is still only allowed on an IPv6 literal */
+  EXPECT_NE(ARES_SUCCESS, ares_uri_set_host(uri, "192.0.2.1%br-test0"));
+
+  ares_uri_destroy(uri);
 }
 
 TEST_F(LibraryTest, PUNYCODE) {

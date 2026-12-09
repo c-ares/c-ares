@@ -370,16 +370,14 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 
   /* Pull off interface modifier */
   if (ares_buf_begins_with(buf, (const unsigned char *)"%", 1)) {
-    const unsigned char iface_charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                          "abcdefghijklmnopqrstuvwxyz"
-                                          "0123456789.-_\\:{}";
     /* Consume % */
     ares_buf_consume(buf, 1);
 
     ares_buf_tag(buf);
 
-    if (ares_buf_consume_charset(buf, iface_charset,
-                                 sizeof(iface_charset) - 1) == 0) {
+    if (ares_buf_consume_charset(buf,
+                                 (const unsigned char *)ARES_LL_IFACE_CHARSET,
+                                 sizeof(ARES_LL_IFACE_CHARSET) - 1) == 0) {
       return ARES_EBADSTR;
     }
 
