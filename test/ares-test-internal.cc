@@ -990,17 +990,34 @@ TEST_F(LibraryTest, IDNAAllocFail) {
 
   /* Every allocation point in the idna/punycode path must fail cleanly with
    * ARES_ENOMEM (ASAN/LSAN CI verifies no leak at any failure point) */
-  for (ii = 1; ii <= 30; ii++) {
+  for (ii = 1; ii <= 35; ii++) {
     char         *out = NULL;
     ares_status_t status;
 
     ClearFails();
     SetAllocFail(ii);
-    status = ares_idna_encode_domain("bücher.München.example", &out);
+    status = ares_idna_encode_domain(
+      "B\xc3\x9c" "CHER\xe3\x80\x82M\xc3\x9cNCHEN.example", &out);
     if (status == ARES_SUCCESS) {
       EXPECT_STREQ("xn--bcher-kva.xn--mnchen-3ya.example", out);
     } else {
-      EXPECT_EQ(ARES_ENOMEM, status) << "attempt " << ii;
+      EXPECT_EQ(ARES_ENOMEM, status) << "encode attempt " << ii;
+    }
+    ares_free(out);
+  }
+
+  for (ii = 1; ii <= 35; ii++) {
+    char         *out = NULL;
+    ares_status_t status;
+
+    ClearFails();
+    SetAllocFail(ii);
+    status = ares_punycode_decode_domain(
+      "xn--bcher-kva.xN--mnchen-3ya.example", &out);
+    if (status == ARES_SUCCESS) {
+      EXPECT_STREQ("b\xc3\xbc" "cher.m\xc3\xbcnchen.example", out);
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, status) << "decode attempt " << ii;
     }
     ares_free(out);
   }
