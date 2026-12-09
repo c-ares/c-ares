@@ -2153,6 +2153,7 @@ TEST_P(MockUDPChannelTest, EdnsFallbackKeepsNewerPositiveEvidence)
   positive.add_additional(new DNSOptRR(0, 0, 0, 1232, {}, {}, false));
 
   QueryResult         positive_result;
+  bool                positive_reply_sent = false;
   testing::InSequence sequence;
   EXPECT_CALL(server_, OnRequest("first.example", T_A))
     .WillOnce(DoAll(InvokeWithoutArgs([&]() {
@@ -2164,7 +2165,8 @@ TEST_P(MockUDPChannelTest, EdnsFallbackKeepsNewerPositiveEvidence)
                     }),
                     SetReply(&server_, &formerr)));
   EXPECT_CALL(server_, OnRequest("positive.example", T_A))
-    .WillOnce(SetReply(&server_, &positive));
+    .WillOnce(DoAll(testing::Assign(&positive_reply_sent, true),
+                    SetReply(&server_, &positive)));
   EXPECT_CALL(server_, OnRequest("first.example", T_A))
     .WillOnce(DoAll(InvokeWithoutArgs([&]() {
                       EXPECT_TRUE(positive_result.done_);
@@ -2174,7 +2176,20 @@ TEST_P(MockUDPChannelTest, EdnsFallbackKeepsNewerPositiveEvidence)
   EXPECT_CALL(server_, OnRequest("next.example", T_A))
     .WillOnce(SetReply(&server_, &next));
 
-  ExpectEdnsLookup(*this, channel_, "first.example", ARES_SUCCESS, "1.2.3.4");
+  HostResult first_result;
+  ares_gethostbyname(channel_, "first.example.", AF_INET, HostCallback,
+                     &first_result);
+  auto server_fds = [&]() -> std::set<ares_socket_t> {
+    if (positive_reply_sent && !positive_result.done_) {
+      return {};
+    }
+    return fds();
+  };
+  ProcessWork(
+    channel_, server_fds, [this](ares_socket_t fd) { ProcessFD(fd); }, 0);
+  EXPECT_TRUE(first_result.done_);
+  EXPECT_EQ(ARES_SUCCESS, first_result.status_);
+  EXPECT_THAT(first_result.host_.addrs_, testing::ElementsAre("1.2.3.4"));
   ExpectEdnsLookup(*this, channel_, "next.example", ARES_SUCCESS, "3.4.5.6");
 }
 
