@@ -553,7 +553,7 @@ static ares_status_t
  * that is extremely high (5s) */
 #  ifndef __APPLE__
     if (res.retrans > 0) {
-      sysconfig->timeout_ms = (unsigned int)res.retrans * 1000;
+      sysconfig->timeout_ms = ares_timeout_sec_to_ms((unsigned int)res.retrans);
     }
 #  endif
   }

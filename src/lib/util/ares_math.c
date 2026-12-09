@@ -147,3 +147,10 @@ int ares_dns_ttl_as_int(unsigned int ttl)
 {
   return (ttl > INT_MAX) ? INT_MAX : (int)ttl;
 }
+
+size_t ares_timeout_sec_to_ms(unsigned int seconds)
+{
+  ares_uint64_t ms = (ares_uint64_t)seconds * 1000;
+
+  return (ms > (ares_uint64_t)INT_MAX) ? (size_t)INT_MAX : (size_t)ms;
+}

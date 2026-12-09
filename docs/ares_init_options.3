@@ -155,7 +155,8 @@ programs with file capabilities or that changed user or group IDs.
 .B int \fItimeout\fP;
 .br
 The number of seconds each name server is given to respond to a query on the
-first try.  See \fIARES_OPT_TIMEOUTMS\fP which this value is converted into.
+first try.  See \fIARES_OPT_TIMEOUTMS\fP which this value is converted into;
+the result is clamped to \fIINT_MAX\fP milliseconds.
 .TP 18
 .B ARES_OPT_TIMEOUTMS
 .B int \fItimeout\fP;

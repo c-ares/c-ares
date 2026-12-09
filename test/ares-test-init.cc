@@ -26,6 +26,7 @@
 #include "ares-test.h"
 
 #include <atomic>
+#include <climits>
 
 extern "C" {
   #include "ares_private.h"
@@ -207,6 +208,47 @@ TEST_F(LibraryTest, OptionsChannelCapsSearchDomains)
   EXPECT_EQ(std::string("d63.example"), saved.domains[63]);
   ares_destroy_options(&saved);
   ares_destroy(channel);
+}
+
+// ARES_OPT_TIMEOUT is in whole seconds.  Converting it to milliseconds in
+// 32-bit unsigned arithmetic wrapped for large values (4294968 seconds became
+// 704 ms), and a product that fit size_t but not int did not survive the
+// ares_save_options() call inside ares_dup().
+TEST_F(LibraryTest, OptionsTimeoutSecondsOverflow)
+{
+  static const struct {
+    int seconds;
+    int expected_ms;
+  } tests[] = {
+    { 5,       5000       },
+    { 2147483, 2147483000 }, /* fits int milliseconds */
+    { 2147484, INT_MAX    }, /* first value that does not */
+    { 4294967, INT_MAX    },
+    { 4294968, INT_MAX    }, /* 2^32 + 704 milliseconds */
+    { INT_MAX, INT_MAX    },
+  };
+
+  for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+    SCOPED_TRACE(tests[i].seconds);
+    ares_channel_t     *channel = nullptr;
+    struct ares_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.timeout = tests[i].seconds;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_init_options(&channel, &opts, ARES_OPT_TIMEOUT));
+    ASSERT_NE(nullptr, channel);
+    EXPECT_EQ(ARES_OPT_TIMEOUTMS, (int)(channel->optmask & ARES_OPT_TIMEOUTMS));
+    EXPECT_EQ((size_t)tests[i].expected_ms, channel->timeout);
+
+    /* ares_dup() passes the timeout through the int of struct ares_options */
+    ares_channel_t *dup = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+    ASSERT_NE(nullptr, dup);
+    EXPECT_EQ((size_t)tests[i].expected_ms, dup->timeout);
+
+    ares_destroy(dup);
+    ares_destroy(channel);
+  }
 }
 
 TEST_F(LibraryTest, ChannelAllocFail) {
@@ -500,6 +542,43 @@ TEST_F(LibraryTest, EnvInitModernOptions) {
   EXPECT_EQ(4, opts.tries);
 
   ares_destroy(channel);
+}
+
+// resolv.conf(5) and RES_OPTIONS give the timeout in whole seconds.  The
+// conversion to milliseconds must not wrap (4294968 seconds became 704 ms)
+// and must yield a value ares_save_options() can return.
+TEST_F(LibraryTest, EnvInitTimeoutSecondsOverflow)
+{
+  static const struct {
+    const char *res_options;
+    int         expected_ms;
+  } tests[] = {
+    { "options timeout:5",         5000       },
+    { "options retrans:5",         5000       },
+    { "options timeout:2147483",   2147483000 },
+    { "options timeout:2147484",   INT_MAX    },
+    { "options timeout:4294967",   INT_MAX    },
+    { "options timeout:4294968",   INT_MAX    },
+    { "options timeout:536870912", INT_MAX    }, /* wrapped to exactly 0 */
+  };
+
+  for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+    SCOPED_TRACE(tests[i].res_options);
+    ares_channel_t *channel = nullptr;
+    EnvValue        v1("RES_OPTIONS", tests[i].res_options);
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+    channel->optmask |= ARES_OPT_TIMEOUTMS;
+
+    struct ares_options opts;
+    memset(&opts, 0, sizeof(opts));
+    int optmask = 0;
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+    EXPECT_EQ(tests[i].expected_ms, opts.timeout);
+
+    ares_destroy_options(&opts);
+    ares_destroy(channel);
+  }
 }
 
 TEST_F(LibraryTest, EnvInitLocalDomainSearchList)

@@ -472,7 +472,7 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
       status = ARES_EFORMERR;
       goto done;
     }
-    sysconfig->timeout_ms = valint * 1000;
+    sysconfig->timeout_ms = ares_timeout_sec_to_ms(valint);
   } else if (ares_streq(key, "retry") || ares_streq(key, "attempts")) {
     if (valint == 0 || valint > 255) {
       /* A bogus attempt count must not become an effectively unbounded

@@ -60,6 +60,20 @@ unsigned char ares_count_bits_u8(unsigned char x);
  */
 int ares_dns_ttl_as_int(unsigned int ttl);
 
+/*! Convert a timeout given in whole seconds to the milliseconds used by the
+ *  channel, saturating at INT_MAX.
+ *
+ *  ARES_OPT_TIMEOUT, the resolv.conf and RES_OPTIONS "timeout:" and
+ *  "retrans:" options, and the system resolver's retrans interval are given
+ *  in seconds.  The product is formed in 64 bits so it cannot wrap, and is
+ *  clamped to INT_MAX so it also fits the signed int that ares_save_options()
+ *  and ares_dup() carry the timeout through.
+ *
+ *  \param[in] seconds  Timeout in seconds
+ *  \return Timeout in milliseconds, at most INT_MAX
+ */
+size_t ares_timeout_sec_to_ms(unsigned int seconds);
+
 /*! Multiply two size_t values, checking for overflow.  On success writes the
  *  product to *res and returns ARES_FALSE.  On overflow returns ARES_TRUE and
  *  leaves *res untouched. */
