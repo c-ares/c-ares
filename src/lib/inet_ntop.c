@@ -40,113 +40,97 @@
 #  define EAFNOSUPPORT WSAEAFNOSUPPORT
 #  undef ENOSPC
 #  define ENOSPC WSA_INVALID_PARAMETER
+#  undef ENOMEM
+#  define ENOMEM WSA_NOT_ENOUGH_MEMORY
 #else
 #  define SOCKERRNO        (errno)
 #  define SET_SOCKERRNO(x) (errno = (x))
 #endif
 
-/*
- * WARNING: Don't even consider trying to compile this on a system where
- * sizeof(int) < 4.  sizeof(int) > 4 is fine; all the world's not a VAX.
- */
-
-static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size);
-static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size);
-
-/* char *
- * inet_ntop(af, src, dst, size)
- *     convert a network format address to presentation format.
- * return:
- *     pointer to presentation format address (`dst'), or NULL (see errno).
- * author:
- *     Paul Vixie, 1996.
- */
-const char *ares_inet_ntop(int af, const void *src, char *dst,
-                           ares_socklen_t size)
+static ares_status_t append_hex_lower(ares_buf_t *buf, unsigned short num)
 {
-  switch (af) {
-    case AF_INET:
-      return inet_ntop4(src, dst, (size_t)size);
-    case AF_INET6:
-      return inet_ntop6(src, dst, (size_t)size);
-    default:
-      break;
+  size_t len;
+  size_t i;
+
+  len = ares_count_hexdigits(num);
+  for (i = len; i > 0; i--) {
+    unsigned int  nibble = (unsigned int)((num >> ((i - 1) * 4)) & 0xFU);
+    unsigned char ch =
+      (unsigned char)((nibble < 10) ? ('0' + nibble) : ('a' + (nibble - 10)));
+    ares_status_t status = ares_buf_append_byte(buf, ch);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
-  SET_SOCKERRNO(EAFNOSUPPORT);
-  return NULL;
+  return ARES_SUCCESS;
 }
 
-/* const char *
- * inet_ntop4(src, dst, size)
- *     format an IPv4 address
- * return:
- *     `dst' (as a const)
- * notes:
- *     (1) uses no statics
- *     (2) takes a unsigned char* not an in_addr as input
- * author:
- *     Paul Vixie, 1996.
- */
-static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size)
+static ares_status_t inet_ntop4_buf(ares_buf_t *in, ares_buf_t *out)
 {
-  static const char fmt[] = "%u.%u.%u.%u";
-  char              tmp[sizeof("255.255.255.255")];
+  size_t i;
 
-  if (size < sizeof(tmp)) {
-    SET_SOCKERRNO(ENOSPC);
-    return NULL;
+  for (i = 0; i < NS_INADDRSZ; i++) {
+    unsigned char octet = 0;
+    ares_status_t status;
+
+    if (i > 0) {
+      status = ares_buf_append_byte(out, '.');
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+    }
+
+    status = ares_buf_fetch_bytes(in, &octet, 1);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    status = ares_buf_append_num_dec(out, octet, 0);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
 
-  if ((size_t)snprintf(tmp, sizeof(tmp), fmt, src[0], src[1], src[2], src[3]) >=
-      size) {
-    SET_SOCKERRNO(ENOSPC);
-    return NULL;
-  }
-  ares_strcpy(dst, tmp, size);
-  return dst;
+  return ARES_SUCCESS;
 }
 
-/* const char *
- * inet_ntop6(src, dst, size)
- *     convert IPv6 binary address into presentation (printable) format
- * author:
- *     Paul Vixie, 1996.
- */
-static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
+static ares_status_t inet_ntop6_buf(ares_buf_t *in, ares_buf_t *out)
 {
-  /*
-   * Note that int32_t and int16_t need only be "at least" large enough
-   * to contain a value of the specified size.  On some systems, like
-   * Crays, there is no such thing as an integer variable with 16 bits.
-   * Keep this in mind if you think this function should have been coded
-   * to use pointer overlays.  All the world's not a VAX.
-   */
-  char  tmp[sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")];
-  char *tp;
-
   struct {
     ares_ssize_t base;
     size_t       len;
   } best, cur;
 
-  unsigned int words[NS_IN6ADDRSZ / NS_INT16SZ];
-  size_t       i;
+  unsigned short word5 = 0;
+  unsigned short word7 = 0;
+  size_t         i;
+  ares_status_t  status;
 
   /*
-   * Preprocess:
-   *  Copy the input (bytewise) array into a wordwise array.
-   *  Find the longest run of 0x00's in src[] for :: shorthanding.
+   * Pass 1: find the longest run of zero 16-bit words for :: shorthanding
+   * (RFC 5952 section 4.2), and record words 5 and 7 for the IPv4-embedded
+   * check below.
    */
-  memset(words, '\0', sizeof(words));
-  for (i = 0; i < NS_IN6ADDRSZ; i++) {
-    words[i / 2] |= (unsigned int)(src[i] << ((1 - (i % 2)) << 3));
-  }
   best.base = -1;
   best.len  = 0;
   cur.base  = -1;
   cur.len   = 0;
+
   for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
-    if (words[i] == 0) {
+    unsigned short word = 0;
+
+    status = ares_buf_fetch_be16(in, &word);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    if (i == 5) {
+      word5 = word;
+    } else if (i == 7) {
+      word7 = word;
+    }
+
+    if (word == 0) {
       if (cur.base == -1) {
         cur.base = (ares_ssize_t)i;
         cur.len  = 1;
@@ -162,6 +146,7 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
       }
     }
   }
+
   if (cur.base != -1) {
     if (best.base == -1 || cur.len > best.len) {
       best = cur;
@@ -171,49 +156,153 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
     best.base = -1;
   }
 
-  /*
-   * Format the result.
-   */
-  tp = tmp;
+  /* Pass 2: format the result into out. */
+  status = ares_buf_set_position(in, 0);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
   for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
+    unsigned short word = 0;
+
     /* Are we inside the best run of 0x00's? */
     if (best.base != -1 && i >= (size_t)best.base &&
         i < ((size_t)best.base + best.len)) {
+      status = ares_buf_consume(in, NS_INT16SZ);
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
       if (i == (size_t)best.base) {
-        *tp++ = ':';
+        status = ares_buf_append_byte(out, ':');
+        if (status != ARES_SUCCESS) {
+          return status; /* LCOV_EXCL_LINE: OutOfMemory */
+        }
       }
       continue;
     }
+
     /* Are we following an initial run of 0x00s or any real hex? */
     if (i != 0) {
-      *tp++ = ':';
+      status = ares_buf_append_byte(out, ':');
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
     }
+
     /* Is this address an encapsulated IPv4? */
     if (i == 6 && best.base == 0 &&
-        (best.len == 6 || (best.len == 7 && words[7] != 0x0001) ||
-         (best.len == 5 && words[5] == 0xffff))) {
-      if (!inet_ntop4(src + 12, tp, sizeof(tmp) - (size_t)(tp - tmp))) {
-        return (NULL);
+        (best.len == 6 || (best.len == 7 && word7 != 0x0001) ||
+         (best.len == 5 && word5 == 0xffff))) {
+      status = inet_ntop4_buf(in, out);
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: OutOfMemory */
       }
-      tp += ares_strlen(tp);
       break;
     }
-    tp += snprintf(tp, sizeof(tmp) - (size_t)(tp - tmp), "%x", words[i]);
+
+    status = ares_buf_fetch_be16(in, &word);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    status = append_hex_lower(out, word);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
+
   /* Was it a trailing run of 0x00's? */
   if (best.base != -1 &&
       ((size_t)best.base + best.len) == (NS_IN6ADDRSZ / NS_INT16SZ)) {
-    *tp++ = ':';
+    status = ares_buf_append_byte(out, ':');
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
-  *tp++ = '\0';
 
-  /*
-   * Check for overflow, copy, and we're done.
-   */
-  if ((size_t)(tp - tmp) > size) {
+  return ARES_SUCCESS;
+}
+
+/* char *
+ * inet_ntop(af, src, dst, size)
+ *     convert a network format address to presentation format.
+ * return:
+ *     pointer to presentation format address (`dst'), or NULL (see errno).
+ * author:
+ *     Paul Vixie, 1996.
+ */
+const char *ares_inet_ntop(int af, const void *src, char *dst,
+                           ares_socklen_t size)
+{
+  ares_buf_t   *in      = NULL;
+  ares_buf_t   *out     = NULL;
+  char         *str     = NULL;
+  size_t        str_len = 0;
+  size_t        in_len;
+  size_t        dst_size;
+  ares_status_t status;
+  const char   *ret = NULL;
+
+  switch (af) {
+    case AF_INET:
+      in_len = NS_INADDRSZ;
+      break;
+    case AF_INET6:
+      in_len = NS_IN6ADDRSZ;
+      break;
+    default:
+      SET_SOCKERRNO(EAFNOSUPPORT);
+      return NULL;
+  }
+
+  if (src == NULL || dst == NULL || (ares_ssize_t)size <= 0) {
     SET_SOCKERRNO(ENOSPC);
     return NULL;
   }
-  ares_strcpy(dst, tmp, size);
-  return dst;
+
+  dst_size = (size_t)size;
+
+  in = ares_buf_create_const((const unsigned char *)src, in_len);
+  if (in == NULL) {
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;             /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  out = ares_buf_create();
+  if (out == NULL) {
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;             /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (af == AF_INET) {
+    status = inet_ntop4_buf(in, out);
+  } else {
+    status = inet_ntop6_buf(in, out);
+  }
+
+  if (status != ARES_SUCCESS) {
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;             /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  str = ares_buf_finish_str(out, &str_len);
+  out = NULL;
+  if (str == NULL) {
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;             /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (str_len >= dst_size) {
+    SET_SOCKERRNO(ENOSPC);
+    goto done;
+  }
+
+  ares_strcpy(dst, str, dst_size);
+  ret = dst;
+
+done:
+  ares_free(str);
+  ares_buf_destroy(out);
+  ares_buf_destroy(in);
+  return ret;
 }
