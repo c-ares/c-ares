@@ -446,7 +446,7 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
     /* If client cookie hasn't been rotated, save the returned server cookie */
     if (memcmp(cookie->client, req_cookie, sizeof(cookie->client)) == 0) {
-      ares_buf_t *rbuf = ares_buf_create_const(resp_cookie, resp_cookie_len);
+      ares_buf_t *rbuf    = ares_buf_create_const(resp_cookie, resp_cookie_len);
       size_t      srv_len = resp_cookie_len - sizeof(cookie->client);
       if (rbuf == NULL) {
         return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */

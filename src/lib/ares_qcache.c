@@ -251,8 +251,8 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
      * of a cached response. */
     name_len = ares_strlen(name);
     if (name_len > 0) {
-      ares_buf_t   *nbuf = ares_buf_create_const((const unsigned char *)name,
-                                                 name_len);
+      ares_buf_t *nbuf =
+        ares_buf_create_const((const unsigned char *)name, name_len);
       unsigned char last = 0;
       if (nbuf == NULL) {
         status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
