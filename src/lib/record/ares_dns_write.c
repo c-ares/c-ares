@@ -152,8 +152,12 @@ static ares_status_t ares_dns_write_questions(const ares_dns_record_t *dnsrec,
       return status;
     }
 
-    /* Name */
-    status = ares_dns_name_write(buf, ctx, ARES_TRUE, name);
+    /* Name.  A question is not necessarily for a hostname: any octets may
+     * form a label (RFC 2181 section 11), e.g. DNS Service Discovery instance
+     * names contain spaces (RFC 6763 section 4.1.1).  The parser reads the
+     * question name without the hostname check, so the writer must write it
+     * back the same way, or a parsed message can't be written out again. */
+    status = ares_dns_name_write(buf, ctx, ARES_FALSE, name);
     if (status != ARES_SUCCESS) {
       return status;
     }

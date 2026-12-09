@@ -1626,6 +1626,71 @@ TEST_P(CacheQueriesTest, RawAnswerCached)
   }
 }
 
+/* An unknown-type answer with RDLENGTH 0 is kept as a RAW_RR with a NULL data
+ * buffer and a length of 0.  The query cache stores replies through
+ * ares_dns_record_duplicate(), which writes and re-parses them, and the
+ * writer used to reject that NULL pointer, so the reply was delivered but
+ * never cached and every lookup went back to the server. */
+/* The legacy ares_callback API (ares_query(), ares_search(), ares_send())
+ * hands the application the reply serialized again by ares_dns_write()
+ * (ares_dnsrec_convert_cb), so an unknown-type answer with RDLENGTH 0 used
+ * to fail the whole lookup with ARES_EFORMERR after the resolver had already
+ * accepted the reply. */
+/* A record handed to ares_send_dnsrec() did not come from
+ * ares_dns_record_create_query(), so ares_send_nolock() checks its question
+ * names itself: a query for a name that is not a hostname must still fail
+ * with ARES_EBADNAME without reaching the server, now that ares_dns_write()
+ * writes such a name. */
+TEST_P(MockChannelTest, SendDnsrecNonHostnameQuestionRejected)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  ares_dns_record_t *dnsrec = NULL;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            dnsrec, "My Printer._ipp._tcp.example.com",
+                            ARES_REC_TYPE_PTR, ARES_CLASS_IN));
+
+  QueryResult result;
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_send_dnsrec(channel_, dnsrec, QueryCallback, &result, NULL));
+  ares_dns_record_destroy(dnsrec);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADNAME, result.status_);
+}
+
+/* A record that writes but does not parse back still fails at the duplicate
+ * in ares_send_nolock(): the parser takes a single question per message, and
+ * the EBADRESP from parsing the copy again is reported as ARES_EBADQUERY.
+ * This keeps that failure path covered now that a name that is not a
+ * hostname is rejected before the duplicate. */
+TEST_P(MockChannelTest, SendDnsrecTwoQuestionsRejected)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  ares_dns_record_t *dnsrec = NULL;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "www.example.com",
+                                      ARES_REC_TYPE_A, ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "www.example.org",
+                                      ARES_REC_TYPE_A, ARES_CLASS_IN));
+
+  QueryResult result;
+  EXPECT_EQ(ARES_EBADQUERY,
+            ares_send_dnsrec(channel_, dnsrec, QueryCallback, &result, NULL));
+  ares_dns_record_destroy(dnsrec);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADQUERY, result.status_);
+}
+
 #define TCPPARALLELLOOKUPS 32
 TEST_P(MockTCPChannelTest, GetHostByNameParallelLookups) {
   DNSPacket rsp;

@@ -1797,6 +1797,14 @@ ares_status_t
     goto done;
   }
 
+  /* A stub resolver asks for hostnames.  ares_dns_write() writes any question
+   * name the parser accepts, so that parsed messages can be written back out,
+   * so an outgoing query is checked here instead. */
+  status = ares_dns_name_validate_hostname(name);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
   status = ares_dns_record_create(dnsrec, id, (unsigned short)flags,
                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR);
   if (status != ARES_SUCCESS) {

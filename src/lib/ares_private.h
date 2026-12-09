@@ -670,6 +670,18 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
 
+/*! Validate a DNS name in presentation format against the rules that
+ *  ares_dns_name_write() applies when validate_hostname is ARES_TRUE, without
+ *  producing output.  The resolver uses this to reject an outgoing question
+ *  that is not for a hostname, since the writer itself writes any name the
+ *  parser accepts.
+ *
+ *  \param[in]  name  Name to validate, it may have escape sequences.
+ *  \return ARES_SUCCESS on success, most likely ARES_EBADNAME if the name is
+ *          not a valid hostname.
+ */
+ares_status_t ares_dns_name_validate_hostname(const char *name);
+
 /*! Check if the queue is empty, if so, wake any waiters.  This is only
  *  effective if built with threading support.
  *

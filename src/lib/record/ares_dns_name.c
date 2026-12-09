@@ -397,6 +397,23 @@ done:
   return status;
 }
 
+ares_status_t ares_dns_name_validate_hostname(const char *name)
+{
+  ares_buf_t   *buf    = NULL;
+  ares_status_t status = ARES_ENOMEM;
+
+  buf = ares_buf_create();
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* The wire form goes into a scratch buffer that is thrown away afterwards;
+   * only the result matters. */
+  status = ares_dns_name_write(buf, NULL, ARES_TRUE, name);
+  ares_buf_destroy(buf);
+  return status;
+}
+
 /* Reserved characters for names that need to be escaped */
 static ares_bool_t is_reservedch(int ch)
 {

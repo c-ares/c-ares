@@ -120,6 +120,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   unsigned short     id          = generate_unique_qid(channel);
   ares_dns_record_t *dnsrec_resp = NULL;
   char              *qcache_key  = NULL;
+  size_t             i;
 
   /* A channel being destroyed accepts no new queries.  ares_destroy(3)
    * documents that a callback must not add new requests to a channel being
@@ -147,6 +148,31 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   if (ares_slist_len(channel->servers) == 0) {
     callback(arg, ARES_ENOSERVER, 0, NULL);
     return ARES_ENOSERVER;
+  }
+
+  /* The resolver asks for hostnames.  ares_dns_write() writes any question
+   * name the parser accepts, so that parsed messages can be written back out,
+   * and ares_dns_record_create_query() checks the names of the queries it
+   * builds.  A record that came from somewhere else, such as one handed to
+   * ares_send_dnsrec() or parsed from a legacy ares_send() buffer, is checked
+   * here. */
+  status = ARES_SUCCESS;
+  for (i = 0; i < ares_dns_record_query_cnt(dnsrec); i++) {
+    const char *qname = NULL;
+
+    status = ares_dns_record_query_get(dnsrec, i, &qname, NULL, NULL);
+    if (status == ARES_SUCCESS) {
+      status = ares_dns_name_validate_hostname(qname);
+    }
+
+    if (status != ARES_SUCCESS) {
+      break;
+    }
+  }
+
+  if (status != ARES_SUCCESS) {
+    callback(arg, status, 0, NULL);
+    return status;
   }
 
   /* Derive the cache key once, from the caller's request, and only when the
@@ -222,7 +248,8 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     /* ares_free_query() rather than ares_free(): the query was zeroed above,
      * so detaching finds every node NULL and the qid not yet registered, and
      * it also releases qcache_key.  Reachable without memory pressure -- a
-     * name that is not a valid hostname fails the duplicate. */
+     * record that writes but does not parse back, such as one carrying two
+     * questions, fails the duplicate. */
     ares_free_query(query);
     callback(arg, status, 0, NULL);
     return status;

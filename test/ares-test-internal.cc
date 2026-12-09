@@ -4245,6 +4245,249 @@ TEST_F(LibraryTest, DNSWriteOwnerNameNotHostname)
   ares_dns_record_destroy(parsed);
 }
 
+/* Question names are not necessarily hostnames either (RFC 2181 section 11):
+ * ares_dns_parse_qd() reads them without the hostname character check, so the
+ * writer must write them back the same way.  DNS Service Discovery instance
+ * names contain spaces (RFC 6763 section 4.1.1).  Before, a parsed message
+ * with such a question could not be written (ARES_EBADNAME) and
+ * ares_dns_record_duplicate() returned NULL. */
+TEST_F(LibraryTest, DNSWriteQuestionNameNotHostname)
+{
+  static const unsigned char reply[] = {
+    /* Header: id 0x1234, response, 1 question, 1 answer */
+    0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    /* Question at 12: "My Printer._ipp._tcp.example.com" PTR IN */
+    10, 'M', 'y', ' ', 'P', 'r', 'i', 'n', 't', 'e', 'r', 4, '_', 'i', 'p', 'p',
+    4, '_', 't', 'c', 'p', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o',
+    'm', 0, 0x00, 0x0C, 0x00, 0x01,
+    /* Answer at 50: PTR whose owner and target both point at the question */
+    0xC0, 0x0C, 0x00, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x02,
+    0xC0, 0x0C
+  };
+  ares_dns_record_t *parsed  = NULL;
+  ares_dns_record_t *parsed2 = NULL;
+  ares_dns_record_t *dnsrec  = NULL;
+  ares_dns_record_t *dup     = NULL;
+  unsigned char     *msg     = NULL;
+  size_t             msglen  = 0;
+  unsigned char     *msg2    = NULL;
+  size_t             msg2len = 0;
+  const char        *qname   = NULL;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(reply, sizeof(reply), 0, &parsed));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_get(parsed, 0, &qname, NULL, NULL));
+  EXPECT_STREQ("My Printer._ipp._tcp.example.com", qname);
+
+  /* Query cache copies records with ares_dns_record_duplicate() */
+  dup = ares_dns_record_duplicate(parsed);
+  EXPECT_NE(nullptr, dup);
+  ares_dns_record_destroy(dup);
+
+  /* write -> parse -> write must succeed and be byte-identical */
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(parsed, &msg, &msglen));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &parsed2));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_get(parsed2, 0, &qname, NULL, NULL));
+  EXPECT_STREQ("My Printer._ipp._tcp.example.com", qname);
+  EXPECT_STREQ("My Printer._ipp._tcp.example.com",
+               ares_dns_rr_get_name(ares_dns_record_rr_get_const(
+                 parsed2, ARES_SECTION_ANSWER, 0)));
+  EXPECT_STREQ("My Printer._ipp._tcp.example.com",
+               ares_dns_rr_get_str(
+                 ares_dns_record_rr_get_const(parsed2, ARES_SECTION_ANSWER, 0),
+                 ARES_RR_PTR_DNAME));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(parsed2, &msg2, &msg2len));
+  ASSERT_EQ(msglen, msg2len);
+  EXPECT_EQ(0, memcmp(msg, msg2, msglen));
+
+  /* Built through the API, such a question is written like any other name.
+   * The parser takes a single question per message, so each name gets its
+   * own record. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            dnsrec, "My Printer._ipp._tcp.example.com",
+                            ARES_REC_TYPE_PTR, ARES_CLASS_IN));
+  ares_free_string(msg);
+  msg    = NULL;
+  msglen = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+  /* header (12) + the 34 octet name + TYPE + CLASS */
+  EXPECT_EQ(50U, msglen);
+  ares_dns_record_destroy(dnsrec);
+
+  /* Including one holding an escaped non printable octet, which the parser
+   * presents again in the same form. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "a\\255b.example.com",
+                                      ARES_REC_TYPE_TXT, ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg2, &msg2len));
+  ares_dns_record_destroy(parsed2);
+  parsed2 = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(msg2, msg2len, 0, &parsed2));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_get(parsed2, 0, &qname, NULL, NULL));
+  EXPECT_STREQ("a\\255b.example.com", qname);
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(parsed2, &msg, &msglen));
+  ASSERT_EQ(msg2len, msglen);
+  EXPECT_EQ(0, memcmp(msg, msg2, msg2len));
+
+  /* The name is still validated as a name: a label of 64 octets is rejected
+   * whether or not it looks like a hostname. */
+  ares_free_string(msg2);
+  msg2    = NULL;
+  msg2len = 0;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, std::string(64, 'a').c_str(),
+                                      ARES_REC_TYPE_A, ARES_CLASS_IN));
+  EXPECT_EQ(ARES_EBADNAME, ares_dns_write(dnsrec, &msg2, &msg2len));
+  EXPECT_EQ(nullptr, msg2);
+
+  ares_dns_record_destroy(dnsrec);
+  ares_dns_record_destroy(parsed2);
+  ares_dns_record_destroy(parsed);
+  ares_free_string(msg2);
+  ares_free_string(msg);
+}
+
+#ifndef CARES_SYMBOL_HIDING
+/* Every query the resolver sends is built by ares_dns_record_create_query(),
+ * which must reject a question name that is not a hostname now that the
+ * writer writes such a name.  The internal constructor is not exported from
+ * shared builds with symbol hiding enabled. */
+TEST_F(LibraryTest, DNSCreateQueryRejectsNonHostname)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  unsigned char     *buf    = NULL;
+  int                len    = 0;
+  const char        *qname  = NULL;
+
+  /* A DNS Service Discovery instance name is not a hostname. */
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_dns_record_create_query(
+              &dnsrec, "My Printer._ipp._tcp.example.com", ARES_CLASS_IN,
+              ARES_REC_TYPE_PTR, 0, (ares_dns_flags_t)0, 0));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* Neither is a name that was not converted from UTF 8 to punycode. */
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_dns_record_create_query(&dnsrec,
+                                         "espa\xc3\xb1"
+                                         "a.icom.museum",
+                                         ARES_CLASS_IN, ARES_REC_TYPE_A, 0,
+                                         (ares_dns_flags_t)0, 0));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* Nor a label over 63 octets, or no name at all. */
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_dns_record_create_query(&dnsrec, std::string(64, 'a').c_str(),
+                                         ARES_CLASS_IN, ARES_REC_TYPE_A, 0,
+                                         (ares_dns_flags_t)0, 0));
+  EXPECT_EQ(nullptr, dnsrec);
+  dnsrec = reinterpret_cast<ares_dns_record_t *>(1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_record_create_query(
+                             &dnsrec, NULL, ARES_CLASS_IN, ARES_REC_TYPE_A, 0,
+                             (ares_dns_flags_t)0, 0));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* Escapes that stand for hostname octets are still accepted, such as a
+   * literal dot inside a label (RFC 1035 section 5.1). */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
+                            &dnsrec, "a\\.b.example.com", ARES_CLASS_IN,
+                            ARES_REC_TYPE_A, 0x1234, ARES_FLAG_RD, 0));
+  ASSERT_NE(nullptr, dnsrec);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_get(dnsrec, 0, &qname, NULL, NULL));
+  EXPECT_STREQ("a\\.b.example.com", qname);
+  ares_dns_record_destroy(dnsrec);
+
+  /* The legacy ares_create_query() builds its query the same way. */
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_create_query("My Printer._ipp._tcp.example.com", C_IN, T_PTR,
+                              0x1234, 1, &buf, &len, 0));
+  ares_free_string(buf);
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
+/* ares_dns_record_duplicate() is a write and a parse, so a record that cannot
+ * be written cannot be duplicated.  This failure path used to be covered by
+ * duplicating a query whose name was not a hostname; the writer no longer
+ * rejects that, so it is covered directly: a CAA RR whose value was never set
+ * makes the writer fail with ARES_EFORMERR. */
+TEST_F(LibraryTest, DNSRecordDuplicateUnwritable)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_record_t *dup    = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_CAA,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_CAA, ARES_CLASS_IN, 3600));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u8(rr, ARES_RR_CAA_CRITICAL, 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_CAA_TAG, "issue"));
+
+  dup = ares_dns_record_duplicate(dnsrec);
+  EXPECT_EQ(nullptr, dup);
+
+  /* The same record duplicates once the value is set. */
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_CAA_VALUE,
+                                              (const unsigned char *)"", 0));
+  dup = ares_dns_record_duplicate(dnsrec);
+  ASSERT_NE(nullptr, dup);
+  rr = ares_dns_record_rr_get(dup, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_STREQ("issue", ares_dns_rr_get_str(rr, ARES_RR_CAA_TAG));
+
+  ares_dns_record_destroy(dup);
+  ares_dns_record_destroy(dnsrec);
+}
+
+/* Every allocation point of ares_create_query() must fail cleanly: with
+ * ARES_ENOMEM, or with the query when the failure lands past the last one.
+ * The sweep covers the hostname validation that ares_dns_record_create_query()
+ * performs and the write itself, where a failure used to be reachable only
+ * through a name that was not a hostname. */
+TEST_F(LibraryTest, CreateQueryAllocFail)
+{
+  size_t succeeded = 0;
+  size_t failed    = 0;
+
+  for (int ii = 1; ii <= 48; ii++) {
+    unsigned char *buf = NULL;
+    int            len = 0;
+    int            status;
+
+    ClearFails();
+    SetAllocFail(ii);
+    status =
+      ares_create_query("www.example.com", C_IN, T_A, 0x1234, 1, &buf, &len, 0);
+    ares_free_string(buf);
+    EXPECT_TRUE(status == ARES_SUCCESS || status == ARES_ENOMEM)
+      << "allocation #" << ii << " returned " << status;
+    if (status == ARES_SUCCESS) {
+      succeeded++;
+    } else {
+      failed++;
+    }
+  }
+  ClearFails();
+
+  /* Both outcomes must occur, otherwise the loop bound is wrong. */
+  EXPECT_GT(succeeded, 0U);
+  EXPECT_GT(failed, 0U);
+}
+
 TEST_F(LibraryTest, DNSWriteDoubleDotAfterRootRejected)
 {
   /* ".." is not a valid name.  An earlier root name must not provide a
