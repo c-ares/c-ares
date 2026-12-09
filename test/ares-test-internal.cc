@@ -5408,6 +5408,107 @@ TEST_F(LibraryTest, ZeroLengthRawRrKeepsType) {
   ares_dns_record_destroy(parsed);
 }
 
+/* A RAW RR with RDLENGTH 0 is valid on the wire.  The parser leaves its data
+ * buffer NULL with a length of 0 rather than allocating a placeholder, and
+ * ares_dns_write() used to reject that NULL pointer with ARES_EFORMERR, so
+ * the whole message could not be written back out and
+ * ares_dns_record_duplicate(), which is a write and a re-parse, returned
+ * NULL. */
+TEST_F(LibraryTest, ZeroLengthRawRrRoundTrip)
+{
+  /* Same packet as ZeroLengthRawRrKeepsType. */
+  const unsigned char pkt[] = {
+    /* Header */
+    0x12, 0x34, /* ID */
+    0x81, 0x80, /* Flags: QR=1, RD=1, RA=1 */
+    0x00, 0x01, /* QDCOUNT=1 */
+    0x00, 0x01, /* ANCOUNT=1 */
+    0x00, 0x00, /* NSCOUNT=0 */
+    0x00, 0x00, /* ARCOUNT=0 */
+    /* Question: example.com, type A, class IN */
+    0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00, 0x00,
+    0x01,       /* QTYPE=A */
+    0x00, 0x01, /* QCLASS=IN */
+    /* Answer RR: example.com (compressed), type 65432, class IN, TTL 300 */
+    0xc0, 0x0c,             /* Name pointer */
+    0xff, 0x98,             /* TYPE=65432 */
+    0x00, 0x01,             /* CLASS=IN */
+    0x00, 0x00, 0x01, 0x2c, /* TTL=300 */
+    0x00, 0x00              /* RDLENGTH=0 */
+  };
+  ares_dns_record_t *parsed   = NULL;
+  ares_dns_record_t *reparsed = NULL;
+  ares_dns_record_t *dnsrec   = NULL;
+  ares_dns_record_t *dup      = NULL;
+  ares_dns_rr_t     *rr       = NULL;
+  unsigned char     *msg      = NULL;
+  size_t             msglen   = 0;
+  size_t             len      = 1;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(pkt, sizeof(pkt), 0, &parsed));
+  rr = ares_dns_record_rr_get(parsed, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(nullptr, ares_dns_rr_get_bin(rr, ARES_RR_RAW_RR_DATA, &len));
+  EXPECT_EQ(0U, len);
+
+  /* write -> parse must succeed and reproduce the message byte for byte. */
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(parsed, &msg, &msglen));
+  ASSERT_EQ(sizeof(pkt), msglen);
+  EXPECT_EQ(0, memcmp(pkt, msg, sizeof(pkt)));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(msg, msglen, 0, &reparsed));
+  rr = ares_dns_record_rr_get(reparsed, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_REC_TYPE_RAW_RR, ares_dns_rr_get_type(rr));
+  EXPECT_EQ(65432, ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE));
+  len = 1;
+  EXPECT_EQ(nullptr, ares_dns_rr_get_bin(rr, ARES_RR_RAW_RR_DATA, &len));
+  EXPECT_EQ(0U, len);
+
+  dup = ares_dns_record_duplicate(parsed);
+  ASSERT_NE(nullptr, dup);
+  rr = ares_dns_record_rr_get(dup, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_REC_TYPE_RAW_RR, ares_dns_rr_get_type(rr));
+  EXPECT_EQ(65432, ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE));
+
+  /* A RAW RR built through the API holds the same NULL buffer and 0 length
+   * until data is set, so it is written with RDLENGTH 0 too. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_RAW_RR, ARES_CLASS_IN, 300));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_RAW_RR_TYPE, 65432));
+  ares_free_string(msg);
+  msg    = NULL;
+  msglen = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &msg, &msglen));
+  /* header (12) + "example.com" (13) + TYPE + CLASS + TTL + RDLENGTH (10) */
+  ASSERT_EQ(35U, msglen);
+  EXPECT_EQ(0, msg[33]);
+  EXPECT_EQ(0, msg[34]);
+
+#ifndef CARES_SYMBOL_HIDING
+  /* Only a NULL buffer with a non-zero length stays invalid.  The internal
+   * setter is not exported from shared builds with symbol hiding enabled. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_bin_own(rr, ARES_RR_RAW_RR_DATA, NULL, 1));
+  ares_free_string(msg);
+  msg    = NULL;
+  msglen = 0;
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &msg, &msglen));
+  EXPECT_EQ(nullptr, msg);
+  EXPECT_EQ(0U, msglen);
+#endif
+
+  ares_dns_record_destroy(dnsrec);
+  ares_dns_record_destroy(dup);
+  ares_dns_record_destroy(reparsed);
+  ares_dns_record_destroy(parsed);
+  ares_free_string(msg);
+}
+
 TEST_F(LibraryTest, RawRrTypeTostrFromstrRoundtrip) {
   const char         *str;
   ares_dns_rec_type_t qtype = (ares_dns_rec_type_t)0;

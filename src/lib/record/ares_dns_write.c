@@ -1212,9 +1212,12 @@ static ares_status_t ares_dns_write_rr_raw_rr(ares_buf_t           *buf,
     return status;
   }
 
-  /* Output raw data */
+  /* Output raw data.  RDLENGTH 0 is valid on the wire and the parser stores
+   * such an RDATA as a NULL buffer with a length of 0 rather than allocating
+   * a placeholder, so that is an empty RDATA, not a missing one.  Only a NULL
+   * buffer with a length that is not 0 is invalid. */
   data = ares_dns_rr_get_bin(rr, ARES_RR_RAW_RR_DATA, &data_len);
-  if (data == NULL) {
+  if (data == NULL && data_len != 0) {
     return ARES_EFORMERR;
   }
 
