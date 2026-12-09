@@ -227,6 +227,68 @@ TEST_F(LibraryTest, InetNtoP) {
   char buffer[256];
   EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, &addr, buffer, sizeof(buffer)));
   EXPECT_EQ("1.2.3.4", std::string(buffer));
+
+  /* Exact-fit and short buffer boundary for IPv4 */
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, &addr, buffer, 8));
+  EXPECT_EQ("1.2.3.4", std::string(buffer));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, &addr, buffer, 7));
+
+  /* IPv4 all-zeros and all-ones */
+  const unsigned char v4_zero[4] = {0, 0, 0, 0};
+  const unsigned char v4_max[4] = {255, 255, 255, 255};
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, v4_zero, buffer, sizeof(buffer)));
+  EXPECT_EQ("0.0.0.0", std::string(buffer));
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, v4_max, buffer, sizeof(buffer)));
+  EXPECT_EQ("255.255.255.255", std::string(buffer));
+
+  /* IPv6 formatting, RFC 5952 zero compression, and IPv4-embedded forms */
+  struct {
+    unsigned char raw[16];
+    const char*   expected;
+  } v6_cases[] = {
+    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "::"},
+    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, "::1"},
+    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}, "::2"},
+    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 168, 1, 1}, "::192.168.1.1"},
+    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 128},
+     "::ffff:192.0.2.128"},
+    {{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+     "2001:db8::1"},
+    {{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1},
+     "2001:db8:0:1::1"},
+    {{0x20, 0x01, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1},
+     "2001::1:0:0:1:1"},
+    {{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1},
+     "2001:db8:0:1:1:1:1:1"},
+    {{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "fe80::"},
+    {{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff},
+     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},
+    {{0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0x00, 0xab, 0x0c, 0xde,
+      0x00, 0x0f, 0x10, 0x00},
+     "abcd:ef01:2345:6789:ab:cde:f:1000"},
+  };
+
+  for (size_t i = 0; i < sizeof(v6_cases) / sizeof(v6_cases[0]); i++) {
+    size_t len = strlen(v6_cases[i].expected);
+    EXPECT_EQ(
+      buffer,
+      ares_inet_ntop(AF_INET6, v6_cases[i].raw, buffer, sizeof(buffer)));
+    EXPECT_EQ(std::string(v6_cases[i].expected), std::string(buffer));
+    EXPECT_EQ(buffer,
+              ares_inet_ntop(AF_INET6, v6_cases[i].raw, buffer,
+                             (ares_socklen_t)(len + 1)));
+    EXPECT_EQ(std::string(v6_cases[i].expected), std::string(buffer));
+    EXPECT_EQ(nullptr,
+              ares_inet_ntop(AF_INET6, v6_cases[i].raw, buffer,
+                             (ares_socklen_t)len));
+  }
+
+  /* Invalid arguments */
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_UNSPEC, &addr, buffer, sizeof(buffer)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, nullptr, buffer, sizeof(buffer)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, &addr, nullptr, sizeof(buffer)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, &addr, buffer, 0));
 }
 
 TEST_F(LibraryTest, Mkquery) {
