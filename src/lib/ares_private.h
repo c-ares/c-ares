@@ -576,6 +576,19 @@ ares_status_t ares_hosts_search_ipaddr(ares_channel_t *channel,
 ares_status_t ares_hosts_search_host(ares_channel_t *channel,
                                      ares_bool_t use_env, const char *host,
                                      const ares_hosts_entry_t **entry);
+/*! Like ares_dns_pton(), but tells "not an address" from "out of memory".
+ *
+ *  \param[in]     ipaddr  ASCII string form of the ip address
+ *  \param[in,out] addr    Must set "family" member to one of AF_UNSPEC,
+ *                         AF_INET, AF_INET6 on input.
+ *  \param[out]    ptr_out Start of the binary address, NULL on failure
+ *  \param[out]    out_len Length of binary form address
+ *  \return ARES_SUCCESS, ARES_EBADSTR if ipaddr is not an address of the
+ *          requested family, ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_pton_status(const char *ipaddr, struct ares_addr *addr,
+                                   const void **ptr_out, size_t *out_len);
+
 ares_status_t ares_hosts_entry_to_hostent(const ares_hosts_entry_t *entry,
                                           int family, struct hostent **hostent);
 ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,

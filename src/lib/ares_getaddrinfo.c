@@ -268,8 +268,13 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
       result = ARES_FALSE;
     } else {
       struct in_addr addr4;
-      result =
-        ares_inet_pton(AF_INET, name, &addr4) < 1 ? ARES_FALSE : ARES_TRUE;
+      int            rc = ares_inet_pton(AF_INET, name, &addr4);
+      if (rc < 0) {
+        ares_freeaddrinfo(ai);               /* LCOV_EXCL_LINE: OutOfMemory */
+        callback(arg, ARES_ENOMEM, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+        return ARES_TRUE;                    /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      result = (rc == 1) ? ARES_TRUE : ARES_FALSE;
       if (result) {
         status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes);
         if (status != ARES_SUCCESS) {
@@ -283,8 +288,13 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
 
   if (!result && (family == AF_INET6 || family == AF_UNSPEC)) {
     struct ares_in6_addr addr6;
-    result =
-      ares_inet_pton(AF_INET6, name, &addr6) < 1 ? ARES_FALSE : ARES_TRUE;
+    int                  rc = ares_inet_pton(AF_INET6, name, &addr6);
+    if (rc < 0) {
+      ares_freeaddrinfo(ai);               /* LCOV_EXCL_LINE: OutOfMemory */
+      callback(arg, ARES_ENOMEM, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_TRUE;                    /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    result = (rc == 1) ? ARES_TRUE : ARES_FALSE;
     if (result) {
       status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes);
       if (status != ARES_SUCCESS) {
@@ -418,6 +428,8 @@ done:
 
 static void next_lookup(struct host_query *hquery, ares_status_t status)
 {
+  ares_status_t file_status;
+
   switch (*hquery->remaining_lookups) {
     case 'b':
       /* RFC6761 section 6.3 #3 says "Name resolution APIs SHOULD NOT send
@@ -433,9 +445,10 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
       break;
 
     case 'f':
-      /* Host file lookup */
-      if (file_lookup(hquery) == ARES_SUCCESS) {
-        end_hquery(hquery, ARES_SUCCESS);
+      /* Host file lookup.  Out of memory is an error, not "no hosts entry" */
+      file_status = file_lookup(hquery);
+      if (file_status == ARES_SUCCESS || file_status == ARES_ENOMEM) {
+        end_hquery(hquery, file_status);
         break;
       }
       hquery->remaining_lookups++;
@@ -581,8 +594,8 @@ static ares_status_t
   if (family == AF_INET6 || family == AF_UNSPEC) {
     struct ares_in6_addr addr6;
     memset(&addr6, 0, sizeof(addr6)); /* wildcard "::" */
-    if (!passive) {
-      ares_inet_pton(AF_INET6, "::1", &addr6);
+    if (!passive && ares_inet_pton(AF_INET6, "::1", &addr6) != 1) {
+      return ARES_ENOMEM;             /* LCOV_EXCL_LINE: OutOfMemory */
     }
     status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes);
     if (status != ARES_SUCCESS) {
@@ -593,8 +606,8 @@ static ares_status_t
   if (family == AF_INET || family == AF_UNSPEC) {
     struct in_addr addr4;
     memset(&addr4, 0, sizeof(addr4)); /* wildcard "0.0.0.0" */
-    if (!passive) {
-      ares_inet_pton(AF_INET, "127.0.0.1", &addr4);
+    if (!passive && ares_inet_pton(AF_INET, "127.0.0.1", &addr4) != 1) {
+      return ARES_ENOMEM;             /* LCOV_EXCL_LINE: OutOfMemory */
     }
     status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes);
     if (status != ARES_SUCCESS) {

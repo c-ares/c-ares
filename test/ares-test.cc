@@ -389,6 +389,14 @@ bool LibraryTest::AllocSizeFailPending(size_t size) {
 }
 
 // static
+bool LibraryTest::AllocFailPending() {
+  lock_.lock();
+  bool pending = (fails_ != 0);
+  lock_.unlock();
+  return pending;
+}
+
+// static
 void LibraryTest::ClearFails() {
   lock_.lock();
   fails_ = 0;

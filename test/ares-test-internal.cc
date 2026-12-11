@@ -27,6 +27,7 @@
 #include "dns-proto.h"
 
 #include <algorithm>
+#include <functional>
 #include <climits>
 #include <clocale>
 #include <cstdint>
@@ -2117,6 +2118,736 @@ TEST_F(LibraryTest, InetPtoNRejectsPrefixLength) {
   EXPECT_EQ(1, ares_inet_pton(AF_INET, "1.2.3.4", a4));
   EXPECT_EQ("1.2.3.4", AddressToString(a4, 4));
 }
+
+// Results below were recorded from the parser that predates the ares_buf
+// rewrite of inet_net_pton.c, so they pin its behavior, quirks included (for
+// instance "::1.2" is accepted as ::102:0, and "0x0102030405" is a 40 bit
+// network when the destination has room for it).
+struct InetPtonCase {
+  int         af;
+  const char *src;
+  int         ret;
+  const char *hex; // dst as hex on success
+};
+
+static std::string InetPtonHex(const unsigned char *data, size_t len)
+{
+  static const char digits[] = "0123456789abcdef";
+  std::string       out;
+  for (size_t i = 0; i < len; i++) {
+    out += digits[data[i] >> 4];
+    out += digits[data[i] & 0xf];
+  }
+  return out;
+}
+
+TEST_F(LibraryTest, InetPtoNTable) {
+  static const InetPtonCase cases[] = {
+    { AF_INET, "", 0, "" },
+    { AF_INET, "0", 1, "00000000" },
+    { AF_INET, "1", 1, "01000000" },
+    { AF_INET, "10", 1, "0a000000" },
+    { AF_INET, "10.1", 1, "0a010000" },
+    { AF_INET, "10.1.2", 1, "0a010200" },
+    { AF_INET, "1.2.3.4", 1, "01020304" },
+    { AF_INET, "1.2.3.4.5", 0, "" },
+    { AF_INET, "255.255.255.255", 1, "ffffffff" },
+    { AF_INET, "256.1.1.1", 0, "" },
+    { AF_INET, "1.2.3.256", 0, "" },
+    { AF_INET, "001.002.003.004", 1, "01020304" },
+    { AF_INET, "0000000001.2.3.4", 1, "01020304" },
+    { AF_INET, "127.0.0.1", 1, "7f000001" },
+    { AF_INET, "128.1", 1, "80010000" },
+    { AF_INET, "191.255", 1, "bfff0000" },
+    { AF_INET, "192.168.1", 1, "c0a80100" },
+    { AF_INET, "192.168.1.0/24", 0, "" },
+    { AF_INET, "223.1.2", 1, "df010200" },
+    { AF_INET, "224", 1, "e0000000" },
+    { AF_INET, "224.0", 1, "e0000000" },
+    { AF_INET, "224.0.0.1", 1, "e0000001" },
+    { AF_INET, "239.1", 1, "ef010000" },
+    { AF_INET, "240", 1, "f0000000" },
+    { AF_INET, "240.1.2.3", 1, "f0010203" },
+    { AF_INET, "255", 1, "ff000000" },
+    { AF_INET, "10/8", 0, "" },
+    { AF_INET, "10/0", 0, "" },
+    { AF_INET, "10/32", 0, "" },
+    { AF_INET, "10/33", 0, "" },
+    { AF_INET, "10/08", 0, "" },
+    { AF_INET, "10/", 0, "" },
+    { AF_INET, "10/8/8", 0, "" },
+    { AF_INET, "10/8x", 0, "" },
+    { AF_INET, "10.0.0.0/8", 0, "" },
+    { AF_INET, "1.2.3.4/32", 0, "" },
+    { AF_INET, "1.2.3.4/31", 0, "" },
+    { AF_INET, "1.2.3.4/0", 0, "" },
+    { AF_INET, "192.5.5.240/28", 0, "" },
+    { AF_INET, "1.", 0, "" },
+    { AF_INET, "1..2", 0, "" },
+    { AF_INET, ".1", 0, "" },
+    { AF_INET, "1.2.3.4.", 0, "" },
+    { AF_INET, "1.2.3.4 ", 0, "" },
+    { AF_INET, " 1.2.3.4", 0, "" },
+    { AF_INET, "1.2.3.a", 0, "" },
+    { AF_INET, "0x", 0, "" },
+    { AF_INET, "0x1", 1, "10000000" },
+    { AF_INET, "0x12", 1, "12000000" },
+    { AF_INET, "0x123", 1, "12300000" },
+    { AF_INET, "0x01020304", 1, "01020304" },
+    { AF_INET, "0X01020304", 1, "01020304" },
+    { AF_INET, "0x0102030405", 0, "" },
+    { AF_INET, "0xAbCdEf01", 1, "abcdef01" },
+    { AF_INET, "0xfg", 0, "" },
+    { AF_INET, "0x12/8", 0, "" },
+    { AF_INET, "0x12/", 0, "" },
+    { AF_INET, "0x1/0", 0, "" },
+    { AF_INET, "0xF0", 1, "f0000000" },
+    { AF_INET, "0xE0", 1, "e0000000" },
+    { AF_INET, "0x0a000000/8", 0, "" },
+    { AF_INET, "0x.1", 0, "" },
+    { AF_INET, "00x1", 0, "" },
+    { AF_INET, "xyzzy", 0, "" },
+    { AF_INET6, "::", 1, "00000000000000000000000000000000" },
+    { AF_INET6, "::1", 1, "00000000000000000000000000000001" },
+    { AF_INET6, "1::", 1, "00010000000000000000000000000000" },
+    { AF_INET6, ":", 0, "" },
+    { AF_INET6, ":::", 0, "" },
+    { AF_INET6, ":1", 0, "" },
+    { AF_INET6, "1:", 0, "" },
+    { AF_INET6, "::1:", 0, "" },
+    { AF_INET6, "1::2::3", 0, "" },
+    { AF_INET6, "1:2:3:4:5:6:7:8", 1, "00010002000300040005000600070008" },
+    { AF_INET6, "1:2:3:4:5:6:7", 0, "" },
+    { AF_INET6, "1:2:3:4:5:6:7:8:9", 0, "" },
+    { AF_INET6, "1:2:3:4:5:6:7::", 1, "00010002000300040005000600070000" },
+    { AF_INET6, "::2:3:4:5:6:7:8", 1, "00000002000300040005000600070008" },
+    { AF_INET6, "1:2:3:4:5:6:7::8", 0, "" },
+    { AF_INET6, "1::2:3:4:5:6:7:8", 0, "" },
+    { AF_INET6, "12:34::ff", 1, "001200340000000000000000000000ff" },
+    { AF_INET6, "FFFF:ffff::AbCd", 1, "ffffffff00000000000000000000abcd" },
+    { AF_INET6, "12345::", 0, "" },
+    { AF_INET6, "::12345", 0, "" },
+    { AF_INET6, "::g", 0, "" },
+    { AF_INET6, "2001:db8::1", 1, "20010db8000000000000000000000001" },
+    { AF_INET6, "2001:db8::1/64", 0, "" },
+    { AF_INET6, "2001:db8::1/128", 0, "" },
+    { AF_INET6, "2001:db8::1/129", 0, "" },
+    { AF_INET6, "2001:db8::1/0", 0, "" },
+    { AF_INET6, "2001:db8::1/00", 0, "" },
+    { AF_INET6, "2001:db8::1/064", 0, "" },
+    { AF_INET6, "2001:db8::1/", 0, "" },
+    { AF_INET6, "2001:db8::1/6 4", 0, "" },
+    { AF_INET6, "2001:db8::/32", 0, "" },
+    { AF_INET6, "ffff::1/16", 0, "" },
+    { AF_INET6, "::/0", 0, "" },
+    { AF_INET, "/64", 0, "" },
+    { AF_INET6, "::1/64/64", 0, "" },
+    { AF_INET6, "::ffff:1.2.3.4", 1, "00000000000000000000ffff01020304" },
+    { AF_INET6, "::ffff:1.2.3.4/96", 0, "" },
+    { AF_INET6, "::1.2.3.4", 1, "00000000000000000000000001020304" },
+    { AF_INET6, "::1.2", 1, "00000000000000000000000001020000" },
+    { AF_INET6, "::1.2.3", 1, "00000000000000000000000001020300" },
+    { AF_INET6, "::1.2.3.4.5", 0, "" },
+    { AF_INET6, "::1.2.3.256", 0, "" },
+    { AF_INET6, "1.2.3.4::", 0, "" },
+    { AF_INET, "1.2.3.4", 1, "01020304" },
+    { AF_INET6, "1:2:3:4:5:6:1.2.3.4", 1, "00010002000300040005000601020304" },
+    { AF_INET6, "1:2:3:4:5:6:7:1.2.3.4", 0, "" },
+    { AF_INET6, "1:2:3:4:5:1.2.3.4", 0, "" },
+    { AF_INET6, "::0a.1.2.3", 0, "" },
+    { AF_INET6, "::00001.2.3.4", 0, "" },
+    { AF_INET6, "::1234.1.1.1", 0, "" },
+    { AF_INET6, "::ffff:01.02.03.04", 1, "00000000000000000000ffff01020304" },
+    { AF_INET6, "::ffff:1.2.3.4x", 0, "" },
+    { AF_INET6, "::1.2.3.4:5", 0, "" },
+    { AF_INET6, "12:34::ffff:1.2.3.4", 1, "00120034000000000000ffff01020304" },
+    { AF_INET6, "fe80::1%eth0", 0, "" },
+    { AF_INET6, "[::1]", 0, "" },
+    { AF_INET6, "0:0:0:0:0:0:0:0", 1, "00000000000000000000000000000000" },
+    { AF_INET6, "0000:0000:0000:0000:0000:0000:0000:0000", 1, "00000000000000000000000000000000" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128", 0, "" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", 1, "ffffffffffffffffffffffffffffffff" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128", 0, "" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/1280", 0, "" },
+  };
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+    const InetPtonCase &c   = cases[i];
+    size_t              len = (c.af == AF_INET) ? 4 : 16;
+    unsigned char       dst[17];
+
+    memset(dst, 0xA5, sizeof(dst));
+    EXPECT_EQ(c.ret, ares_inet_pton(c.af, c.src, dst)) << c.src;
+    if (c.ret == 1) {
+      EXPECT_EQ(std::string(c.hex), InetPtonHex(dst, len)) << c.src;
+    }
+    // Never writes past the address
+    EXPECT_EQ(0xA5, dst[len]) << c.src;
+  }
+}
+
+TEST_F(LibraryTest, InetPtoNAllocFail) {
+  struct in_addr  a4;
+  struct in6_addr a6;
+
+  SetAllocFail(1);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_pton(AF_INET, "1.2.3.4", &a4));
+#ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#endif
+  SetAllocFail(1);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_pton(AF_INET6, "::1", &a6));
+#ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#endif
+}
+
+#ifndef CARES_SYMBOL_HIDING
+struct InetNetPtonCase {
+  int         af;
+  const char *src;
+  size_t      size;
+  int         ret; // bits
+  const char *hex; // all size bytes of dst as hex on success
+};
+
+TEST_F(LibraryTest, InetNetPtoNTable) {
+  static const InetNetPtonCase cases[] = {
+    { AF_INET, "", 4, -1, "" },
+    { AF_INET, "0", 4, 8, "00000000" },
+    { AF_INET, "1", 4, 8, "01000000" },
+    { AF_INET, "10", 4, 8, "0a000000" },
+    { AF_INET, "10.1", 4, 16, "0a010000" },
+    { AF_INET, "10.1.2", 4, 24, "0a010200" },
+    { AF_INET, "10.1.2", 2, -1, "" },
+    { AF_INET, "1.2.3.4", 4, 32, "01020304" },
+    { AF_INET, "1.2.3.4", 2, -1, "" },
+    { AF_INET, "1.2.3.4.5", 4, -1, "" },
+    { AF_INET, "255.255.255.255", 4, 32, "ffffffff" },
+    { AF_INET, "255.255.255.255", 2, -1, "" },
+    { AF_INET, "256.1.1.1", 4, -1, "" },
+    { AF_INET, "1.2.3.256", 4, -1, "" },
+    { AF_INET, "001.002.003.004", 4, 32, "01020304" },
+    { AF_INET, "001.002.003.004", 2, -1, "" },
+    { AF_INET, "0000000001.2.3.4", 4, 32, "01020304" },
+    { AF_INET, "0000000001.2.3.4", 2, -1, "" },
+    { AF_INET, "127.0.0.1", 4, 32, "7f000001" },
+    { AF_INET, "127.0.0.1", 2, -1, "" },
+    { AF_INET, "128.1", 4, 16, "80010000" },
+    { AF_INET, "191.255", 4, 16, "bfff0000" },
+    { AF_INET, "192.168.1", 4, 24, "c0a80100" },
+    { AF_INET, "192.168.1", 2, -1, "" },
+    { AF_INET, "192.168.1.0/24", 4, 24, "c0a80100" },
+    { AF_INET, "192.168.1.0/24", 2, -1, "" },
+    { AF_INET, "223.1.2", 4, 24, "df010200" },
+    { AF_INET, "223.1.2", 2, -1, "" },
+    { AF_INET, "224", 4, 4, "e0000000" },
+    { AF_INET, "224.0", 4, 16, "e0000000" },
+    { AF_INET, "224.0.0.1", 4, 32, "e0000001" },
+    { AF_INET, "224.0.0.1", 2, -1, "" },
+    { AF_INET, "239.1", 4, 16, "ef010000" },
+    { AF_INET, "240", 4, 32, "f0000000" },
+    { AF_INET, "240", 2, -1, "" },
+    { AF_INET, "240.1.2.3", 4, 32, "f0010203" },
+    { AF_INET, "240.1.2.3", 2, -1, "" },
+    { AF_INET, "255", 4, 32, "ff000000" },
+    { AF_INET, "255", 2, -1, "" },
+    { AF_INET, "10/8", 4, 8, "0a000000" },
+    { AF_INET, "10/0", 4, 0, "0a000000" },
+    { AF_INET, "10/32", 4, 32, "0a000000" },
+    { AF_INET, "10/32", 2, -1, "" },
+    { AF_INET, "10/33", 4, -1, "" },
+    { AF_INET, "10/08", 4, 8, "0a000000" },
+    { AF_INET, "10/", 4, -1, "" },
+    { AF_INET, "10/8/8", 4, -1, "" },
+    { AF_INET, "10/8x", 4, -1, "" },
+    { AF_INET, "10.0.0.0/8", 4, 8, "0a000000" },
+    { AF_INET, "10.0.0.0/8", 2, -1, "" },
+    { AF_INET, "1.2.3.4/32", 4, 32, "01020304" },
+    { AF_INET, "1.2.3.4/32", 2, -1, "" },
+    { AF_INET, "1.2.3.4/31", 4, 31, "01020304" },
+    { AF_INET, "1.2.3.4/31", 2, -1, "" },
+    { AF_INET, "1.2.3.4/0", 4, 0, "01020304" },
+    { AF_INET, "1.2.3.4/0", 2, -1, "" },
+    { AF_INET, "192.5.5.240/28", 4, 28, "c00505f0" },
+    { AF_INET, "192.5.5.240/28", 2, -1, "" },
+    { AF_INET, "1.", 4, -1, "" },
+    { AF_INET, "1..2", 4, -1, "" },
+    { AF_INET, ".1", 4, -1, "" },
+    { AF_INET, "1.2.3.4.", 4, -1, "" },
+    { AF_INET, "1.2.3.4 ", 4, -1, "" },
+    { AF_INET, " 1.2.3.4", 4, -1, "" },
+    { AF_INET, "1.2.3.a", 4, -1, "" },
+    { AF_INET, "0x", 4, -1, "" },
+    { AF_INET, "0x1", 4, 8, "10000000" },
+    { AF_INET, "0x12", 4, 8, "12000000" },
+    { AF_INET, "0x123", 4, 16, "12300000" },
+    { AF_INET, "0x01020304", 4, 32, "01020304" },
+    { AF_INET, "0x01020304", 2, -1, "" },
+    { AF_INET, "0X01020304", 4, 32, "01020304" },
+    { AF_INET, "0X01020304", 2, -1, "" },
+    { AF_INET, "0x0102030405", 4, -1, "" },
+    { AF_INET, "0xAbCdEf01", 4, 32, "abcdef01" },
+    { AF_INET, "0xAbCdEf01", 2, -1, "" },
+    { AF_INET, "0xfg", 4, -1, "" },
+    { AF_INET, "0x12/8", 4, 8, "12000000" },
+    { AF_INET, "0x12/", 4, -1, "" },
+    { AF_INET, "0x1/0", 4, 0, "10000000" },
+    { AF_INET, "0xF0", 4, 32, "f0000000" },
+    { AF_INET, "0xF0", 2, -1, "" },
+    { AF_INET, "0xE0", 4, 4, "e0000000" },
+    { AF_INET, "0x0a000000/8", 4, 8, "0a000000" },
+    { AF_INET, "0x0a000000/8", 2, -1, "" },
+    { AF_INET, "0x.1", 4, -1, "" },
+    { AF_INET, "00x1", 4, -1, "" },
+    { AF_INET, "xyzzy", 4, -1, "" },
+    { AF_INET6, "::", 16, 128, "00000000000000000000000000000000" },
+    { AF_INET6, "::", 8, -1, "" },
+    { AF_INET6, "::1", 16, 128, "00000000000000000000000000000001" },
+    { AF_INET6, "::1", 8, -1, "" },
+    { AF_INET6, "1::", 16, 128, "00010000000000000000000000000000" },
+    { AF_INET6, "1::", 8, -1, "" },
+    { AF_INET6, ":", 16, -1, "" },
+    { AF_INET6, ":::", 16, -1, "" },
+    { AF_INET6, ":1", 16, -1, "" },
+    { AF_INET6, "1:", 16, -1, "" },
+    { AF_INET6, "::1:", 16, -1, "" },
+    { AF_INET6, "1::2::3", 16, -1, "" },
+    { AF_INET6, "1:2:3:4:5:6:7:8", 16, 128, "00010002000300040005000600070008" },
+    { AF_INET6, "1:2:3:4:5:6:7:8", 8, -1, "" },
+    { AF_INET6, "1:2:3:4:5:6:7", 16, -1, "" },
+    { AF_INET6, "1:2:3:4:5:6:7:8:9", 16, -1, "" },
+    { AF_INET6, "1:2:3:4:5:6:7::", 16, 128, "00010002000300040005000600070000" },
+    { AF_INET6, "1:2:3:4:5:6:7::", 8, -1, "" },
+    { AF_INET6, "::2:3:4:5:6:7:8", 16, 128, "00000002000300040005000600070008" },
+    { AF_INET6, "::2:3:4:5:6:7:8", 8, -1, "" },
+    { AF_INET6, "1:2:3:4:5:6:7::8", 16, -1, "" },
+    { AF_INET6, "1::2:3:4:5:6:7:8", 16, -1, "" },
+    { AF_INET6, "12:34::ff", 16, 128, "001200340000000000000000000000ff" },
+    { AF_INET6, "12:34::ff", 8, -1, "" },
+    { AF_INET6, "FFFF:ffff::AbCd", 16, 128, "ffffffff00000000000000000000abcd" },
+    { AF_INET6, "FFFF:ffff::AbCd", 8, -1, "" },
+    { AF_INET6, "12345::", 16, -1, "" },
+    { AF_INET6, "::12345", 16, -1, "" },
+    { AF_INET6, "::g", 16, -1, "" },
+    { AF_INET6, "2001:db8::1", 16, 128, "20010db8000000000000000000000001" },
+    { AF_INET6, "2001:db8::1", 8, -1, "" },
+    { AF_INET6, "2001:db8::1/64", 16, 64, "20010db8000000000000000000000000" },
+    { AF_INET6, "2001:db8::1/128", 16, 128, "20010db8000000000000000000000001" },
+    { AF_INET6, "2001:db8::1/128", 8, -1, "" },
+    { AF_INET6, "2001:db8::1/129", 16, -1, "" },
+    { AF_INET6, "2001:db8::1/0", 16, 0, "00000000000000000000000000000000" },
+    { AF_INET6, "2001:db8::1/00", 16, -1, "" },
+    { AF_INET6, "2001:db8::1/064", 16, -1, "" },
+    { AF_INET6, "2001:db8::1/", 16, -1, "" },
+    { AF_INET6, "2001:db8::1/6 4", 16, -1, "" },
+    { AF_INET6, "2001:db8::/32", 16, 32, "20010db8000000000000000000000000" },
+    { AF_INET6, "ffff::1/16", 16, 16, "ffff0000000000000000000000000000" },
+    { AF_INET6, "::/0", 16, 0, "00000000000000000000000000000000" },
+    { AF_INET, "/64", 4, -1, "" },
+    { AF_INET6, "::1/64/64", 16, -1, "" },
+    { AF_INET6, "::ffff:1.2.3.4", 16, 128, "00000000000000000000ffff01020304" },
+    { AF_INET6, "::ffff:1.2.3.4", 8, -1, "" },
+    { AF_INET6, "::ffff:1.2.3.4/96", 16, 96, "00000000000000000000ffff00000000" },
+    { AF_INET6, "::ffff:1.2.3.4/96", 8, -1, "" },
+    { AF_INET6, "::1.2.3.4", 16, 128, "00000000000000000000000001020304" },
+    { AF_INET6, "::1.2.3.4", 8, -1, "" },
+    { AF_INET6, "::1.2", 16, 128, "00000000000000000000000001020000" },
+    { AF_INET6, "::1.2", 8, -1, "" },
+    { AF_INET6, "::1.2.3", 16, 128, "00000000000000000000000001020300" },
+    { AF_INET6, "::1.2.3", 8, -1, "" },
+    { AF_INET6, "::1.2.3.4.5", 16, -1, "" },
+    { AF_INET6, "::1.2.3.256", 16, -1, "" },
+    { AF_INET6, "1.2.3.4::", 16, -1, "" },
+    { AF_INET, "1.2.3.4", 4, 32, "01020304" },
+    { AF_INET, "1.2.3.4", 2, -1, "" },
+    { AF_INET6, "1:2:3:4:5:6:1.2.3.4", 16, 128, "00010002000300040005000601020304" },
+    { AF_INET6, "1:2:3:4:5:6:1.2.3.4", 8, -1, "" },
+    { AF_INET6, "1:2:3:4:5:6:7:1.2.3.4", 16, -1, "" },
+    { AF_INET6, "1:2:3:4:5:1.2.3.4", 16, -1, "" },
+    { AF_INET6, "::0a.1.2.3", 16, -1, "" },
+    { AF_INET6, "::00001.2.3.4", 16, -1, "" },
+    { AF_INET6, "::1234.1.1.1", 16, -1, "" },
+    { AF_INET6, "::ffff:01.02.03.04", 16, 128, "00000000000000000000ffff01020304" },
+    { AF_INET6, "::ffff:01.02.03.04", 8, -1, "" },
+    { AF_INET6, "::ffff:1.2.3.4x", 16, -1, "" },
+    { AF_INET6, "::1.2.3.4:5", 16, -1, "" },
+    { AF_INET6, "12:34::ffff:1.2.3.4", 16, 128, "00120034000000000000ffff01020304" },
+    { AF_INET6, "12:34::ffff:1.2.3.4", 8, -1, "" },
+    { AF_INET6, "fe80::1%eth0", 16, -1, "" },
+    { AF_INET6, "[::1]", 16, -1, "" },
+    { AF_INET6, "0:0:0:0:0:0:0:0", 16, 128, "00000000000000000000000000000000" },
+    { AF_INET6, "0:0:0:0:0:0:0:0", 8, -1, "" },
+    { AF_INET6, "0000:0000:0000:0000:0000:0000:0000:0000", 16, 128, "00000000000000000000000000000000" },
+    { AF_INET6, "0000:0000:0000:0000:0000:0000:0000:0000", 8, -1, "" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128", 16, 128, "ffffffffffffffffffffffffffffffff" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128", 8, -1, "" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", 16, 128, "ffffffffffffffffffffffffffffffff" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", 8, -1, "" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128", 16, 128, "ffffffffffffffffffffffffffffffff" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128", 8, -1, "" },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/1280", 16, -1, "" },
+  };
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+    const InetNetPtonCase &c = cases[i];
+    unsigned char          dst[17];
+
+    memset(dst, 0xA5, sizeof(dst));
+    EXPECT_EQ(c.ret, ares_inet_net_pton(c.af, c.src, dst, c.size))
+      << c.src << " size " << c.size;
+    if (c.ret >= 0) {
+      EXPECT_EQ(std::string(c.hex), InetPtonHex(dst, c.size))
+        << c.src << " size " << c.size;
+    }
+    // Never writes past size
+    EXPECT_EQ(0xA5, dst[c.size]) << c.src << " size " << c.size;
+  }
+}
+
+TEST_F(LibraryTest, InetNetPtoNErrno) {
+  unsigned char dst[16];
+
+  // A prefix length with no address in front of it
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "/64", dst, sizeof(dst)));
+
+#  ifndef _WIN32
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4.5", dst, 4));
+  EXPECT_EQ(EMSGSIZE, errno);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.x", dst, 4));
+  EXPECT_EQ(ENOENT, errno);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::1/64", dst, 7));
+  EXPECT_EQ(EMSGSIZE, errno);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::1/129", dst, 16));
+  EXPECT_EQ(ENOENT, errno);
+#  endif
+
+  // One allocation for IPv4, two for an IPv6 network.
+  SetAllocFail(1);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "10/8", dst, 4));
+#  ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#  endif
+  SetAllocFail(1);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::/32", dst, 16));
+#  ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#  endif
+  SetAllocFail(2);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::/32", dst, 16));
+#  ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#  endif
+  ClearFails();
+  EXPECT_EQ(32, ares_inet_net_pton(AF_INET6, "2001:db8::/32", dst, 16));
+}
+
+// ares_inet_pton() can now fail with ENOMEM.  The callers below must turn
+// that into ARES_ENOMEM, never into "not an IP address" (a wrong result).
+//
+// Fail each library allocation of op() in turn, starting from the first.
+// setup() and teardown() run with no failure armed.  Every attempt must
+// give the result of an unfailed run or report "ENOMEM"; the sweep ends
+// when an armed failure is left unused, i.e. every allocation point of
+// op() has been failed once.
+static void PtonCallerAllocSweep(const std::function<void(void)>        &setup,
+                                 const std::function<std::string(void)> &op,
+                                 const std::function<void(void)> &teardown)
+{
+  std::string expected;
+  int         nomem = 0;
+  int         ii;
+
+  LibraryTest::ClearFails();
+  setup();
+  expected = op();
+  teardown();
+  EXPECT_NE("ENOMEM", expected);
+
+  for (ii = 1; ii <= 64; ii++) {
+    std::string got;
+    bool        pending;
+
+    LibraryTest::ClearFails();
+    setup();
+    LibraryTest::SetAllocFail(ii);
+    got     = op();
+    pending = LibraryTest::AllocFailPending();
+    LibraryTest::ClearFails();
+    teardown();
+
+    if (pending) {
+      /* op() made fewer than ii allocations: all of them were failed once */
+      EXPECT_EQ(expected, got);
+      EXPECT_LT(0, nomem);
+      return;
+    }
+    if (got == "ENOMEM") {
+      nomem++;
+    } else {
+      EXPECT_EQ(expected, got) << "failed alloc #" << ii;
+    }
+  }
+  ADD_FAILURE() << "op() makes more than 64 allocations";
+}
+
+static std::string PtonCallerStatus(ares_status_t status)
+{
+  std::stringstream ss;
+  if (status == ARES_ENOMEM) {
+    return "ENOMEM";
+  }
+  ss << "status " << (int)status;
+  return ss.str();
+}
+
+static std::string PtonCallerAddrInfo(ares_channel_t *channel,
+                                      const char *name, int family)
+{
+  struct ares_addrinfo_hints hints;
+  AddrInfoResult             result;
+  std::stringstream          ss;
+
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = family;
+  /* ares_sortaddrinfo() allocates and its failure is ignored, which leaves
+   * the addresses in hosts file order: compare unsorted results. */
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel, name, NULL, &hints, AddrInfoCallback, &result);
+  if (!result.done_) {
+    ProcessWork(channel, NoExtraFDs, nullptr);
+  }
+  EXPECT_TRUE(result.done_);
+  if (result.status_ == ARES_ENOMEM) {
+    return "ENOMEM";
+  }
+  ss << "status " << result.status_ << " " << result.ai_;
+  return ss.str();
+}
+
+static ares_channel_t *PtonCallerHostsChannel(const char *hosts_path)
+{
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.lookups    = strdup("f");
+  opts.hosts_path = strdup(hosts_path);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_LOOKUPS | ARES_OPT_HOSTS_FILE));
+  free(opts.lookups);
+  free(opts.hosts_path);
+  return channel;
+}
+
+// fake_addrinfo(): a numeric name must not go on to a hosts/DNS lookup
+TEST_F(LibraryTest, PtonCallerAllocFailNumericGetAddrInfo)
+{
+  TempFile        hostsfile("5.6.7.8 other.example\n");
+  ares_channel_t *channel = nullptr;
+  const char     *name    = NULL;
+  int             family  = AF_UNSPEC;
+
+  auto setup = [&]() { channel = PtonCallerHostsChannel(hostsfile.filename()); };
+  auto op    = [&]() { return PtonCallerAddrInfo(channel, name, family); };
+  auto down  = [&]() { ares_destroy(channel); channel = nullptr; };
+
+  name   = "1.2.3.4";
+  family = AF_INET;
+  PtonCallerAllocSweep(setup, op, down);
+  name   = "2001:db8::1";
+  family = AF_UNSPEC;
+  PtonCallerAllocSweep(setup, op, down);
+}
+
+#  ifndef WIN32
+// Hosts file: the conversion of an entry to addrinfo (no address may be
+// skipped).  setup() reads the hosts file once, so that op() stays within
+// the 64 allocations SetAllocFail() can reach; the line parser is swept by
+// PtonCallerAllocFailHostsGetHostByAddr below.
+TEST_F(LibraryTest, PtonCallerAllocFailHostsGetAddrInfo)
+{
+  TempFile        hostsfile("1.2.3.4 example.com\n"
+                            "2001:db8::1 example.com\n");
+  ares_channel_t *channel = nullptr;
+  struct timeval  pinned[2];
+
+  /* An mtime in the past keeps op() from parsing the file again (a file
+   * written in the same second as the last parse counts as changed). */
+  gettimeofday(&pinned[0], NULL);
+  pinned[0].tv_sec -= 2;
+  pinned[1]         = pinned[0];
+  ASSERT_EQ(0, utimes(hostsfile.filename(), pinned));
+
+  PtonCallerAllocSweep(
+    [&]() {
+      channel = PtonCallerHostsChannel(hostsfile.filename());
+      PtonCallerAddrInfo(channel, "example.com", AF_UNSPEC);
+    },
+    [&]() { return PtonCallerAddrInfo(channel, "example.com", AF_UNSPEC); },
+    [&]() { ares_destroy(channel); channel = nullptr; });
+}
+#  endif
+
+// Hosts file: the line parser (an entry must not be dropped) and the
+// reverse lookup by address
+TEST_F(LibraryTest, PtonCallerAllocFailHostsGetHostByAddr)
+{
+  TempFile        hostsfile("1.2.3.4 example.com\n");
+  ares_channel_t *channel = nullptr;
+
+  PtonCallerAllocSweep(
+    [&]() { channel = PtonCallerHostsChannel(hostsfile.filename()); },
+    [&]() {
+      struct in_addr    addr;
+      HostResult        result;
+      std::stringstream ss;
+
+      memset(&addr, 0, sizeof(addr));
+      addr.s_addr = htonl(0x01020304);
+      ares_gethostbyaddr(channel, &addr, sizeof(addr), AF_INET, HostCallback,
+                         &result);
+      if (!result.done_) {
+        ProcessWork(channel, NoExtraFDs, nullptr);
+      }
+      EXPECT_TRUE(result.done_);
+      if (result.status_ == ARES_ENOMEM) {
+        return std::string("ENOMEM");
+      }
+      ss << "status " << result.status_ << " " << result.host_;
+      return ss.str();
+    },
+    [&]() { ares_destroy(channel); channel = nullptr; });
+}
+
+// Sortlist: address and subnet-mask parsing
+TEST_F(LibraryTest, PtonCallerAllocFailSortlist)
+{
+  ares_channel_t *channel = nullptr;
+
+  PtonCallerAllocSweep(
+    [&]() { EXPECT_EQ(ARES_SUCCESS, ares_init(&channel)); },
+    [&]() {
+      return PtonCallerStatus((ares_status_t)ares_set_sortlist(
+        channel, "130.155.160.0/255.255.240.0 10.0.0.0/8 2001:db8::/32"));
+    },
+    [&]() { ares_destroy(channel); channel = nullptr; });
+}
+
+// Server list: plain "ip:port" form and URI form
+TEST_F(LibraryTest, PtonCallerAllocFailServersCsv)
+{
+  ares_channel_t *channel = nullptr;
+
+  PtonCallerAllocSweep(
+    [&]() { EXPECT_EQ(ARES_SUCCESS, ares_init(&channel)); },
+    [&]() {
+      ares_status_t status = (ares_status_t)ares_set_servers_csv(
+        channel, "1.2.3.4:53,[2001:db8::1]:53,dns://5.6.7.8:5353");
+      char       *csv;
+      std::string out;
+      if (status != ARES_SUCCESS) {
+        return PtonCallerStatus(status);
+      }
+      csv = ares_get_servers_csv(channel);
+      if (csv == NULL) {
+        return std::string("ENOMEM");
+      }
+      out = csv;
+      ares_free_string(csv);
+      return out;
+    },
+    [&]() { ares_destroy(channel); channel = nullptr; });
+}
+
+// URI: host normalization on parse, and "[ ]" around an IPv6 host on write
+TEST_F(LibraryTest, PtonCallerAllocFailURI)
+{
+  ares_uri_t *uri = NULL;
+
+  PtonCallerAllocSweep(
+    []() {},
+    [&]() {
+      char         *out = NULL;
+      std::string   ret;
+      ares_status_t status = ares_uri_parse(&uri, "dns://[2001:db8::1]:53");
+      if (status != ARES_SUCCESS) {
+        return PtonCallerStatus(status);
+      }
+      status = ares_uri_write(&out, uri);
+      if (status != ARES_SUCCESS) {
+        return PtonCallerStatus(status);
+      }
+      ret = out;
+      ares_free(out);
+      return ret;
+    },
+    [&]() { ares_uri_destroy(uri); uri = NULL; });
+
+  // The write alone, on a URI parsed with no failure armed
+  PtonCallerAllocSweep(
+    [&]() {
+      EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, "dns://[2001:db8::1]:53"));
+    },
+    [&]() {
+      char         *out    = NULL;
+      std::string   ret;
+      ares_status_t status = ares_uri_write(&out, uri);
+      if (status != ARES_SUCCESS) {
+        return PtonCallerStatus(status);
+      }
+      ret = out;
+      ares_free(out);
+      return ret;
+    },
+    [&]() { ares_uri_destroy(uri); uri = NULL; });
+}
+
+TEST_F(LibraryTest, DnsPtonStatusAllocFail)
+{
+  struct ares_addr addr;
+  const void      *ptr = NULL;
+  size_t           len = 0;
+
+  memset(&addr, 0, sizeof(addr));
+  addr.family = AF_UNSPEC;
+  EXPECT_EQ(ARES_EBADSTR, ares_dns_pton_status("bogus", &addr, &ptr, &len));
+  EXPECT_EQ(nullptr, ptr);
+  EXPECT_EQ(0u, len);
+
+  // AF_UNSPEC: a failure on the IPv4 try is reported, not taken as "try IPv6"
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_pton_status("::1", &addr, &ptr, &len));
+  EXPECT_EQ(nullptr, ptr);
+  EXPECT_EQ(0u, len);
+  // ... and a failure on the IPv6 try after a clean IPv4 miss
+  SetAllocFail(2);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_pton_status("::1", &addr, &ptr, &len));
+  ClearFails();
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_pton_status("::1", &addr, &ptr, &len));
+  EXPECT_EQ(AF_INET6, addr.family);
+  EXPECT_EQ(16u, len);
+
+  // The public wrapper still reports a failure as NULL / 0
+  memset(&addr, 0, sizeof(addr));
+  addr.family = AF_INET;
+  len         = 99;
+  SetAllocFail(1);
+  EXPECT_EQ(nullptr, ares_dns_pton("1.2.3.4", &addr, &len));
+  EXPECT_EQ(0u, len);
+  ClearFails();
+}
+#endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, FreeCorruptData) {
   // ares_free_data(p) expects that there is a type field and a marker
