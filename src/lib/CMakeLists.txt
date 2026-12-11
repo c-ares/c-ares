@@ -160,6 +160,22 @@ IF (CARES_STATIC)
 	ENDIF ()
 ENDIF ()
 
+IF (CARES_MSVC_CFG AND CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND NOT MSVC_VERSION LESS 1900)
+	# Leave Debug and custom configurations under the caller's control.
+	FOREACH (config Release RelWithDebInfo MinSizeRel)
+		SET (cfg_compile_flag "$<$<AND:$<CONFIG:${config}>,$<COMPILE_LANGUAGE:C>>:/guard:cf>")
+		IF (CARES_SHARED)
+			TARGET_COMPILE_OPTIONS (${PROJECT_NAME} PRIVATE "${cfg_compile_flag}")
+			STRING (TOUPPER "${config}" config_upper)
+			SET_PROPERTY (TARGET ${PROJECT_NAME} APPEND_STRING
+				PROPERTY LINK_FLAGS_${config_upper} " /GUARD:CF")
+		ENDIF ()
+		IF (CARES_STATIC)
+			TARGET_COMPILE_OPTIONS (${LIBNAME} PRIVATE "${cfg_compile_flag}")
+		ENDIF ()
+	ENDFOREACH ()
+ENDIF ()
+
 
 
 

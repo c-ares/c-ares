@@ -60,6 +60,22 @@ jobs:
           arestest.exe %TEST_FILTER% || exit /b 1
           dnsdump.exe "%GITHUB_WORKSPACE%\test\fuzzinput\answer_a" "%GITHUB_WORKSPACE%\test\fuzzinput\answer_aaaa" || exit /b 1
 
+      - name: Verify Control Flow Guard in the Release DLL
+        if: ${{ matrix.conftool == 'CMAKE' && matrix.arch == 'x64' }}
+        shell: pwsh
+        run: |
+          cmake -S . -B build-cfg -G Ninja -DCMAKE_BUILD_TYPE=Release -DCARES_STATIC=ON -DCARES_BUILD_TOOLS=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-cfg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = dumpbin /headers /loadconfig build-cfg/bin/cares.dll | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata -split '\r?\n' | Select-String -Pattern 'Control Flow Guard|Guard Flags|CF instrumented|FID table present'
+          if ($metadata -notmatch '(?m)^\s*Control Flow Guard\s*$' -or
+              $metadata -notmatch 'CF instrumented' -or $metadata -notmatch 'FID table present') {
+            throw 'The Release c-ares DLL is missing Control Flow Guard metadata.'
+          }
+
       - name: "NMake: build and test (Makefile.msvc)"
         if: ${{ matrix.conftool == 'NMAKE' }}
         shell: cmd

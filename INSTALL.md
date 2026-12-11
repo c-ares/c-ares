@@ -242,6 +242,16 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_BUILD_TOOLS           | Build tools                                                           | On             |
 | CARES_SYMBOL_HIDING         | Hide private symbols in shared libraries                              | Off            |
 | CARES_THREADS               | Build with thread-safety support                                      | On             |
+| CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |
+
+With the Microsoft C compiler from Visual Studio 2015 or newer, CMake
+instruments the shared and static libraries in `Release`, `RelWithDebInfo`,
+and `MinSizeRel` builds and enables Control Flow Guard when linking the DLL.
+Applications using the static library can enable it at their own final link
+with `/GUARD:CF`. Set `-DCARES_MSVC_CFG=OFF` when using incompatible flags
+such as Edit and Continue (`/ZI`). This option applies only to MSVC CMake
+builds. The clang-cl, `Makefile.msvc`, and autotools builds do not enable
+Control Flow Guard.
 
 Ninja
 -----
