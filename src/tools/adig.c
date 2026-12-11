@@ -493,8 +493,11 @@ static void print_opts(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
     } else {
       printf("%s", name);
     }
+    /* A zero-length value is valid and carries no data to print, e.g. the
+     * no-default-alpn SvcParamKey of RFC 9460 section 7.1.  Move on to the
+     * next option rather than abandoning the rest of the list. */
     if (val_len == 0) {
-      return;
+      continue;
     }
 
     printf("=");
