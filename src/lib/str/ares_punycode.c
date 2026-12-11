@@ -430,32 +430,27 @@ static ares_status_t punycode_decode(ares_buf_t *inbuf, ares_buf_t *outbuf)
   num_ascii_chars = ares_buf_consume_last_charset(
     inbuf, (const unsigned char *)"-", 1, ARES_TRUE);
   if (num_ascii_chars != SIZE_MAX && num_ascii_chars > 0) {
-    ares_buf_t *ascii_buf = NULL;
-    size_t      j;
+    size_t j;
 
-    status = ares_buf_tag_fetch_constbuf(inbuf, &ascii_buf);
-    if (status != ARES_SUCCESS) {
-      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
+    /* Return to the tag and read the basic code points again; this leaves
+     * the position on the delimiter */
+    ares_buf_tag_rollback(inbuf);
 
     for (j = 0; j < num_ascii_chars; j++) {
       unsigned int *cp = NULL;
       unsigned char ch = 0;
 
-      status = ares_buf_fetch_bytes(ascii_buf, &ch, 1);
+      status = ares_buf_fetch_bytes(inbuf, &ch, 1);
       if (status != ARES_SUCCESS) {
-        ares_buf_destroy(ascii_buf);
         goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
       }
 
       status = ares_array_insert_last((void **)&cp, codepoints);
       if (status != ARES_SUCCESS) {
-        ares_buf_destroy(ascii_buf);
-        goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+        goto done;
       }
       *cp = ch;
     }
-    ares_buf_destroy(ascii_buf);
     /* Consume '-' */
     ares_buf_consume(inbuf, 1);
   }
@@ -699,16 +694,6 @@ static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
     } else if (cp >= 0x80) {
       entry = ares_idnamap_lookup(cp);
       if (entry != NULL && entry->status == ARES_IDNAMAP_STATUS_MAPPED) {
-        /* The generator guarantees pool references are in bounds (also
-         * verified by the IDNAMapTable unit test); guard anyhow, in
-         * overflow-proof form, so a corrupt table can never cause an
-         * out-of-bounds read */
-        if (entry->map_len > ares_idnamap_data_pool_len ||
-            (size_t)entry->map_offset >
-              ares_idnamap_data_pool_len - entry->map_len) {
-          status = ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-          goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
-        }
         if (pool_buf == NULL) {
           pool_buf = ares_buf_create_const(ares_idnamap_data_pool,
                                            ares_idnamap_data_pool_len);
@@ -783,7 +768,7 @@ static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
       case ARES_IDNAMAP_STATUS_IGNORED:
         break;
       case ARES_IDNAMAP_STATUS_MAPPED:
-        /* Pool reference already bounds-validated and positioned above */
+        /* Positioned above; ares_buf bounds-checks the read against the pool */
         status =
           ares_buf_fetch_bytes_into_buf(pool_buf, outbuf, entry->map_len);
         if (status != ARES_SUCCESS) {

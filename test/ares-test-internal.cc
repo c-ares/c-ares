@@ -997,7 +997,7 @@ TEST_F(LibraryTest, IDNAAllocFail) {
     ClearFails();
     SetAllocFail(ii);
     status = ares_idna_encode_domain(
-      "B\xc3\x9c" "CHER\xe3\x80\x82M\xc3\x9cNCHEN.example", &out);
+      "B\303\234CHER\343\200\202M\303\234NCHEN.example", &out);
     if (status == ARES_SUCCESS) {
       EXPECT_STREQ("xn--bcher-kva.xn--mnchen-3ya.example", out);
     } else {
@@ -1012,10 +1012,10 @@ TEST_F(LibraryTest, IDNAAllocFail) {
 
     ClearFails();
     SetAllocFail(ii);
-    status = ares_punycode_decode_domain(
-      "xn--bcher-kva.xN--mnchen-3ya.example", &out);
+    status =
+      ares_punycode_decode_domain("xn--bcher-kva.xN--mnchen-3ya.example", &out);
     if (status == ARES_SUCCESS) {
-      EXPECT_STREQ("b\xc3\xbc" "cher.m\xc3\xbcnchen.example", out);
+      EXPECT_STREQ("b\303\274cher.m\303\274nchen.example", out);
     } else {
       EXPECT_EQ(ARES_ENOMEM, status) << "decode attempt " << ii;
     }
