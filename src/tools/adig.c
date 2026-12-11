@@ -397,6 +397,30 @@ static void print_opt_u32_list(const unsigned char *val, size_t val_len)
   }
 }
 
+static ares_bool_t adig_isprint(int ch)
+{
+  if (ch >= 0x20 && ch <= 0x7E) {
+    return ARES_TRUE;
+  }
+  return ARES_FALSE;
+}
+
+/* Write a byte range, rendering anything that isn't printable ASCII as a
+ * decimal escape, the same presentation RFC 1035 section 5.1 uses for names.
+ * No quoting is emitted so this can be used inside a larger quoted value. */
+static void print_opt_bin_escaped(const unsigned char *val, size_t val_len)
+{
+  size_t i;
+
+  for (i = 0; i < val_len; i++) {
+    if (adig_isprint(val[i])) {
+      printf("%c", val[i]);
+    } else {
+      printf("\\%03d", val[i]);
+    }
+  }
+}
+
 static void print_opt_str_list(const unsigned char *val, size_t val_len)
 {
   size_t cnt = 0;
@@ -417,7 +441,11 @@ static void print_opt_str_list(const unsigned char *val, size_t val_len)
       printf("INVALID");
       break;
     }
-    printf("%s", str);
+    /* A character-string holds arbitrary octets, so this is not a printable
+     * string and cannot be handed to printf("%s"): that would both stop at an
+     * embedded NUL and pass control bytes through to the terminal.  The value
+     * is read_len less the length octet ares_expand_string() consumed. */
+    print_opt_bin_escaped(str, (size_t)(read_len - 1));
     ares_free_string(str);
     val_len -= (size_t)read_len;
     val     += read_len;
@@ -450,25 +478,10 @@ static void print_opt_bin(const unsigned char *val, size_t val_len)
   }
 }
 
-static ares_bool_t adig_isprint(int ch)
-{
-  if (ch >= 0x20 && ch <= 0x7E) {
-    return ARES_TRUE;
-  }
-  return ARES_FALSE;
-}
-
 static void print_opt_binp(const unsigned char *val, size_t val_len)
 {
-  size_t i;
   printf("\"");
-  for (i = 0; i < val_len; i++) {
-    if (adig_isprint(val[i])) {
-      printf("%c", val[i]);
-    } else {
-      printf("\\%03d", val[i]);
-    }
-  }
+  print_opt_bin_escaped(val, val_len);
   printf("\"");
 }
 
