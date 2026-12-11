@@ -26,6 +26,10 @@
 #include "ares-test.h"
 #include "dns-proto.h"
 
+#ifdef HAVE_NETDB_H
+#  include <netdb.h>
+#endif
+
 #include <set>
 #include <sstream>
 #include <string>
@@ -444,6 +448,123 @@ TEST_F(DefaultChannelTest, GetAddrinfoNullNameNullService) {
   ares_getaddrinfo(channel_, NULL, NULL, &hints, AddrInfoCallback, &result);
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
+// A textual service is looked up in the services database of the protocol that
+// ai_socktype and ai_protocol ask for.  What the database holds depends on the
+// host, so these tests search for a service name known to one protocol only,
+// and are skipped when the host has none.
+static std::string FindServiceKnownTo(const char *known_to,
+                                      const char *unknown_to) {
+  static const char *const names[] = {
+      "ntp",  "tftp",   "syslog", "snmp", "snmptrap", "bootps",
+      "isakmp", "radius", "ssh",    "http", "https",    "smtp",
+      "ftp",  "telnet", "pop3",   "imap"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+    if (getservbyname(names[i], known_to) != NULL &&
+        getservbyname(names[i], unknown_to) == NULL) {
+      return names[i];
+    }
+  }
+  return "";
+}
+
+static std::string ServiceLoopback(const std::string &service,
+                                   const char *proto) {
+  struct servent *sep = getservbyname(service.c_str(), proto);
+  if (sep == NULL) {
+    return "";
+  }
+  return "127.0.0.1:" + std::to_string(ntohs((unsigned short)sep->s_port));
+}
+
+// A datagram request finds a service that only the "udp" database has.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceSockDgram) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "udp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
+}
+
+// ai_protocol selects the database the same way when no socket type is given.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceIpprotoUdp) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_protocol = IPPROTO_UDP;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "udp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
+}
+
+// POSIX getaddrinfo(): a socket type of zero accepts any type, so a service
+// known to udp only is found.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceAnySocketType) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "udp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
+}
+
+// A stream request does not find a service that only the "udp" database has.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceSockStreamUdpOnly) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ESERVICE, result.status_);
+}
+
+// A datagram request still finds a service that only the "tcp" database has,
+// as it did before the "udp" database was consulted.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceSockDgramTcpOnly) {
+  std::string service = FindServiceKnownTo("tcp", "udp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to tcp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "tcp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
 }
 
 // Interesting question: should tacking on a search domain let the query
