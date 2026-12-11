@@ -779,6 +779,123 @@ TEST_F(LibraryTest, UsageErrors) {
   ares_query(NULL, NULL, ARES_CLASS_IN, ARES_REC_TYPE_A, NULL, NULL);
 }
 
+TEST_F(LibraryTest, DnsWriteBinstrMultiChunk)
+{
+  ares_dns_record_t         *dnsrec   = NULL;
+  ares_dns_record_t         *parsed   = NULL;
+  ares_dns_rr_t             *rr       = NULL;
+  const ares_dns_rr_t       *prr      = NULL;
+  unsigned char             *wire     = NULL;
+  size_t                     wire_len = 0;
+  std::vector<unsigned char> p255(255, 'A');
+  std::vector<unsigned char> p256(256, 'B');
+  std::vector<unsigned char> p600(600);
+  size_t                     i;
+  bool                       sweep_done = false;
+
+  for (i = 0; i < p600.size(); i++) {
+    p600[i] = (unsigned char)(i & 0xFF);
+  }
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x4242, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "txt.example.com",
+                                      ARES_REC_TYPE_TXT, ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "txt.example.com",
+                            ARES_REC_TYPE_TXT, ARES_CLASS_IN, 60));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               (const unsigned char *)"", 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               p255.data(), p255.size()));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               p256.data(), p256.size()));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               p600.data(), p600.size()));
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &wire, &wire_len));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(wire, wire_len, 0, &parsed));
+
+  prr = ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, prr);
+  ASSERT_EQ((size_t)7, ares_dns_rr_get_abin_cnt(prr, ARES_RR_TXT_DATA));
+
+  {
+    size_t               len = 99;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 0, &len);
+    EXPECT_NE(nullptr, out);
+    EXPECT_EQ((size_t)0, len);
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 1, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p255.data(), out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 2, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p256.data(), out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 3, &len);
+    ASSERT_EQ((size_t)1, len);
+    EXPECT_EQ('B', out[0]);
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 4, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p600.data(), out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 5, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p600.data() + 255, out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 6, &len);
+    ASSERT_EQ((size_t)90, len);
+    EXPECT_EQ(0, memcmp(p600.data() + 510, out, len));
+  }
+
+  /* Fail each allocation in turn until ares_dns_write() succeeds, so the
+   * failure paths inside the multi-chunk (> 255 octet) loop are reached */
+  for (int fail = 1; fail <= 64; fail++) {
+    unsigned char *fwire     = NULL;
+    size_t         fwire_len = 0;
+    ares_status_t  st;
+    SetAllocFail(fail);
+    st = ares_dns_write(dnsrec, &fwire, &fwire_len);
+    ClearFails();
+    if (st == ARES_SUCCESS) {
+      ares_free_string(fwire);
+      sweep_done = true;
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, st);
+    EXPECT_EQ(nullptr, fwire);
+  }
+  EXPECT_TRUE(sweep_done);
+
+  ares_free_string(wire);
+  ares_dns_record_destroy(parsed);
+  ares_dns_record_destroy(dnsrec);
+}
+
 
 }  // namespace test
 }  // namespace ares

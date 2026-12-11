@@ -226,15 +226,29 @@ static ares_status_t ares_dns_write_binstr(ares_buf_t          *buf,
                                            const unsigned char *bin,
                                            size_t               bin_len)
 {
-  const unsigned char *ptr;
-  size_t               ptr_len;
-  ares_status_t        status;
+  ares_buf_t   *src;
+  ares_status_t status;
+
+  /* Single-chunk fast path avoids allocating a const wrapper buffer */
+  if (bin_len <= 255) {
+    status = ares_buf_append_byte(buf, (unsigned char)(bin_len & 0xFF));
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (bin_len == 0) {
+      return ARES_SUCCESS;
+    }
+    return ares_buf_append(buf, bin, bin_len);
+  }
+
+  src = ares_buf_create_const(bin, bin_len);
+  if (src == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   /* split into possible multiple 255-byte or less length strings */
-  ptr     = bin;
-  ptr_len = bin_len;
-  do {
-    size_t len = ptr_len;
+  while (ares_buf_len(src) > 0) {
+    size_t len = ares_buf_len(src);
     if (len > 255) {
       len = 255;
     }
@@ -242,21 +256,19 @@ static ares_status_t ares_dns_write_binstr(ares_buf_t          *buf,
     /* Length */
     status = ares_buf_append_byte(buf, (unsigned char)(len & 0xFF));
     if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      ares_buf_destroy(src); /* LCOV_EXCL_LINE: OutOfMemory */
+      return status;         /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
     /* String */
-    if (len) {
-      status = ares_buf_append(buf, ptr, len);
-      if (status != ARES_SUCCESS) {
-        return status; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
+    status = ares_buf_fetch_bytes_into_buf(src, buf, len);
+    if (status != ARES_SUCCESS) {
+      ares_buf_destroy(src); /* LCOV_EXCL_LINE: OutOfMemory */
+      return status;         /* LCOV_EXCL_LINE: OutOfMemory */
     }
+  }
 
-    ptr     += len;
-    ptr_len -= len;
-  } while (ptr_len > 0);
-
+  ares_buf_destroy(src);
   return ARES_SUCCESS;
 }
 
