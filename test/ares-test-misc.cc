@@ -757,6 +757,154 @@ TEST_F(LibraryTest, StrError) {
   EXPECT_EQ("unknown", std::string(str));
 }
 
+// Socket callbacks that never touch a descriptor.  Only aif_nametoindex matters
+// for the test below: it reports every interface name as present, so a link
+// local server with a named interface is kept without a real interface.
+static ares_socket_t StubSocket(int domain, int type, int protocol,
+                                void *user_data)
+{
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  (void)user_data;
+  return ARES_SOCKET_BAD;
+}
+
+static int StubClose(ares_socket_t sock, void *user_data)
+{
+  (void)sock;
+  (void)user_data;
+  return 0;
+}
+
+static int StubSetsockopt(ares_socket_t sock, ares_socket_opt_t opt,
+                          const void *val, ares_socklen_t val_size,
+                          void *user_data)
+{
+  (void)sock;
+  (void)opt;
+  (void)val;
+  (void)val_size;
+  (void)user_data;
+  return 0;
+}
+
+static int StubConnect(ares_socket_t sock, const struct sockaddr *address,
+                       ares_socklen_t address_len, unsigned int flags,
+                       void *user_data)
+{
+  (void)sock;
+  (void)address;
+  (void)address_len;
+  (void)flags;
+  (void)user_data;
+  return -1;
+}
+
+static ares_ssize_t StubRecvfrom(ares_socket_t sock, void *buffer,
+                                 size_t length, int flags,
+                                 struct sockaddr *address,
+                                 ares_socklen_t *address_len, void *user_data)
+{
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  (void)user_data;
+  return -1;
+}
+
+static ares_ssize_t StubSendto(ares_socket_t sock, const void *buffer,
+                               size_t length, int flags,
+                               const struct sockaddr *address,
+                               ares_socklen_t address_len, void *user_data)
+{
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  (void)user_data;
+  return -1;
+}
+
+static unsigned int StubIfNametoindex(const char *ifname, void *user_data)
+{
+  (void)ifname;
+  (void)user_data;
+  return 7;
+}
+
+// ares_set_servers_ports_csv() accepts "-._" in common link local interface
+// names, while ares_get_servers_csv() writes the server through
+// ares_uri_set_host() whenever the UDP and TCP ports differ, and that function
+// previously only accepted letters and digits.  The string came back NULL,
+// which ares_dup() takes for an allocation failure.
+TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  struct ares_options             opts;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.udp_port = 5353;
+  opts.tcp_port = 53;
+  ASSERT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_UDP_PORT | ARES_OPT_TCP_PORT));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  /* A Linux bridge name contains a hyphen, a veth name a dot or an
+   * underscore */
+  static const char *ifaces[] = { "brtest0", "br-test0", "veth_1.2" };
+  for (size_t i = 0; i < sizeof(ifaces) / sizeof(*ifaces); i++) {
+    SCOPED_TRACE(ifaces[i]);
+    std::string iface    = ifaces[i];
+    std::string expected = "dns://[fe80::1%" + iface + "]:5353?tcpport=53";
+
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(
+                              channel, ("[fe80::1]%" + iface).c_str()));
+    char *csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+    ares_free_string(csv);
+
+    /* The written form parses back into the same server */
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_servers_ports_csv(channel, expected.c_str()));
+    csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+    ares_free_string(csv);
+
+    /* and the channel can be duplicated */
+    ares_channel_t *dup = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+    ASSERT_NE(nullptr, dup);
+    csv = ares_get_servers_csv(dup);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+    ares_free_string(csv);
+    ares_destroy(dup);
+  }
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, UsageErrors) {
   ares_cancel(NULL);
   ares_set_socket_callback(NULL, NULL, NULL);

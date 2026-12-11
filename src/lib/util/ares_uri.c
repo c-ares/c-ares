@@ -447,7 +447,10 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ll_scope++;
-    if (!ares_str_isalnum(ll_scope)) {
+    /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
+     * made of unreserved characters (letters, digits, '-', '.', '_', '~'). */
+    if (*ll_scope == 0 ||
+        !ares_uri_str_isvalid(ll_scope, SIZE_MAX, ares_uri_chis_unreserved)) {
       return ARES_EBADNAME;
     }
   }
