@@ -469,6 +469,10 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
   }
 
   if (ares_streq(key, "ndots")) {
+    if (num != 2) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
     sysconfig->ndots = valint;
   } else if (ares_streq(key, "retrans") || ares_streq(key, "timeout")) {
     if (valint == 0) {

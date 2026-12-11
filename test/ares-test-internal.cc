@@ -1363,6 +1363,27 @@ TEST_F(LibraryTest, SysConfigResolvTabs)
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, SysConfigOptionsNdotsMissingValue) {
+  ares_sysconfig_t sysconfig;
+
+  /* Missing value for ndots must be ignored rather than treated as 0. */
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig, "ndots:5 ndots"));
+  EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig, "ndots:5 ndots:"));
+  EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+  /* Explicit ndots:0 must still be applied. */
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig, "ndots:5 ndots:0"));
+  EXPECT_EQ((size_t)0, sysconfig.ndots);
+}
+
 TEST_F(LibraryTest, BufCharset) {
   struct {
     ares_bool_t ascii_ok;
