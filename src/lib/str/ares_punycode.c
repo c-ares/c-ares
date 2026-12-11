@@ -351,19 +351,14 @@ done:
  *  2.3.2.1 */
 static ares_bool_t ares_buf_begins_with_ace_prefix(const ares_buf_t *buf)
 {
-  size_t               len = 0;
-  const unsigned char *ptr = ares_buf_peek(buf, &len);
-
-  if (ptr == NULL || len < 4) {
-    return ARES_FALSE;
+  if (ares_buf_begins_with(buf, (const unsigned char *)"xn--", 4) ||
+      ares_buf_begins_with(buf, (const unsigned char *)"XN--", 4) ||
+      ares_buf_begins_with(buf, (const unsigned char *)"Xn--", 4) ||
+      ares_buf_begins_with(buf, (const unsigned char *)"xN--", 4)) {
+    return ARES_TRUE;
   }
 
-  if (ares_tolower(ptr[0]) != 'x' || ares_tolower(ptr[1]) != 'n' ||
-      ptr[2] != '-' || ptr[3] != '-') {
-    return ARES_FALSE;
-  }
-
-  return ARES_TRUE;
+  return ARES_FALSE;
 }
 
 static size_t decode_digit(unsigned char v)
@@ -435,18 +430,26 @@ static ares_status_t punycode_decode(ares_buf_t *inbuf, ares_buf_t *outbuf)
   num_ascii_chars = ares_buf_consume_last_charset(
     inbuf, (const unsigned char *)"-", 1, ARES_TRUE);
   if (num_ascii_chars != SIZE_MAX && num_ascii_chars > 0) {
-    size_t               data_len = 0;
-    const unsigned char *data     = ares_buf_tag_fetch(inbuf, &data_len);
-    size_t               j;
+    size_t j;
+
+    /* Return to the tag and read the basic code points again; this leaves
+     * the position on the delimiter */
+    ares_buf_tag_rollback(inbuf);
 
     for (j = 0; j < num_ascii_chars; j++) {
       unsigned int *cp = NULL;
+      unsigned char ch = 0;
+
+      status = ares_buf_fetch_bytes(inbuf, &ch, 1);
+      if (status != ARES_SUCCESS) {
+        goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
 
       status = ares_array_insert_last((void **)&cp, codepoints);
       if (status != ARES_SUCCESS) {
         goto done;
       }
-      *cp = data[j];
+      *cp = ch;
     }
     /* Consume '-' */
     ares_buf_consume(inbuf, 1);
@@ -672,6 +675,7 @@ static const ares_idnamap_data_t *ares_idnamap_lookup(unsigned int cp)
 static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
 {
   ares_status_t status         = ARES_SUCCESS;
+  ares_buf_t   *pool_buf       = NULL;
   size_t        label_consumed = 0; /* input codepoints in current label */
   size_t        label_emitted  = 0; /* output codepoints in current label */
 
@@ -682,7 +686,7 @@ static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
 
     status = ares_buf_fetch_codepoint(inbuf, &cp);
     if (status != ARES_SUCCESS) {
-      return status;
+      goto done;
     }
 
     if (cp == '.') {
@@ -690,32 +694,43 @@ static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
     } else if (cp >= 0x80) {
       entry = ares_idnamap_lookup(cp);
       if (entry != NULL && entry->status == ARES_IDNAMAP_STATUS_MAPPED) {
-        /* The generator guarantees pool references are in bounds (also
-         * verified by the IDNAMapTable unit test); guard anyhow, in
-         * overflow-proof form, so a corrupt table can never cause an
-         * out-of-bounds read */
-        if (entry->map_len > ares_idnamap_data_pool_len ||
-            (size_t)entry->map_offset >
-              ares_idnamap_data_pool_len - entry->map_len) {
-          return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+        if (pool_buf == NULL) {
+          pool_buf = ares_buf_create_const(ares_idnamap_data_pool,
+                                           ares_idnamap_data_pool_len);
+          if (pool_buf == NULL) {
+            status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+            goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+          }
+        }
+        status = ares_buf_set_position(pool_buf, entry->map_offset);
+        if (status != ARES_SUCCESS) {
+          goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
         }
         /* Label separator variants map to '.' */
-        if (entry->map_len == 1 &&
-            ares_idnamap_data_pool[entry->map_offset] == '.') {
-          is_sep = ARES_TRUE;
+        if (entry->map_len == 1) {
+          unsigned char mapped_ch = 0;
+
+          status = ares_buf_peek_byte(pool_buf, &mapped_ch);
+          if (status != ARES_SUCCESS) {
+            goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+          }
+          if (mapped_ch == '.') {
+            is_sep = ARES_TRUE;
+          }
         }
       }
     }
 
     if (is_sep) {
       if (label_consumed > 0 && label_emitted == 0) {
-        return ARES_EBADNAME;
+        status = ARES_EBADNAME;
+        goto done;
       }
       label_consumed = 0;
       label_emitted  = 0;
       status         = ares_buf_append_byte(outbuf, '.');
       if (status != ARES_SUCCESS) {
-        return status;
+        goto done;
       }
       continue;
     }
@@ -730,7 +745,7 @@ static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
     if (cp < 0x80) {
       status = ares_buf_append_byte(outbuf, ares_tolower((unsigned char)cp));
       if (status != ARES_SUCCESS) {
-        return status;
+        goto done;
       }
       label_emitted++;
       continue;
@@ -740,7 +755,7 @@ static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
       /* Valid, used as-is */
       status = ares_buf_append_codepoint(outbuf, cp);
       if (status != ARES_SUCCESS) {
-        return status;
+        goto done;
       }
       label_emitted++;
       continue;
@@ -748,29 +763,33 @@ static ares_status_t ares_idna_map_buf(ares_buf_t *inbuf, ares_buf_t *outbuf)
 
     switch (entry->status) {
       case ARES_IDNAMAP_STATUS_DISALLOWED:
-        return ARES_EBADNAME;
+        status = ARES_EBADNAME;
+        goto done;
       case ARES_IDNAMAP_STATUS_IGNORED:
         break;
       case ARES_IDNAMAP_STATUS_MAPPED:
-        /* Pool reference already bounds-validated above */
-        status = ares_buf_append(
-          outbuf, &ares_idnamap_data_pool[entry->map_offset], entry->map_len);
+        /* Positioned above; ares_buf bounds-checks the read against the pool */
+        status =
+          ares_buf_fetch_bytes_into_buf(pool_buf, outbuf, entry->map_len);
         if (status != ARES_SUCCESS) {
-          return status;
+          goto done;
         }
         label_emitted++;
         break;
       default:
         /* Can't happen with a well-formed table */
-        return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+        status = ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+        goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
     }
   }
 
   /* Final label */
   if (label_consumed > 0 && label_emitted == 0) {
-    return ARES_EBADNAME;
+    status = ARES_EBADNAME;
   }
 
+done:
+  ares_buf_destroy(pool_buf);
   return status;
 }
 
