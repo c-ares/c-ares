@@ -421,15 +421,12 @@ static ares_status_t ares_fetch_dnsname_into_buf(ares_buf_t *buf,
                                                  ares_buf_t *dest, size_t len,
                                                  ares_bool_t is_hostname)
 {
-  size_t        start_pos;
   ares_status_t status;
   size_t        i;
 
   if (buf == NULL || len == 0 || ares_buf_len(buf) < len) {
     return ARES_EBADRESP;
   }
-
-  start_pos = ares_buf_get_position(buf);
 
   for (i = 0; i < len; i++) {
     unsigned char c = 0;
@@ -486,7 +483,6 @@ static ares_status_t ares_fetch_dnsname_into_buf(ares_buf_t *buf,
   return ARES_SUCCESS;
 
 fail:
-  ares_buf_set_position(buf, start_pos);
   return status;
 }
 

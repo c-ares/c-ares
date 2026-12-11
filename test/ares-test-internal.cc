@@ -1951,6 +1951,62 @@ TEST_F(LibraryTest, BufAppendNumDecAndHexBounds)
   ares_free(str);
 }
 
+TEST_F(LibraryTest, BufAppendHexBytes)
+{
+  ares_buf_t   *buf;
+  ares_buf_t   *ref;
+  char         *str;
+  char         *refstr;
+  unsigned char data[256];
+  size_t        i;
+
+  for (i = 0; i < sizeof(data); i++) {
+    data[i] = (unsigned char)i;
+  }
+
+  /* Every byte value gives the same digits as ares_buf_append_num_hex(b, 2) */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  ref = ares_buf_create();
+  ASSERT_NE(nullptr, ref);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_hexbytes(buf, data, sizeof(data)));
+  for (i = 0; i < sizeof(data); i++) {
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex(ref, data[i], 2));
+  }
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  refstr = ares_buf_finish_str(ref, NULL);
+  ASSERT_NE(nullptr, refstr);
+  EXPECT_EQ(sizeof(data) * 2, ares_strlen(str));
+  EXPECT_STREQ(refstr, str);
+  EXPECT_EQ(0, std::string(str).compare(0, 6, "000102"));
+  EXPECT_EQ(0, std::string(str).compare(sizeof(data) * 2 - 4, 4, "FEFF"));
+  ares_free(str);
+  ares_free(refstr);
+
+  /* Appends after existing content */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, "x="));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_hexbytes(buf, data + 0xAB, 2));
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  EXPECT_STREQ("x=ABAC", str);
+  ares_free(str);
+
+  /* Zero length appends nothing, even with NULL data */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_hexbytes(buf, NULL, 0));
+  EXPECT_EQ(0, ares_buf_len(buf));
+
+  /* Misuse */
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_append_hexbytes(buf, NULL, 1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_append_hexbytes(NULL, data, 1));
+  EXPECT_EQ(0, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+}
+
 #endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, InetPtoN) {

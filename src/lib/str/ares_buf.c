@@ -1737,6 +1737,29 @@ ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
   return ARES_SUCCESS;
 }
 
+ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
+                                       const unsigned char *data, size_t len)
+{
+  size_t i;
+
+  if (len == 0) {
+    return ARES_SUCCESS;
+  }
+
+  if (buf == NULL || data == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  for (i = 0; i < len; i++) {
+    ares_status_t status = ares_buf_append_num_hex(buf, data[i], 2);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_buf_append_str(ares_buf_t *buf, const char *str)
 {
   return ares_buf_append(buf, (const unsigned char *)str, ares_strlen(str));

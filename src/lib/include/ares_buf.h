@@ -156,6 +156,19 @@ CARES_EXTERN ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num,
 CARES_EXTERN ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num,
                                                    size_t len);
 
+/*! Append each byte of data as two uppercase hexadecimal digits, the same
+ *  digits ares_buf_append_num_hex(buf, byte, 2) produces.
+ *
+ *  \param[in] buf   Initialized buffer object
+ *  \param[in] data  Bytes to append, may be NULL when len is 0
+ *  \param[in] len   Number of bytes
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR on invalid arguments,
+ *          ARES_ENOMEM on out of memory
+ */
+CARES_EXTERN ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
+                                                    const unsigned char *data,
+                                                    size_t               len);
+
 /*! Sets the current buffer length.  This *may* be used if there is a need to
  *  override a prior position in the buffer, such as if there is a length
  *  prefix that isn't easily predictable, and you must go back and overwrite

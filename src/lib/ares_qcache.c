@@ -165,26 +165,11 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
         if (status != ARES_SUCCESS) {
           goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
         }
-        if (val != NULL && val_len > 0) {
-          ares_buf_t *vbuf = ares_buf_create_const(val, val_len);
-          size_t      k;
-          if (vbuf == NULL) {
+        if (val != NULL) {
+          status = ares_buf_append_hexbytes(buf, val, val_len);
+          if (status != ARES_SUCCESS) {
             goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
           }
-          for (k = 0; k < val_len; k++) {
-            unsigned char b = 0;
-            status          = ares_buf_fetch_bytes(vbuf, &b, 1);
-            if (status != ARES_SUCCESS) {
-              ares_buf_destroy(vbuf);
-              goto fail; /* LCOV_EXCL_LINE: DefensiveCoding */
-            }
-            status = ares_buf_append_num_hex(buf, b, 2);
-            if (status != ARES_SUCCESS) {
-              ares_buf_destroy(vbuf);
-              goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-            }
-          }
-          ares_buf_destroy(vbuf);
         }
       }
     }
@@ -249,18 +234,8 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
      * name lookup without performing a search.  Strip this since its not part
      * of a cached response. */
     name_len = ares_strlen(name);
-    if (name_len > 0) {
-      ares_buf_t *nbuf =
-        ares_buf_create_const((const unsigned char *)name, name_len);
-      unsigned char last = 0;
-      if (nbuf == NULL) {
-        goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
-      if (ares_buf_set_position(nbuf, name_len - 1) == ARES_SUCCESS &&
-          ares_buf_fetch_bytes(nbuf, &last, 1) == ARES_SUCCESS && last == '.') {
-        name_len--;
-      }
-      ares_buf_destroy(nbuf);
+    if (ares_str_caseendswith(name, ".")) {
+      name_len--;
     }
 
     /* Length-prefix the name so it is self-delimiting.  The question count
