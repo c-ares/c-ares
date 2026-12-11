@@ -269,6 +269,48 @@ TEST_F(LibraryTest, Strsplit) {
   }
 }
 
+TEST_F(LibraryTest, StrsplitStatus)
+{
+  static const char *empty_inputs[] = {
+    nullptr,
+    "",
+    " ",
+    ", \t ",
+    "\xff\xfe",
+    "good.com b\xff"
+    "ad.com",
+    "a\x01b",
+  };
+  char **out = nullptr;
+  size_t n   = 0;
+  size_t i;
+
+  for (i = 0; i < sizeof(empty_inputs) / sizeof(*empty_inputs); i++) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_strsplit_status(empty_inputs[i], ", \t", &out, &n));
+    EXPECT_EQ(nullptr, out);
+    EXPECT_EQ((size_t)0, n);
+  }
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_strsplit_status("example.com, example.co", ", ", &out, &n));
+  ASSERT_NE(nullptr, out);
+  ASSERT_EQ((size_t)2, n);
+  EXPECT_STREQ("example.com", out[0]);
+  EXPECT_STREQ("example.co", out[1]);
+  ares_strsplit_free(out, n);
+
+  for (i = 1; i <= 3; i++) {
+    SCOPED_TRACE(i);
+    SetAllocFail((int)i);
+    EXPECT_EQ(ARES_ENOMEM, ares_strsplit_status("example.com", ", ", &out, &n));
+    EXPECT_EQ(nullptr, out);
+    EXPECT_EQ((size_t)0, n);
+    ClearFails();
+  }
+}
+
 TEST_F(LibraryTest, InetNetPtoN) {
   uint32_t expected;
   struct in_addr a4;
