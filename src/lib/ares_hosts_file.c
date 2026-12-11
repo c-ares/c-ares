@@ -938,17 +938,38 @@ static ares_status_t ares_hosts_path(const ares_channel_t *channel,
   if (!path_hosts) {
 #if defined(USE_WINSOCK)
     char  PATH_HOSTS[MAX_PATH] = "";
-    char  tmp[MAX_PATH];
+    char  tmp[MAX_PATH]        = "";
     HKEY  hkeyHosts;
-    DWORD dwLength = sizeof(tmp);
+    DWORD dwLength = sizeof(tmp) - 1;
+    DWORD dwExpanded;
+    LONG  lres;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, WIN_NS_NT_KEY, 0, KEY_READ,
                       &hkeyHosts) != ERROR_SUCCESS) {
       return ARES_ENOTFOUND;
     }
-    RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, NULL, (LPBYTE)tmp,
-                     &dwLength);
-    ExpandEnvironmentStringsA(tmp, PATH_HOSTS, MAX_PATH);
+
+    /* The Tcpip parameters key is present on any normal system but the
+     * DatabasePath value under it does not have to be, and a value too long
+     * for the buffer comes back as ERROR_MORE_DATA having written an
+     * unspecified amount.  In either case tmp is not a string on return, so
+     * the result has to be checked before anything reads it.  A byte is also
+     * held back from the length and tmp starts out zeroed because
+     * RegQueryValueExA() is not documented to NUL terminate a REG_SZ or
+     * REG_EXPAND_SZ value. */
+    lres = RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, NULL, (LPBYTE)tmp,
+                            &dwLength);
     RegCloseKey(hkeyHosts);
+    if (lres != ERROR_SUCCESS) {
+      return ARES_ENOTFOUND;
+    }
+
+    /* Zero is failure, and anything larger than the buffer is the size that
+     * would have been needed, so neither wrote a usable path. */
+    dwExpanded = ExpandEnvironmentStringsA(tmp, PATH_HOSTS, MAX_PATH);
+    if (dwExpanded == 0 || dwExpanded > (DWORD)MAX_PATH) {
+      return ARES_ENOTFOUND;
+    }
+
     if (strlen(PATH_HOSTS) + strlen(WIN_PATH_HOSTS) >= MAX_PATH) {
       return ARES_ENOTFOUND;
     }
