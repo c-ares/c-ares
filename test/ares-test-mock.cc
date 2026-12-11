@@ -1626,6 +1626,72 @@ TEST_P(CacheQueriesTest, RawAnswerCached)
   }
 }
 
+/* An unknown-type answer with RDLENGTH 0 is kept as a RAW_RR with a NULL data
+ * buffer and a length of 0.  The query cache stores replies through
+ * ares_dns_record_duplicate(), which writes and re-parses them, and the
+ * writer used to reject that NULL pointer, so the reply was delivered but
+ * never cached and every lookup went back to the server. */
+TEST_P(CacheQueriesTest, EmptyRawAnswerCached)
+{
+  DNSPacket positive;
+  positive.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("raw.example.com", T_NULL))
+    .add_answer(
+      new DNSAddressRR("raw.example.com", T_NULL, 100, std::vector<byte>()));
+  ON_CALL(server_, OnRequest("raw.example.com", T_NULL))
+    .WillByDefault(SetReply(&server_, &positive));
+
+  /* Get notified of new sockets so we can validate how many are created */
+  int rc = ARES_SUCCESS;
+  ares_set_socket_callback(channel_, SocketConnectCallback, &rc);
+  sock_cb_count = 0;
+
+  for (size_t i = 0; i < 2; i++) {
+    QueryResult result;
+    ares_query_dnsrec(channel_, "raw.example.com", ARES_CLASS_IN,
+                      static_cast<ares_dns_rec_type_t>(T_NULL), QueryCallback,
+                      &result, NULL);
+    Process();
+    ASSERT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    ASSERT_NE(nullptr, result.dnsrec_.dnsrec_);
+    const ares_dns_rr_t *rr = ares_dns_record_rr_get_const(
+      result.dnsrec_.dnsrec_, ARES_SECTION_ANSWER, 0);
+    ASSERT_NE(nullptr, rr);
+    EXPECT_EQ(ARES_REC_TYPE_RAW_RR, ares_dns_rr_get_type(rr));
+    EXPECT_EQ(T_NULL, ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE));
+  }
+
+  /* The second lookup must come from the cache, not the server. */
+  EXPECT_EQ(1, sock_cb_count);
+}
+
+/* The legacy ares_callback API (ares_query(), ares_search(), ares_send())
+ * hands the application the reply serialized again by ares_dns_write()
+ * (ares_dnsrec_convert_cb), so an unknown-type answer with RDLENGTH 0 used
+ * to fail the whole lookup with ARES_EFORMERR after the resolver had already
+ * accepted the reply. */
+TEST_P(MockChannelTest, SearchEmptyRawAnswer)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }))
+    .add_answer(
+      new DNSAddressRR("www.google.com", T_NULL, 100, std::vector<byte>()));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  SearchResult result;
+  ares_search(channel_, "www.google.com.", C_IN, T_A, SearchCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_FALSE(result.data_.empty());
+}
+
 #define TCPPARALLELLOOKUPS 32
 TEST_P(MockTCPChannelTest, GetHostByNameParallelLookups) {
   DNSPacket rsp;
