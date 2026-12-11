@@ -341,12 +341,11 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
     char search_ascii[sizeof(header2->search_list) + 1]; /* +1 for NUL (B2) */
     ares_ebcdic_to_ascii_str(header2->search_list, sizeof(header2->search_list),
                              search_ascii);
-    sysconfig->domains =
-      ares_strsplit(search_ascii, ", ", &sysconfig->ndomains);
-    /* NULL with ndomains==0 means the field was empty, not an alloc error */
-    if (sysconfig->domains == NULL && sysconfig->ndomains > 0) {
+    status = ares_strsplit_status(search_ascii, ", ", &sysconfig->domains,
+                                  &sysconfig->ndomains);
+    if (status != ARES_SUCCESS) {
       ares_free(buffer);
-      return ARES_ENOMEM;
+      return status;
     }
   }
 
@@ -358,10 +357,11 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
     char domain_ascii[sizeof(header2->domain_name) + 1];
     ares_ebcdic_to_ascii_str(header2->domain_name, sizeof(header2->domain_name),
                              domain_ascii);
-    sysconfig->domains = ares_strsplit(domain_ascii, " ", &sysconfig->ndomains);
-    if (sysconfig->domains == NULL && sysconfig->ndomains > 0) {
+    status = ares_strsplit_status(domain_ascii, " ", &sysconfig->domains,
+                                  &sysconfig->ndomains);
+    if (status != ARES_SUCCESS) {
       ares_free(buffer);
-      return ARES_ENOMEM;
+      return status;
     }
   }
 

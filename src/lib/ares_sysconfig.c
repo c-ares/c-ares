@@ -268,6 +268,7 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
   char         *domains;
   size_t        num_servers;
   ares_status_t status = ARES_EFILE;
+  ares_status_t dom_status;
 
   /* Use the Android connectivity manager to get a list
    * of DNS servers. As of Android 8 (Oreo) net.dns#
@@ -293,9 +294,13 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
     }
   }
 
-  domains            = ares_get_android_search_domains_list();
-  sysconfig->domains = ares_strsplit(domains, ", ", &sysconfig->ndomains);
+  domains    = ares_get_android_search_domains_list();
+  dom_status = ares_strsplit_status(domains, ", ", &sysconfig->domains,
+                                    &sysconfig->ndomains);
   ares_free(domains);
+  if (dom_status != ARES_SUCCESS) {
+    return dom_status;
+  }
 
 #  ifdef HAVE___SYSTEM_PROPERTY_GET
   /* Old way using the system property still in place as
@@ -398,9 +403,11 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
     domain_len = confstr(_CS_DOMAIN, domain, sizeof(domain));
     if (domain_len != 0) {
       ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
-      sysconfig->domains = ares_strsplit(domain, ", ", &sysconfig->ndomains);
-      if (sysconfig->domains == NULL) {
-        status = ARES_ENOMEM;
+      sysconfig->domains  = NULL;
+      sysconfig->ndomains = 0;
+      status = ares_strsplit_status(domain, ", ", &sysconfig->domains,
+                                    &sysconfig->ndomains);
+      if (status != ARES_SUCCESS) {
         goto done;
       }
     }

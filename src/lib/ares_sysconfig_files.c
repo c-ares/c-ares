@@ -294,6 +294,8 @@ done:
 static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
                                    size_t max_domains)
 {
+  ares_status_t status;
+
   if (sysconfig->domains && sysconfig->ndomains > 0) {
     /* if we already have some domains present, free them first */
     ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
@@ -303,9 +305,10 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
 
   /* Tabs separate entries too: LOCALDOMAIN doesn't go through the resolv.conf
    * line handling that converts tabs, and glibc splits it on space or tab. */
-  sysconfig->domains = ares_strsplit(str, ", \t", &sysconfig->ndomains);
-  if (sysconfig->domains == NULL) {
-    return ARES_ENOMEM;
+  status = ares_strsplit_status(str, ", \t", &sysconfig->domains,
+                                &sysconfig->ndomains);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   /* Truncate if necessary */

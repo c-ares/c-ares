@@ -534,6 +534,35 @@ TEST_F(LibraryTest, EnvInitLocalDomainSearchList)
   }
 }
 
+// A LOCALDOMAIN with no usable entry carries no search domain.  It used to be
+// taken for an allocation failure, which makes ares_init_by_sysconfig() drop
+// the whole system resolver configuration: RES_OPTIONS, read right after it,
+// and the system servers were silently lost and the channel fell back to
+// 127.0.0.1 (or ARES_ENOSERVER with ARES_FLAG_NO_DFLT_SVR).
+TEST_F(LibraryTest, EnvInitEmptyLocalDomain)
+{
+  static const char *values[] = {
+    "",         /* empty */
+    " ",        /* whitespace only */
+    "\t",       /* a tab, which also separates entries */
+    ",",        /* delimiters only */
+    " ,\t ",    /* delimiters and whitespace */
+    "\xff\xfe", /* not UTF8 */
+    "a\x01b",   /* control byte */
+  };
+
+  for (size_t i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(i);
+    ares_channel_t *channel = nullptr;
+    EnvValue        v1("LOCALDOMAIN", values[i]);
+    EnvValue        v2("RES_OPTIONS", "options ndots:7");
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+    /* The rest of the environment was still applied */
+    EXPECT_EQ(7, (int)channel->ndots);
+    ares_destroy(channel);
+  }
+}
+
 TEST_F(LibraryTest, EnvInitAllocFail) {
   ares_channel_t *channel;
   EnvValue v1("LOCALDOMAIN", "this.is.local");
@@ -685,6 +714,32 @@ CONTAINED_TEST_F(LibraryTest, ContainerFullResolvInit,
 
   EXPECT_EQ(std::string("b"), std::string(channel->lookups));
   EXPECT_EQ(5, channel->ndots);
+
+  ares_destroy(channel);
+  return HasFailure();
+}
+
+// A "search" or "domain" line with no domain in it is not an allocation
+// failure.  It used to make the rest of resolv.conf be dropped, leaving the
+// channel with the loopback fallback server only.
+NameContentList emptysearch = {
+  { "/etc/resolv.conf", "nameserver 1.2.3.4\n"
+                        "search first.com\n"
+                        "search ,\n"
+                        "options ndots:5\n" }
+};
+
+CONTAINED_TEST_F(LibraryTest, ContainerEmptySearchInit, "myhostname",
+                 "mydomainname.org", emptysearch)
+{
+  ares_channel_t *channel = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  std::string actual   = GetNameServers(channel);
+  std::string expected = "1.2.3.4:53";
+  EXPECT_EQ(expected, actual);
+  EXPECT_EQ(5, channel->ndots);
+  EXPECT_EQ(0, channel->ndomains);
 
   ares_destroy(channel);
   return HasFailure();
