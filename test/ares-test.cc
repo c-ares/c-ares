@@ -436,8 +436,9 @@ void* LibraryTest::arealloc(void *ptr, size_t size) {
 
 // static
 void LibraryTest::afree(void *ptr) {
+  bool watched = ptr != nullptr && ptr == watched_free_.load();
   free(ptr);
-  if (ptr != nullptr && ptr == watched_free_.load()) {
+  if (watched) {
     std::lock_guard<std::mutex> guard(watched_lock_);
     watched_free_  = nullptr;
     watched_freed_ = true;

@@ -60,8 +60,12 @@ If the callback was invoked on a thread internal to c-ares, either the event
 thread of a channel created with \fIARES_OPT_EVENT_THREAD\fP or the thread
 \fBares_reinit(3)\fP starts to reload the system configuration, the teardown
 completes on that thread shortly after the callback returns.  There is no way
-to wait for it; \fBares_queue_wait_empty(3)\fP must not be used for this, as
-it reads the channel being freed.  The application must not call
+to wait for it, and \fBares_queue_wait_empty(3)\fP must not be called once
+\fBares_destroy(3)\fP has been.  A thread that was already blocked in
+\fBares_queue_wait_empty(3)\fP is woken by the teardown, which waits for it
+to return before freeing the channel; with every query ended, it returns as
+it does whenever the queue becomes empty.  The application must still not use
+the channel after that.  The application must not call
 \fBares_library_cleanup(3)\fP, unload the c-ares library, or exit while such a
 teardown may still be running.
 .RE
@@ -69,6 +73,10 @@ teardown may still be running.
 A call to \fBares_destroy(3)\fP from a thread other than the one running a
 callback is not deferred: it waits for the callback, and the c-ares function
 that invoked it, to return and then destroys the channel as usual.
+
+\fBares_destroy(3)\fP must be called exactly once per channel.  It must not
+be called again, including from a callback invoked during the teardown, such
+as one receiving \fIARES_EDESTRUCTION\fP.
 
 There is no ability to make this function thread-safe.  No additional calls
 using this channel may be made once this function is called.

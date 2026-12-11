@@ -232,6 +232,14 @@ struct ares_channeldata {
   /* Conditional to wake waiters when queue is empty */
   ares_thread_cond_t  *cond_empty;
 
+  /*! Number of threads inside ares_queue_wait_empty().  Guarded by lock.  The
+   *  teardown waits for it to reach zero before freeing the channel, since
+   *  those threads still use the lock and the query list once woken. */
+  size_t               queue_waiters;
+
+  /*! Signalled when queue_waiters drops to zero.  See queue_waiters. */
+  ares_thread_cond_t  *cond_queue_waiters;
+
   /* Server addresses and communications state. Sorted by least consecutive
    * failures, followed by the configuration order if failures are equal. */
   ares_slist_t        *servers;
@@ -682,6 +690,20 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
  *  \param[in]  channel Initialized ares channel object
  */
 void ares_queue_notify_empty(ares_channel_t *channel);
+
+/*! Wake every thread blocked in ares_queue_wait_empty() and wait for all of
+ *  them to return, so the channel can be freed.  Used by the teardown once it
+ *  has ended every query: a woken waiter then finds the queue empty and
+ *  returns.  The waiting releases the channel lock.  This is a
+ *  no-op if built without threading support.
+ *
+ *  Must be holding the channel lock exactly once, with no queries left.  Must
+ *  not be called by a thread inside ares_queue_wait_empty(); the event thread
+ *  and the reinit thread never are.
+ *
+ *  \param[in]  channel Initialized ares channel object
+ */
+void ares_queue_wait_empty_drain(ares_channel_t *channel);
 
 /*! Is this server still installed on the channel?
  *

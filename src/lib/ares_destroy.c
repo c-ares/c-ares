@@ -127,9 +127,9 @@ void ares_destroy_int(ares_channel_t *channel)
    * already cleared above, so ares_send_nolock() refuses new queries and
    * nothing can be added while we drain.
    *
-   * This is a deferred-callback region too, so an ares_destroy() from one of
-   * these callbacks is deferred rather than run a second time underneath us;
-   * the pending flag is discarded below. */
+   * This is a deferred-callback region too, so that the callbacks run here
+   * see the same rules as anywhere else.  ares_destroy() must be called
+   * exactly once per channel, so these callbacks must not call it again. */
   ares_deferred_cb_enter(channel);
   while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
     ares_query_t *query = ares_llist_node_claim(node);
@@ -162,9 +162,6 @@ void ares_destroy_int(ares_channel_t *channel)
   ares_destroy_servers_state(channel);
   ares_deferred_cb_leave(channel);
 
-  /* This teardown is already doing what a nested ares_destroy() asked for. */
-  channel->destroy_pending = ARES_FALSE;
-
   /* The leave above delivered and destroyed both queues and reclaimed
    * everything the teardown unlinked, so these are normally no-ops.  They are
    * not redundant: if the first insert into a freshly created queue fails,
@@ -183,6 +180,13 @@ void ares_destroy_int(ares_channel_t *channel)
 #ifndef NDEBUG
   assert(ares_htable_asvp_num_keys(channel->connnode_by_socket) == 0);
 #endif
+
+  /* A thread blocked in ares_queue_wait_empty() was woken when the queue was
+   * emptied above, but still needs the lock and the query list to return.
+   * Wait for it before freeing them.  A waiter is never the thread running
+   * the teardown; this is how a callback on the event or reinit thread that
+   * calls ares_destroy() leaves a blocked application thread safe to return. */
+  ares_queue_wait_empty_drain(channel);
 
   /* No more callbacks will be triggered after this point, unlock */
   ares_channel_unlock(channel);

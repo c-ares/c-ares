@@ -364,10 +364,12 @@ static void ares_event_thread_cleanup(ares_event_thread_t *e)
 }
 
 /* Run one of the per-iteration processing calls, and report whether a
- * callback it ran called ares_destroy().  The region held around the call
- * stops the public function from completing that teardown itself, which
- * would join this very thread; it is claimed here instead, under the same
- * lock hold, so no other thread can take it in between. */
+ * callback called ares_destroy(), either during this call or during the fd
+ * processing inside ev_sys->wait(), which leaves it pending.  The region held
+ * around the call stops the public function from completing that teardown
+ * itself, which would join this very thread, so it is claimed here instead.
+ * An application thread entering the channel while a destroy is pending may
+ * claim it first, and then joins this thread as usual. */
 static ares_bool_t ares_event_thread_process(ares_channel_t *channel,
                                              ares_bool_t     pending_write)
 {

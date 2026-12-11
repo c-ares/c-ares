@@ -5821,6 +5821,112 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
   EXPECT_EQ(nullptr, parts);
   EXPECT_EQ((size_t)0, n);
 }
+
+#  ifdef CARES_THREADS
+struct WaitEmptyDestroyData {
+  ares_channel_t   *channel;
+  std::atomic<bool> done;
+};
+
+static void WaitEmptyDestroyCallback(void *arg, ares_status_t status,
+                                     size_t                   timeouts,
+                                     const ares_dns_record_t *dnsrec)
+{
+  WaitEmptyDestroyData *data = static_cast<WaitEmptyDestroyData *>(arg);
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+  ares_destroy(data->channel);
+  data->done = true;
+}
+
+static size_t QueueWaiters(ares_channel_t *channel)
+{
+  size_t n;
+  ares_channel_lock(channel);
+  n = channel->queue_waiters;
+  ares_channel_unlock(channel);
+  return n;
+}
+
+// A thread blocked in ares_queue_wait_empty() when a callback on the event
+// thread destroys the channel.  The teardown runs on the event thread and
+// wakes the waiter, which then still needs the channel's lock and query list:
+// the teardown must wait for it to return before freeing them.
+TEST_P(MockUDPEventThreadTest, DestroyInCallbackWakesQueueWaiter)
+{
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(
+      new DNSARR("www.google.com", 0x0100, { 0x01, 0x02, 0x03, 0x04 }));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &reply));
+
+  WaitEmptyDestroyData    data;
+  ares_status_t           status;
+  std::atomic<bool>       stop(false);
+  std::atomic<bool>       waiting(false);
+  ares_channel_t         *channel   = channel_;
+  std::set<ares_socket_t> serverfds = fds();
+
+  data.channel = channel_;
+  data.done    = false;
+  LibraryTest::WatchFree(channel_);
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    WaitEmptyDestroyCallback, &data, NULL);
+
+  // The mock server only answers when its fds are serviced, so the callback
+  // cannot run before this thread is blocked in ares_queue_wait_empty().  Once
+  // it is, service only the server's fds -- never the channel's, which the
+  // event thread is tearing down.
+  std::thread svc([this, channel, serverfds, &stop, &waiting]() {
+    auto begin = std::chrono::steady_clock::now();
+    while (QueueWaiters(channel) == 0) {
+      if (std::chrono::steady_clock::now() - begin > std::chrono::seconds(10)) {
+        return;
+      }
+      std::this_thread::yield();
+    }
+    waiting = true;
+    while (!stop) {
+      fd_set readers;
+      int    nfds = 0;
+      FD_ZERO(&readers);
+      for (ares_socket_t fd : serverfds) {
+        FD_SET(fd, &readers);
+        if (fd >= (ares_socket_t)nfds) {
+          nfds = (int)fd + 1;
+        }
+      }
+      struct timeval tv;
+      tv.tv_sec  = 0;
+      tv.tv_usec = 50 * 1000;
+      if (select(nfds, &readers, nullptr, nullptr, &tv) > 0) {
+        for (ares_socket_t fd : serverfds) {
+          if (FD_ISSET(fd, &readers)) {
+            ProcessFD(fd);
+          }
+        }
+      }
+    }
+  });
+
+  // Blocks until the event thread's teardown has woken this thread, and waits
+  // for it to return before freeing the channel.
+  status = ares_queue_wait_empty(channel_, 10000);
+  stop   = true;
+  svc.join();
+
+  EXPECT_TRUE(waiting);
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_TRUE(data.done);
+  ASSERT_TRUE(LibraryTest::WaitForWatchedFree(std::chrono::seconds(10)))
+    << "event thread never completed the deferred destroy";
+  channel_ = nullptr;
+}
+#  endif /* CARES_THREADS */
 #endif /* !CARES_SYMBOL_HIDING */
 
 }  // namespace test

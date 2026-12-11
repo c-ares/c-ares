@@ -5518,26 +5518,6 @@ TEST_P(MockUDPChannelTest, DestroyInCancelCallback)
   channel_ = nullptr;
 }
 
-// ares_destroy() from within the ARES_EDESTRUCTION callback that ares_destroy()
-// itself is dispatching: the nested call is deferred, and the outer teardown
-// that is already running frees the channel exactly once.
-TEST_P(MockUDPChannelTest, DestroyInDestructionCallback)
-{
-  DestroyInCbData data;
-  data.channel = channel_;
-  data.done    = false;
-
-  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
-                    DestroyChannelCallback, &data, NULL);
-  LibraryTest::WatchFree(channel_);
-
-  ares_destroy(channel_);
-
-  EXPECT_TRUE(data.done);
-  EXPECT_TRUE(LibraryTest::WaitForWatchedFree(std::chrono::milliseconds(0)));
-  channel_ = nullptr;
-}
-
 // Changing the server list ends any query left with no server to try, and
 // dispatches its callback from inside ares_set_servers_csv().  A destroy from
 // that callback must be completed by ares_set_servers_csv() rather than
@@ -5560,39 +5540,11 @@ TEST_P(MockUDPChannelTest, DestroyInServerRemovalCallback)
   channel_ = nullptr;
 }
 
-// TCP with a single try and the connection kept open, so a second query is
-// written to an already-connected socket and a write failure ends it outright.
-class MockTCPSingleTryTest : public MockChannelOptsTest,
-                             public ::testing::WithParamInterface<int> {
-public:
-  MockTCPSingleTryTest()
-    : MockChannelOptsTest(1, GetParam(), true, false, FillOptions(&opts_),
-                          ARES_OPT_TRIES | ARES_OPT_FLAGS)
-  {
-  }
-
-  static struct ares_options *FillOptions(struct ares_options *opts)
-  {
-    memset(opts, 0, sizeof(struct ares_options));
-    opts->tries = 1;
-    opts->flags = ARES_FLAG_STAYOPEN | ARES_FLAG_EDNS;
-    return opts;
-  }
-
-private:
-  struct ares_options opts_;
-};
-
-static void PendingWriteCallback(void *data)
-{
-  *static_cast<bool *>(data) = true;
-}
-
 // With a pending-write callback registered, the write is deferred to
 // ares_process_pending_write().  If that write fails, the query is ended from
 // inside ares_process_pending_write(), and a destroy from its callback is
 // completed before it returns.
-TEST_P(MockTCPSingleTryTest, DestroyInPendingWriteCallback)
+TEST_P(MockTCPSingleTryStayOpenTest, DestroyInPendingWriteCallback)
 {
   /* ares_set_socket_functions() stores the pointer rather than copying it. */
   static ares_socket_functions sock_funcs;
@@ -5617,7 +5569,8 @@ TEST_P(MockTCPSingleTryTest, DestroyInPendingWriteCallback)
   /* Second lookup goes to the connected socket, so with a pending-write
    * callback registered its write is deferred. */
   bool pending_write = false;
-  ares_set_pending_write_cb(channel_, PendingWriteCallback, &pending_write);
+  ares_set_pending_write_cb(channel_, PendingWriteNotifyCallback,
+                            &pending_write);
 
   memset(&sock_funcs, 0, sizeof(sock_funcs));
   sock_funcs.asendv = LibraryTest::ares_sendv_fail;
@@ -7212,10 +7165,6 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPMaxQueriesTest, ::testing::Valu
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, CacheQueriesTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPChannelTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
-
-INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSingleTryTest,
-                         ::testing::ValuesIn(ares::test::families),
-                         PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockExtraOptsTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
