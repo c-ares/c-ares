@@ -229,6 +229,35 @@ static unsigned short lookup_service(const char *service, int flags)
   return 0;
 }
 
+/* Resolve service name into port number given in host byte order, looking in
+ * the services database of the protocol the hints ask for: "udp" for
+ * SOCK_DGRAM or IPPROTO_UDP, otherwise "tcp".  A datagram request still falls
+ * back to "tcp", so a name that resolved before keeps resolving.  Per POSIX
+ * getaddrinfo(), a socket type and protocol of zero accept any type, so then
+ * "udp" is tried after "tcp".
+ * If not resolved, return 0.
+ */
+static unsigned short
+  lookup_service_hints(const char                       *service,
+                       const struct ares_addrinfo_hints *hints)
+{
+  unsigned short port;
+
+  if (hints->ai_socktype == SOCK_DGRAM || hints->ai_protocol == IPPROTO_UDP) {
+    port = lookup_service(service, ARES_NI_UDP);
+    if (!port) {
+      port = lookup_service(service, 0);
+    }
+    return port;
+  }
+
+  port = lookup_service(service, 0);
+  if (!port && hints->ai_socktype == 0 && hints->ai_protocol == 0) {
+    port = lookup_service(service, ARES_NI_UDP);
+  }
+  return port;
+}
+
 /* If the name looks like an IP address or an error occurred,
  * fake up a host entry, end the query immediately, and return true.
  * Otherwise return false.
@@ -653,7 +682,7 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
         return;
       }
     } else {
-      port = lookup_service(service, 0);
+      port = lookup_service_hints(service, hints);
       if (!port) {
         if (!ares_parse_port(service, &port, ARES_TRUE)) {
           callback(arg, ARES_ESERVICE, 0, NULL);

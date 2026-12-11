@@ -66,6 +66,16 @@ Setting this to 0 means any type.
 .TP
 .I ai_protocol
 Setting this to 0 means any protocol.
+.IP
+A
+.I service
+given by name is looked up in the "udp" services database if
+.I ai_socktype
+is SOCK_DGRAM or
+.I ai_protocol
+is IPPROTO_UDP, and in "tcp" otherwise.  A name that "udp" does not have is
+still looked up in "tcp".  If both fields are 0, a name that "tcp" does not
+have is looked up in "udp" as well.
 .TP
 .I ai_flags
 Specifies additional options, see below.
