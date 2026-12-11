@@ -447,11 +447,10 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ll_scope++;
-    /* RFC 6874 section 2: a zone identifier may follow an IPv6 literal.  Take
-     * the interface characters the server list parser takes, since
-     * ares_get_servers_csv() writes link local servers through here and a
-     * name it rejected came back as a NULL string. */
-    if (!ares_str_ischarset(ll_scope, ARES_LL_IFACE_CHARSET)) {
+    /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
+     * made of unreserved characters (letters, digits, '-', '.', '_', '~'). */
+    if (*ll_scope == 0 ||
+        !ares_uri_str_isvalid(ll_scope, SIZE_MAX, ares_uri_chis_unreserved)) {
       return ARES_EBADNAME;
     }
   }

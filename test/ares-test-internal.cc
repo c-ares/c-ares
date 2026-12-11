@@ -636,9 +636,9 @@ TEST_F(LibraryTest, URI) {
     { ARES_TRUE,  "dns+tls://192.168.1.1:53",                                    NULL                                              },
     { ARES_TRUE,  "dns+tls://[fe80::1]:53",                                      NULL                                              },
     { ARES_TRUE,  "dns://[fe80::b542:84df:1719:65e3%en0]",                       NULL                                              },
-    /* The interface name taken by the server list parser */
+    /* RFC 6874 section 2 unreserved character in a zone identifier */
     { ARES_TRUE,  "dns://[fe80::1%br-test0]:53",                                 NULL                                              },
-    /* A space is not an interface character */
+    /* A space is not an unreserved character */
     { ARES_FALSE, "dns://[fe80::1%br test0]",                                    NULL                                              },
     { ARES_TRUE,  "dns+tls://[fe80:00::00:1]:53",                                "dns+tls://[fe80::1]:53"                          },
     { ARES_TRUE,  "d.n+s-tls://www.example.com",                                 NULL                                              },
@@ -715,20 +715,25 @@ TEST_F(LibraryTest, URI) {
 
 TEST_F(LibraryTest, URIScopeIdCharset)
 {
-  /* RFC 6874 section 2: a zone identifier may follow an IPv6 literal.  The
-   * server list parser (ares_sconfig_append_fromstr()) takes letters, digits
-   * and "-._\:{}" for it and ares_uri_set_host() must accept the same class:
-   * ares_get_servers_csv() writes link local servers through it, so a name it
-   * rejected made that function return NULL and broke ares_dup(). */
-  static const char iface_charset[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_\\:{}";
+  /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
+   * made of unreserved characters (letters, digits, '-', '.', '_', '~').
+   * Accepting unreserved characters instead of only letters and digits allows
+   * common interface names such as "br-test0" and "veth_1.2" to survive
+   * ares_get_servers_csv() and ares_dup() without emitting characters that are
+   * invalid in a URI authority. */
+  static const char unreserved[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_~";
   static const char *bad[] = {
-    "fe80::1%",         /* empty */
-    "fe80::1%br test0", /* space */
-    "fe80::1%br/test0", /* path delimiter */
-    "fe80::1%br%test0", /* second % */
-    "fe80::1%br,test0", /* server delimiter */
-    "fe80::1%br]test0", /* closes the address */
+    "fe80::1%",          /* empty */
+    "fe80::1%br test0",  /* space */
+    "fe80::1%br/test0",  /* path delimiter */
+    "fe80::1%br%test0",  /* second % */
+    "fe80::1%br,test0",  /* server delimiter */
+    "fe80::1%br]test0",  /* closes the address */
+    "fe80::1%br\\test0", /* backslash */
+    "fe80::1%br:test0",  /* colon */
+    "fe80::1%br{test0",  /* left brace */
+    "fe80::1%br}test0",  /* right brace */
   };
   ares_uri_t *uri = ares_uri_create();
   size_t      i;
@@ -736,14 +741,14 @@ TEST_F(LibraryTest, URIScopeIdCharset)
 
   ASSERT_NE(nullptr, uri);
 
-  /* Every character of the class, on its own and all together */
-  for (i = 0; iface_charset[i] != 0; i++) {
-    snprintf(host, sizeof(host), "fe80::1%%x%cx", iface_charset[i]);
+  /* Every character of the unreserved set, on its own and all together */
+  for (i = 0; unreserved[i] != 0; i++) {
+    snprintf(host, sizeof(host), "fe80::1%%x%cx", unreserved[i]);
     EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, host))
-      << "character " << iface_charset[i];
+      << "character " << unreserved[i];
   }
-  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%az09.-_\\:{}"));
-  EXPECT_STREQ("fe80::1%az09.-_\\:{}", ares_uri_get_host(uri));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%az09.-_~"));
+  EXPECT_STREQ("fe80::1%az09.-_~", ares_uri_get_host(uri));
   EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%br-test0"));
   EXPECT_STREQ("fe80::1%br-test0", ares_uri_get_host(uri));
 

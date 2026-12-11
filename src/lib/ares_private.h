@@ -556,14 +556,6 @@ ares_status_t
   ares_sconfig_append(const ares_channel_t *channel, ares_llist_t **sconfig,
                       const struct ares_addr *addr, unsigned short udp_port,
                       unsigned short tcp_port, const char *ll_iface);
-/* Characters accepted for the interface name that may follow '%' on an IPv6
- * link local server address, such as the "eth0" in "[fe80::1]%eth0".  The
- * server list parser (ares_sconfig_append_fromstr()) and ares_uri_set_host()
- * both take this class, so that ares_get_servers_csv() can write out every
- * server that ares_set_servers_csv() accepted. */
-#define ARES_LL_IFACE_CHARSET \
-  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_\\:{}"
-
 ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
                                           ares_llist_t        **sconfig,
                                           const char           *str,

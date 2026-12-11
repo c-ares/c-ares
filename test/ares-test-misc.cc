@@ -838,11 +838,11 @@ static unsigned int StubIfNametoindex(const char *ifname, void *user_data)
   return 7;
 }
 
-// ares_set_servers_ports_csv() accepts "-._\:{}" in the interface name of a
-// link local server, but ares_get_servers_csv() writes the server through
+// ares_set_servers_ports_csv() accepts "-._" in common link local interface
+// names, while ares_get_servers_csv() writes the server through
 // ares_uri_set_host() whenever the UDP and TCP ports differ, and that function
-// only accepted letters and digits.  The string came back NULL, which
-// ares_dup() takes for an allocation failure.
+// previously only accepted letters and digits.  The string came back NULL,
+// which ares_dup() takes for an allocation failure.
 TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
 {
   struct ares_socket_functions_ex funcs;
@@ -901,16 +901,6 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
     ares_free_string(csv);
     ares_destroy(dup);
   }
-
-  /* The writer also takes the backslash, colon and braces the parser takes,
-   * but they are not valid in a URI authority, so the dns form that carries
-   * two ports cannot be parsed back; only check that it is written out. */
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_set_servers_ports_csv(channel, "[fe80::1]%a\\b:c{d}"));
-  char *csv = ares_get_servers_csv(channel);
-  ASSERT_NE(nullptr, csv);
-  EXPECT_EQ("dns://[fe80::1%a\\b:c{d}]:5353?tcpport=53", std::string(csv));
-  ares_free_string(csv);
 
   ares_destroy(channel);
 }

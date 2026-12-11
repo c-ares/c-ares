@@ -129,32 +129,6 @@ ares_bool_t ares_str_isnum(const char *str)
   return ARES_TRUE;
 }
 
-ares_bool_t ares_str_ischarset(const char *str, const char *charset)
-{
-  size_t i;
-  size_t j;
-
-  if (str == NULL || charset == NULL || *str == 0 || *charset == 0) {
-    return ARES_FALSE;
-  }
-
-  for (i = 0; str[i] != 0; i++) {
-    ares_bool_t found = ARES_FALSE;
-
-    for (j = 0; charset[j] != 0; j++) {
-      if (str[i] == charset[j]) {
-        found = ARES_TRUE;
-        break;
-      }
-    }
-    if (!found) {
-      return ARES_FALSE;
-    }
-  }
-
-  return ARES_TRUE;
-}
-
 ares_bool_t ares_str_parse_uint(const char *str, unsigned long max,
                                 unsigned int *out)
 {
