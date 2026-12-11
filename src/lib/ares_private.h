@@ -232,6 +232,14 @@ struct ares_channeldata {
   /* Conditional to wake waiters when queue is empty */
   ares_thread_cond_t  *cond_empty;
 
+  /*! Number of threads inside ares_queue_wait_empty().  Guarded by lock.  The
+   *  teardown waits for it to reach zero before freeing the channel, since
+   *  those threads still use the lock and the query list once woken. */
+  size_t               queue_waiters;
+
+  /*! Signalled when queue_waiters drops to zero.  See queue_waiters. */
+  ares_thread_cond_t  *cond_queue_waiters;
+
   /* Server addresses and communications state. Sorted by least consecutive
    * failures, followed by the configuration order if failures are equal. */
   ares_slist_t        *servers;
@@ -275,6 +283,10 @@ struct ares_channeldata {
    *  zero.  Shared by every deferred callback kind rather than one counter
    *  per kind, so the delivery rule exists in exactly one place. */
   size_t               deferred_cb_depth;
+  /*! ares_destroy() was called from within a deferred_cb_depth region, so
+   *  the teardown waits for the outermost region to unwind.  See
+   *  ares_destroy_claim(). */
+  ares_bool_t          destroy_pending;
 
   /*! Servers and connections that have been unlinked from every lookup
    *  structure but not yet freed, because a library call was in progress and
@@ -679,6 +691,20 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
  */
 void ares_queue_notify_empty(ares_channel_t *channel);
 
+/*! Wake every thread blocked in ares_queue_wait_empty() and wait for all of
+ *  them to return, so the channel can be freed.  Used by the teardown once it
+ *  has ended every query: a woken waiter then finds the queue empty and
+ *  returns.  The waiting releases the channel lock.  This is a
+ *  no-op if built without threading support.
+ *
+ *  Must be holding the channel lock exactly once, with no queries left.  Must
+ *  not be called by a thread inside ares_queue_wait_empty(); the event thread
+ *  and the reinit thread never are.
+ *
+ *  \param[in]  channel Initialized ares channel object
+ */
+void ares_queue_wait_empty_drain(ares_channel_t *channel);
+
 /*! Is this server still installed on the channel?
  *
  *  Application callbacks may reconfigure the servers, which destroys any that
@@ -822,6 +848,32 @@ ares_status_t ares_channel_threading_init(ares_channel_t *channel);
 void ares_channel_threading_destroy(ares_channel_t *channel);
 void ares_channel_lock(const ares_channel_t *channel);
 void ares_channel_unlock(const ares_channel_t *channel);
+
+/*! Claim an ares_destroy() that was deferred because it was called from
+ *  within a callback, once the outermost deferred-callback region has
+ *  unwound.  The caller must hold the channel lock, and on ARES_TRUE must
+ *  release it and complete the teardown with ares_destroy_int() without
+ *  touching the channel in between.  At most one caller ever sees ARES_TRUE.
+ *
+ *  \param[in] channel  Initialized ares channel, lock held.
+ *  \return ARES_TRUE if the caller now owns the teardown.
+ */
+ares_bool_t ares_destroy_claim(ares_channel_t *channel);
+
+/*! Tear the channel down and free it, as ares_destroy() does when it is not
+ *  deferred.  The channel lock must not be held.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_destroy_int(ares_channel_t *channel);
+
+/*! Release the channel lock taken by a public entry point and, if a callback
+ *  run by that entry point called ares_destroy(), complete the teardown.
+ *  The channel must not be touched after this returns.
+ *
+ *  \param[in] channel  Initialized ares channel, lock held.
+ */
+void ares_channel_unlock_destroy_if_deferred(ares_channel_t *channel);
 
 struct ares_event_thread;
 typedef struct ares_event_thread ares_event_thread_t;

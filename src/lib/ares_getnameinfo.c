@@ -199,7 +199,7 @@ void ares_getnameinfo(ares_channel_t *channel, const struct sockaddr *sa,
   ares_deferred_cb_enter(channel);
   ares_getnameinfo_int(channel, sa, salen, flags_int, callback, arg);
   ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 }
 
 static void nameinfo_callback(void *arg, int status, int timeouts,

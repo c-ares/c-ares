@@ -31,8 +31,7 @@
 
 void ares_destroy(ares_channel_t *channel)
 {
-  size_t             i;
-  ares_llist_node_t *node = NULL;
+  ares_bool_t deferred;
 
   if (channel == NULL) {
     return;
@@ -41,7 +40,50 @@ void ares_destroy(ares_channel_t *channel)
   /* Mark as being shutdown */
   ares_channel_lock(channel);
   channel->sys_up = ARES_FALSE;
+
+  /* Every region that can run an application callback is a deferred-callback
+   * region, entered and left with the channel lock held.  Seeing one open
+   * after taking the lock therefore means this call came from a callback on
+   * this thread: frames above it still use the channel, and on the event or
+   * reinit thread the teardown would join the thread it is running on.  Leave
+   * the teardown to whoever unwinds the outermost region; see
+   * ares_destroy_claim().  A call from any other thread blocked on the lock
+   * until that region was left, and proceeds as it always has. */
+  deferred = channel->deferred_cb_depth > 0 ? ARES_TRUE : ARES_FALSE;
+  if (deferred) {
+    channel->destroy_pending = ARES_TRUE;
+  }
   ares_channel_unlock(channel);
+
+  if (!deferred) {
+    ares_destroy_int(channel);
+  }
+}
+
+ares_bool_t ares_destroy_claim(ares_channel_t *channel)
+{
+  if (!channel->destroy_pending || channel->deferred_cb_depth > 0) {
+    return ARES_FALSE;
+  }
+  channel->destroy_pending = ARES_FALSE;
+  return ARES_TRUE;
+}
+
+void ares_channel_unlock_destroy_if_deferred(ares_channel_t *channel)
+{
+  ares_bool_t claimed = ares_destroy_claim(channel);
+
+  ares_channel_unlock(channel);
+
+  if (claimed) {
+    ares_destroy_int(channel);
+  }
+}
+
+void ares_destroy_int(ares_channel_t *channel)
+{
+  size_t             i;
+  ares_llist_node_t *node = NULL;
 
   /* Disable configuration change monitoring.  We can't hold a lock because
    * some cleanup routines, such as on Windows, are synchronous operations.
@@ -83,7 +125,12 @@ void ares_destroy(ares_channel_t *channel)
    * next one, since a callback can cause other queries in this same list to
    * be ended and their nodes destroyed.  No list swap is needed: sys_up is
    * already cleared above, so ares_send_nolock() refuses new queries and
-   * nothing can be added while we drain. */
+   * nothing can be added while we drain.
+   *
+   * This is a deferred-callback region too, so that the callbacks run here
+   * see the same rules as anywhere else.  ares_destroy() must be called
+   * exactly once per channel, so these callbacks must not call it again. */
+  ares_deferred_cb_enter(channel);
   while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
     ares_query_t *query = ares_llist_node_claim(node);
 
@@ -112,7 +159,6 @@ void ares_destroy(ares_channel_t *channel)
    * rely on being told about those closures so they can drop the descriptors
    * from their own event loop, so the notifications are still delivered here
    * rather than discarded -- just after the teardown instead of during it. */
-  ares_deferred_cb_enter(channel);
   ares_destroy_servers_state(channel);
   ares_deferred_cb_leave(channel);
 
@@ -134,6 +180,13 @@ void ares_destroy(ares_channel_t *channel)
 #ifndef NDEBUG
   assert(ares_htable_asvp_num_keys(channel->connnode_by_socket) == 0);
 #endif
+
+  /* A thread blocked in ares_queue_wait_empty() was woken when the queue was
+   * emptied above, but still needs the lock and the query list to return.
+   * Wait for it before freeing them.  A waiter is never the thread running
+   * the teardown; this is how a callback on the event or reinit thread that
+   * calls ares_destroy() leaves a blocked application thread safe to return. */
+  ares_queue_wait_empty_drain(channel);
 
   /* No more callbacks will be triggered after this point, unlock */
   ares_channel_unlock(channel);

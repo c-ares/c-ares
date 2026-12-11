@@ -28,9 +28,62 @@ failure by retrying cannot recurse without bound; its argument is not handed
 back. This applies as of c-ares version 1.35.0, and c-ares version 1.34.9 on
 the 1.34 branch.
 
+As of c-ares 1.35.0, \fBares_destroy(3)\fP may be called from within any
+callback invoked by the channel, including query callbacks, socket state and
+server state callbacks, socket creation and configuration callbacks, and
+custom socket functions.  The channel cannot be torn down while that callback
+is still running, so \fBares_destroy(3)\fP returns without destroying it and
+the teardown is deferred until the callback, and the c-ares function that
+invoked it, return.  From that point new requests on the channel are refused
+as described above, and the channel must not be used again by the
+application.  Prior versions did not support this, and doing so resulted in
+undefined behavior, including a deadlock when using an event thread.
+
+Because the teardown is deferred, the callbacks of other queries still pending
+on the channel are invoked after \fBares_destroy(3)\fP has returned: some may
+complete or fail in the same processing pass, and the rest receive
+\fIARES_EDESTRUCTION\fP when the teardown runs.  Any state those callbacks
+reference through their argument must remain valid until they have been
+invoked.
+
+Where the deferred teardown completes depends on which thread ran the
+callback:
+.RS 4
+.IP \(bu 2
+If the callback was invoked from within a c-ares function the application
+called, such as \fBares_process_fds(3)\fP, \fBares_process(3)\fP,
+\fBares_cancel(3)\fP, \fBares_set_servers_csv(3)\fP, or
+\fBares_getaddrinfo(3)\fP answering from the hosts file or a literal address,
+the teardown completes before that function returns.
+.IP \(bu 2
+If the callback was invoked on a thread internal to c-ares, either the event
+thread of a channel created with \fIARES_OPT_EVENT_THREAD\fP or the thread
+\fBares_reinit(3)\fP starts to reload the system configuration, the teardown
+completes on that thread shortly after the callback returns.  There is no way
+to wait for it, and \fBares_queue_wait_empty(3)\fP must not be called once
+\fBares_destroy(3)\fP has been.  A thread that was already blocked in
+\fBares_queue_wait_empty(3)\fP is woken by the teardown, which waits for it
+to return before freeing the channel; with every query ended, it returns as
+it does whenever the queue becomes empty.  The application must still not use
+the channel after that.  The application must not call
+\fBares_library_cleanup(3)\fP, unload the c-ares library, or exit while such a
+teardown may still be running.
+.RE
+
+A call to \fBares_destroy(3)\fP from a thread other than the one running a
+callback is not deferred: it waits for the callback, and the c-ares function
+that invoked it, to return and then destroys the channel as usual.
+
+\fBares_destroy(3)\fP must be called exactly once per channel.  It must not
+be called again, including from a callback invoked during the teardown, such
+as one receiving \fIARES_EDESTRUCTION\fP.
+
 There is no ability to make this function thread-safe.  No additional calls
 using this channel may be made once this function is called.
 .SH SEE ALSO
 .BR ares_init (3),
 .BR ares_cancel (3),
+.BR ares_library_cleanup (3),
+.BR ares_queue_wait_empty (3),
+.BR ares_reinit (3),
 .BR ares_threadsafety (3)

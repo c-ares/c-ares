@@ -326,7 +326,7 @@ ares_status_t ares_send_dnsrec(ares_channel_t          *channel,
   status = ares_send_nolock(channel, NULL, 0, dnsrec, callback, arg, qid);
 
   ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 
   return status;
 }

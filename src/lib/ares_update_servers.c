@@ -1283,7 +1283,7 @@ int ares_set_servers(ares_channel_t              *channel,
 
   ares_channel_lock(channel);
   status = ares_servers_update(channel, slist, ARES_TRUE);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 
   ares_llist_destroy(slist);
 
@@ -1307,7 +1307,7 @@ int ares_set_servers_ports(ares_channel_t                   *channel,
 
   ares_channel_lock(channel);
   status = ares_servers_update(channel, slist, ARES_TRUE);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 
   ares_llist_destroy(slist);
 
@@ -1329,7 +1329,7 @@ static ares_status_t set_servers_csv(ares_channel_t *channel, const char *_csv)
     /* blank all servers */
     ares_channel_lock(channel);
     status = ares_servers_update(channel, NULL, ARES_TRUE);
-    ares_channel_unlock(channel);
+    ares_channel_unlock_destroy_if_deferred(channel);
     return status;
   }
 
@@ -1341,7 +1341,7 @@ static ares_status_t set_servers_csv(ares_channel_t *channel, const char *_csv)
 
   ares_channel_lock(channel);
   status = ares_servers_update(channel, slist, ARES_TRUE);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_destroy_if_deferred(channel);
 
   ares_llist_destroy(slist);
 
