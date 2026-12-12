@@ -381,8 +381,8 @@ size_t ares_name_label_cnt(const char *name);
  *  \param[in]  channel   initialized ares channel
  *  \param[in]  name      initial name being searched
  *  \param[out] names     array of names to attempt, use ares_strsplit_free()
- *                        when no longer needed.
- *  \param[out] names_len number of names in array
+ *                        when no longer needed. NULL on failure.
+ *  \param[out] names_len number of names in array, zero on failure
  *  \return ARES_SUCCESS on success, otherwise one of the other error codes.
  */
 ares_status_t ares_search_name_list(const ares_channel_t *channel,

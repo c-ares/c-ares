@@ -209,25 +209,29 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
                                     size_t *names_len)
 {
   ares_status_t status;
-  char        **list     = NULL;
-  size_t        list_len = 0;
+  ares_array_t *list     = NULL;
   char         *alias    = NULL;
   size_t        ndots    = 0;
-  size_t        idx      = 0;
   size_t        i;
+
+  *names     = NULL;
+  *names_len = 0;
+
+  /* The container owns each inserted name until the completed list is
+   * transferred to the caller. */
+  list = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (list == NULL) {
+    return ARES_ENOMEM;
+  }
 
   /* Perform HOSTALIASES resolution */
   status = ares_lookup_hostaliases(channel, name, &alias);
   if (status == ARES_SUCCESS) {
     /* If hostalias succeeds, there is no searching, it is used as-is */
-    list_len = 1;
-    list     = ares_malloc_zero(sizeof(*list) * list_len);
-    if (list == NULL) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    status = ares_array_insertdata_last(list, &alias);
+    if (status == ARES_SUCCESS) {
+      alias = NULL;
     }
-    list[0] = alias;
-    alias   = NULL;
     goto done;
   } else if (status != ARES_ENOTFOUND) {
     goto done;
@@ -235,17 +239,14 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
   /* See if searching is eligible at all, if not, look up as-is only */
   if (!ares_search_eligible(channel, name)) {
-    list_len = 1;
-    list     = ares_malloc_zero(sizeof(*list) * list_len);
-    if (list == NULL) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    alias = ares_strdup(name);
+    if (alias == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
     }
-    list[0] = ares_strdup(name);
-    if (list[0] == NULL) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    } else {
-      status = ARES_SUCCESS;
+    status = ares_array_insertdata_last(list, &alias);
+    if (status == ARES_SUCCESS) {
+      alias = NULL;
     }
     goto done;
   }
@@ -256,56 +257,59 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
     ndots--;
   }
 
-  /* Allocate an entry for each search domain, plus one for as-is */
-  list_len = channel->ndomains + 1;
-  list     = ares_malloc_zero(sizeof(*list) * list_len);
-  if (list == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
-  }
-
   /* Set status here, its possible there are no search domains at all, so
    * status may be ARES_ENOTFOUND from ares_lookup_hostaliases(). */
   status = ARES_SUCCESS;
 
   /* Try as-is first */
   if (ndots >= channel->ndots) {
-    list[idx] = ares_strdup(name);
-    if (list[idx] == NULL) {
+    alias = ares_strdup(name);
+    if (alias == NULL) {
       status = ARES_ENOMEM;
       goto done;
     }
-    idx++;
+    status = ares_array_insertdata_last(list, &alias);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    alias = NULL;
   }
 
   /* Append each search suffix to the name */
   for (i = 0; i < channel->ndomains; i++) {
-    status = ares_cat_domain(name, channel->domains[i], &list[idx]);
+    status = ares_cat_domain(name, channel->domains[i], &alias);
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    idx++;
+    status = ares_array_insertdata_last(list, &alias);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    alias = NULL;
   }
 
   /* Try as-is last */
   if (ndots < channel->ndots) {
-    list[idx] = ares_strdup(name);
-    if (list[idx] == NULL) {
+    alias = ares_strdup(name);
+    if (alias == NULL) {
       status = ARES_ENOMEM;
       goto done;
     }
-    idx++;
+    status = ares_array_insertdata_last(list, &alias);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    alias = NULL;
   }
 
 
 done:
   if (status == ARES_SUCCESS) {
-    *names     = list;
-    *names_len = list_len;
-  } else {
-    ares_strsplit_free(list, list_len);
+    *names = ares_array_finish(list, names_len);
+    list   = NULL;
   }
 
+  ares_array_destroy(list);
   ares_free(alias);
   return status;
 }
@@ -500,35 +504,37 @@ ares_status_t ares_search_dnsrec(ares_channel_t          *channel,
 /* Concatenate two domains. */
 ares_status_t ares_cat_domain(const char *name, const char *domain, char **s)
 {
-  size_t nlen  = ares_strlen(name);
-  size_t dlen  = ares_strlen(domain);
-  size_t total = 0;
+  ares_buf_t   *buf;
+  ares_status_t status;
 
-  /* name + '.' + domain + NUL.  Each length comes from strlen, so neither
-   * addend is a wrapped value, but nlen + dlen + 2 can still wrap size_t
-   * (on 32-bit, two strings of about 2GB).  A wrapped allocation is then
-   * too small for the copies below.
-   */
-  if (ares_size_t_add_overflow(nlen, dlen, &total) ||
-      ares_size_t_add_overflow(total, 2, &total)) {
-    *s = NULL;          /* LCOV_EXCL_LINE: DefensiveCoding */
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  *s = ares_malloc(total);
-  if (!*s) {
+  *s  = NULL;
+  buf = ares_buf_create();
+  if (buf == NULL) {
     return ARES_ENOMEM;
   }
-  memcpy(*s, name, nlen);
-  (*s)[nlen] = '.';
-  if (ares_streq(domain, ".")) {
-    /* Avoid appending the root domain to the separator, which would set *s to
-       an ill-formed value (ending in two consecutive dots). */
-    dlen = 0;
+
+  status = ares_buf_append_str(buf, name);
+  if (status != ARES_SUCCESS) {
+    goto done;
   }
-  memcpy(*s + nlen + 1, domain, dlen);
-  (*s)[nlen + 1 + dlen] = 0;
-  return ARES_SUCCESS;
+  status = ares_buf_append_byte(buf, '.');
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+  /* The separator already supplies the root domain's trailing dot. */
+  if (!ares_streq(domain, ".")) {
+    status = ares_buf_append_str(buf, domain);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
+  *s  = ares_buf_finish_str(buf, NULL);
+  buf = NULL;
+
+done:
+  ares_buf_destroy(buf);
+  return status;
 }
 
 ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,

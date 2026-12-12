@@ -504,17 +504,126 @@ TEST(Math, SizeTAddOverflow)
 TEST_F(LibraryTest, CatDomain) {
   char *s;
 
-  ares_cat_domain("foo", "example.net", &s);
+  ASSERT_EQ(ARES_SUCCESS, ares_cat_domain("foo", "example.net", &s));
   EXPECT_STREQ("foo.example.net", s);
   ares_free(s);
 
-  ares_cat_domain("foo", ".", &s);
+  ASSERT_EQ(ARES_SUCCESS, ares_cat_domain("foo", ".", &s));
   EXPECT_STREQ("foo.", s);
   ares_free(s);
 
-  ares_cat_domain("foo", "example.net.", &s);
+  ASSERT_EQ(ARES_SUCCESS, ares_cat_domain("foo", "example.net.", &s));
   EXPECT_STREQ("foo.example.net.", s);
   ares_free(s);
+}
+
+TEST_F(LibraryTest, CatDomainAllocFail)
+{
+  const std::string name(100, 'a');
+  const std::string domain(200, 'b');
+  const std::string expected  = name + "." + domain;
+  bool              succeeded = false;
+
+  for (int ii = 1; ii <= 64; ii++) {
+    char *out = nullptr;
+    ClearFails();
+    SetAllocFail(ii);
+    ares_status_t status = ares_cat_domain(name.c_str(), domain.c_str(), &out);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      EXPECT_STREQ(expected.c_str(), out);
+      ares_free(out);
+      succeeded = true;
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, status) << "allocation " << ii;
+    EXPECT_EQ(nullptr, out) << "allocation " << ii;
+  }
+  EXPECT_TRUE(succeeded);
+}
+
+TEST_F(LibraryTest, SearchNameListOrder)
+{
+  char  first[]   = "first.example";
+  char  root[]    = ".";
+  char *domains[] = { first, root };
+
+  struct {
+    const char              *name;
+    unsigned int             ndots;
+    int                      flags;
+    std::vector<std::string> expected;
+  } cases[] = {
+    { "www",         1, 0,                  { "www.first.example", "www.", "www" } },
+    { "www",         0, 0,                  { "www", "www.first.example", "www." } },
+    { "www.example",
+     1,                 0,
+     { "www.example", "www.example.first.example", "www.example." }                },
+    { "www.",        1, 0,                  { "www." }                             },
+    { "www",         1, ARES_FLAG_NOSEARCH, { "www" }                              },
+  };
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    ares_channel_t channel = {};
+    channel.flags          = ARES_FLAG_NOALIASES | tc.flags;
+    channel.ndots          = tc.ndots;
+    channel.domains        = domains;
+    channel.ndomains       = 2;
+    char **names           = nullptr;
+    size_t count           = 0;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_search_name_list(&channel, tc.name, &names, &count));
+    EXPECT_EQ(tc.expected.size(), count);
+    for (size_t i = 0; i < count && i < tc.expected.size(); i++) {
+      EXPECT_STREQ(tc.expected[i].c_str(), names[i]);
+    }
+    ares_strsplit_free(names, count);
+  }
+}
+
+TEST_F(LibraryTest, SearchNameListAllocFail)
+{
+  char           first[]   = "first.example";
+  char           second[]  = "second.example";
+  char          *domains[] = { first, second };
+  ares_channel_t channel   = {};
+  channel.flags            = ARES_FLAG_NOALIASES;
+  channel.domains          = domains;
+  channel.ndomains         = 2;
+
+  /* Exercise partial lists with the bare name first and last, as well as
+   * the single-entry path for an absolute name. */
+  for (unsigned int ndots : { 0U, 1U }) {
+    channel.ndots = ndots;
+    SCOPED_TRACE(ndots);
+    for (const char *name : { "www", "www." }) {
+      SCOPED_TRACE(name);
+      bool succeeded = false;
+      for (int ii = 1; ii <= 64; ii++) {
+        char  *sentinel = nullptr;
+        char **names    = &sentinel;
+        size_t count    = 123;
+        ClearFails();
+        SetAllocFail(ii);
+        ares_status_t status =
+          ares_search_name_list(&channel, name, &names, &count);
+        ClearFails();
+        if (status == ARES_SUCCESS) {
+          EXPECT_NE(nullptr, names);
+          EXPECT_EQ(ares_streq(name, "www.") ? size_t{ 1 } : size_t{ 3 },
+                    count);
+          ares_strsplit_free(names, count);
+          succeeded = true;
+          break;
+        }
+        EXPECT_EQ(ARES_ENOMEM, status) << "allocation " << ii;
+        EXPECT_EQ(nullptr, names) << "allocation " << ii;
+        EXPECT_EQ(size_t{ 0 }, count) << "allocation " << ii;
+      }
+      EXPECT_TRUE(succeeded);
+    }
+  }
 }
 
 TEST_F(LibraryTest, SlistMisuse) {
