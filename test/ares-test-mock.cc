@@ -2908,6 +2908,47 @@ TEST_P(MockChannelTest, CancelReentrantActiveQueryCount)
   EXPECT_EQ(0, active_queries[1]);
 }
 
+TEST_P(MockChannelTest, GetHostByAddrNotFound)
+{
+  const char *name = "1.2.0.192.in-addr.arpa";
+  DNSPacket   reply;
+  reply.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion(name, T_PTR));
+  EXPECT_CALL(server_, OnRequest(name, T_PTR))
+    .WillOnce(SetReply(&server_, &reply));
+
+  byte       addr[4] = { 192, 0, 2, 1 };
+  HostResult result;
+  ares_gethostbyaddr(channel_, addr, sizeof(addr), AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
+TEST_P(MockChannelTest, GetHostByAddrIPv6)
+{
+  const char *name =
+    "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion(name, T_PTR))
+    .add_answer(new DNSPtrRR(name, 60, "host.example"));
+  EXPECT_CALL(server_, OnRequest(name, T_PTR))
+    .WillOnce(SetReply(&server_, &reply));
+
+  byte addr[16];
+  ASSERT_EQ(1, ares_inet_pton(AF_INET6, "2001:db8::1", addr));
+  HostResult result;
+  ares_gethostbyaddr(channel_, addr, sizeof(addr), AF_INET6, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ("host.example", result.host_.name_);
+}
+
 TEST_P(MockChannelTest, CancelImmediateGetHostByAddr) {
   HostResult result;
   struct in_addr addr;
