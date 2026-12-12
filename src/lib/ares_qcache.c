@@ -166,12 +166,9 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
           goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
         }
         if (val != NULL) {
-          size_t k;
-          for (k = 0; k < val_len; k++) {
-            status = ares_buf_append_num_hex(buf, val[k], 2);
-            if (status != ARES_SUCCESS) {
-              goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-            }
+          status = ares_buf_append_hexbytes(buf, val, val_len);
+          if (status != ARES_SUCCESS) {
+            goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
           }
         }
       }
@@ -237,7 +234,7 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
      * name lookup without performing a search.  Strip this since its not part
      * of a cached response. */
     name_len = ares_strlen(name);
-    if (name_len && name[name_len - 1] == '.') {
+    if (ares_str_caseendswith(name, ".")) {
       name_len--;
     }
 

@@ -421,17 +421,20 @@ static ares_status_t ares_fetch_dnsname_into_buf(ares_buf_t *buf,
                                                  ares_buf_t *dest, size_t len,
                                                  ares_bool_t is_hostname)
 {
-  size_t               remaining_len;
-  const unsigned char *ptr = ares_buf_peek(buf, &remaining_len);
-  ares_status_t        status;
-  size_t               i;
+  ares_status_t status;
+  size_t        i;
 
-  if (buf == NULL || len == 0 || remaining_len < len) {
+  if (buf == NULL || len == 0 || ares_buf_len(buf) < len) {
     return ARES_EBADRESP;
   }
 
   for (i = 0; i < len; i++) {
-    unsigned char c = ptr[i];
+    unsigned char c = 0;
+
+    status = ares_buf_fetch_bytes(buf, &c, 1);
+    if (status != ARES_SUCCESS) {
+      goto fail; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
 
     /* Hostnames have a very specific allowed character set.  Anything outside
      * of that (non-printable and reserved included) are disallowed */
@@ -473,11 +476,11 @@ static ares_status_t ares_fetch_dnsname_into_buf(ares_buf_t *buf,
 
     status = ares_buf_append_byte(dest, c);
     if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
-  return ares_buf_consume(buf, len);
+  return ARES_SUCCESS;
 
 fail:
   return status;

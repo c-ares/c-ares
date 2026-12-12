@@ -82,11 +82,14 @@
  *      validated response yet.
  *    - `SUPPORTED` (2):  Server has been determined to properly support cookies
  *    - `UNSUPPORTED` (3): Server has been determined to not support cookies
- *  - `cookie.client` : 8 byte randomly generated client cookie
+ *  - `cookie.value`: the cookie as it goes on the wire: the 8 byte randomly
+ *    generated client cookie followed by the 8 to 32 byte server cookie, if
+ *    one is known.  Below, `cookie.client` means the first 8 bytes of
+ *    `cookie.value` and `cookie.server` means the rest.
+ *  - `cookie.value_len`: 0 before a client cookie exists, otherwise 8 plus the
+ *    length of the server cookie
  *  - `cookie.client_ts`: Timestamp client cookie was generated
  *  - `cookie.client_ip`: IP address client used to connect to server
- *  - `cookie.server`: 8 to 32 byte server cookie
- *  - `cookie.server_len`: length of server cookie
  *  - `cookie.unsupported_ts`: Timestamp of last attempt to use a cookies, but
  *    it was determined that the server didn't support them.
  *
@@ -249,15 +252,18 @@ static void ares_cookie_generate(ares_cookie_t *cookie, ares_conn_t *conn,
 {
   ares_channel_t *channel = conn->server->channel;
 
-  ares_rand_bytes(channel->rand_state, cookie->client, sizeof(cookie->client));
+  ares_rand_bytes(channel->rand_state, cookie->value, 8);
+  cookie->value_len = 8;
   memcpy(&cookie->client_ts, now, sizeof(cookie->client_ts));
   memcpy(&cookie->client_ip, &conn->self_ip, sizeof(cookie->client_ip));
 }
 
 static void ares_cookie_clear_server(ares_cookie_t *cookie)
 {
-  memset(cookie->server, 0, sizeof(cookie->server));
-  cookie->server_len = 0;
+  /* Keep only the 8-byte client cookie */
+  if (cookie->value_len > 8) {
+    cookie->value_len = 8;
+  }
 }
 
 static ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
@@ -306,8 +312,7 @@ void ares_cookie_reset_client(ares_server_t *server)
   if (cookie->state == ARES_COOKIE_GENERATED ||
       cookie->state == ARES_COOKIE_SUPPORTED) {
     ares_cookie_clear_server(cookie);
-    ares_rand_bytes(server->channel->rand_state, cookie->client,
-                    sizeof(cookie->client));
+    ares_rand_bytes(server->channel->rand_state, cookie->value, 8);
     ares_tvnow(&cookie->client_ts);
   }
 }
@@ -318,8 +323,6 @@ ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
   ares_server_t *server = conn->server;
   ares_cookie_t *cookie = &server->cookie;
   ares_dns_rr_t *rr     = ares_dns_get_opt_rr(dnsrec);
-  unsigned char  c[40];
-  size_t         c_len;
 
   /* If there is no OPT record, then EDNS isn't supported, and therefore
    * cookies can't be supported */
@@ -376,16 +379,10 @@ ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
     ares_cookie_generate(cookie, conn, now);
   }
 
-  /* Generate the full cookie which is the client cookie concatenated with the
-   * server cookie (if there is one) and apply it. */
-  memcpy(c, cookie->client, sizeof(cookie->client));
-  if (cookie->server_len) {
-    memcpy(c + sizeof(cookie->client), cookie->server, cookie->server_len);
-  }
-  c_len = sizeof(cookie->client) + cookie->server_len;
-
-  return ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_COOKIE, c,
-                             c_len);
+  /* Apply the full cookie, which is the client cookie followed by the server
+   * cookie (if there is one). */
+  return ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_COOKIE,
+                             cookie->value, cookie->value_len);
 }
 
 ares_status_t ares_cookie_validate(ares_query_t            *query,
@@ -427,9 +424,11 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     memset(&cookie->unsupported_ts, 0, sizeof(cookie->unsupported_ts));
 
     /* If client cookie hasn't been rotated, save the returned server cookie */
-    if (memcmp(cookie->client, req_cookie, sizeof(cookie->client)) == 0) {
-      cookie->server_len = resp_cookie_len - 8;
-      memcpy(cookie->server, resp_cookie + 8, cookie->server_len);
+    if (memcmp(cookie->value, req_cookie, 8) == 0) {
+      /* The first 8 bytes of resp_cookie were checked above to be our current
+       * client cookie, so the whole option is the new cookie value */
+      memcpy(cookie->value, resp_cookie, resp_cookie_len);
+      cookie->value_len = resp_cookie_len;
     }
   }
 
