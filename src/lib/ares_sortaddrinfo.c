@@ -48,7 +48,6 @@
 #  include <strings.h>
 #endif
 
-#include <limits.h>
 
 struct addrinfo_sort_elem {
   struct ares_addrinfo_node *ai;
@@ -71,44 +70,15 @@ struct addrinfo_sort_elem {
 
 /* These macros are modelled after the ones in <netinet/in6.h>. */
 /* RFC 4380, section 2.6 */
-#define ARES_IN6_IS_ADDR_TEREDO(a) (in6_addr_word((a), 0) == 0x20010000U)
+#define ARES_IN6_IS_ADDR_TEREDO(a)                           \
+  (((a)->s6_addr[0] == 0x20) && ((a)->s6_addr[1] == 0x01) && \
+   ((a)->s6_addr[2] == 0x00) && ((a)->s6_addr[3] == 0x00))
 /* RFC 3056, section 2. */
 #define ARES_IN6_IS_ADDR_6TO4(a) \
   (((a)->s6_addr[0] == 0x20) && ((a)->s6_addr[1] == 0x02))
 /* 6bone testing address area (3ffe::/16), deprecated in RFC 3701. */
 #define ARES_IN6_IS_ADDR_6BONE(a) \
   (((a)->s6_addr[0] == 0x3f) && ((a)->s6_addr[1] == 0xfe))
-
-/*
- * Fetch 32 bits of an IPv6 address as a host byte order value.  idx is 0 for
- * the most significant 32 bits through 3 for the least significant.
- */
-static unsigned int in6_addr_word(const struct in6_addr *addr, size_t idx)
-{
-  switch (idx) {
-    case 0:
-      return ((unsigned int)addr->s6_addr[0] << 24) |
-             ((unsigned int)addr->s6_addr[1] << 16) |
-             ((unsigned int)addr->s6_addr[2] << 8) |
-             (unsigned int)addr->s6_addr[3];
-    case 1:
-      return ((unsigned int)addr->s6_addr[4] << 24) |
-             ((unsigned int)addr->s6_addr[5] << 16) |
-             ((unsigned int)addr->s6_addr[6] << 8) |
-             (unsigned int)addr->s6_addr[7];
-    case 2:
-      return ((unsigned int)addr->s6_addr[8] << 24) |
-             ((unsigned int)addr->s6_addr[9] << 16) |
-             ((unsigned int)addr->s6_addr[10] << 8) |
-             (unsigned int)addr->s6_addr[11];
-    default:
-      break;
-  }
-  return ((unsigned int)addr->s6_addr[12] << 24) |
-         ((unsigned int)addr->s6_addr[13] << 16) |
-         ((unsigned int)addr->s6_addr[14] << 8) |
-         (unsigned int)addr->s6_addr[15];
-}
 
 static int get_scope(const struct sockaddr *addr)
 {
@@ -230,24 +200,15 @@ static int get_precedence(const struct sockaddr *addr)
 static size_t common_prefix_len(const struct in6_addr *a1,
                                 const struct in6_addr *a2)
 {
-  size_t i;
+  struct ares_addr addr1;
+  struct ares_addr addr2;
 
-  for (i = 0; i < 4; ++i) {
-    unsigned int x = in6_addr_word(a1, i) ^ in6_addr_word(a2, i);
-    size_t       j;
+  addr1.family = AF_INET6;
+  addr2.family = AF_INET6;
+  memcpy(&addr1.addr.addr6, a1, sizeof(addr1.addr.addr6));
+  memcpy(&addr2.addr.addr6, a2, sizeof(addr2.addr.addr6));
 
-    if (x == 0) {
-      continue;
-    }
-
-    for (j = 0; j < 32; ++j) {
-      if (x & 0x80000000U) {
-        return i * 32 + j;
-      }
-      x <<= 1;
-    }
-  }
-  return sizeof(*a1) * CHAR_BIT;
+  return ares_addr_common_prefix_len(&addr1, &addr2);
 }
 
 /*

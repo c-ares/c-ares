@@ -6435,6 +6435,154 @@ TEST_F(SortAddrinfoTest, UnchangedOnFailure)
   socks_.fatal.insert("192.0.2.1");
   EXPECT_EQ(expected, Sort(ARES_ENOTFOUND));
 }
+
+static struct ares_addr TestAddr(const std::string &ip)
+{
+  struct ares_addr addr;
+
+  memset(&addr, 0, sizeof(addr));
+  if (ares_inet_pton(AF_INET, ip.c_str(), &addr.addr.addr4) == 1) {
+    addr.family = AF_INET;
+  } else {
+    EXPECT_EQ(1, ares_inet_pton(AF_INET6, ip.c_str(), &addr.addr.addr6)) << ip;
+    addr.family = AF_INET6;
+  }
+  return addr;
+}
+
+/* Return base with one bit inverted, bit 0 being the most significant */
+static struct ares_addr TestAddrFlipBit(struct ares_addr base, size_t bit)
+{
+  unsigned char bytes[16];
+  size_t        len = (base.family == AF_INET) ? 4 : 16;
+
+  memcpy(bytes, &base.addr, len);
+  bytes[bit / 8] = (unsigned char)(bytes[bit / 8] ^ (0x80 >> (bit % 8)));
+  memcpy(&base.addr, bytes, len);
+  return base;
+}
+
+/* ares_subnet_match() as it was before it used the shared prefix helper */
+static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
+                                            const struct ares_addr *subnet,
+                                            unsigned char           netmask)
+{
+  unsigned char a[16];
+  unsigned char s[16];
+  size_t        len = (addr->family == AF_INET) ? 4 : 16;
+  size_t        i;
+
+  if (addr->family != subnet->family || netmask > len * 8) {
+    return ARES_FALSE;
+  }
+  memcpy(a, &addr->addr, len);
+  memcpy(s, &subnet->addr, len);
+
+  for (i = 0; i < len && netmask > 0; i++) {
+    unsigned char mask = 0xff;
+    if (netmask < 8) {
+      mask    = (unsigned char)(mask << (8 - netmask));
+      netmask = 0;
+    } else {
+      netmask = (unsigned char)(netmask - 8);
+    }
+    if ((a[i] & mask) != (s[i] & mask)) {
+      return ARES_FALSE;
+    }
+  }
+  return ARES_TRUE;
+}
+
+TEST_F(LibraryTest, AddrCommonPrefixLen)
+{
+  const char *bases[] = {
+    "0.0.0.0", "255.255.255.255", "192.0.2.129",
+    "::",      "2001:db8:1::1",   "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+  };
+
+  for (const char *ip : bases) {
+    struct ares_addr base = TestAddr(ip);
+    size_t           bits = (base.family == AF_INET) ? 32 : 128;
+
+    SCOPED_TRACE(ip);
+    EXPECT_EQ(bits, ares_addr_common_prefix_len(&base, &base));
+
+    /* The first differing bit decides, no matter what follows it */
+    for (size_t bit = 0; bit < bits; bit++) {
+      struct ares_addr other = TestAddrFlipBit(base, bit);
+      EXPECT_EQ(bit, ares_addr_common_prefix_len(&base, &other)) << bit;
+      EXPECT_EQ(bit, ares_addr_common_prefix_len(&other, &base)) << bit;
+      if (bit + 1 < bits) {
+        other = TestAddrFlipBit(other, bits - 1);
+        EXPECT_EQ(bit, ares_addr_common_prefix_len(&base, &other)) << bit;
+      }
+    }
+  }
+
+  struct ares_addr v4  = TestAddr("192.0.2.1");
+  struct ares_addr v6  = TestAddr("2001:db8::1");
+  struct ares_addr v4b = TestAddr("192.0.2.129");
+  EXPECT_EQ((size_t)24, ares_addr_common_prefix_len(&v4, &v4b));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&v4, &v6));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&v6, &v4));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(NULL, &v4));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&v4, NULL));
+
+  struct ares_addr unknown = v4;
+  unknown.family           = AF_UNSPEC;
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&unknown, &unknown));
+}
+
+TEST_F(LibraryTest, SubnetMatch)
+{
+  struct ares_addr addr   = TestAddr("192.0.2.129");
+  struct ares_addr subnet = TestAddr("192.0.2.0");
+
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 0));
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 24));
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 25));
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 32));
+  EXPECT_TRUE(ares_subnet_match(&addr, &addr, 32));
+  EXPECT_FALSE(ares_subnet_match(&addr, &addr, 33));
+
+  addr   = TestAddr("fe80::1");
+  subnet = TestAddr("fe80::");
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 10));
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 127));
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 128));
+  EXPECT_TRUE(ares_subnet_match(&addr, &addr, 128));
+  EXPECT_FALSE(ares_subnet_match(&addr, &addr, 129));
+  EXPECT_TRUE(ares_addr_is_linklocal(&addr));
+  addr = TestAddr("fec0::1");
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 10));
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 9));
+  EXPECT_FALSE(ares_addr_is_linklocal(&addr));
+
+  /* Families must match */
+  subnet = TestAddr("0.0.0.0");
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 0));
+
+  /* Every netmask, with the addresses first differing at every bit */
+  const char *bases[] = { "198.51.100.77", "2001:db8:85a3::8a2e:370:7334" };
+  for (const char *ip : bases) {
+    struct ares_addr base = TestAddr(ip);
+    size_t           bits = (base.family == AF_INET) ? 32 : 128;
+
+    SCOPED_TRACE(ip);
+    for (size_t bit = 0; bit < bits; bit++) {
+      struct ares_addr other = TestAddrFlipBit(base, bit);
+      for (size_t netmask = 0; netmask <= bits + 1; netmask++) {
+        EXPECT_EQ(
+          TestSubnetMatchReference(&other, &base, (unsigned char)netmask),
+          ares_subnet_match(&other, &base, (unsigned char)netmask))
+          << bit << "/" << netmask;
+        EXPECT_EQ(bit >= netmask && netmask <= bits ? ARES_TRUE : ARES_FALSE,
+                  ares_subnet_match(&other, &base, (unsigned char)netmask))
+          << bit << "/" << netmask;
+      }
+    }
+  }
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 }  // namespace test
