@@ -694,6 +694,22 @@ CARES_EXTERN ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
                                               const unsigned char *data,
                                               size_t               data_len);
 
+/*! Check the unprocessed buffer to see if it begins with the sequence of
+ *  characters provided, compared case-insensitively.  Only the ASCII letters
+ *  A-Z and a-z are treated as equal to each other; every other byte must
+ *  match exactly.  The position and tag of the buffer are not changed.
+ *
+ *  \param[in] buf          Initialized buffer object
+ *  \param[in] data         Bytes of data to compare.
+ *  \param[in] data_len     Length of data to compare.
+ *  \return ARES_TRUE on match, ARES_FALSE otherwise, including when buf or
+ *          data is NULL, data_len is 0, or data_len is more than the
+ *          unprocessed data remaining.
+ */
+CARES_EXTERN ares_bool_t ares_buf_begins_with_ci(const ares_buf_t    *buf,
+                                                 const unsigned char *data,
+                                                 size_t               data_len);
+
 /*! Check whether the unprocessed data of two buffers is byte-for-byte
  *  identical.  Only the data from each buffer's current position to its end
  *  is compared; data already consumed (fetched) is ignored, and neither

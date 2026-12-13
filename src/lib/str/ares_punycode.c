@@ -351,14 +351,7 @@ done:
  *  2.3.2.1 */
 static ares_bool_t ares_buf_begins_with_ace_prefix(const ares_buf_t *buf)
 {
-  if (ares_buf_begins_with(buf, (const unsigned char *)"xn--", 4) ||
-      ares_buf_begins_with(buf, (const unsigned char *)"XN--", 4) ||
-      ares_buf_begins_with(buf, (const unsigned char *)"Xn--", 4) ||
-      ares_buf_begins_with(buf, (const unsigned char *)"xN--", 4)) {
-    return ARES_TRUE;
-  }
-
-  return ARES_FALSE;
+  return ares_buf_begins_with_ci(buf, (const unsigned char *)"xn--", 4);
 }
 
 static size_t decode_digit(unsigned char v)
