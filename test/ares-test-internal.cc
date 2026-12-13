@@ -501,20 +501,25 @@ TEST(Math, SizeTAddOverflow)
   EXPECT_EQ(SIZE_MAX - 1, res);
 }
 
-TEST_F(LibraryTest, CatDomain) {
-  char *s;
+TEST_F(LibraryTest, CatDomain)
+{
+  const struct {
+    const char *domain;
+    const char *expected;
+  } cases[] = {
+    { "example.net",  "foo.example.net"  },
+    { ".",            "foo."             },
+    { "example.net.", "foo.example.net." }
+  };
 
-  ASSERT_EQ(ARES_SUCCESS, ares_cat_domain("foo", "example.net", &s));
-  EXPECT_STREQ("foo.example.net", s);
-  ares_free(s);
-
-  ASSERT_EQ(ARES_SUCCESS, ares_cat_domain("foo", ".", &s));
-  EXPECT_STREQ("foo.", s);
-  ares_free(s);
-
-  ASSERT_EQ(ARES_SUCCESS, ares_cat_domain("foo", "example.net.", &s));
-  EXPECT_STREQ("foo.example.net.", s);
-  ares_free(s);
+  for (const auto &test : cases) {
+    ares_buf_t *buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    ASSERT_EQ(ARES_SUCCESS, ares_cat_domain(buf, "foo", test.domain));
+    char *s = ares_buf_finish_str(buf, nullptr);
+    EXPECT_STREQ(test.expected, s);
+    ares_free(s);
+  }
 }
 
 TEST_F(LibraryTest, CatDomainAllocFail)
@@ -525,21 +530,51 @@ TEST_F(LibraryTest, CatDomainAllocFail)
   bool              succeeded = false;
 
   for (int ii = 1; ii <= 64; ii++) {
-    char *out = nullptr;
+    ares_buf_t *buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
     ClearFails();
     SetAllocFail(ii);
-    ares_status_t status = ares_cat_domain(name.c_str(), domain.c_str(), &out);
+    ares_status_t status = ares_cat_domain(buf, name.c_str(), domain.c_str());
     ClearFails();
     if (status == ARES_SUCCESS) {
+      char *out = ares_buf_finish_str(buf, nullptr);
       EXPECT_STREQ(expected.c_str(), out);
       ares_free(out);
       succeeded = true;
       break;
     }
     EXPECT_EQ(ARES_ENOMEM, status) << "allocation " << ii;
-    EXPECT_EQ(nullptr, out) << "allocation " << ii;
+    ares_buf_destroy(buf);
   }
   EXPECT_TRUE(succeeded);
+}
+
+TEST_F(LibraryTest, SearchNameListReuse)
+{
+  /* Exercise growth, a short suffix after a long one, the root suffix, and
+   * bytes outside printable ASCII and UTF-8 on both output paths. */
+  char           first[] = "a\200";
+  char           root[]  = ".";
+  char           last[]  = "z\377";
+  std::string    long_domain(120, 'b');
+  char          *domains[] = { first, &long_domain[0], root, last };
+  ares_channel_t channel   = {};
+  char         **names     = nullptr;
+  size_t         count     = 0;
+  channel.flags            = ARES_FLAG_NOALIASES;
+  channel.domains          = domains;
+  channel.ndomains         = 4;
+  channel.ndots            = 1;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_search_name_list(&channel, "n\200", &names, &count));
+  ASSERT_EQ(5U, count);
+  EXPECT_STREQ("n\200.a\200", names[0]);
+  EXPECT_STREQ(("n\200." + long_domain).c_str(), names[1]);
+  EXPECT_STREQ("n\200.", names[2]);
+  EXPECT_STREQ("n\200.z\377", names[3]);
+  EXPECT_STREQ("n\200", names[4]);
+  ares_strsplit_free(names, count);
 }
 
 TEST_F(LibraryTest, SearchNameListOrder)

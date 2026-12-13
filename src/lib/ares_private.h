@@ -504,7 +504,14 @@ ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,
 ares_bool_t ares_parse_port(const char *str, unsigned short *port,
                             ares_bool_t allow_zero);
 
-ares_status_t ares_cat_domain(const char *name, const char *domain, char **s);
+/*! Append a name and a search suffix.
+ *  \param[in] buf    Destination buffer.
+ *  \param[in] name   Name to qualify.
+ *  \param[in] domain Search suffix, or "." for the root.
+ *  \return ARES_SUCCESS or a c-ares error code.
+ */
+ares_status_t ares_cat_domain(ares_buf_t *buf, const char *name,
+                              const char *domain);
 ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
                                 struct ares_addrinfo_node *list_sentinel);
 
