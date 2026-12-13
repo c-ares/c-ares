@@ -45,9 +45,25 @@
  *
  * @{
  */
-struct ares_buf;
+/*! Buffer object.  The members are private to ares_buf.c and must not be
+ *  used directly; the structure is only visible so that a buffer can live on
+ *  the stack, see ares_buf_init_const() and ares_buf_init_fixed(). */
+struct ares_buf {
+  const unsigned char *data;          /*!< pointer to start of data buffer */
+  size_t               data_len;      /*!< total size of data in buffer */
 
-/*! Opaque data type for generic hash table implementation */
+  unsigned char       *alloc_buf;     /*!< Pointer to allocated data buffer,
+                                       *   not used for const buffers */
+  size_t               alloc_buf_len; /*!< Size of allocated data buffer */
+
+  size_t               offset;        /*!< Current working offset in buffer */
+  size_t               tag_offset;    /*!< Tagged offset in buffer. Uses
+                                       *   SIZE_MAX if not set. */
+  ares_bool_t          fixed;         /*!< alloc_buf is caller memory that is
+                                       *   never grown or freed */
+};
+
+/*! Buffer object, see struct ares_buf */
 typedef struct ares_buf ares_buf_t;
 
 /*! Create a new buffer object that dynamically allocates buffers for data.
@@ -67,6 +83,36 @@ CARES_EXTERN ares_buf_t *ares_buf_create(void);
  */
 CARES_EXTERN ares_buf_t *ares_buf_create_const(const unsigned char *data,
                                                size_t               data_len);
+
+/*! Initialize a caller-owned buffer object, typically on the stack, to parse
+ *  user-provided data.  Like ares_buf_create_const() the data is not copied
+ *  and cannot be appended to, but nothing is allocated, so this cannot fail.
+ *  The object needs no cleanup and must not be passed to ares_buf_destroy(),
+ *  ares_buf_finish_bin() or ares_buf_finish_str().
+ *
+ *  \param[out] buf      Buffer object to initialize, must not be NULL.
+ *  \param[in]  data     Data to provide to buffer, may be NULL only if
+ *                       data_len is 0.
+ *  \param[in]  data_len Size of buffer provided, may be 0.
+ */
+CARES_EXTERN void ares_buf_init_const(ares_buf_t          *buf,
+                                      const unsigned char *data,
+                                      size_t               data_len);
+
+/*! Initialize a caller-owned buffer object, typically on the stack, that
+ *  writes into caller-provided memory of a fixed size.  Appended bytes are
+ *  stored at mem[0], mem[1], ... in order (consumed data is never moved), and
+ *  an append fails with ARES_ENOMEM if it would exceed mem_len bytes; mem is
+ *  never reallocated or freed, and nothing is allocated.  The
+ *  object needs no cleanup and must not be passed to ares_buf_destroy(),
+ *  ares_buf_finish_bin() or ares_buf_finish_str().
+ *
+ *  \param[out] buf      Buffer object to initialize, must not be NULL.
+ *  \param[in]  mem      Memory to write to, may be NULL only if mem_len is 0.
+ *  \param[in]  mem_len  Size of mem in bytes.
+ */
+CARES_EXTERN void ares_buf_init_fixed(ares_buf_t *buf, unsigned char *mem,
+                                      size_t mem_len);
 
 
 /*! Destroy an initialized buffer object.
@@ -413,6 +459,36 @@ CARES_EXTERN ares_status_t ares_buf_fetch_be16(ares_buf_t     *buf,
  */
 CARES_EXTERN ares_status_t ares_buf_fetch_be32(ares_buf_t   *buf,
                                                unsigned int *u32);
+
+/*! Fetch an unsigned decimal number: a run of one or more ASCII digits,
+ *  leading zeros allowed, with a value no greater than max.  On success
+ *  consumes exactly the digits, so the next byte (if any) is not a digit; on
+ *  error nothing is consumed.  The tag is not used.
+ *
+ *  \param[in]  buf  Initialized buffer object
+ *  \param[in]  max  Largest value accepted
+ *  \param[out] num  Value fetched
+ *  \return ARES_SUCCESS on success, ARES_EBADSTR if the buffer does not start
+ *          with a digit or the value exceeds max, ARES_EFORMERR on invalid
+ *          arguments
+ */
+CARES_EXTERN ares_status_t ares_buf_fetch_num_dec(ares_buf_t *buf, size_t max,
+                                                  size_t *num);
+
+/*! Fetch an unsigned hexadecimal number: a run of one to max_len ASCII
+ *  hexadecimal digits (either case), with no prefix.  On success consumes
+ *  exactly the digits, so the next byte (if any) is not a hexadecimal digit;
+ *  on error nothing is consumed.  The tag is not used.
+ *
+ *  \param[in]  buf      Initialized buffer object
+ *  \param[in]  max_len  Most digits accepted, 1 to sizeof(size_t) * 2
+ *  \param[out] num      Value fetched
+ *  \return ARES_SUCCESS on success, ARES_EBADSTR if the buffer does not start
+ *          with a hexadecimal digit or the run is longer than max_len,
+ *          ARES_EFORMERR on invalid arguments
+ */
+CARES_EXTERN ares_status_t ares_buf_fetch_num_hex(ares_buf_t *buf,
+                                                  size_t max_len, size_t *num);
 
 
 /*! Fetch a UTF 32bit codepoint from a UTF-8 encoded string.  On success

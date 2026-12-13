@@ -205,7 +205,6 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   const char   *port;
   char         *ll_scope;
   char          hoststr[256];
-  const void   *addrptr = NULL;
   size_t        addrlen;
 
   memset(sconfig, 0, sizeof(*sconfig));
@@ -230,8 +229,8 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
   /* Convert ip address from string to network byte order */
   sconfig->addr.family = AF_UNSPEC;
-  status = ares_dns_pton_status(hoststr, &sconfig->addr, &addrptr, &addrlen);
-  if (status != ARES_SUCCESS) {
+  if (ares_dns_pton(hoststr, &sconfig->addr, &addrlen) == NULL) {
+    status = ARES_EBADSTR;
     goto done;
   }
 
@@ -273,7 +272,6 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 {
   ares_status_t status;
   char          ipaddr[INET6_ADDRSTRLEN] = "";
-  const void   *addrptr                  = NULL;
   size_t        addrlen;
 
   memset(sconfig, 0, sizeof(*sconfig));
@@ -339,9 +337,8 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 
   /* Convert ip address from string to network byte order */
   sconfig->addr.family = AF_UNSPEC;
-  status = ares_dns_pton_status(ipaddr, &sconfig->addr, &addrptr, &addrlen);
-  if (status != ARES_SUCCESS) {
-    return status;
+  if (ares_dns_pton(ipaddr, &sconfig->addr, &addrlen) == NULL) {
+    return ARES_EBADSTR;
   }
 
   /* Pull off port */
@@ -561,12 +558,8 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
     ares_sconfig_t s;
 
     status = parse_nameserver_uri(entry, &s);
-    if (status != ARES_SUCCESS && status != ARES_ENOMEM) {
+    if (status != ARES_SUCCESS) {
       status = parse_nameserver(entry, &s);
-    }
-
-    if (status == ARES_ENOMEM) {
-      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
     if (status != ARES_SUCCESS) {

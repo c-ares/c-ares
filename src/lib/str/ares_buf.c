@@ -30,19 +30,6 @@
 #  include <stdint.h>
 #endif
 
-struct ares_buf {
-  const unsigned char *data;          /*!< pointer to start of data buffer */
-  size_t               data_len;      /*!< total size of data in buffer */
-
-  unsigned char       *alloc_buf;     /*!< Pointer to allocated data buffer,
-                                       *   not used for const buffers */
-  size_t               alloc_buf_len; /*!< Size of allocated data buffer */
-
-  size_t               offset;        /*!< Current working offset in buffer */
-  size_t               tag_offset;    /*!< Tagged offset in buffer. Uses
-                                       *   SIZE_MAX if not set. */
-};
-
 ares_buf_t *ares_buf_create(void)
 {
   ares_buf_t *buf = ares_malloc_zero(sizeof(*buf));
@@ -71,6 +58,41 @@ ares_buf_t *ares_buf_create_const(const unsigned char *data, size_t data_len)
   buf->data_len = data_len;
 
   return buf;
+}
+
+void ares_buf_init_const(ares_buf_t *buf, const unsigned char *data,
+                         size_t data_len)
+{
+  /* A const buffer is told apart from a dynamic one by a non-NULL data
+   * pointer, so an empty buffer still needs one. */
+  static const unsigned char empty = 0;
+
+  if (buf == NULL) {
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  memset(buf, 0, sizeof(*buf));
+  if (data == NULL) {
+    data     = &empty;
+    data_len = 0;
+  }
+  buf->data       = data;
+  buf->data_len   = data_len;
+  buf->tag_offset = SIZE_MAX;
+}
+
+void ares_buf_init_fixed(ares_buf_t *buf, unsigned char *mem, size_t mem_len)
+{
+  if (buf == NULL) {
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  memset(buf, 0, sizeof(*buf));
+  buf->data          = mem;
+  buf->alloc_buf     = mem;
+  buf->alloc_buf_len = (mem == NULL) ? 0 : mem_len;
+  buf->tag_offset    = SIZE_MAX;
+  buf->fixed         = ARES_TRUE;
 }
 
 void ares_buf_destroy(ares_buf_t *buf)
@@ -106,6 +128,11 @@ void ares_buf_reclaim(ares_buf_t *buf)
 
   if (ares_buf_is_const(buf)) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* Data in caller memory stays where it was written */
+  if (buf->fixed) {
+    return;
   }
 
   /* Silence coverity.  All lengths are zero so would bail out later but
@@ -148,6 +175,16 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
 
   if (ares_buf_is_const(buf)) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* Caller memory can't grow, and is never finished as a string so needs no
+   * room for a null terminator.  Consumed data is not reclaimed either, so
+   * appended bytes always land at their position in the caller's memory. */
+  if (buf->fixed) {
+    if (needed_size > buf->alloc_buf_len - buf->data_len) {
+      return ARES_ENOMEM;
+    }
+    return ARES_SUCCESS;
   }
 
   /* When calling ares_buf_finish_str() we end up adding a null terminator,
@@ -396,7 +433,7 @@ void ares_buf_append_finish(ares_buf_t *buf, size_t len)
 unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len)
 {
   unsigned char *ptr = NULL;
-  if (buf == NULL || len == NULL || ares_buf_is_const(buf)) {
+  if (buf == NULL || len == NULL || ares_buf_is_const(buf) || buf->fixed) {
     return NULL;
   }
 
@@ -683,6 +720,69 @@ ares_status_t ares_buf_fetch_be32(ares_buf_t *buf, unsigned int *u32)
           (unsigned int)(ptr[2]) << 8 | (unsigned int)(ptr[3]));
 
   return ares_buf_consume(buf, sizeof(*u32));
+}
+
+ares_status_t ares_buf_fetch_num_dec(ares_buf_t *buf, size_t max, size_t *num)
+{
+  size_t               remaining_len;
+  const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
+  size_t               val = 0;
+  size_t               i;
+
+  if (buf == NULL || num == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  for (i = 0; i < remaining_len && ares_isdigit(ptr[i]); i++) {
+    size_t digit = (size_t)(ptr[i] - '0');
+
+    /* val * 10 + digit > max, without overflowing */
+    if (digit > max || val > (max - digit) / 10) {
+      return ARES_EBADSTR;
+    }
+    val = (val * 10) + digit;
+  }
+
+  if (i == 0) {
+    return ARES_EBADSTR;
+  }
+
+  *num = val;
+  return ares_buf_consume(buf, i);
+}
+
+ares_status_t ares_buf_fetch_num_hex(ares_buf_t *buf, size_t max_len,
+                                     size_t *num)
+{
+  size_t               remaining_len;
+  const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
+  size_t               val = 0;
+  size_t               i;
+
+  if (buf == NULL || num == NULL || max_len == 0 || max_len > sizeof(val) * 2) {
+    return ARES_EFORMERR;
+  }
+
+  for (i = 0; i < remaining_len && ares_isxdigit(ptr[i]); i++) {
+    unsigned char c = ptr[i];
+
+    if (i == max_len) {
+      return ARES_EBADSTR;
+    }
+    if (ares_isdigit(c)) {
+      c = (unsigned char)(c - '0');
+    } else {
+      c = (unsigned char)(ares_tolower(c) - 'a' + 10);
+    }
+    val = (val << 4) | c;
+  }
+
+  if (i == 0) {
+    return ARES_EBADSTR;
+  }
+
+  *num = val;
+  return ares_buf_consume(buf, i);
 }
 
 /*! Decode and validate a single UTF-8 sequence.  Rejects truncated and
