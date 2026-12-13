@@ -80,12 +80,12 @@ struct addrinfo_sort_elem {
   (((a)->s6_addr[0] == 0x3f) && ((a)->s6_addr[1] == 0xfe))
 
 /*
- * Fetch 32 bits of an IPv6 address as a host byte order value.  word is 0 for
+ * Fetch 32 bits of an IPv6 address as a host byte order value.  idx is 0 for
  * the most significant 32 bits through 3 for the least significant.
  */
-static unsigned int in6_addr_word(const struct in6_addr *addr, size_t word)
+static unsigned int in6_addr_word(const struct in6_addr *addr, size_t idx)
 {
-  switch (word) {
+  switch (idx) {
     case 0:
       return ((unsigned int)addr->s6_addr[0] << 24) |
              ((unsigned int)addr->s6_addr[1] << 16) |
