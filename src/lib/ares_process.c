@@ -435,6 +435,13 @@ void ares_process(ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
 
   for (i = 0; i < num_sockets; i++) {
     ares_bool_t had_read = ARES_FALSE;
+#ifndef USE_WINSOCK
+    /* Never set by ares_fds(), and FD_ISSET() would read past the end of
+     * the caller's fd_set. */
+    if (socketlist[i] >= (ares_socket_t)FD_SETSIZE) {
+      continue;
+    }
+#endif
     if (read_fds && FD_ISSET(socketlist[i], read_fds)) {
       nevents++;
       events[nevents - 1].fd      = socketlist[i];

@@ -548,6 +548,10 @@ TEST_P(MockUDPChannelTest, FdsSkipsFdAboveFdSetsize)
   int nfds = ares_fds(channel_, &readers, &writers);
   EXPECT_EQ(0, nfds);
 
+  /* ares_process() must also ignore the high descriptor: FD_ISSET() on it
+   * would read past the end of these sets. */
+  EXPECT_NO_FATAL_FAILURE(ares_process(channel_, &readers, &writers));
+
   ares_cancel(channel_);
 }
 #endif /* !_WIN32 */
