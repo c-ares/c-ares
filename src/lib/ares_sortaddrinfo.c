@@ -48,7 +48,6 @@
 #  include <strings.h>
 #endif
 
-
 struct addrinfo_sort_elem {
   struct ares_addrinfo_node *ai;
   ares_bool_t                has_src_addr;
