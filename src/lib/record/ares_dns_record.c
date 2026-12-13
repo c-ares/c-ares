@@ -1676,12 +1676,11 @@ ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
 
 char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
 {
-  ares_buf_t                *buf     = NULL;
-  const unsigned char       *ptr     = NULL;
-  size_t                     ptr_len = 0;
-  size_t                     i;
-  ares_status_t              status;
-  static const unsigned char hexbytes[] = "0123456789abcdef";
+  ares_buf_t          *buf     = NULL;
+  const unsigned char *ptr     = NULL;
+  size_t               ptr_len = 0;
+  size_t               i;
+  ares_status_t        status;
 
   if (addr->family != AF_INET && addr->family != AF_INET6) {
     goto fail;
@@ -1704,10 +1703,9 @@ char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
     if (addr->family == AF_INET) {
       status = ares_buf_append_num_dec(buf, (size_t)ptr[i - 1], 0);
     } else {
-      unsigned char c;
-
-      c      = ptr[i - 1] & 0xF;
-      status = ares_buf_append_byte(buf, hexbytes[c]);
+      /* One nibble per label, low nibble first (RFC 3596 section 2.5) */
+      status =
+        ares_buf_append_num_hex_lower(buf, (size_t)(ptr[i - 1] & 0xF), 1);
       if (status != ARES_SUCCESS) {
         goto fail;
       }
@@ -1717,8 +1715,8 @@ char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
         goto fail;
       }
 
-      c      = (ptr[i - 1] >> 4) & 0xF;
-      status = ares_buf_append_byte(buf, hexbytes[c]);
+      status = ares_buf_append_num_hex_lower(
+        buf, (size_t)((ptr[i - 1] >> 4) & 0xF), 1);
     }
     if (status != ARES_SUCCESS) {
       goto fail;

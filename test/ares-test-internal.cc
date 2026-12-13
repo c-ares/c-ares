@@ -2365,6 +2365,60 @@ TEST_F(LibraryTest, BufAppendHexBytes)
   ares_buf_destroy(buf);
 }
 
+TEST_F(LibraryTest, BufAppendNumHexLower)
+{
+  static const size_t nums[] = { 0,      1,      0xA,        0xAB,    0xABC,
+                                 0xFFFF, 0x1000, 0xDEADBEEF, SIZE_MAX };
+  static const size_t lens[] = { 0, 1, 2, 4, 8, sizeof(size_t) * 2 + 4 };
+  ares_buf_t         *buf;
+  char               *str;
+  size_t              i;
+  size_t              j;
+
+  /* Same digits as ares_buf_append_num_hex(), with a-f in lowercase, for
+   * natural width, zero padding, and truncation alike */
+  for (i = 0; i < sizeof(nums) / sizeof(*nums); i++) {
+    for (j = 0; j < sizeof(lens) / sizeof(*lens); j++) {
+      ares_buf_t *ref;
+      char       *refstr;
+
+      buf = ares_buf_create();
+      ASSERT_NE(nullptr, buf);
+      ref = ares_buf_create();
+      ASSERT_NE(nullptr, ref);
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_buf_append_num_hex_lower(buf, nums[i], lens[j]));
+      EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex(ref, nums[i], lens[j]));
+      str = ares_buf_finish_str(buf, NULL);
+      ASSERT_NE(nullptr, str);
+      refstr = ares_buf_finish_str(ref, NULL);
+      ASSERT_NE(nullptr, refstr);
+      ares_str_lower(refstr);
+      EXPECT_STREQ(refstr, str);
+      ares_free(str);
+      ares_free(refstr);
+    }
+  }
+
+  /* Spot checks that don't depend on the uppercase helper */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0xABCDEF, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, ' '));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, ' '));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0xAB, 4));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, ' '));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0xAB, 1));
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  EXPECT_STREQ("abcdef 0 00ab b", str);
+  ares_free(str);
+
+  /* Misuse */
+  EXPECT_NE(ARES_SUCCESS, ares_buf_append_num_hex_lower(NULL, 0xAB, 0));
+}
+
 #endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, InetPtoN) {

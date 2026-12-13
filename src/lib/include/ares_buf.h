@@ -146,7 +146,8 @@ CARES_EXTERN ares_status_t ares_buf_append_codepoint(ares_buf_t  *buf,
 CARES_EXTERN ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num,
                                                    size_t len);
 
-/*! Append a number in ASCII hexadecimal form.
+/*! Append a number in ASCII hexadecimal form.  The digits above 9 are
+ *  uppercase (A-F); see ares_buf_append_num_hex_lower() for lowercase.
  *
  *  \param[in] buf  Initialized buffer object
  *  \param[in] num  Number to print
@@ -155,6 +156,20 @@ CARES_EXTERN ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num,
  */
 CARES_EXTERN ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num,
                                                    size_t len);
+
+/*! Append a number in ASCII hexadecimal form using lowercase digits (a-f).
+ *  Otherwise the same as ares_buf_append_num_hex().  Lowercase is the form
+ *  RFC 5952 section 4.3 calls for in IPv6 addresses, and the one used in
+ *  ip6.arpa names.
+ *
+ *  \param[in] buf  Initialized buffer object
+ *  \param[in] num  Number to print
+ *  \param[in] len  Length to output, use 0 for no padding
+ *  \return ARES_SUCCESS on success
+ */
+CARES_EXTERN ares_status_t ares_buf_append_num_hex_lower(ares_buf_t *buf,
+                                                         size_t      num,
+                                                         size_t      len);
 
 /*! Append each byte of data as two uppercase hexadecimal digits, the same
  *  digits ares_buf_append_num_hex(buf, byte, 2) produces.

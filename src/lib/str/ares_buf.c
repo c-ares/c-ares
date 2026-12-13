@@ -1709,11 +1709,13 @@ ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num, size_t len)
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
+static ares_status_t ares_buf_append_num_hex_int(ares_buf_t *buf, size_t num,
+                                                 size_t len, ares_bool_t lower)
 {
   size_t                     i;
-  const size_t               max_nibbles = sizeof(num) * 2;
-  static const unsigned char hexbytes[]  = "0123456789ABCDEF";
+  const size_t               max_nibbles      = sizeof(num) * 2;
+  static const unsigned char hexbytes_upper[] = "0123456789ABCDEF";
+  static const unsigned char hexbytes_lower[] = "0123456789abcdef";
 
   if (len == 0) {
     len = ares_count_hexdigits(num);
@@ -1726,7 +1728,8 @@ ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
     if (i > max_nibbles) {
       ch = '0';
     } else {
-      ch = hexbytes[(num >> ((i - 1) * 4)) & 0xF];
+      size_t nibble = (num >> ((i - 1) * 4)) & 0xF;
+      ch            = lower ? hexbytes_lower[nibble] : hexbytes_upper[nibble];
     }
 
     status = ares_buf_append_byte(buf, ch);
@@ -1735,6 +1738,17 @@ ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
     }
   }
   return ARES_SUCCESS;
+}
+
+ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
+{
+  return ares_buf_append_num_hex_int(buf, num, len, ARES_FALSE);
+}
+
+ares_status_t ares_buf_append_num_hex_lower(ares_buf_t *buf, size_t num,
+                                            size_t len)
+{
+  return ares_buf_append_num_hex_int(buf, num, len, ARES_TRUE);
 }
 
 ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
