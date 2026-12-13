@@ -747,6 +747,25 @@ void ares_server_state_dispatch(ares_channel_t *channel);
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
 
+/*! Return the number of leading bits two addresses of the same family have
+ *  in common.
+ *
+ *  \param[in] a  First address
+ *  \param[in] b  Second address, of the same family as a
+ *  \return Common prefix length in bits (0 to 32 for IPv4, 0 to 128 for IPv6).
+ *          0 if either address is NULL, the families differ, or the family is
+ *          neither AF_INET nor AF_INET6.
+ */
+size_t ares_addr_common_prefix_len(const struct ares_addr *a,
+                                   const struct ares_addr *b);
+
+/*! Check whether an address is inside a subnet.
+ *
+ *  \param[in] addr     Address to test
+ *  \param[in] subnet   Subnet base address, of the same family as addr
+ *  \param[in] netmask  Prefix length of the subnet in bits
+ *  \return ARES_TRUE if the first netmask bits of addr and subnet are equal
+ */
 ares_bool_t ares_subnet_match(const struct ares_addr *addr,
                               const struct ares_addr *subnet,
                               unsigned char           netmask);
