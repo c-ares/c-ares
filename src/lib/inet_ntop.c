@@ -45,108 +45,83 @@
 #  define SET_SOCKERRNO(x) (errno = (x))
 #endif
 
-/*
- * WARNING: Don't even consider trying to compile this on a system where
- * sizeof(int) < 4.  sizeof(int) > 4 is fine; all the world's not a VAX.
+/* Format the next 4 bytes of `in` as a dotted-quad IPv4 address.
+ *
+ * Neither this nor inet_ntop6_buf() can fail in practice: the caller sizes
+ * `in` to the address and `out` to the longest possible text, and neither
+ * buffer allocates.  The status checks are there so that a mistake here would
+ * surface as an error rather than as truncated output.
  */
-
-static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size);
-static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size);
-
-/* char *
- * inet_ntop(af, src, dst, size)
- *     convert a network format address to presentation format.
- * return:
- *     pointer to presentation format address (`dst'), or NULL (see errno).
- * author:
- *     Paul Vixie, 1996.
- */
-const char *ares_inet_ntop(int af, const void *src, char *dst,
-                           ares_socklen_t size)
+static ares_status_t inet_ntop4_buf(ares_buf_t *in, ares_buf_t *out)
 {
-  switch (af) {
-    case AF_INET:
-      return inet_ntop4(src, dst, (size_t)size);
-    case AF_INET6:
-      return inet_ntop6(src, dst, (size_t)size);
-    default:
-      break;
+  size_t i;
+
+  for (i = 0; i < NS_INADDRSZ; i++) {
+    unsigned char octet = 0;
+    ares_status_t status;
+
+    if (i > 0) {
+      status = ares_buf_append_byte(out, '.');
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+    }
+
+    status = ares_buf_fetch_bytes(in, &octet, 1);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    status = ares_buf_append_num_dec(out, octet, 0);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
   }
-  SET_SOCKERRNO(EAFNOSUPPORT);
-  return NULL;
+
+  return ARES_SUCCESS;
 }
 
-/* const char *
- * inet_ntop4(src, dst, size)
- *     format an IPv4 address
- * return:
- *     `dst' (as a const)
- * notes:
- *     (1) uses no statics
- *     (2) takes a unsigned char* not an in_addr as input
- * author:
- *     Paul Vixie, 1996.
- */
-static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size)
+/* Format the 16 bytes of `in` as an IPv6 address, see inet_ntop4_buf() for
+ * why the status checks can't trigger. */
+static ares_status_t inet_ntop6_buf(ares_buf_t *in, ares_buf_t *out)
 {
-  static const char fmt[] = "%u.%u.%u.%u";
-  char              tmp[sizeof("255.255.255.255")];
-
-  if (size < sizeof(tmp)) {
-    SET_SOCKERRNO(ENOSPC);
-    return NULL;
-  }
-
-  if ((size_t)snprintf(tmp, sizeof(tmp), fmt, src[0], src[1], src[2], src[3]) >=
-      size) {
-    SET_SOCKERRNO(ENOSPC);
-    return NULL;
-  }
-  ares_strcpy(dst, tmp, size);
-  return dst;
-}
-
-/* const char *
- * inet_ntop6(src, dst, size)
- *     convert IPv6 binary address into presentation (printable) format
- * author:
- *     Paul Vixie, 1996.
- */
-static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
-{
-  /*
-   * Note that int32_t and int16_t need only be "at least" large enough
-   * to contain a value of the specified size.  On some systems, like
-   * Crays, there is no such thing as an integer variable with 16 bits.
-   * Keep this in mind if you think this function should have been coded
-   * to use pointer overlays.  All the world's not a VAX.
-   */
-  char  tmp[sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")];
-  char *tp;
-
   struct {
     ares_ssize_t base;
     size_t       len;
   } best, cur;
 
-  unsigned int words[NS_IN6ADDRSZ / NS_INT16SZ];
-  size_t       i;
+  unsigned short word5 = 0;
+  unsigned short word7 = 0;
+  size_t         i;
+  ares_status_t  status;
 
   /*
-   * Preprocess:
-   *  Copy the input (bytewise) array into a wordwise array.
-   *  Find the longest run of 0x00's in src[] for :: shorthanding.
+   * Pass 1: find the longest run of zero 16-bit words for :: shorthanding
+   * (RFC 5952 section 4.2), and record words 5 and 7 for the IPv4-embedded
+   * check below.
    */
-  memset(words, '\0', sizeof(words));
-  for (i = 0; i < NS_IN6ADDRSZ; i++) {
-    words[i / 2] |= (unsigned int)(src[i] << ((1 - (i % 2)) << 3));
-  }
   best.base = -1;
   best.len  = 0;
   cur.base  = -1;
   cur.len   = 0;
+
+  ares_buf_tag(in);
+
   for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
-    if (words[i] == 0) {
+    unsigned short u16 = 0;
+
+    status = ares_buf_fetch_be16(in, &u16);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    if (i == 5) {
+      word5 = u16;
+    } else if (i == 7) {
+      word7 = u16;
+    }
+
+    if (u16 == 0) {
       if (cur.base == -1) {
         cur.base = (ares_ssize_t)i;
         cur.len  = 1;
@@ -162,6 +137,7 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
       }
     }
   }
+
   if (cur.base != -1) {
     if (best.base == -1 || cur.len > best.len) {
       best = cur;
@@ -171,49 +147,148 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
     best.base = -1;
   }
 
-  /*
-   * Format the result.
-   */
-  tp = tmp;
+  /* Pass 2: back to the start of the address, format the result into out. */
+  status = ares_buf_tag_rollback(in);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
   for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
+    unsigned short u16 = 0;
+
     /* Are we inside the best run of 0x00's? */
     if (best.base != -1 && i >= (size_t)best.base &&
         i < ((size_t)best.base + best.len)) {
+      status = ares_buf_consume(in, NS_INT16SZ);
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
       if (i == (size_t)best.base) {
-        *tp++ = ':';
+        status = ares_buf_append_byte(out, ':');
+        if (status != ARES_SUCCESS) {
+          return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+        }
       }
       continue;
     }
+
     /* Are we following an initial run of 0x00s or any real hex? */
     if (i != 0) {
-      *tp++ = ':';
+      status = ares_buf_append_byte(out, ':');
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
     }
+
     /* Is this address an encapsulated IPv4? */
     if (i == 6 && best.base == 0 &&
-        (best.len == 6 || (best.len == 7 && words[7] != 0x0001) ||
-         (best.len == 5 && words[5] == 0xffff))) {
-      if (!inet_ntop4(src + 12, tp, sizeof(tmp) - (size_t)(tp - tmp))) {
-        return (NULL);
+        (best.len == 6 || (best.len == 7 && word7 != 0x0001) ||
+         (best.len == 5 && word5 == 0xffff))) {
+      status = inet_ntop4_buf(in, out);
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: DefensiveCoding */
       }
-      tp += ares_strlen(tp);
       break;
     }
-    tp += snprintf(tp, sizeof(tmp) - (size_t)(tp - tmp), "%x", words[i]);
+
+    status = ares_buf_fetch_be16(in, &u16);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    /* Lowercase, no leading zeros (RFC 5952 sections 4.1 and 4.3) */
+    status = ares_buf_append_num_hex_lower(out, u16, 0);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
   }
+
   /* Was it a trailing run of 0x00's? */
   if (best.base != -1 &&
       ((size_t)best.base + best.len) == (NS_IN6ADDRSZ / NS_INT16SZ)) {
-    *tp++ = ':';
+    status = ares_buf_append_byte(out, ':');
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
   }
-  *tp++ = '\0';
 
-  /*
-   * Check for overflow, copy, and we're done.
-   */
-  if ((size_t)(tp - tmp) > size) {
+  return ARES_SUCCESS;
+}
+
+/* char *
+ * inet_ntop(af, src, dst, size)
+ *     convert a network format address to presentation format.
+ * return:
+ *     pointer to presentation format address (`dst'), or NULL (see errno).
+ * author:
+ *     Paul Vixie, 1996.
+ */
+const char *ares_inet_ntop(int af, const void *src, char *dst,
+                           ares_socklen_t size)
+{
+  /* Longest possible text.  The NULL terminator counted by sizeof() is the
+   * byte ares_buf_init_fixed() holds back. */
+  unsigned char tmp[sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")];
+  ares_buf_t    in;
+  ares_buf_t    out;
+  size_t        src_len;
+  size_t        min_size = 0;
+  ares_status_t status;
+
+  switch (af) {
+    case AF_INET:
+      src_len = NS_INADDRSZ;
+      /* An IPv4 destination has always needed room for the longest address,
+       * whatever the address being formatted. */
+      min_size = sizeof("255.255.255.255");
+      break;
+    case AF_INET6:
+      src_len = NS_IN6ADDRSZ;
+      break;
+    default:
+      SET_SOCKERRNO(EAFNOSUPPORT);
+      return NULL;
+  }
+
+  if ((size_t)size < min_size) {
     SET_SOCKERRNO(ENOSPC);
     return NULL;
   }
-  ares_strcpy(dst, tmp, size);
+
+  /* Both buffer objects and the storage for the text live on the stack.
+   * Nothing below allocates, so formatting a valid address can't fail and
+   * there is nothing to clean up. */
+  status = ares_buf_init_const(&in, (const unsigned char *)src, src_len);
+  if (status == ARES_SUCCESS) {
+    status = ares_buf_init_fixed(&out, tmp, sizeof(tmp));
+  }
+
+  if (status == ARES_SUCCESS) {
+    if (af == AF_INET) {
+      status = inet_ntop4_buf(&in, &out);
+    } else {
+      status = inet_ntop6_buf(&in, &out);
+    }
+  }
+
+  /*
+   * Check for overflow, copy, and we're done.  The fetch fails without
+   * touching dst if the text and its NULL terminator don't fit in size.
+   */
+  if (status == ARES_SUCCESS) {
+    ares_buf_tag(&out);
+    status = ares_buf_consume(&out, ares_buf_len(&out));
+  }
+
+  if (status == ARES_SUCCESS) {
+    status = ares_buf_tag_fetch_string(&out, dst, (size_t)size,
+                                       ARES_BUF_CHARSET_ASCII);
+  }
+
+  if (status != ARES_SUCCESS) {
+    SET_SOCKERRNO(ENOSPC);
+    return NULL;
+  }
+
   return dst;
 }

@@ -292,6 +292,43 @@ TEST_F(LibraryTest, InetNtoP) {
   EXPECT_EQ(nullptr, ares_inet_ntop(AF_UNSPEC, &addr, buffer, sizeof(buffer)));
 }
 
+TEST_F(LibraryTest, InetNtoPNoAlloc)
+{
+  static const unsigned char v4[4]  = { 192, 0, 2, 1 };
+  static const unsigned char v6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1,
+                                        0,    0,    0,    0,    0, 0, 0, 1 };
+  static const unsigned char v6_mapped[16] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 128
+  };
+  static const unsigned char v6_max[16] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                            0xff, 0xff, 0xff, 0xff };
+  char                       buffer[64];
+
+  /* Formatting an address must not depend on the allocator: callers treat it
+   * like the system inet_ntop() and several don't check the result.  Fail
+   * every allocation attempted during the calls. */
+  for (int i = 1; i <= 32; i++) {
+    SetAllocFail(i);
+  }
+
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, v4, buffer, sizeof(buffer)));
+  EXPECT_EQ("192.0.2.1", std::string(buffer));
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET6, v6, buffer, sizeof(buffer)));
+  EXPECT_EQ("2001:db8:0:1::1", std::string(buffer));
+  EXPECT_EQ(buffer,
+            ares_inet_ntop(AF_INET6, v6_mapped, buffer, sizeof(buffer)));
+  EXPECT_EQ("::ffff:192.0.2.128", std::string(buffer));
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET6, v6_max, buffer, sizeof(buffer)));
+  EXPECT_EQ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", std::string(buffer));
+
+  /* Too small a destination is still reported the same way */
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, v4, buffer, 15));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET6, v6, buffer, 15));
+
+  ClearFails();
+}
+
 TEST_F(LibraryTest, Mkquery) {
   byte* p;
   int len;
