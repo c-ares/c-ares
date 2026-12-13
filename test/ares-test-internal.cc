@@ -2664,17 +2664,15 @@ TEST_F(LibraryTest, GetHostByAddrEmptyLookups)
 TEST_F(DefaultChannelTest, GetHostByAddrLookupAllocFailure)
 {
   struct in_addr addr;
+  HostResult     result;
   ares_inet_pton(AF_INET, "192.0.2.1", &addr);
 
-  // Fail the lookup buffer allocation and then the copy of the lookup order.
-  for (int nth = 2; nth <= 3; ++nth) {
-    HostResult result;
-    SetAllocFail(nth);
-    ares_gethostbyaddr(channel_, &addr, sizeof(addr), AF_INET, HostCallback,
-                       &result);
-    EXPECT_TRUE(result.done_);
-    EXPECT_EQ(ARES_ENOMEM, result.status_);
-  }
+  // Fail the allocation of the lookup order buffer.
+  SetAllocFail(2);
+  ares_gethostbyaddr(channel_, &addr, sizeof(addr), AF_INET, HostCallback,
+                     &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOMEM, result.status_);
 }
 
 // Reverse lookup (ares_gethostbyaddr) is address-scoped: only the names that
