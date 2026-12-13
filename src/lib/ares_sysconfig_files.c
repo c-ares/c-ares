@@ -233,6 +233,12 @@ ares_status_t ares_parse_sortlist(struct apattern **sortlist, size_t *nsort,
   *sortlist = NULL;
   *nsort    = 0;
 
+  /* An empty string is an empty sortlist.  ares_buf_create_const() rejects a
+   * zero length, which must not be reported as an allocation failure. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
   buf = ares_buf_create_const((const unsigned char *)str, ares_strlen(str));
   if (buf == NULL) {
     status = ARES_ENOMEM;

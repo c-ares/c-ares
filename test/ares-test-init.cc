@@ -610,6 +610,30 @@ TEST_F(DefaultChannelTest, SetSortlistVariants) {
   EXPECT_EQ(ARES_SUCCESS, ares_set_sortlist(channel_, "225.1.1.1"));
 }
 
+TEST_F(DefaultChannelTest, SetSortlistEmptyReplaces) {
+  // ares_set_sortlist(3) replaces the configured sortlist with the one given,
+  // so a string with no entries leaves the channel with no sortlist.  An
+  // empty string is not an allocation failure.
+  const char *empty[] = { "", " ", " ; " };
+
+  for (const char *sortstr : empty) {
+    struct ares_options opts;
+    int                 optmask = 0;
+
+    SCOPED_TRACE(std::string("sortstr \"") + sortstr + "\"");
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_sortlist(channel_, "1.2.3.0/24 1234::5678"));
+    EXPECT_EQ(ARES_SUCCESS, ares_set_sortlist(channel_, sortstr));
+
+    memset(&opts, 0, sizeof(opts));
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel_, &opts, &optmask));
+    EXPECT_NE(0, optmask & ARES_OPT_SORTLIST);
+    EXPECT_EQ(0, opts.nsort);
+    EXPECT_EQ(nullptr, opts.sortlist);
+    ares_destroy_options(&opts);
+  }
+}
+
 TEST_F(DefaultChannelTest, SetSortlistAllocFail) {
   for (int ii = 1; ii <= 3; ii++) {
     ClearFails();

@@ -670,7 +670,8 @@ int ares_set_sortlist(ares_channel_t *channel, const char *sortstr)
   ares_channel_lock(channel);
 
   status = ares_parse_sortlist(&sortlist, &nsort, sortstr);
-  if (status == ARES_SUCCESS && sortlist) {
+  /* A string with no entries replaces the sortlist with an empty one */
+  if (status == ARES_SUCCESS) {
     if (channel->sortlist) {
       ares_free(channel->sortlist);
     }
