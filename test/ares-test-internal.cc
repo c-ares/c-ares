@@ -6098,5 +6098,344 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
+#ifndef CARES_SYMBOL_HIDING
+/* ares_sortaddrinfo() learns the source address for each destination by
+ * connecting a UDP socket to it and calling getsockname().  These socket
+ * functions answer from a table instead, so the RFC 6724 ordering can be
+ * tested without depending on the addresses and routes of the test host. */
+struct SortAddrinfoSockets {
+  /* destination -> source address, both in presentation format */
+  std::map<std::string, std::string>   src;
+  /* destinations for which connect() fails */
+  std::set<std::string>                unreachable;
+  /* destinations for which getsockname() fails */
+  std::set<std::string>                fatal;
+  /* destination each open socket is connected to */
+  std::map<ares_socket_t, std::string> connected;
+  ares_socket_t                        next_sock = 1000;
+};
+
+static std::string SortAddrinfoAddrStr(const struct sockaddr *sa)
+{
+  char buf[INET6_ADDRSTRLEN] = "";
+
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *sin =
+      (const struct sockaddr_in *)(const void *)sa;
+    ares_inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
+  } else {
+    const struct sockaddr_in6 *sin6 =
+      (const struct sockaddr_in6 *)(const void *)sa;
+    ares_inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf));
+  }
+  return buf;
+}
+
+static void SortAddrinfoFillAddr(const std::string &addr, struct sockaddr *sa,
+                                 ares_socklen_t *len)
+{
+  if (addr.find(':') == std::string::npos) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    EXPECT_EQ(1, ares_inet_pton(AF_INET, addr.c_str(), &sin.sin_addr));
+    memcpy(sa, &sin, sizeof(sin));
+    *len = (ares_socklen_t)sizeof(sin);
+  } else {
+    struct sockaddr_in6 sin6;
+    memset(&sin6, 0, sizeof(sin6));
+    sin6.sin6_family = AF_INET6;
+    EXPECT_EQ(1, ares_inet_pton(AF_INET6, addr.c_str(), &sin6.sin6_addr));
+    memcpy(sa, &sin6, sizeof(sin6));
+    *len = (ares_socklen_t)sizeof(sin6);
+  }
+}
+
+static ares_socket_t SortAddrinfoSocket(int domain, int type, int protocol,
+                                        void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  return socks->next_sock++;
+}
+
+static int SortAddrinfoClose(ares_socket_t sock, void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  socks->connected.erase(sock);
+  return 0;
+}
+
+static int SortAddrinfoConnect(ares_socket_t          sock,
+                               const struct sockaddr *address,
+                               ares_socklen_t address_len, unsigned int flags,
+                               void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  std::string          dest  = SortAddrinfoAddrStr(address);
+  (void)address_len;
+  (void)flags;
+
+  if (socks->unreachable.count(dest)) {
+#  ifdef _WIN32
+    WSASetLastError(WSAENETUNREACH);
+#  else
+    errno = ENETUNREACH;
+#  endif
+    return -1;
+  }
+  socks->connected[sock] = dest;
+  return 0;
+}
+
+static int SortAddrinfoGetsockname(ares_socket_t sock, struct sockaddr *address,
+                                   ares_socklen_t *address_len, void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  const std::string   &dest  = socks->connected[sock];
+
+  if (socks->fatal.count(dest)) {
+    return -1;
+  }
+  SortAddrinfoFillAddr(socks->src[dest], address, address_len);
+  return 0;
+}
+
+class SortAddrinfoTest : public LibraryTest {
+public:
+  SortAddrinfoTest() : channel_(nullptr)
+  {
+    struct ares_socket_functions_ex funcs;
+
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel_));
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.version      = 1;
+    funcs.asocket      = SortAddrinfoSocket;
+    funcs.aclose       = SortAddrinfoClose;
+    funcs.aconnect     = SortAddrinfoConnect;
+    funcs.agetsockname = SortAddrinfoGetsockname;
+    /* Required by ares_set_socket_functions_ex(), never called here */
+    funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                           ares_socklen_t, void *) -> int { return 0; };
+    funcs.arecvfrom = [](ares_socket_t, void *, size_t, int, struct sockaddr *,
+                         ares_socklen_t *,
+                         void *) -> ares_ssize_t { return -1; };
+    funcs.asendto   = [](ares_socket_t, const void *, size_t, int,
+                         const struct sockaddr *, ares_socklen_t,
+                         void *) -> ares_ssize_t { return -1; };
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_socket_functions_ex(channel_, &funcs, &socks_));
+  }
+
+  ~SortAddrinfoTest()
+  {
+    ares_destroy(channel_);
+  }
+
+  /* Destination with the source address the host would use to reach it.  An
+   * empty source makes the destination unreachable. */
+  void Add(const std::string &dest, const std::string &src)
+  {
+    ares_socklen_t len = 0;
+
+    nodes_.emplace_back();
+    addrs_.emplace_back();
+    memset(&nodes_.back(), 0, sizeof(nodes_.back()));
+    memset(&addrs_.back(), 0, sizeof(addrs_.back()));
+    SortAddrinfoFillAddr(dest, (struct sockaddr *)(void *)&addrs_.back(), &len);
+    nodes_.back().ai_family =
+      (dest.find(':') == std::string::npos) ? AF_INET : AF_INET6;
+    nodes_.back().ai_addr    = (struct sockaddr *)(void *)&addrs_.back();
+    nodes_.back().ai_addrlen = len;
+    if (src.empty()) {
+      socks_.unreachable.insert(dest);
+    } else {
+      socks_.src[dest] = src;
+    }
+  }
+
+  /* Link the nodes in the order added, sort, and return the resulting order */
+  std::vector<std::string> Sort(ares_status_t expected = ARES_SUCCESS)
+  {
+    std::vector<std::string>   result;
+    struct ares_addrinfo_node  sentinel;
+    struct ares_addrinfo_node *prev = &sentinel;
+
+    memset(&sentinel, 0, sizeof(sentinel));
+    for (auto &node : nodes_) {
+      prev->ai_next = &node;
+      node.ai_next  = nullptr;
+      prev          = &node;
+    }
+
+    EXPECT_EQ(expected, ares_sortaddrinfo(channel_, &sentinel));
+
+    for (const struct ares_addrinfo_node *node = sentinel.ai_next;
+         node != nullptr; node                 = node->ai_next) {
+      result.push_back(SortAddrinfoAddrStr(node->ai_addr));
+    }
+    /* Every socket opened must have been closed again */
+    EXPECT_TRUE(socks_.connected.empty());
+    return result;
+  }
+
+protected:
+  ares_channel_t                      *channel_;
+  SortAddrinfoSockets                  socks_;
+  std::list<struct ares_addrinfo_node> nodes_;
+  std::list<struct sockaddr_in6>       addrs_;
+};
+
+TEST_F(SortAddrinfoTest, EmptyList)
+{
+  EXPECT_EQ(std::vector<std::string>(), Sort(ARES_ENODATA));
+}
+
+TEST_F(SortAddrinfoTest, SingleAddress)
+{
+  Add("192.0.2.1", "192.0.2.100");
+  EXPECT_EQ(std::vector<std::string>({ "192.0.2.1" }), Sort());
+}
+
+/* RFC 6724 section 6, rule 1: avoid unusable destinations */
+TEST_F(SortAddrinfoTest, UnreachableLast)
+{
+  Add("198.51.100.121", "");
+  Add("2001:db8:1::1", "");
+  Add("192.0.2.1", "192.0.2.100");
+  /* The two unreachable ones still rank by precedence between themselves */
+  EXPECT_EQ(std::vector<std::string>(
+              { "192.0.2.1", "2001:db8:1::1", "198.51.100.121" }),
+            Sort());
+}
+
+/* RFC 6724 section 10.2, first example: prefer matching scope */
+TEST_F(SortAddrinfoTest, PreferMatchingScope)
+{
+  Add("198.51.100.121", "169.254.13.78");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  EXPECT_EQ(std::vector<std::string>({ "2001:db8:1::1", "198.51.100.121" }),
+            Sort());
+}
+
+/* RFC 6724 section 10.2: prefer matching label, then higher precedence */
+TEST_F(SortAddrinfoTest, PreferMatchingLabelAndPrecedence)
+{
+  /* 6to4 destination reached from a native source: labels differ */
+  Add("2002:c633:6401::1", "2001:db8:1::2");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  EXPECT_EQ(std::vector<std::string>({ "2001:db8:1::1", "2002:c633:6401::1" }),
+            Sort());
+
+  /* Both labels match their source: IPv6 has higher precedence than IPv4 */
+  nodes_.clear();
+  addrs_.clear();
+  Add("198.51.100.121", "198.51.100.117");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  EXPECT_EQ(std::vector<std::string>({ "2001:db8:1::1", "198.51.100.121" }),
+            Sort());
+}
+
+/* RFC 6724 section 2.1 policy table: every destination is reached from a
+ * source with the same label and scope, so precedence decides the order */
+TEST_F(SortAddrinfoTest, PolicyTablePrecedence)
+{
+  Add("fec0::1", "fec0::2");                     /* site-local, precedence 1 */
+  Add("3ffe::1", "3ffe::2");                     /* 6bone, 1 */
+  Add("::192.0.2.1", "::192.0.2.2");             /* IPv4-compatible, 1 */
+  Add("fd00::1", "fd00::2");                     /* ULA, 3 */
+  Add("2001::1", "2001::2");                     /* Teredo, 5 */
+  Add("2002:c633:6401::1", "2002:c633:6401::2"); /* 6to4, 30 */
+  Add("::ffff:192.0.2.1", "::ffff:192.0.2.2");   /* IPv4-mapped, 35 */
+  Add("2001:db8:1::1", "2001:db8:1::2");         /* everything else, 40 */
+  EXPECT_EQ(std::vector<std::string>({
+              "2001:db8:1::1",
+              "::ffff:192.0.2.1",
+              "2002:c633:6401::1",
+              "2001::1",
+              "fd00::1",
+              "fec0::1",
+              "3ffe::1",
+              "::192.0.2.1",
+            }),
+            Sort());
+}
+
+/* RFC 6724 section 6, rule 8: prefer smaller scope */
+TEST_F(SortAddrinfoTest, PreferSmallerScope)
+{
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  Add("fe80::1", "fe80::2");
+  EXPECT_EQ(std::vector<std::string>({ "fe80::1", "2001:db8:1::1" }), Sort());
+}
+
+/* RFC 6724 section 6, rule 9: use longest matching prefix.  The destinations
+ * first differ from the source at a bit in each quarter of the address. */
+TEST_F(SortAddrinfoTest, LongestMatchingPrefix)
+{
+  const std::string src = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff";
+
+  Add("2001:db8:aaaa:bbbb:cccc:dddd:6eee:ffff", src); /* 96 bits in common */
+  Add("2001:db9:aaaa:bbbb:cccc:dddd:eeee:ffff", src); /* 31 */
+  Add("2001:db8:aaaa:bbbb:cccc:dddd:eeee:fffe", src); /* 127 */
+  Add("2001:db8:aaaa:bbba:cccc:dddd:eeee:ffff", src); /* 63 */
+  Add("2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff", src); /* 128 */
+  Add("2001:db8:aaab:bbbb:cccc:dddd:eeee:ffff", src); /* 47 */
+  Add("2001:db8:aaaa:bbbb:4ccc:dddd:eeee:ffff", src); /* 64 */
+  Add("2001:db8:aaaa:bbbb:cccc:ddd5:eeee:ffff", src); /* 92 */
+  Add("2001:db8:2aaa:bbbb:cccc:dddd:eeee:ffff", src); /* 32 */
+  EXPECT_EQ(std::vector<std::string>({
+              "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff",
+              "2001:db8:aaaa:bbbb:cccc:dddd:eeee:fffe",
+              "2001:db8:aaaa:bbbb:cccc:dddd:6eee:ffff",
+              "2001:db8:aaaa:bbbb:cccc:ddd5:eeee:ffff",
+              "2001:db8:aaaa:bbbb:4ccc:dddd:eeee:ffff",
+              "2001:db8:aaaa:bbba:cccc:dddd:eeee:ffff",
+              "2001:db8:aaab:bbbb:cccc:dddd:eeee:ffff",
+              "2001:db8:2aaa:bbbb:cccc:dddd:eeee:ffff",
+              "2001:db9:aaaa:bbbb:cccc:dddd:eeee:ffff",
+            }),
+            Sort());
+}
+
+/* RFC 6724 section 6, rule 10: otherwise leave the order unchanged */
+TEST_F(SortAddrinfoTest, StableForEqualAddresses)
+{
+  std::vector<std::string> expected;
+
+  for (int i = 40; i > 0; i--) {
+    std::string addr = "192.0.2." + std::to_string(i);
+    Add(addr, "192.0.2.100");
+    expected.push_back(addr);
+  }
+  EXPECT_EQ(expected, Sort());
+}
+
+/* The list must be left as it was when sorting fails */
+TEST_F(SortAddrinfoTest, UnchangedOnFailure)
+{
+  const std::vector<std::string> expected = { "198.51.100.121", "2001:db8:1::1",
+                                              "192.0.2.1" };
+
+  Add("198.51.100.121", "169.254.13.78");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  Add("192.0.2.1", "192.0.2.100");
+
+  /* Every allocation failing in turn */
+  for (int fail = 1; fail <= 2; fail++) {
+    SCOPED_TRACE(fail);
+    SetAllocFail(fail);
+    EXPECT_EQ(expected, Sort(ARES_ENOMEM));
+    ClearFails();
+  }
+
+  /* getsockname() failing on the last address */
+  socks_.fatal.insert("192.0.2.1");
+  EXPECT_EQ(expected, Sort(ARES_ENOTFOUND));
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
 }  // namespace test
 }  // namespace ares
