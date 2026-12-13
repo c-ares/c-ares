@@ -141,7 +141,11 @@ static size_t ares_word_common_prefix_len(unsigned int a, unsigned int b)
   unsigned int x = a ^ b;
   size_t       i;
 
-  for (i = 0; i < 32 && !(x & 0x80000000U); i++) {
+  if (x == 0) {
+    return 32;
+  }
+
+  for (i = 0; !(x & 0x80000000U); i++) {
     x <<= 1;
   }
   return i;
