@@ -61,6 +61,14 @@ int ares_fds(const ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
         continue;
       }
 
+      /* select()-style fd_set can only hold descriptors below FD_SETSIZE;
+       * FD_SET() on a higher descriptor writes past the end of the caller's
+       * fd_set.  Skip the connection, matching the guard in
+       * ares_event_select.c.  The query then waits out its timeout. */
+      if (conn->fd >= (ares_socket_t)FD_SETSIZE) {
+        continue;
+      }
+
       /* Always wait on read */
       FD_SET(conn->fd, read_fds);
 

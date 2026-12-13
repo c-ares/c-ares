@@ -34,6 +34,8 @@
 #ifndef _WIN32
 #  include <errno.h>
 #  include <fcntl.h>
+#  include <sys/resource.h>
+#  include <unistd.h>
 #endif
 
 #include <sstream>
@@ -488,6 +490,67 @@ TEST_P(MockUDPChannelTest, SendNoBufsDropsOnlyThatQuery)
   ss2 << result2.host_;
   EXPECT_EQ("{'www.example.com' aliases=[] addrs=[6.7.8.9]}", ss2.str());
 }
+
+#ifndef _WIN32
+// Create sockets at a descriptor at or above FD_SETSIZE.  select()-style
+// fd_set handling in ares_fds() must not touch such descriptors.
+static ares_socket_t high_fd_asocket(int af, int type, int protocol,
+                                     void *user_data)
+{
+  ares_socket_t fd = socket(af, type, protocol);
+  if (fd == ARES_SOCKET_BAD) {
+    return ARES_SOCKET_BAD;
+  }
+  int target = (int)FD_SETSIZE + 3;
+  if (dup2((int)fd, target) == -1) {
+    close((int)fd);
+    return ARES_SOCKET_BAD;
+  }
+  close((int)fd);
+  return (ares_socket_t)target;
+}
+
+// ares_fds() must skip connections whose descriptor is at or above
+// FD_SETSIZE rather than FD_SET() past the end of the caller's fd_set.
+TEST_P(MockUDPChannelTest, FdsSkipsFdAboveFdSetsize)
+{
+  /* Raise RLIMIT_NOFILE if needed so dup2() to the target descriptor can
+   * succeed; skip the test if the process is not allowed to have that many
+   * descriptors. */
+  int                 target = (int)FD_SETSIZE + 3;
+  struct rlimit       rlim;
+  if (getrlimit(RLIMIT_NOFILE, &rlim) == 0 &&
+      rlim.rlim_cur < (rlim_t)target + 8) {
+    rlim_t want = (rlim_t)target + 8;
+    if (rlim.rlim_max != RLIM_INFINITY && rlim.rlim_max < want) {
+      want = rlim.rlim_max;
+    }
+    rlim.rlim_cur = want;
+    if (setrlimit(RLIMIT_NOFILE, &rlim) != 0 ||
+        rlim.rlim_cur < (rlim_t)target) {
+      GTEST_SKIP() << "cannot raise RLIMIT_NOFILE above " << target;
+    }
+  }
+
+  ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asocket = high_fd_asocket;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
+  HostResult result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                     &result);
+
+  fd_set readers;
+  fd_set writers;
+  FD_ZERO(&readers);
+  FD_ZERO(&writers);
+  int nfds = ares_fds(channel_, &readers, &writers);
+  EXPECT_EQ(0, nfds);
+
+  ares_cancel(channel_);
+}
+#endif /* !_WIN32 */
 
 static int sock_config_cb_count = 0;
 static int SocketConfigureCallback(ares_socket_t fd, int type, void *data) {
