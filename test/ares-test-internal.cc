@@ -2663,6 +2663,39 @@ TEST_F(FileChannelTest, GetAddrInfoHostsCaseInsensitive)
   EXPECT_EQ("{FooBar addr=[1.1.1.1], addr=[2.2.2.2]}", ss.str());
 }
 
+TEST_F(LibraryTest, GetHostByAddrEmptyLookups)
+{
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+  char                lookups[] = "";
+  memset(&opts, 0, sizeof(opts));
+  opts.lookups = lookups;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_LOOKUPS));
+
+  struct in_addr addr;
+  ares_inet_pton(AF_INET, "192.0.2.1", &addr);
+  HostResult result;
+  ares_gethostbyaddr(channel, &addr, sizeof(addr), AF_INET, HostCallback,
+                     &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+  ares_destroy(channel);
+}
+
+TEST_F(DefaultChannelTest, GetHostByAddrLookupAllocFailure)
+{
+  struct in_addr addr;
+  HostResult     result;
+  ares_inet_pton(AF_INET, "192.0.2.1", &addr);
+
+  // Fail the allocation of the lookup order buffer.
+  SetAllocFail(2);
+  ares_gethostbyaddr(channel_, &addr, sizeof(addr), AF_INET, HostCallback,
+                     &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOMEM, result.status_);
+}
+
 // Reverse lookup (ares_gethostbyaddr) is address-scoped: only the names that
 // appeared with the queried address, and only that address.  a (which only
 // shares 1.1.1.1 with b) must not appear when reverse-resolving 2.2.2.2.
