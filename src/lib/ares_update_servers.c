@@ -372,7 +372,7 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
   if (ares_buf_begins_with(buf, (const unsigned char *)"%", 1)) {
     const unsigned char iface_charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                           "abcdefghijklmnopqrstuvwxyz"
-                                          "0123456789.-_\\:{}";
+                                          "0123456789.-_~\\:{}";
     /* Consume % */
     ares_buf_consume(buf, 1);
 

@@ -868,9 +868,10 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
   ASSERT_EQ(ARES_SUCCESS,
             ares_set_socket_functions_ex(channel, &funcs, nullptr));
 
-  /* A Linux bridge name contains a hyphen, a veth name a dot or an
-   * underscore */
-  static const char *ifaces[] = { "brtest0", "br-test0", "veth_1.2" };
+  /* A Linux bridge name contains a hyphen, a veth name a dot, an underscore
+   * or a tilde */
+  static const char *ifaces[] = { "brtest0", "br-test0", "veth_1.2",
+                                  "veth~1" };
   for (size_t i = 0; i < sizeof(ifaces) / sizeof(*ifaces); i++) {
     SCOPED_TRACE(ifaces[i]);
     std::string iface    = ifaces[i];
