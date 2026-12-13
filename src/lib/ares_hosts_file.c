@@ -943,6 +943,7 @@ static ares_status_t ares_hosts_path(const ares_channel_t *channel,
     DWORD dwLength = sizeof(tmp) - 1;
     DWORD dwExpanded;
     LONG  lres;
+    DWORD dwType;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, WIN_NS_NT_KEY, 0, KEY_READ,
                       &hkeyHosts) != ERROR_SUCCESS) {
       return ARES_ENOTFOUND;
@@ -955,11 +956,14 @@ static ares_status_t ares_hosts_path(const ares_channel_t *channel,
      * the result has to be checked before anything reads it.  A byte is also
      * held back from the length and tmp starts out zeroed because
      * RegQueryValueExA() is not documented to NUL terminate a REG_SZ or
-     * REG_EXPAND_SZ value. */
-    lres = RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, NULL, (LPBYTE)tmp,
+     * REG_EXPAND_SZ value.  The value is used as a string, so it also has to
+     * be one, REG_SZ or REG_EXPAND_SZ, and not empty, which would otherwise
+     * end up opening \hosts at the root of the current drive. */
+    lres = RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, &dwType, (LPBYTE)tmp,
                             &dwLength);
     RegCloseKey(hkeyHosts);
-    if (lres != ERROR_SUCCESS) {
+    if (lres != ERROR_SUCCESS ||
+        (dwType != REG_SZ && dwType != REG_EXPAND_SZ) || tmp[0] == '\0') {
       return ARES_ENOTFOUND;
     }
 
