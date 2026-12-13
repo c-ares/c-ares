@@ -1505,6 +1505,70 @@ TEST_F(LibraryTest, SysConfigResolvEmptySearch)
   ares_destroy(channel);
 }
 
+/* Parse resolv.conf contents and return the search domains, comma separated */
+static std::string ResolvConfDomains(ares_channel_t *channel,
+                                     const char     *resolvconf)
+{
+  ares_sysconfig_t sysconfig;
+  ares_buf_t      *buf;
+  std::string      domains;
+  size_t           i;
+
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  buf = ares_buf_create_const((const unsigned char *)resolvconf,
+                              ares_strlen(resolvconf));
+  if (buf == NULL) {
+    return "ENOMEM";
+  }
+
+  if (ares_sysconfig_process_buf(channel, &sysconfig, buf,
+                                 ares_sysconfig_parse_resolv_line) !=
+      ARES_SUCCESS) {
+    domains = "ERROR";
+  } else {
+    for (i = 0; i < sysconfig.ndomains; i++) {
+      if (i != 0) {
+        domains += ",";
+      }
+      domains += sysconfig.domains[i];
+    }
+  }
+
+  ares_llist_destroy(sysconfig.sconfig);
+  ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  ares_buf_destroy(buf);
+  return domains;
+}
+
+TEST_F(LibraryTest, SysConfigResolvDomainSearchLastWins)
+{
+  /* resolv.conf(5): "domain" is an obsolete name for "search" that takes a
+   * single entry, and when the keywords appear more than once the last
+   * instance wins.  glibc, musl and the BSD resolvers all behave this way.
+   * cloud-init, for one, writes a "search" line followed by a "domain"
+   * line. */
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  EXPECT_EQ("example.com", ResolvConfDomains(
+                             channel, "nameserver 192.0.2.1\n"
+                                      "search foo.example.com bar.example.com\n"
+                                      "domain example.com\n"));
+  EXPECT_EQ("foo.example.com,bar.example.com",
+            ResolvConfDomains(channel,
+                              "domain example.com\n"
+                              "search foo.example.com bar.example.com\n"));
+  EXPECT_EQ("second.com", ResolvConfDomains(channel, "domain first.com\n"
+                                                     "domain second.com\n"));
+  EXPECT_EQ("sixth.com",
+            ResolvConfDomains(channel, "search first.com\n"
+                                       "domain second.com third.com\n"
+                                       "search fourth.com fifth.com\n"
+                                       "domain sixth.com\n"));
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, SysConfigResolvInlineComments)
 {
   const char resolvconf[] = "nameserver 1.2.3.4 # managed nameserver\n"
