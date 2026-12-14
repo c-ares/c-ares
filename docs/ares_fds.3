@@ -44,7 +44,13 @@ project.
 
 c-ares does not attempt to detect this condition to prevent crashes due to both
 implementation-defined behavior in the OS as well as integrator-controllable
-tunables which may impact the limits.
+tunables which may impact the limits.  On non-Windows systems, however, sockets
+whose descriptor is at or above \fBFD_SETSIZE\fP are not added to the sets by
+\fBares_fds(3)\fP, and are also ignored by \fBares_process(3)\fP.  This means
+\fBares_fds(3)\fP can return 0 while queries are still pending, so a loop that
+stops on 0 will never see those queries complete.  Applications that define a
+larger \fBFD_SETSIZE\fP (possible on macOS and the BSDs) no longer get those
+descriptors.
 
 It is recommended to use \fBARES_OPT_EVENT_THREAD\fP passed to
 \fIares_init_options(3)\fP, or socket state callbacks
