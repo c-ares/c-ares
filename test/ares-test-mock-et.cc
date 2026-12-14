@@ -35,8 +35,9 @@
 #    include <unistd.h>
 #endif
 
-#include <sstream>
-#include <vector>
+#  include <atomic>
+#  include <sstream>
+#  include <vector>
 
 using testing::InvokeWithoutArgs;
 using testing::DoAll;
@@ -1141,6 +1142,15 @@ private:
   struct ares_options opts_;
 };
 
+// Counts the replies the servers gave.  Runs on the event thread.
+static void CountServerSuccess(const char *, ares_bool_t success, int,
+                               void *data)
+{
+  if (success) {
+    ++*static_cast<std::atomic<int> *>(data);
+  }
+}
+
 // Test case for Issue #662
 TEST_P(MockLongTimeoutEventThreadTest, PartialQueryCancel)
 {
@@ -1156,13 +1166,18 @@ TEST_P(MockLongTimeoutEventThreadTest, PartialQueryCancel)
   ON_CALL(server_, OnRequest("www.google.com", T_AAAA))
     .WillByDefault(SetReplyData(&server_, nothing));
 
+  std::atomic<int> replies(0);
+  ares_set_server_state_callback(channel_, CountServerSuccess, &replies);
+
   HostResult result;
   ares_gethostbyname(channel_, "www.google.com.", AF_UNSPEC, HostCallback, &result);
-  EXPECT_EQ(2, (int)ares_queue_active_queries(channel_));
+  // One lookup, although it sends both an A and an AAAA query
+  EXPECT_EQ(1, (int)ares_queue_active_queries(channel_));
   // Cancel once the A reply has been processed, while the AAAA query is still
   // outstanding, rather than after a fixed delay that a runner stall can push
   // past the AAAA timeout.
-  ProcessCancelWhen([&]() { return ares_queue_active_queries(channel_) == 1; });
+  ProcessCancelWhen([&]() { return replies == 1; });
+  ares_set_server_state_callback(channel_, NULL, NULL);
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ECANCELLED, result.status_);
 }

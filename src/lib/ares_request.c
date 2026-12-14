@@ -136,8 +136,10 @@ ares_request_t *ares_request_find(const ares_channel_t *channel,
 
 size_t ares_request_num_app(const ares_channel_t *channel)
 {
-  return ares_htable_u64vp_num_keys(channel->requests_by_id) -
-         channel->num_probe_requests;
+  /* A request leaves the table when it ends, before its callback runs, and
+   * waits in the completion list until then. */
+  return ares_htable_u64vp_num_keys(channel->requests_by_id) +
+         ares_llist_len(channel->completions) - channel->num_probe_requests;
 }
 
 /* Release a response: free it, or drop a reference to the share that owns it
@@ -179,9 +181,6 @@ static void ares_request_finish(ares_request_t *request, ares_status_t status,
    * by ID cannot evict a different request.  Removed now rather than when the
    * callback runs: the request has ended, so a lookup of its ID is a miss. */
   ares_htable_u64vp_remove(channel->requests_by_id, request->id);
-  if (request->probe) {
-    channel->num_probe_requests--;
-  }
 
   /* Nothing reads the transactions after this point, so none outlives the
    * request.  Freeing one also unlinks it from every lookup structure, so
@@ -626,6 +625,9 @@ void ares_request_dispatch(ares_channel_t *channel)
       continue;
     }
     request = ares_llist_node_claim(node);
+    if (request->probe) {
+      channel->num_probe_requests--;
+    }
 
     /* ares_destroy(3): a request made from inside a refusal notification is
      * refused without another one. */
@@ -640,6 +642,8 @@ void ares_request_dispatch(ares_channel_t *channel)
   }
 
   /* Wake ares_queue_wait_empty() only now that the callbacks have run.  One of
-   * them may have started a new query, which keeps the queue busy. */
+   * them may have started a new request, which keeps the queue busy.  Every
+   * request leaves the count in this loop, when its completion is taken off
+   * the list, so this is the only place the count can reach zero. */
   ares_queue_notify_empty(channel);
 }

@@ -3930,8 +3930,11 @@ TEST_P(MockChannelTest, CancelActiveQueryCount)
   EXPECT_TRUE(second.done_);
   EXPECT_EQ(ARES_ECANCELLED, second.status_);
 
+  /* Requests are counted until their callback runs: the second request's
+   * cancellation is still undelivered while the first callback runs.  A
+   * request whose own callback is running is not counted. */
   ASSERT_EQ(2, active_queries.size());
-  EXPECT_EQ(0, active_queries[0]);
+  EXPECT_EQ(1, active_queries[0]);
   EXPECT_EQ(0, active_queries[1]);
 }
 
@@ -3956,8 +3959,11 @@ TEST_P(MockChannelTest, CancelReentrantActiveQueryCount)
   EXPECT_TRUE(second.done_);
   EXPECT_EQ(ARES_ECANCELLED, second.status_);
 
+  /* Requests are counted until their callback runs: the second request's
+   * cancellation is still undelivered while the first callback runs.  A
+   * request whose own callback is running is not counted. */
   ASSERT_EQ(2, active_queries.size());
-  EXPECT_EQ(0, active_queries[0]);
+  EXPECT_EQ(1, active_queries[0]);
   EXPECT_EQ(0, active_queries[1]);
 }
 
@@ -9513,7 +9519,8 @@ TEST_P(ServerRecoveryMultiMockTest, ProbeAfterQueryIdExhaustion)
             ares_query_dnsrec(channel_, "recovered.example", ARES_CLASS_IN,
                               ARES_REC_TYPE_A, QueryCallback, &recovered,
                               nullptr));
-  EXPECT_EQ(2, ares_queue_active_queries(channel_));
+  /* The probe of #0 is not counted, but #0 must get it, as expected above. */
+  EXPECT_EQ(1, ares_queue_active_queries(channel_));
   Process();
   EXPECT_TRUE(recovered.done_);
   EXPECT_EQ(ARES_SUCCESS, recovered.status_);

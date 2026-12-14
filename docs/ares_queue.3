@@ -16,20 +16,30 @@ ares_status_t ares_queue_wait_empty(ares_channel_t *channel,
                                     int timeout_ms);
 .fi
 .SH DESCRIPTION
-The \fBares_queue_active_queries(3)\fP function retrieves the total number of
-active queries pending answers from servers. Some c-ares requests may spawn
-multiple queries, such as \fIares_getaddrinfo(3)\fP when using \fIAF_UNSPEC\fP,
-which will be reflected in this number. The \fBchannel\fP parameter must be set
-to an initialized channel.
+The \fBares_queue_active_queries(3)\fP function returns the number of lookups
+that the application started on the channel and that are outstanding.  Each
+call to a lookup function, such as \fIares_send(3)\fP, \fIares_search(3)\fP or
+\fIares_getaddrinfo(3)\fP, is one lookup, however many queries it sends.  For
+example, \fIares_getaddrinfo(3)\fP with \fIAF_UNSPEC\fP counts as 1, not 2.
+Lookups that share one query, see \fIares_set_query_queue_options(3)\fP, each
+count as one.  A lookup counts from the call that starts it until its callback
+runs.  This includes lookups that wait for a slot, lookups between two of their
+queries, such as between two search domains, and lookups that have ended but
+whose callback has not run yet.  A lookup whose callback is running does not
+count.  Probes that c-ares sends to return a failed server to service do not
+count.  The \fBchannel\fP parameter must be set to an initialized channel.
 
-The \fBares_queue_wait_empty(3)\fP function blocks until notified that there are
-no longer any queries in queue, or the specified timeout has expired. The
-\fBchannel\fP parameter must be set to an initialized channel. The
+The \fBares_queue_wait_empty(3)\fP function blocks until no lookup is
+outstanding, that is until \fBares_queue_active_queries(3)\fP would return 0,
+or the specified timeout has expired.  It does not return between two queries
+of a lookup that sends them one after the other, such as one for each search
+domain, but only after the callback of the last lookup has returned.  The
+\fBchannel\fP parameter must be set to an initialized channel.  The
 \fBtimeout_ms\fP parameter is the number of milliseconds to wait for the queue
 to be empty or -1 for Infinite.
 
 .SH RETURN VALUES
-\fIares_queue_active_queries(3)\fP returns the active query count.
+\fIares_queue_active_queries(3)\fP returns the number of outstanding lookups.
 
 \fIares_queue_wait_empty(3)\fP can return any of the following values:
 .TP 14
@@ -44,9 +54,13 @@ when queue is empty.
 .TP 14
 
 .SH AVAILABILITY
-This function was first introduced in c-ares version 1.27.0, and requires the
-c-ares library to be built with threading support.
+These functions were first introduced in c-ares version 1.27.0.
+\fBares_queue_wait_empty(3)\fP requires the c-ares library to be built with
+threading support.  Before c-ares 1.35.0, \fBares_queue_active_queries(3)\fP
+counted queries rather than lookups, and \fBares_queue_wait_empty(3)\fP could
+return between two queries of a lookup.
 
 .SH SEE ALSO
 .BR ares_init_options (3),
+.BR ares_set_query_queue_options (3),
 .BR ares_threadsafety (3)
