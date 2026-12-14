@@ -46,6 +46,10 @@ namespace test {
 
 // UDP only so mock server doesn't get confused by concatenated requests
 TEST_P(MockUDPEventThreadTest, GetHostByNameParallelLookups) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp1;
   rsp1.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -122,6 +126,10 @@ private:
 // c-ares issue #819
 TEST_P(MockUDPLongTimeoutEventThreadTest, BadLoopbackServerNoTimeouts)
 {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER);
 #  define BADLOOPBACK_TESTCNT 5
   HostResult result[BADLOOPBACK_TESTCNT];
@@ -370,6 +378,10 @@ class MockUDPEventThreadMaxQueriesTest
 };
 
 TEST_P(MockUDPEventThreadMaxQueriesTest, GetHostByNameParallelLookups) {
+  /* Counts the sockets the queries rotate through, so every query must go on
+   * the wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -488,6 +500,10 @@ class MockUDPEventThreadBatchTeardownTest
 
 #define BATCHTEARDOWN_CNT 32
 TEST_P(MockUDPEventThreadBatchTeardownTest, ChannelUsableAfterBatchClose) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   /* The server accepts the queries but never answers.  Give the event thread
    * time to register every socket with the kernel, then close all the
    * connections at once so they are reaped in a single
@@ -592,6 +608,10 @@ class MockTCPEventThreadStayOpenTest
 };
 
 TEST_P(MockTCPEventThreadStayOpenTest, GetHostByNameParallelLookups) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -1150,6 +1170,10 @@ TEST_P(MockLongTimeoutEventThreadTest, PartialQueryCancel)
 // Test case for Issue #798, we're really looking for a crash, the results
 // don't matter.  Should either be successful or canceled.
 TEST_P(MockEventThreadTest, BulkCancel) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   std::vector<byte> nothing;
   DNSPacket reply;
   reply.set_response().set_aa()

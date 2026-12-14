@@ -91,6 +91,10 @@ MATCHER_P(IncludesV6Address, address, "") {
 
 // UDP only so mock server doesn't get confused by concatenated requests
 TEST_P(MockUDPChannelTestAI, GetAddrInfoParallelLookups) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp1;
   rsp1.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))

@@ -339,6 +339,12 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  channel->queries_by_merge_key = ares_htable_binvp_create(NULL);
+  if (channel->queries_by_merge_key == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
   channel->requests_by_id = ares_htable_u64vp_create(NULL);
   if (channel->requests_by_id == NULL) {
     status = ARES_ENOMEM;
@@ -508,6 +514,10 @@ ares_status_t ares_reinit(ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
+  /* A request made from now on does not join a transaction started before,
+   * even if a reinit is already in process. */
+  channel->merge_generation++;
+
   /* If we are shutting down, skip. */
   if (!channel->sys_up) {
     ares_channel_unlock(channel);
@@ -570,6 +580,11 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
   ares_channel_lock_notify(channel);
 
   ares_rand_state_reinit(channel->rand_state);
+
+  /* As ares_reinit(): a request made from now on does not join a transaction
+   * started before, which another restored copy may answer on the shared
+   * source port. */
+  channel->merge_generation++;
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
@@ -797,6 +812,11 @@ ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
   if (status != ARES_SUCCESS) {
     goto done;
   }
+
+  /* As ares_reinit(): a request made from now on does not join a transaction
+   * started before, which can be on a connection verified with the previous
+   * certificates. */
+  channel->merge_generation++;
 
   /* The servers of open connections were verified with the previous
    * certificates.  Retire them: idle ones close below, busy ones once their

@@ -188,6 +188,10 @@ static ares_ssize_t QueryIdExhaustionSendv(ares_socket_t       sock,
 
 TEST_P(MockUDPChannelTest, QueryIdExhaustion)
 {
+  /* Every query must hold a query ID of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   const size_t             max_queries = 65536;
   std::vector<QueryResult> pending(max_queries);
   ares_socket_functions    sock_funcs = {};
@@ -678,6 +682,10 @@ TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {
 
 // UDP only so mock server doesn't get confused by concatenated requests
 TEST_P(MockUDPChannelTest, GetHostByNameParallelLookups) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp1;
   rsp1.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -1218,6 +1226,10 @@ class MockUDPMaxQueriesTest
 };
 
 TEST_P(MockUDPMaxQueriesTest, GetHostByNameParallelLookups) {
+  /* Counts the sockets the queries rotate through, so every query must go on
+   * the wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -1273,6 +1285,10 @@ class MockUDPTransientFailureTest
 };
 
 TEST_P(MockUDPTransientFailureTest, NoSocketExplosionOnTimeout) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   // Configure the server to never reply, so every query times out (a
   // transient failure).  No SetReply() means ProcessRequest() drops the
   // packet; the AnyNumber() expectation just silences uninteresting-call
@@ -1424,6 +1440,10 @@ TEST_P(CacheQueriesTest, ReentrantFlushInCallbackNoUseAfterFree) {
  * answered; only a request that needs the network fails with ARES_ENOMEM. */
 TEST_P(CacheQueriesTest, QueryIdExhaustionCacheHit)
 {
+  /* Every query must hold a query ID of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   const size_t             max_queries = 65536;
   std::vector<QueryResult> pending(max_queries);
   ares_socket_functions    sock_funcs = {};
@@ -1980,8 +2000,8 @@ TEST_P(CacheQueriesTest, EdnsSectionCannotBeImitatedByName) {
   ares_dns_record_destroy(req2);
 }
 
-// Concurrent identical queries are not merged, so the same cache key can be
-// inserted twice.  The hashtable holds no value destructor -- the expire list
+// With merging switched off, concurrent identical queries can insert the same
+// cache key twice.  The hashtable holds no value destructor -- the expire list
 // owns the entries -- so the second insert used to replace the slot and leave
 // the first entry unreachable but still retained.  Worse, when that orphan
 // later expired it removed the slot by key, evicting the *newer* entry that
@@ -1991,6 +2011,10 @@ TEST_P(CacheQueriesTest, EdnsSectionCannotBeImitatedByName) {
 // expires first and takes the long-lived entry with it, so a later lookup that
 // should have been a cache hit goes back to the server.
 TEST_P(CacheQueriesTest, DuplicateInsertDoesNotEvictNewerEntry) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket shortttl;
   shortttl.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -2330,6 +2354,10 @@ TEST_P(MockChannelTest, SearchEmptyRawAnswer)
 
 #define TCPPARALLELLOOKUPS 32
 TEST_P(MockTCPChannelTest, GetHostByNameParallelLookups) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -7287,6 +7315,10 @@ static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
   d->sock.stream = s;
   FakeSockInit(chan, &d->sock, ARES_FLAG_USEVC, 0, false);
   ASSERT_NE(nullptr, *chan);
+  /* Every query must go on the wire as its own frame: identical queries would
+   * otherwise share one. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(*chan, 0, 0, ARES_FALSE));
 
   for (i = 0; i < nqueries; i++) {
     ares_query_dnsrec(*chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
@@ -9412,6 +9444,11 @@ TEST_P(ServerRecoveryMultiMockTest, ProbeAfterQueryIdExhaustion)
   if (GetParam().second) {
     GTEST_SKIP() << "Saturation relies on the UDP send override.";
   }
+
+  /* Every query must hold a query ID of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
 
   const size_t             max_queries = 65536;
   std::vector<QueryResult> pending(max_queries);
@@ -11976,6 +12013,10 @@ TEST_P(MockUDPSurplusAnswersTest, ForgedAnswersRetireConnection)
 // are never more of them than queries sent, so the connection stays in use.
 TEST_P(MockUDPSurplusAnswersTest, LateAnswersKeepConnection)
 {
+  /* Counts one answer for each query sent, so every query must go on the
+   * wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   const size_t   nqueries      = 4;
   size_t         nrequests     = 0;
   unsigned short qid[nqueries] = { 0 };

@@ -22,6 +22,7 @@ TESTSOURCES = ares-test-main.cc	\
   ares-test-mock.cc			\
   ares-test-mock-ai.cc			\
   ares-test-mock-et.cc		\
+  ares-test-mock-merge.cc		\
   ares-test-mock-queue.cc		\
   ares-test-mock-retry.cc		\
   ares-test-internal.cc		\
