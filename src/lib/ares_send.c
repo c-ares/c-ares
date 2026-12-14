@@ -195,6 +195,25 @@ static ares_bool_t ares_queue_slot_free(const ares_channel_t *channel)
  * holds, register it under that ID and send it.  It holds an active slot from
  * here until it ends, unless it is a recovery probe.  Its timeout starts with
  * the send. */
+/* Every request that owns the transaction is active from here on.  Requests
+ * join a waiting transaction in constant time each, so marking them all when
+ * it goes on the wire costs no more than their joins did. */
+static void ares_query_mark_active(const ares_query_t *query)
+{
+  ares_llist_node_t *node;
+
+  if (query->share == NULL) {
+    query->request->active = ARES_TRUE;
+    return;
+  }
+
+  for (node = ares_llist_node_first(query->share->owners); node != NULL;
+       node = ares_llist_node_next(node)) {
+    ares_query_t *owner    = ares_llist_node_val(node);
+    owner->request->active = ARES_TRUE;
+  }
+}
+
 static ares_status_t ares_query_activate(ares_query_t   *query,
                                          ares_server_t  *server,
                                          unsigned short *qid)
@@ -221,6 +240,8 @@ static ares_status_t ares_query_activate(ares_query_t   *query,
   }
   if (query->probe) {
     channel->num_probes++;
+  } else {
+    ares_query_mark_active(query);
   }
 
   ares_tvnow(&now);
@@ -260,9 +281,36 @@ static ares_status_t ares_query_activate(ares_query_t   *query,
   return status;
 }
 
+static size_t ares_queue_num_waiting(const ares_channel_t *channel)
+{
+  return ares_llist_len(channel->queries_followup) +
+         ares_llist_len(channel->queries_waiting);
+}
+
+/* A request that joins a transaction on the wire is active, as the requests
+ * that already own it are.  The next transaction of an active request that
+ * joins one waiting behind requests that have not started moves it ahead of
+ * them, where it would have waited on its own.  Constant time. */
+static void ares_query_joined(const ares_query_t *query)
+{
+  ares_channel_t *channel = query->channel;
+  ares_query_t   *wire    = query->share->wire;
+
+  if (wire->node_waiting == NULL) {
+    query->request->active = ARES_TRUE;
+    return;
+  }
+
+  if (query->request->active &&
+      ares_llist_node_parent(wire->node_waiting) == channel->queries_waiting) {
+    ares_llist_node_mvparent_last(wire->node_waiting,
+                                  channel->queries_followup);
+  }
+}
+
 ares_bool_t ares_request_can_promote(const ares_channel_t *channel)
 {
-  if (ares_llist_len(channel->queries_waiting) == 0) {
+  if (ares_queue_num_waiting(channel) == 0) {
     return ARES_FALSE;
   }
   return ares_queue_slot_free(channel);
@@ -270,7 +318,11 @@ ares_bool_t ares_request_can_promote(const ares_channel_t *channel)
 
 void ares_request_promote(ares_channel_t *channel)
 {
-  ares_query_t *query = ares_llist_first_val(channel->queries_waiting);
+  ares_query_t *query = ares_llist_first_val(channel->queries_followup);
+
+  if (query == NULL) {
+    query = ares_llist_first_val(channel->queries_waiting);
+  }
 
   ares_llist_node_destroy(query->node_waiting);
   query->node_waiting = NULL;
@@ -288,6 +340,7 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
 {
   ares_channel_t    *channel = request->channel;
   ares_query_t      *query;
+  ares_llist_t      *waiting;
   ares_timeval_t     now;
   ares_status_t      status;
   ares_dns_record_t *dnsrec_resp = NULL;
@@ -391,6 +444,7 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
       goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
     }
     if (joined) {
+      ares_query_joined(query);
       return ARES_SUCCESS;
     }
   }
@@ -416,22 +470,30 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
     return ares_query_activate(query, server, qid);
   }
 
+  /* The next transaction of a request that is already active, such as its
+   * next search domain, waits ahead of the requests that have not started, so
+   * a lookup in progress does not wait behind the whole backlog at each step.
+   * Follow-ups keep their own order. */
+  waiting =
+    request->active ? channel->queries_followup : channel->queries_waiting;
+
   /* Go on the wire at once only if nothing is waiting ahead, so waiting
-   * queries are promoted in the order they were submitted. */
-  if (ares_llist_len(channel->queries_waiting) == 0 &&
-      ares_queue_slot_free(channel)) {
+   * queries are promoted in that order.  A follow-up only finds a free slot
+   * with others waiting in the continuations that run before promotion. */
+  if (ares_llist_len(channel->queries_followup) == 0 &&
+      ares_llist_len(waiting) == 0 && ares_queue_slot_free(channel)) {
     return ares_query_activate(query, NULL, qid);
   }
 
   /* The queue is full.  Fail the request, not just this transaction: a
    * composite lookup would otherwise carry on with part of its answer. */
   if (channel->queue_max_pending != 0 &&
-      ares_llist_len(channel->queries_waiting) >= channel->queue_max_pending) {
+      ares_queue_num_waiting(channel) >= channel->queue_max_pending) {
     ares_request_complete(request, ARES_ENOMEM, 0, NULL);
     return ARES_ENOMEM;
   }
 
-  query->node_waiting = ares_llist_insert_last(channel->queries_waiting, query);
+  query->node_waiting = ares_llist_insert_last(waiting, query);
   if (query->node_waiting == NULL) {
     /* LCOV_EXCL_START: OutOfMemory */
     ares_request_complete(request, ARES_ENOMEM, 0, NULL);
@@ -562,11 +624,10 @@ ares_status_t ares_set_query_queue_options(ares_channel_t *channel,
 
   ares_channel_lock(channel);
 
-  /* Busy: an application request is outstanding, waiting ones included, or the
-   * channel is delivering notifications.  The second covers undelivered
-   * completions, which exist only while an outermost call is delivering them,
-   * and the callback that is running, which has left the request table but has
-   * not returned. */
+  /* Busy: an application request is outstanding, waiting ones and undelivered
+   * completions included, or the channel is delivering notifications.  The
+   * second covers the callback that is running, which no longer counts as
+   * outstanding but has not returned. */
   if (ares_request_num_app(channel) != 0 || channel->deferred_cb_depth != 0) {
     status = ARES_EFORMERR;
     goto done;
@@ -610,9 +671,9 @@ size_t ares_queue_active_queries(const ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
-  /* A query that waits to be sent again is still active.  Such queries only
-   * exist while a library call runs, see ares_channel_t.retries. */
-  len = ares_llist_len(channel->all_queries) + ares_llist_len(channel->retries);
+  /* Requests, not transactions: a composite lookup counts once, whichever of
+   * its transactions are on the wire, waiting or between steps. */
+  len = ares_request_num_app(channel);
 
   ares_channel_unlock(channel);
 

@@ -68,7 +68,8 @@ to get one query for each request, for example to count packets or to use
 \fBARES_OPT_ROTATE\fP for each request.
 .PP
 Callers that share a query get its query ID, so a query ID does not identify
-one caller.  They also get the same answer, status and timeout count.  The
+one caller.  They also get the same answer, status and timeout count.  Each
+caller still counts as one lookup in \fBares_queue_active_queries(3)\fP.  The
 callbacks get the same response, which is valid until the callback returns,
 as for any response.  With \fBARES_FLAG_DNS0x20\fP, the case of the name in
 the response is the random case of the shared query.
@@ -76,9 +77,10 @@ the response is the random case of the shared query.
 The queue options can only be changed while the channel is idle.  The channel
 is idle if no lookup that the application started is outstanding, waiting ones
 included, and no callback is pending or running.  Thus a callback cannot change
-the options.  \fBares_dup(3)\fP copies the options to the new channel, but not
-the lookups that are outstanding.  \fBares_save_options(3)\fP does not save
-them.
+the options.  Outside a callback, the channel is idle when
+\fBares_queue_active_queries(3)\fP returns 0.  \fBares_dup(3)\fP copies the
+options to the new channel, but not the lookups that are outstanding.
+\fBares_save_options(3)\fP does not save them.
 .SH RETURN VALUES
 .TP 19
 .B ARES_SUCCESS

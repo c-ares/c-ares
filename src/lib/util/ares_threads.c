@@ -785,7 +785,8 @@ ares_status_t ares_queue_wait_empty(ares_channel_t *channel, int timeout_ms)
   }
 
   ares_thread_mutex_lock(channel->lock);
-  while (ares_llist_len(channel->all_queries)) {
+  /* The same condition as ares_queue_notify_empty() */
+  while (ares_request_num_app(channel) != 0) {
     if (timeout_ms < 0) {
       ares_thread_cond_wait(channel->cond_empty, channel->lock);
     } else {
@@ -821,8 +822,10 @@ void ares_queue_notify_empty(ares_channel_t *channel)
     return;
   }
 
-  /* We are guaranteed to be holding a channel lock already */
-  if (ares_llist_len(channel->all_queries)) {
+  /* We are guaranteed to be holding a channel lock already.  Requests, not
+   * transactions: a composite lookup between two of its steps, or a request
+   * whose callback has not run yet, is still outstanding. */
+  if (ares_request_num_app(channel) != 0) {
     return;
   }
 

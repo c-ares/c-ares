@@ -1231,8 +1231,11 @@ CARES_EXTERN int ares_inet_pton(int af, const char *src, void *dst);
 CARES_EXTERN ares_bool_t ares_threadsafety(void);
 
 
-/*! Block until notified that there are no longer any queries in queue, or
- *  the specified timeout has expired.
+/*! Block until no lookup is outstanding, the condition under which
+ *  ares_queue_active_queries() returns 0, or the specified timeout has
+ *  expired.  It does not return between two queries of a lookup that sends
+ *  them one after the other, such as one for each search domain, but only
+ *  after the last callback has returned.
  *
  *  \param[in] channel    Initialized ares channel
  *  \param[in] timeout_ms Number of milliseconds to wait for the queue to be
@@ -1244,12 +1247,15 @@ CARES_EXTERN ares_status_t ares_queue_wait_empty(ares_channel_t *channel,
                                                  int             timeout_ms);
 
 
-/*! Retrieve the total number of active queries pending answers from servers.
- *  Some c-ares requests may spawn multiple queries, such as ares_getaddrinfo()
- *  when using AF_UNSPEC, which will be reflected in this number.
+/*! Retrieve the number of outstanding lookups that the application started.
+ *  Each lookup counts once, however many queries it sends: ares_getaddrinfo()
+ *  with AF_UNSPEC counts as 1.  A lookup counts until its callback runs,
+ *  including while its queries wait for a slot and between two of its
+ *  queries.  A lookup whose callback is running does not count, nor do
+ *  probes of failed servers.
  *
  *  \param[in] channel Initialized ares channel
- *  \return Number of active queries to servers
+ *  \return Number of outstanding lookups
  */
 CARES_EXTERN size_t ares_queue_active_queries(const ares_channel_t *channel);
 

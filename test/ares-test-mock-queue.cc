@@ -1031,6 +1031,8 @@ TEST_P(QueueProbeTest, FailedServerRecoversWhileRequestsWait)
   EXPECT_EQ(0, states.failures);
   ExpectResult(limited, ARES_ECANCELLED);
   ExpectResult(pending, ARES_ECANCELLED);
+  /* The answered probe was never counted, so the count is back to 0 */
+  EXPECT_EQ(size_t{ 0 }, ares_queue_active_queries(channel_));
 
   /* Recovered: the first server is the first choice again */
   SetQueueLimits(channel_, 0, 0);
@@ -1113,6 +1115,12 @@ TEST_P(QueueProbeTest, RecoveryProbeDoesNotMakeTheChannelBusy)
 
   ExpectResult(after, ARES_SUCCESS);
   EXPECT_TRUE(probe_seen);
+  /* Nor does it count as outstanding, or keep ares_queue_wait_empty() from
+   * returning */
+  EXPECT_EQ(size_t{ 0 }, ares_queue_active_queries(channel_));
+  if (ares_threadsafety()) {
+    EXPECT_EQ(ARES_SUCCESS, ares_queue_wait_empty(channel_, 0));
+  }
   EXPECT_EQ(ARES_SUCCESS,
             ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
   ExpectQueueOptions(channel_, 2, 3, ARES_FALSE);

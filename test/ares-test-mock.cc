@@ -3043,8 +3043,11 @@ TEST_P(MockChannelTest, CancelActiveQueryCount)
   EXPECT_TRUE(second.done_);
   EXPECT_EQ(ARES_ECANCELLED, second.status_);
 
+  /* Requests are counted until their callback runs: the second request's
+   * cancellation is still undelivered while the first callback runs.  A
+   * request whose own callback is running is not counted. */
   ASSERT_EQ(2, active_queries.size());
-  EXPECT_EQ(0, active_queries[0]);
+  EXPECT_EQ(1, active_queries[0]);
   EXPECT_EQ(0, active_queries[1]);
 }
 
@@ -3069,8 +3072,11 @@ TEST_P(MockChannelTest, CancelReentrantActiveQueryCount)
   EXPECT_TRUE(second.done_);
   EXPECT_EQ(ARES_ECANCELLED, second.status_);
 
+  /* Requests are counted until their callback runs: the second request's
+   * cancellation is still undelivered while the first callback runs.  A
+   * request whose own callback is running is not counted. */
   ASSERT_EQ(2, active_queries.size());
-  EXPECT_EQ(0, active_queries[0]);
+  EXPECT_EQ(1, active_queries[0]);
   EXPECT_EQ(0, active_queries[1]);
 }
 

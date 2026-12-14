@@ -96,7 +96,9 @@ void ares_destroy(ares_channel_t *channel)
   assert(ares_llist_len(channel->steps) == 0);
   assert(ares_llist_len(channel->completions) == 0);
   assert(ares_llist_len(channel->queries_waiting) == 0);
+  assert(ares_llist_len(channel->queries_followup) == 0);
   assert(channel->num_probes == 0);
+  assert(channel->num_probe_requests == 0);
   assert(ares_slist_len(channel->queries_by_timeout) == 0);
 #endif
 
@@ -148,6 +150,7 @@ void ares_destroy(ares_channel_t *channel)
   ares_llist_destroy(channel->steps);
   ares_llist_destroy(channel->completions);
   ares_llist_destroy(channel->queries_waiting);
+  ares_llist_destroy(channel->queries_followup);
   ares_slist_destroy(channel->queries_by_timeout);
   ares_htable_szvp_destroy(channel->queries_by_qid);
   ares_htable_binvp_destroy(channel->queries_by_merge_key);

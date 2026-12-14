@@ -247,6 +247,11 @@ struct ares_request {
   /*! A failed-server recovery probe, which no application started.  See
    *  ares_channel_t.num_probe_requests. */
   ares_bool_t          probe;
+  /*! Set once one of its transactions has gone on the wire.  A later
+   *  transaction of the request that has to wait for a slot waits in
+   *  ares_channel_t.queries_followup, ahead of the transactions of requests
+   *  that have not started. */
+  ares_bool_t          active;
 };
 
 /* State to represent a DNS query */
@@ -276,8 +281,9 @@ struct ares_query {
   ares_llist_node_t   *node_all_queries;
   /*! In ares_request_t.queries of the request that owns this query */
   ares_llist_node_t   *node_request;
-  /*! In ares_channel_t.queries_waiting while the query waits for an active
-   *  slot, NULL otherwise.  A waiting query has no query ID and no timeout. */
+  /*! In ares_channel_t.queries_waiting or ares_channel_t.queries_followup
+   *  while the query waits for an active slot, NULL otherwise.  A waiting query
+   *  has no query ID and no timeout. */
   ares_llist_node_t   *node_waiting;
   /*! A recovery probe, sent to a named server outside the queue limits.  See
    *  ares_channel_t.num_probes. */
@@ -396,8 +402,15 @@ struct ares_channeldata {
   size_t               query_serial;
 
   /*! Queries waiting for an active slot, oldest first.  Promoted by
-   *  ares_request_promote() from the outermost ares_deferred_cb_leave(). */
+   *  ares_request_promote() from the outermost ares_deferred_cb_leave(), once
+   *  queries_followup is empty. */
   ares_llist_t        *queries_waiting;
+  /*! Waiting queries of requests that are already active, see
+   *  ares_request_t.active, oldest first.  Promoted before queries_waiting, so
+   *  the next step of a lookup in progress does not wait behind the whole
+   *  backlog.  Together with queries_waiting, these count against
+   *  queue_max_pending. */
+  ares_llist_t        *queries_followup;
   /*! Queries to send again, oldest first.  Answer, timeout and
    *  connection-close processing only record a retry here, see
    *  ares_requeue_query().  ares_request_dispatch() sends them from the
@@ -409,7 +422,8 @@ struct ares_channeldata {
   /*! Maximum number of queries on the wire, recovery probes excluded.  0 means
    *  unlimited. */
   size_t               queue_max_active;
-  /*! Maximum number of queries in queries_waiting.  0 means unlimited. */
+  /*! Maximum number of queries in queries_waiting and queries_followup
+   *  together.  0 means unlimited. */
   size_t               queue_max_pending;
   /*! Whether identical queries share a transaction.  Set by
    *  ares_set_query_queue_options(); on by default. */
@@ -428,9 +442,10 @@ struct ares_channeldata {
    *  queries_by_qid exactly while it is on the wire, so the queries that hold
    *  an active slot are the keys of that table minus these. */
   size_t               num_probes;
-  /*! Outstanding requests that are recovery probes.  They are in
-   *  requests_by_id like any request, so the requests an application started
-   *  are the keys of that table minus these.  See ares_request_num_app(). */
+  /*! Recovery probe requests that are outstanding or whose completion is not
+   *  delivered yet.  They are in requests_by_id, then in completions, like any
+   *  request, so the requests an application started are the keys of that
+   *  table plus the completions minus these.  See ares_request_num_app(). */
   size_t               num_probe_requests;
 
   /*! Outstanding requests bucketed by ID. */
@@ -769,8 +784,10 @@ ares_status_t ares_request_fail(ares_channel_t      *channel,
 ares_request_t *ares_request_find(const ares_channel_t *channel,
                                   ares_uint64_t         id);
 
-/*! Count the outstanding requests that an application started, waiting ones
- *  included.  Internal recovery probes are not counted.  Constant time.
+/*! Count the outstanding requests that an application started: those that
+ *  have not ended, waiting ones included, and those whose callback has not run
+ *  yet.  A request whose callback is running is not counted.  Internal
+ *  recovery probes are not counted.  Constant time.
  *
  *  \param[in] channel  Channel that owns the requests.  Lock must be held.
  *  \return the number of outstanding application requests.
@@ -841,10 +858,11 @@ ares_status_t ares_query_merge(ares_query_t *query, ares_send_flags_t flags,
  *  on, a QUERY transaction then joins an identical one that has not ended, if
  *  any, see ares_query_merge(), and takes no slot either.  Otherwise the
  *  transaction goes on the wire now if an active slot is free and no other
- *  query is waiting, else it waits in ares_channel_t.queries_waiting, with no
- *  query ID and no timeout, until ares_request_promote() sends it.  A
- *  transaction sent to \a server, a recovery probe, is outside the limits,
- *  never waits and never merges.
+ *  query is waiting ahead of it, else it waits, with no query ID and no
+ *  timeout, until ares_request_promote() sends it.  It waits in
+ *  ares_channel_t.queries_followup if the request is already active, else in
+ *  ares_channel_t.queries_waiting.  A transaction sent to \a server, a
+ *  recovery probe, is outside the limits, never waits and never merges.
  *
  *  Every outcome is taken care of, so the caller need not act on the returned
  *  status.  A failure after the transaction exists ends the transaction like
@@ -931,9 +949,11 @@ void ares_request_end_query(ares_query_t *query, ares_status_t status,
  */
 ares_bool_t ares_request_can_promote(const ares_channel_t *channel);
 
-/*! Put the oldest waiting query on the wire: give it a query ID and send it,
- *  which starts its timeout.  Every outcome of the send is taken care of as
- *  in ares_request_send().  Only call when ares_request_can_promote() is true.
+/*! Put the next waiting query on the wire, the oldest in
+ *  ares_channel_t.queries_followup or else in ares_channel_t.queries_waiting:
+ *  give it a query ID and send it, which starts its timeout.  Every outcome of
+ *  the send is taken care of as in ares_request_send().  Only call when
+ *  ares_request_can_promote() is true.
  *
  *  Runs only from ares_request_dispatch(), so no answer, timeout or
  *  connection-close processing is under way.
@@ -1263,8 +1283,10 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
 
-/*! Check if the queue is empty, if so, wake any waiters.  This is only
- *  effective if built with threading support.
+/*! Wake any ares_queue_wait_empty() waiters if no application request is
+ *  outstanding, see ares_request_num_app().  ares_queue_wait_empty() waits for
+ *  the same condition.  This is only effective if built with threading
+ *  support.
  *
  *  Must be holding a channel lock when calling this function.
  *

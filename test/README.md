@@ -33,8 +33,9 @@ Test types
  - `ares-test-mock.cc`, `ares-test-mock-et.cc` (event thread),
    `ares-test-mock-ai.cc` (getaddrinfo), `ares-test-mock-queue.cc`
    (request queue limits), `ares-test-mock-merge.cc` (merging of identical
-   queries), `ares-test-mock-retry.cc` (retries, failover and requeue) —
-   integration tests against a mock DNS server with crafted
+   queries), `ares-test-mock-counts.cc` (outstanding request counts and
+   follow-up priority), `ares-test-mock-retry.cc` (retries, failover and
+   requeue) — integration tests against a mock DNS server with crafted
    responses; `dns-proto.h` provides C++ packet-builder helpers.
  - `ares-test-init.cc` — configuration/init, including the container
    tests.
