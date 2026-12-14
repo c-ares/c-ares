@@ -203,9 +203,11 @@ static ares_status_t ares_query_activate(ares_query_t   *query,
   ares_timeval_t  now;
   ares_status_t   status;
   unsigned short  id = generate_unique_qid(channel);
+  size_t          serial;
 
   query->qid    = id;
   query->serial = ++channel->query_serial;
+  serial        = query->serial;
   ares_dns_record_set_id(query->query, id);
 
   /* Keep track of queries bucketed by qid, so we can process DNS
@@ -234,6 +236,21 @@ static ares_status_t ares_query_activate(ares_query_t   *query,
    * ares_getaddrinfo() does -- has unwound too. */
   ares_deferred_cb_enter(channel);
   status = ares_send_query(server, query, &now);
+
+  /* A failed try only records a retry.  A first send is not answer, timeout
+   * or connection-close processing, so send this query's retries now, as
+   * main does, and report ARES_ETIMEOUT, with no query ID, when every try
+   * failed before the call returns.  Each of these tries counts against
+   * try_count, so the loop ends.  Retries recorded for other queries, such as
+   * those on a connection this send closed, wait for
+   * ares_request_dispatch(). */
+  while (status == ARES_SUCCESS && ares_query_is_live(channel, id, serial) &&
+         ares_llist_node_parent(query->node_all_queries) == channel->retries) {
+    ares_query_resend(query);
+  }
+  if (status == ARES_SUCCESS && !ares_query_is_live(channel, id, serial)) {
+    status = ARES_ETIMEOUT;
+  }
   ares_deferred_cb_leave(channel);
 
   if (status == ARES_SUCCESS && qid) {
@@ -571,7 +588,9 @@ size_t ares_queue_active_queries(const ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
-  len = ares_llist_len(channel->all_queries);
+  /* A query that waits to be sent again is still active.  Such queries only
+   * exist while a library call runs, see ares_channel_t.retries. */
+  len = ares_llist_len(channel->all_queries) + ares_llist_len(channel->retries);
 
   ares_channel_unlock(channel);
 

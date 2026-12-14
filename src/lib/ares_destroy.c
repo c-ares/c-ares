@@ -91,6 +91,7 @@ void ares_destroy(ares_channel_t *channel)
   assert(ares_htable_szvp_num_keys(channel->queries_by_qid) == 0);
   assert(ares_htable_u64vp_num_keys(channel->requests_by_id) == 0);
   assert(ares_llist_len(channel->requests) == 0);
+  assert(ares_llist_len(channel->retries) == 0);
   assert(ares_llist_len(channel->steps) == 0);
   assert(ares_llist_len(channel->completions) == 0);
   assert(ares_llist_len(channel->queries_waiting) == 0);
@@ -142,6 +143,7 @@ void ares_destroy(ares_channel_t *channel)
 
   ares_llist_destroy(channel->all_queries);
   ares_llist_destroy(channel->requests);
+  ares_llist_destroy(channel->retries);
   ares_llist_destroy(channel->steps);
   ares_llist_destroy(channel->completions);
   ares_llist_destroy(channel->queries_waiting);

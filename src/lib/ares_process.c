@@ -50,23 +50,18 @@ static ares_status_t process_write(ares_channel_t *channel,
 static ares_status_t process_read(ares_channel_t       *channel,
                                   ares_socket_t         read_fd,
                                   const ares_timeval_t *now);
-static ares_status_t process_timeouts(ares_channel_t       *channel,
-                                      const ares_timeval_t *now);
+static void process_timeouts(ares_channel_t       *channel,
+                             const ares_timeval_t *now);
 static ares_status_t process_answer(ares_channel_t      *channel,
                                     const unsigned char *abuf, size_t alen,
                                     ares_conn_t          *conn,
-                                    const ares_timeval_t *now,
-                                    ares_array_t        **requeue);
+                                    const ares_timeval_t *now);
 static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
                               ares_status_t failure_status);
 static ares_bool_t same_questions(const ares_query_t      *query,
                                   const ares_dns_record_t *arec);
 static void end_query(ares_server_t *server, ares_query_t *query,
                       ares_status_t status, ares_dns_record_t *dnsrec);
-static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
-                                         ares_query_t         *query,
-                                         const ares_timeval_t *now,
-                                         ares_array_t        **requeue);
 
 static void ares_query_remove_from_conn(ares_query_t *query)
 {
@@ -302,10 +297,7 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
   }
 
   if (!(flags & ARES_PROCESS_FLAG_SKIP_NON_FD)) {
-    status = process_timeouts(channel, &now);
-    if (status == ARES_ENOMEM) {
-      goto done;
-    }
+    process_timeouts(channel, &now);
 
     /* Cleanup should be done after processing timeouts as it may invalidate
      * connections.  The outermost leave runs it once the callbacks have run,
@@ -645,45 +637,33 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
   return ARES_SUCCESS;
 }
 
-/* Simple data structure to store a query that needs to be requeued with
- * optional server */
-typedef struct {
-  unsigned short qid;    /* query id */
-  size_t         serial; /* identifies the query the qid meant when this
-                          * entry was appended */
-  ares_server_t *server; /* optional */
-} ares_requeue_t;
-
-static ares_status_t ares_append_requeue(ares_array_t **requeue,
-                                         ares_query_t  *query,
-                                         ares_server_t *server)
+/*! Take a query off its connection and record that it is to be sent again,
+ *  to \a server or with normal selection.  ares_query_resend() sends it once
+ *  the processing that failed has unwound; nothing is sent from here.
+ *
+ *  The query keeps its query ID while it waits, so it keeps its active slot
+ *  and answers to it are still matched, then dropped, as it is on no
+ *  connection.  Moving the node the query already has never allocates, so
+ *  recording a retry cannot fail.
+ *
+ *  \param[in] query   Query on the wire.
+ *  \param[in] server  Server to send it to, or NULL.
+ */
+static void ares_query_set_retry(ares_query_t *query, ares_server_t *server)
 {
-  ares_requeue_t entry;
+  ares_channel_t *channel = query->channel;
 
-  if (*requeue == NULL) {
-    *requeue = ares_array_create(sizeof(ares_requeue_t), NULL);
-    if (*requeue == NULL) {
-      return ARES_ENOMEM;
-    }
-  }
+  /* What sends it runs in a region: the dispatch from the outermost leave, or
+   * the first send of the query, see ares_query_resend() */
+  assert(channel->deferred_cb_depth > 0);
 
   ares_query_remove_from_conn(query);
-
-  entry.qid    = query->qid;
-  entry.serial = query->serial;
-  entry.server = server;
-  return ares_array_insertdata_last(*requeue, &entry);
+  query->retry_server = server;
+  ares_llist_node_mvparent_last(query->node_all_queries, channel->retries);
 }
 
-/*! Is the query the caller captured still the one holding \a qid?
- *
- *  A query id is a 16-bit wire value reissued as soon as the query holding it
- *  is detached, so it names a slot rather than a query, and comparing the
- *  pointer as well does not help: the replacement is often allocated at the
- *  address the freed one had.  The serial is a channel-wide counter that is
- *  never reused. */
-static ares_bool_t ares_query_is_live(const ares_channel_t *channel,
-                                      unsigned short qid, size_t serial)
+ares_bool_t ares_query_is_live(const ares_channel_t *channel,
+                               unsigned short qid, size_t serial)
 {
   const ares_query_t *query =
     ares_htable_szvp_get_direct(channel->queries_by_qid, qid);
@@ -722,84 +702,10 @@ ares_bool_t ares_server_in_channel(const ares_channel_t *channel,
   return ARES_FALSE;
 }
 
-/* Drain the deferred requeue list iteratively.  All flush sites
- * (read_answers(), process_timeouts(), and ares_send_query()) funnel through
- * here so that retries are re-dispatched by appending to this same list and
- * looping, rather than recursing ares_requeue_query() -> ares_send_query()
- * until the stack is exhausted (issue #1043).
- *
- * A query that ends is not on this list: end_query() completes its request at
- * once, and the callback runs when the outermost library call delivers the
- * completion list.
- *
- * On return the list has been fully processed, and *requeue has been
- * destroyed and set to NULL. */
-static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
-                                        const ares_timeval_t *now,
-                                        ares_array_t        **requeue)
-{
-  ares_status_t status = ARES_SUCCESS;
-
-  if (requeue == NULL) {
-    return status;
-  }
-
-  while (*requeue != NULL && ares_array_len(*requeue) > 0) {
-    ares_query_t  *query;
-    ares_requeue_t entry;
-    ares_status_t  internal_status;
-
-    internal_status = ares_array_claim_at(&entry, sizeof(entry), *requeue, 0);
-    if (internal_status != ARES_SUCCESS) {
-      break; /* LCOV_EXCL_LINE: DefensiveCoding */
-    }
-
-    query = ares_htable_szvp_get_direct(channel->queries_by_qid, entry.qid);
-
-    /* A query id is a 16-bit wire value and generate_unique_qid() only avoids
-     * ids that are live when it runs.  Before this entry is reached, the query
-     * can end -- an earlier entry's retry fails for good, or application code
-     * run by a send cancels it -- releasing its id, and a new lookup can be
-     * handed the same id.  The lookup above would then resolve this entry to
-     * a completely different query and put an in-flight query on the wire
-     * twice.  The serial is a channel-wide counter that is never reused, so
-     * it tells the two apart. */
-    if (query == NULL || query->serial != entry.serial) {
-      continue;
-    }
-
-    /* entry.server is a raw pointer captured before this entry was reached.
-     * Application code run by an earlier send in this drain -- the socket
-     * functions -- may legally re-enter the public API, as the channel lock
-     * is recursive, and ares_set_servers*() destroys servers that are absent
-     * from the new configuration, so it may already be gone.  The query above
-     * is revalidated by qid for exactly this reason; do the same for the
-     * server, falling back to ordinary selection when it has gone. */
-    if (!ares_server_in_channel(channel, entry.server)) {
-      entry.server = NULL;
-    }
-
-    /* Re-dispatch via the internal entrypoint so any further requeues are
-     * appended back onto this same list and drained by the loop above,
-     * rather than recursing. */
-    internal_status = ares_send_query_int(entry.server, query, now, requeue);
-    /* We only care about ARES_ENOMEM */
-    if (internal_status == ARES_ENOMEM) {
-      status = ARES_ENOMEM;
-    }
-  }
-
-  ares_array_destroy(*requeue);
-  *requeue = NULL;
-
-  return status;
-}
-
 static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
 {
   ares_status_t   status;
   ares_channel_t *channel = conn->server->channel;
-  ares_array_t   *requeue = NULL;
 
   /* Process all queued answers */
   while (1) {
@@ -846,20 +752,14 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     }
 
     /* We finished reading this answer; process it */
-    status = process_answer(channel, data, data_len, conn, now, &requeue);
+    status = process_answer(channel, data, data_len, conn, now);
     if (status != ARES_SUCCESS) {
       handle_conn_error(conn, ARES_TRUE, status);
-      goto cleanup;
+      return status;
     }
 
     /* Since we processed the answer, clear the tag so space can be reclaimed */
     ares_buf_tag_clear(conn->in_buf);
-  }
-
-cleanup:
-  /* Flush requeue - re-dispatch retries iteratively and safely */
-  if (ares_flush_requeue(channel, now, &requeue) == ARES_ENOMEM) {
-    status = ARES_ENOMEM;
   }
 
   return status;
@@ -907,12 +807,9 @@ static ares_status_t process_read(ares_channel_t       *channel,
 }
 
 /* If any queries have timed out, note the timeout and move them on. */
-static ares_status_t process_timeouts(ares_channel_t       *channel,
-                                      const ares_timeval_t *now)
+static void process_timeouts(ares_channel_t *channel, const ares_timeval_t *now)
 {
   ares_slist_node_t *node;
-  ares_status_t      status  = ARES_SUCCESS;
-  ares_array_t      *requeue = NULL;
 
   /* Just keep popping off the first as this list will re-sort as things come
    * and go.  We don't want to try to rely on 'next' as some operation might
@@ -937,22 +834,8 @@ static ares_status_t process_timeouts(ares_channel_t       *channel,
      * connections to the same server. */
     conn->flags |= ARES_CONN_FLAG_NONEW;
     server_increment_failures(conn->server, query->using_tcp);
-    status =
-      ares_requeue_query(query, now, ARES_ETIMEOUT, ARES_TRUE, NULL, &requeue);
-    if (status == ARES_ENOMEM) {
-      goto done;
-    }
+    ares_requeue_query(query, ARES_ETIMEOUT, ARES_TRUE, NULL);
   }
-done:
-  /* Flush requeue - re-dispatch retries iteratively and safely */
-  if (ares_flush_requeue(channel, now, &requeue) == ARES_ENOMEM) {
-    status = ARES_ENOMEM;
-  }
-
-  if (status == ARES_ENOMEM) {
-    return ARES_ENOMEM;
-  }
-  return ARES_SUCCESS;
 }
 
 static ares_status_t rewrite_without_edns(ares_query_t *query)
@@ -1033,12 +916,9 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
 static ares_status_t process_answer(ares_channel_t      *channel,
                                     const unsigned char *abuf, size_t alen,
                                     ares_conn_t          *conn,
-                                    const ares_timeval_t *now,
-                                    ares_array_t        **requeue)
+                                    const ares_timeval_t *now)
 {
   ares_query_t      *query;
-  /* Cache these as once ares_send_query() gets called, it may end up
-   * invalidating the connection all-together */
   ares_server_t     *server  = conn->server;
   ares_dns_record_t *rdnsrec = NULL;
   ares_status_t      status;
@@ -1094,10 +974,9 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     goto cleanup;
   }
 
-  /* Validate DNS cookie in response. This function may need to requeue the
+  /* Validate DNS cookie in response. This function may record a retry of the
    * query. */
-  if (ares_cookie_validate(query, rdnsrec, conn, now, requeue) !=
-      ARES_SUCCESS) {
+  if (ares_cookie_validate(query, rdnsrec, conn, now) != ARES_SUCCESS) {
     /* Drop response and return */
     status = ARES_SUCCESS;
     goto cleanup;
@@ -1120,8 +999,9 @@ static ares_status_t process_answer(ares_channel_t      *channel,
       goto cleanup;
     }
 
-    /* Requeue to same server */
-    status = ares_append_requeue(requeue, query, server);
+    /* Retry with the same server */
+    ares_query_set_retry(query, server);
+    status = ARES_SUCCESS;
     goto cleanup;
   }
 
@@ -1133,9 +1013,8 @@ static ares_status_t process_answer(ares_channel_t      *channel,
       !(conn->flags & ARES_CONN_FLAG_TCP) &&
       !(channel->flags & ARES_FLAG_IGNTC)) {
     query->using_tcp = ARES_TRUE;
-    status           = ares_append_requeue(requeue, query, NULL);
-    /* Status will reflect success except on memory error, which is good since
-     * requeuing to TCP is ok */
+    ares_query_set_retry(query, NULL);
+    status = ARES_SUCCESS;
     goto cleanup;
   }
 
@@ -1161,15 +1040,12 @@ static ares_status_t process_answer(ares_channel_t      *channel,
       }
 
       server_increment_failures(server, query->using_tcp);
-      status =
-        ares_requeue_query(query, now, status, ARES_TRUE, rdnsrec, requeue);
-      rdnsrec = NULL; /* Free'd by ares_requeue_query() */
+      ares_requeue_query(query, status, ARES_TRUE, rdnsrec);
+      rdnsrec = NULL; /* Owned by ares_requeue_query() */
 
-      if (status != ARES_ENOMEM) {
-        /* Should any of these cause a connection termination?
-         * Maybe SERVER_FAILURE? */
-        status = ARES_SUCCESS;
-      }
+      /* Should any of these cause a connection termination?
+       * Maybe SERVER_FAILURE? */
+      status = ARES_SUCCESS;
       goto cleanup;
     }
   }
@@ -1214,18 +1090,13 @@ static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
       server, (conn->flags & ARES_CONN_FLAG_TCP) ? ARES_TRUE : ARES_FALSE);
   }
 
-  /* This will requeue any connections automatically */
+  /* Records a retry, or the end, of every query on the connection */
   ares_close_connection(conn, failure_status);
 }
 
-/* Requeue query will normally call ares_send_query() but in some circumstances
- * this needs to be delayed, so if requeue is not NULL, it will add the query
- * to the queue instead */
-ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
-                                 ares_status_t      status,
+ares_status_t ares_requeue_query(ares_query_t *query, ares_status_t status,
                                  ares_bool_t        inc_try_count,
-                                 ares_dns_record_t *dnsrec,
-                                 ares_array_t     **requeue)
+                                 ares_dns_record_t *dnsrec)
 {
   ares_channel_t *channel   = query->channel;
   size_t          max_tries = ares_slist_len(channel->servers) * channel->tries;
@@ -1247,10 +1118,8 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 
   if (query->try_count < max_tries && !query->no_retries) {
     ares_dns_record_destroy(dnsrec);
-    if (requeue != NULL) {
-      return ares_append_requeue(requeue, query, NULL);
-    }
-    return ares_send_query(NULL, query, now);
+    ares_query_set_retry(query, NULL);
+    return ARES_SUCCESS;
   }
 
   /* If we are here, all attempts to perform query failed. */
@@ -1543,32 +1412,27 @@ static ares_status_t ares_conn_query_write(ares_conn_t          *conn,
   return ares_conn_flush(conn);
 }
 
-/* Public entrypoint.  Establishes a requeue list and drives
- * ares_send_query_int() plus any retries it produces iteratively, so a chain
- * of retryable failures can never recurse until the stack is exhausted
- * (#1043). */
+static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
+                                         ares_query_t         *query,
+                                         const ares_timeval_t *now);
+
+/* A failure that leaves tries only records a retry.  ares_query_resend() sends
+ * it, from ares_request_dispatch() or from the first send's loop in
+ * ares_query_activate(), so a chain of retryable failures neither recurses
+ * (#1043) nor sends from inside the processing that caused it. */
 ares_status_t ares_send_query(ares_server_t *requested_server,
                               ares_query_t *query, const ares_timeval_t *now)
 {
   ares_channel_t *channel = query->channel;
-  ares_array_t   *requeue = NULL;
   unsigned short  qid     = query->qid;
   size_t          serial  = query->serial;
   ares_status_t   status;
 
-  status = ares_send_query_int(requested_server, query, now, &requeue);
+  status = ares_send_query_int(requested_server, query, now);
 
-  /* Drain any retries this send produced.  ares_flush_requeue() always fully
-   * processes and destroys the list (even on ENOMEM). */
-  if (ares_flush_requeue(channel, now, &requeue) == ARES_ENOMEM) {
-    status = ARES_ENOMEM;
-  }
-
-  /* A retry may have been deferred (returning ARES_SUCCESS from the append)
-   * and then terminally failed while draining, in which case the query has
-   * been freed.  Do not dereference 'query' here.  If it is no longer tracked
-   * it ended, so don't report success to the caller (which would, e.g., cause
-   * ares_send_nolock() to write to a now-freed *qid). */
+  /* Once the query is on the wire, the recovery probe and the enqueue
+   * callback run application code that may free it.  Do not dereference
+   * 'query' here, and do not report success for a query that is gone. */
   if (status == ARES_SUCCESS && !ares_query_is_live(channel, qid, serial)) {
     status = ARES_ETIMEOUT;
   }
@@ -1576,10 +1440,36 @@ ares_status_t ares_send_query(ares_server_t *requested_server,
   return status;
 }
 
+void ares_query_resend(ares_query_t *query)
+{
+  ares_channel_t *channel = query->channel;
+  ares_server_t  *server  = query->retry_server;
+  ares_timeval_t  now;
+
+  /* A query in the retry list still holds its query ID: freeing or ending it
+   * takes it off the list, so one that a reentrant call freed or replaced is
+   * never reached here.  Check it by query ID and serial all the same, as
+   * every other place that acts on a query after application code ran. */
+  assert(ares_query_is_live(channel, query->qid, query->serial));
+
+  query->retry_server = NULL;
+  ares_llist_node_mvparent_last(query->node_all_queries, channel->all_queries);
+
+  /* Recorded before application code ran: the socket functions of an earlier
+   * send may have reconfigured the servers and removed this one.  Fall back
+   * to normal selection then.  Removed servers are not freed before the
+   * outermost call unwinds, so the pointer cannot match a new server. */
+  if (!ares_server_in_channel(channel, server)) {
+    server = NULL;
+  }
+
+  ares_tvnow(&now);
+  ares_send_query(server, query, &now);
+}
+
 static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
                                          ares_query_t         *query,
-                                         const ares_timeval_t *now,
-                                         ares_array_t        **requeue)
+                                         const ares_timeval_t *now)
 {
   ares_channel_t *channel = query->channel;
   ares_server_t  *server;
@@ -1637,14 +1527,14 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
      * open; everything below reads it, including server_increment_failures()
      * on the failure paths of the switch.
      *
-     * Requeue rather than return: every exit from this function must either
-     * enqueue the query or end it, and the query is still live here -- it has
-     * not been written, is not attached to a connection, and on a first send
-     * has no timeout node, so returning would strand it forever.
+     * Record a retry rather than return: every exit from this function must
+     * either put the query on the wire, record a retry or end it, and the
+     * query is still live here -- it has not been written, is not attached to
+     * a connection, and on a first send has no timeout node, so returning
+     * would strand it forever.
      * query->conn is NULL, so this does not read through the freed server. */
     if (!ares_server_in_channel(channel, server)) {
-      return ares_requeue_query(query, now, ARES_ECONNREFUSED, ARES_TRUE, NULL,
-                                requeue);
+      return ares_requeue_query(query, ARES_ECONNREFUSED, ARES_TRUE, NULL);
     }
 
     switch (status) {
@@ -1657,7 +1547,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
       case ARES_ECONNREFUSED:
       case ARES_EBADFAMILY:
         server_increment_failures(server, query->using_tcp);
-        return ares_requeue_query(query, now, status, ARES_TRUE, NULL, requeue);
+        return ares_requeue_query(query, status, ARES_TRUE, NULL);
 
       /* Anything else is not retryable, likely ENOMEM */
       default:
@@ -1696,18 +1586,17 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
     case ARES_ECONNREFUSED:
     case ARES_EBADFAMILY:
       handle_conn_error(conn, ARES_TRUE, status);
-      /* handle_conn_error() -> ares_close_connection() ->
-       * ares_requeue_queries() walks conn->queries_to_conn and may terminally
-       * end other queries on this connection.  If one of their callbacks
-       * reentrantly calls ares_cancel(), this query is freed too -- it is still
-       * linked in all_queries, since it only joins conn->queries_to_conn on the
-       * success path below.  Re-check liveness by the qid captured at entry
-       * rather than dereferencing a possibly-freed query.  Mirrors the guard in
-       * ares_send_query(). */
+      /* handle_conn_error() -> ares_close_connection() closes the socket with
+       * the application's close function, which may reentrantly call
+       * ares_cancel() and free this query too -- it is not on
+       * conn->queries_to_conn, which it only joins on the success path below,
+       * so the close does not record a retry for it.  Re-check liveness by the
+       * qid captured at entry rather than dereferencing a possibly-freed
+       * query.  Mirrors the guard in ares_send_query(). */
       if (!ares_query_is_live(channel, qid, serial)) {
         return ARES_ECONNREFUSED;
       }
-      status = ares_requeue_query(query, now, status, ARES_TRUE, NULL, requeue);
+      status = ares_requeue_query(query, status, ARES_TRUE, NULL);
       if (status == ARES_ETIMEOUT) {
         status = ARES_ECONNREFUSED;
       }
@@ -1715,8 +1604,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
 
     default:
       server_increment_failures(server, query->using_tcp);
-      status = ares_requeue_query(query, now, status, ARES_TRUE, NULL, requeue);
-      return status;
+      return ares_requeue_query(query, status, ARES_TRUE, NULL);
   }
 
   timeplus = ares_calc_query_timeout(query, server, now);

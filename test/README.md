@@ -32,9 +32,9 @@ Test types
    strings, data structures, DNS record internals).
  - `ares-test-mock.cc`, `ares-test-mock-et.cc` (event thread),
    `ares-test-mock-ai.cc` (getaddrinfo), `ares-test-mock-queue.cc`
-   (request queue limits) — integration tests against a mock DNS server
-   with crafted responses; `dns-proto.h` provides C++ packet-builder
-   helpers.
+   (request queue limits), `ares-test-mock-retry.cc` (retries, failover
+   and requeue) — integration tests against a mock DNS server with crafted
+   responses; `dns-proto.h` provides C++ packet-builder helpers.
  - `ares-test-init.cc` — configuration/init, including the container
    tests.
  - `ares-test-parse-*.cc` — legacy `ares_parse_*_reply` API tests.

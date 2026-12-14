@@ -233,8 +233,10 @@ struct ares_query {
    */
   ares_slist_node_t   *node_queries_by_timeout;
   ares_llist_node_t   *node_queries_to_conn;
-  /*! In ares_channel_t.all_queries until the query ends.  If it ends with a
-   *  continuation still to run, the node moves to ares_channel_t.steps. */
+  /*! In ares_channel_t.all_queries until the query ends.  Moves to
+   *  ares_channel_t.retries while the query waits to be sent again, and back
+   *  when it is.  If the query ends with a continuation still to run, it moves
+   *  to ares_channel_t.steps. */
   ares_llist_node_t   *node_all_queries;
   /*! In ares_request_t.queries of the request that owns this query */
   ares_llist_node_t   *node_request;
@@ -255,6 +257,10 @@ struct ares_query {
    *  ares_channel_t.steps.  The response is owned. */
   ares_status_t        step_status;
   ares_dns_record_t   *step_dnsrec;
+
+  /*! Server to send the query to again, or NULL for normal selection.  Only
+   *  set while the query is in ares_channel_t.retries. */
+  ares_server_t       *retry_server;
 
   /* connection handle query is associated with */
   ares_conn_t         *conn;
@@ -341,6 +347,14 @@ struct ares_channeldata {
   /*! Queries waiting for an active slot, oldest first.  Promoted by
    *  ares_request_promote() from the outermost ares_deferred_cb_leave(). */
   ares_llist_t        *queries_waiting;
+  /*! Queries to send again, oldest first.  Answer, timeout and
+   *  connection-close processing only record a retry here, see
+   *  ares_requeue_query().  ares_request_dispatch() sends them from the
+   *  outermost ares_deferred_cb_leave(), except that the first send of a query
+   *  sends that query's own retries before it returns, see
+   *  ares_query_resend().  Such a query keeps its query ID, and so its active
+   *  slot, while it waits. */
+  ares_llist_t        *retries;
   /*! Maximum number of queries on the wire, recovery probes excluded.  0 means
    *  unlimited. */
   size_t               queue_max_active;
@@ -487,14 +501,69 @@ struct ares_channeldata {
 /* Does the domain end in ".onion" or ".onion."? Case-insensitive. */
 ares_bool_t ares_is_onion_domain(const char *name);
 
-/* Returns one of the normal ares status codes like ARES_SUCCESS */
-ares_status_t ares_send_query(ares_server_t *requested_server /* Optional */,
+/*! Send a query that holds a query ID: pick the server, write the query to a
+ *  connection and start its timeout.  A failure that leaves tries ends in a
+ *  retry recorded with ares_requeue_query(), so nothing is sent again from
+ *  here.  Runs the application's socket functions.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region, and never from
+ *  answer, timeout or connection-close processing.
+ *
+ *  \param[in] requested_server  Server to use, or NULL for normal selection.
+ *  \param[in] query             Query to send.
+ *  \param[in] now               Current time.
+ *  \return ARES_SUCCESS if the query is on the wire or waits to be sent
+ *          again.  Otherwise it has ended, or a reentrant call freed it, and
+ *          must not be touched.
+ */
+ares_status_t ares_send_query(ares_server_t *requested_server,
                               ares_query_t *query, const ares_timeval_t *now);
-ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
-                                 ares_status_t      status,
+
+/*! Record the outcome of a failed try.  If the query has tries left, take it
+ *  off its connection and record a retry in ares_channel_t.retries, sent
+ *  again later with normal server selection, never from inside the processing
+ *  that failed.  The query keeps its query ID, and so its active slot.
+ *  Otherwise end it with its error.  Never sends and never allocates.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in] query          Query that failed.
+ *  \param[in] status         Why it failed, kept as its error.  ARES_SUCCESS
+ *                            keeps the error it already has.
+ *  \param[in] inc_try_count  Whether this counts as a try.
+ *  \param[in] dnsrec         Response that caused the failure, or NULL.
+ *                            Ownership is taken.
+ *  \return ARES_SUCCESS if a retry was recorded, ARES_ETIMEOUT if the query
+ *          ended.
+ */
+ares_status_t ares_requeue_query(ares_query_t *query, ares_status_t status,
                                  ares_bool_t        inc_try_count,
-                                 ares_dns_record_t *dnsrec,
-                                 ares_array_t     **requeue);
+                                 ares_dns_record_t *dnsrec);
+
+/*! Is the query the caller captured still the one holding \a qid?
+ *
+ *  A query id is a 16-bit wire value reissued as soon as the query holding it
+ *  is detached, so it names a slot rather than a query, and comparing the
+ *  pointer as well does not help: the replacement is often allocated at the
+ *  address the freed one had.  The serial is a channel-wide counter that is
+ *  never reused.
+ *
+ *  \param[in] channel  Initialized ares channel.  Lock must be held.
+ *  \param[in] qid      Query ID captured from the query.
+ *  \param[in] serial   ares_query_t.serial captured with it.
+ *  \return ARES_TRUE if that query still holds the query ID.
+ */
+ares_bool_t ares_query_is_live(const ares_channel_t *channel,
+                               unsigned short qid, size_t serial);
+
+/*! Send a query from ares_channel_t.retries again.  Called by
+ *  ares_request_dispatch() for the head of the list, and by the first send of
+ *  a query for that query's own retries, wherever it is in the list.  Neither
+ *  runs inside answer, timeout or connection-close processing.
+ *
+ *  \param[in] query  Query in ares_channel_t.retries.
+ */
+void ares_query_resend(ares_query_t *query);
 
 /*! Count the number of labels (dots+1) in a domain */
 size_t ares_name_label_cnt(const char *name);
@@ -739,13 +808,14 @@ ares_bool_t ares_request_can_promote(const ares_channel_t *channel);
  */
 void ares_request_promote(ares_channel_t *channel);
 
-/*! Run the continuations of ended transactions and the callbacks of completed
- *  requests, each in the order they were queued, and free each request after
- *  its callback.  Continuations run first, as they belong to lookups that
- *  have not ended yet.  Once neither is left, promote waiting queries into the
- *  active slots that are free.  Whatever a continuation, callback or promotion
- *  queues runs in this same loop.  Called only from the shared
- *  deferred-callback flush.
+/*! Send the queries that recorded a retry, run the continuations of ended
+ *  transactions and the callbacks of completed requests, each in the order
+ *  they were queued, and free each request after its callback.  Retries run
+ *  first, as their queries are still on the wire, then continuations, as they
+ *  belong to lookups that have not ended yet.  Once none of these is left,
+ *  promote waiting queries into the active slots that are free.  Whatever a
+ *  retry, continuation, callback or promotion queues runs in this same loop.
+ *  Called only from the shared deferred-callback flush.
  *
  *  \param[in] channel  Initialized ares channel.
  */
@@ -1228,8 +1298,8 @@ ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
 void ares_cookie_reset_client(ares_server_t *server);
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
-                                   ares_conn_t *conn, const ares_timeval_t *now,
-                                   ares_array_t **requeue);
+                                   ares_conn_t             *conn,
+                                   const ares_timeval_t    *now);
 
 ares_status_t ares_channel_threading_init(ares_channel_t *channel);
 void ares_channel_threading_destroy(ares_channel_t *channel);

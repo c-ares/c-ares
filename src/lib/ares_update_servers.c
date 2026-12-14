@@ -804,9 +804,10 @@ static ares_bool_t ares_servers_remove_stale(ares_channel_t *channel,
 
   /* Re-read from the head each pass rather than caching the next node.
    * ares_slist_node_destroy() below reaches application callbacks, by way of
-   * ares_destroy_server() -> ares_close_sockets() -> ares_requeue_queries(),
-   * and a nested reconfiguration from one of those destroys the remaining
-   * stale servers -- including whichever one a cached pointer referred to. */
+   * ares_destroy_server() -> ares_close_sockets() and the application's close
+   * function, and a nested reconfiguration from one of those destroys the
+   * remaining stale servers -- including whichever one a cached pointer
+   * referred to. */
   while (snode != NULL) {
     const ares_server_t *server = ares_slist_node_val(snode);
 
