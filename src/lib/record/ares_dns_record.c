@@ -1098,11 +1098,7 @@ ares_status_t ares_dns_rr_del_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
 ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
                                    const unsigned char *val, size_t len)
 {
-  ares_status_t       status;
-  ares_dns_datatype_t datatype = ares_dns_rr_key_datatype(key);
-  ares_bool_t         is_nullterm =
-    (datatype == ARES_DATATYPE_ABINP) ? ARES_TRUE : ARES_FALSE;
-  size_t                   alloclen;
+  ares_status_t            status;
   unsigned char           *temp;
   ares_dns_multistring_t **strs;
 
@@ -1114,10 +1110,9 @@ ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     return ARES_EFORMERR;
   }
 
-  if (is_nullterm && len == SIZE_MAX) {
+  if (len == SIZE_MAX) {
     return ARES_ENOMEM;
   }
-  alloclen = is_nullterm ? len + 1 : len;
 
   strs = ares_dns_rr_data_ptr(dns_rr, key, NULL);
   if (strs == NULL) {
@@ -1131,18 +1126,16 @@ ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     }
   }
 
-  temp = ares_malloc(alloclen);
+  /* Allocate one extra zeroed byte so the value is always NUL-terminated
+   * without an indexed terminator write, and an empty value never depends
+   * on a zero-size allocation returning non-NULL */
+  temp = ares_malloc_zero(len + 1);
   if (temp == NULL) {
     return ARES_ENOMEM;
   }
 
   if (len != 0) {
     memcpy(temp, val, len);
-  }
-
-  /* NULL-term ABINP */
-  if (is_nullterm) {
-    temp[len] = 0;
   }
 
   status = ares_dns_multistring_add_own(*strs, temp, len);
@@ -1417,12 +1410,7 @@ ares_status_t ares_dns_rr_set_bin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
 {
   ares_status_t       status;
   ares_dns_datatype_t datatype = ares_dns_rr_key_datatype(key);
-  ares_bool_t         is_nullterm =
-    (datatype == ARES_DATATYPE_BINP || datatype == ARES_DATATYPE_ABINP)
-      ? ARES_TRUE
-      : ARES_FALSE;
-  size_t         alloclen;
-  unsigned char *temp;
+  unsigned char      *temp;
 
   if (datatype != ARES_DATATYPE_BIN && datatype != ARES_DATATYPE_BINP &&
       datatype != ARES_DATATYPE_ABINP) {
@@ -1433,24 +1421,20 @@ ares_status_t ares_dns_rr_set_bin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     return ARES_EFORMERR;
   }
 
-  if (is_nullterm && len == SIZE_MAX) {
+  if (len == SIZE_MAX) {
     return ARES_ENOMEM;
   }
-  alloclen = is_nullterm ? len + 1 : len;
 
-  temp = ares_malloc(alloclen);
-
+  /* Allocate one extra zeroed byte so BINP/ABINP values are always
+   * NUL-terminated without an indexed terminator write, and an empty
+   * value never depends on a zero-size allocation returning non-NULL */
+  temp = ares_malloc_zero(len + 1);
   if (temp == NULL) {
     return ARES_ENOMEM;
   }
 
   if (len != 0) {
     memcpy(temp, val, len);
-  }
-
-  /* NULL-term BINP */
-  if (is_nullterm) {
-    temp[len] = 0;
   }
 
   status = ares_dns_rr_set_bin_own(dns_rr, key, temp, len);
@@ -1610,21 +1594,19 @@ ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
   ares_status_t  status;
 
   if (val != NULL) {
-    size_t alloclen;
-
     if (val_len == SIZE_MAX) {
       return ARES_ENOMEM;
     }
-    alloclen = val_len + 1;
 
-    temp = ares_malloc(alloclen);
+    /* Allocate one extra zeroed byte so the value is always
+     * NUL-terminated without an indexed terminator write */
+    temp = ares_malloc_zero(val_len + 1);
     if (temp == NULL) {
       return ARES_ENOMEM;
     }
     if (val_len != 0) {
       memcpy(temp, val, val_len);
     }
-    temp[val_len] = 0;
   } else if (val_len != 0) {
     return ARES_EFORMERR;
   }

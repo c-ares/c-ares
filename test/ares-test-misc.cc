@@ -225,6 +225,61 @@ TEST_F(LibraryTest, RecordDuplicateNull) {
   EXPECT_EQ(ares_dns_record_duplicate(NULL), nullptr);
 }
 
+TEST_F(LibraryTest, DnsBinOptSetters)
+{
+  ares_dns_record_t   *dnsrec = nullptr;
+  ares_dns_rr_t       *rr     = nullptr;
+  const unsigned char  val[]  = { 'a', 0x00, 'b', 0xFF };
+  const unsigned char *out;
+  size_t               len = 0;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x4242, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+
+  /* BIN setter preserves embedded NUL bytes and explicit length */
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "ds.example.com",
+                            ARES_REC_TYPE_DS, ARES_CLASS_IN, 60));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_bin(rr, ARES_RR_DS_DIGEST, val, sizeof(val)));
+  out = ares_dns_rr_get_bin(rr, ARES_RR_DS_DIGEST, &len);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(sizeof(val), len);
+  EXPECT_EQ(0, memcmp(val, out, sizeof(val)));
+
+  /* Empty BIN value is accepted and reads back as zero length */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_DS_DIGEST,
+                                              (const unsigned char *)"", 0));
+  out = ares_dns_rr_get_bin(rr, ARES_RR_DS_DIGEST, &len);
+  EXPECT_NE(nullptr, out);
+  EXPECT_EQ((size_t)0, len);
+
+  /* OPT setter round-trips its value; NULL/0 stores an empty option */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_NSID,
+                                val, sizeof(val)));
+  EXPECT_EQ((size_t)1, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ(ARES_OPT_PARAM_NSID,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &out, &len));
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(sizeof(val), len);
+  EXPECT_EQ(0, memcmp(val, out, sizeof(val)));
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS,
+                                ARES_OPT_PARAM_EDNS_CLIENT_SUBNET, nullptr, 0));
+  EXPECT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ(ARES_OPT_PARAM_EDNS_CLIENT_SUBNET,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 1, &out, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, InetNtoP) {
   struct in_addr addr;
   addr.s_addr = htonl(0x01020304);
