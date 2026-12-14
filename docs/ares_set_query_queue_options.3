@@ -56,16 +56,22 @@ The \fImerge\fP parameter is \fBARES_TRUE\fP by default.  The channel then
 sends a single query for QUERY requests that are identical and outstanding at
 the same time, whether they wait or are on the wire, and every caller gets the
 answer.  Requests are identical if they differ in nothing but the query ID: the
-name, class, type, flags, EDNS data and options all have to match.  Requests of
-any other opcode, such as UPDATE, and requests that are sent to a particular
-server, are never merged.  Merging does not need the query cache.  A change to
-the server list or \fIares_reinit(3)\fP stops later requests from joining the
-queries that are outstanding then.  Set \fImerge\fP to \fBARES_FALSE\fP to get
-one query for each request, for example to count packets or to use
+name and its case, class, type, flags, EDNS data and options all have to match.
+Requests of any other opcode, such as UPDATE, and requests that are sent to a
+particular server, are never merged.  Merging does not need the query cache.  A
+request that joins a query already on the wire gets the tries that query has
+left.  A call that sets the server list, even to the same servers,
+\fIares_reinit(3)\fP and \fIares_reinit_after_restore(3)\fP stop later
+requests from joining the queries that are outstanding then.  The requests
+that already share such a query keep it.  Set \fImerge\fP to \fBARES_FALSE\fP
+to get one query for each request, for example to count packets or to use
 \fBARES_OPT_ROTATE\fP for each request.
 .PP
 Callers that share a query get its query ID, so a query ID does not identify
-one caller.  They also get the same answer, status and timeout count.
+one caller.  They also get the same answer, status and timeout count.  The
+callbacks get the same response, which is valid until the callback returns,
+as for any response.  With \fBARES_FLAG_DNS0x20\fP, the case of the name in
+the response is the random case of the shared query.
 .PP
 The queue options can only be changed while the channel is idle.  The channel
 is idle if no lookup that the application started is outstanding, waiting ones

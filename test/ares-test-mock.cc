@@ -800,6 +800,10 @@ class MockUDPMaxQueriesTest
 };
 
 TEST_P(MockUDPMaxQueriesTest, GetHostByNameParallelLookups) {
+  /* Counts the sockets the queries rotate through, so every query must go on
+   * the wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -5781,6 +5785,10 @@ static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
   d->sock.stream = s;
   FakeSockInit(chan, &d->sock, ARES_FLAG_USEVC, 0, false);
   ASSERT_NE(nullptr, *chan);
+  /* Every query must go on the wire as its own frame: identical queries would
+   * otherwise share one. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(*chan, 0, 0, ARES_FALSE));
 
   for (i = 0; i < nqueries; i++) {
     ares_query_dnsrec(*chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,

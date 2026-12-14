@@ -291,6 +291,7 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
   ares_timeval_t     now;
   ares_status_t      status;
   ares_dns_record_t *dnsrec_resp = NULL;
+  ares_bool_t        joined;
 
   /* A composite lookup can start several transactions in one go, and sending
    * one runs the application's socket functions, which may call ares_cancel()
@@ -369,6 +370,31 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
     goto fail;
   }
 
+  /* Set before a join: it is the wish of this request, which
+   * ares_query_retry_wanted() reads for every owner of a shared
+   * transaction. */
+  if (flags & ARES_SEND_FLAG_NORETRY) {
+    query->no_retries = ARES_TRUE;
+  }
+
+  /* Join an identical transaction rather than send another.  DNS UPDATE
+   * (RFC 2136) and the other opcodes change state or are not identified by
+   * their question, so each must reach the server.  A recovery probe must
+   * reach the server it names.  The key is taken before DNS 0x20 changes the
+   * case of the name: each transaction gets its own random case, so whoever
+   * joins shares the case of the query on the wire, against which the answer
+   * is matched. */
+  if (channel->queue_merge && server == NULL &&
+      ares_dns_record_get_opcode(dnsrec) == ARES_OPCODE_QUERY) {
+    status = ares_query_merge(query, flags, &joined, qid);
+    if (status != ARES_SUCCESS) {
+      goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (joined) {
+      return ARES_SUCCESS;
+    }
+  }
+
   if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
     status = ares_apply_dns0x20(channel, query->query);
     if (status != ARES_SUCCESS) {
@@ -378,10 +404,6 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
 
   /* Initialize query status. */
   query->try_count = 0;
-
-  if (flags & ARES_SEND_FLAG_NORETRY) {
-    query->no_retries = ARES_TRUE;
-  }
 
   query->error_status = ARES_SUCCESS;
   query->timeouts     = 0;

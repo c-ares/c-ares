@@ -516,7 +516,7 @@ static ares_bool_t ai_has_ipv4(struct ares_addrinfo *ai)
 
 /* Continuation of one of the lookup's A or AAAA queries */
 static void host_callback(void *arg, ares_status_t status, size_t timeouts,
-                          ares_dns_record_t *dnsrec)
+                          const ares_dns_record_t *dnsrec)
 {
   struct host_query *hquery         = (struct host_query *)arg;
   ares_status_t      addinfostatus  = ARES_SUCCESS;
@@ -585,7 +585,6 @@ static void host_callback(void *arg, ares_status_t status, size_t timeouts,
   }
 
   /* at this point we keep on waiting for the next query to finish */
-  ares_dns_record_destroy(dnsrec);
 }
 
 /* Per POSIX getaddrinfo(), when no node/hostname is provided the returned

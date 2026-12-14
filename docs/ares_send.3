@@ -59,6 +59,11 @@ to populate the query id as it was placed on the wire.
 The query id is not written while the query waits for an active slot because of
 the limits set with \fIares_set_query_queue_options(3)\fP, as it has none until it
 goes on the wire.
+By default, identical QUERY requests that are outstanding at the same time
+share one query on the wire, see \fIares_set_query_queue_options(3)\fP.  Each
+caller then gets the query id of that shared query, and its callback gets the
+same response, status and timeout count.  Thus a query id is not unique per
+caller and must not be used to tell callers apart.
 
 The \fIares_send_dnsrec(3)\fP function returns an \fIares_status_t\fP response
 code.  This may be useful to know that the query was enqueued properly.  The

@@ -330,6 +330,10 @@ class MockUDPEventThreadMaxQueriesTest
 };
 
 TEST_P(MockUDPEventThreadMaxQueriesTest, GetHostByNameParallelLookups) {
+  /* Counts the sockets the queries rotate through, so every query must go on
+   * the wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))

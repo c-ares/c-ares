@@ -71,16 +71,22 @@ static void squery_deliver(void *arg, ares_status_t status, size_t timeouts,
   ares_free(squery);
 }
 
-/* End a search query.  The request takes over dnsrec, and the callback gets
- * it. */
-static void end_squery(struct search_query *squery, ares_status_t status,
-                       ares_dns_record_t *dnsrec)
+/* End a search query without a response */
+static void end_squery(struct search_query *squery, ares_status_t status)
 {
-  ares_request_complete(squery->request, status, squery->timeouts, dnsrec);
+  ares_request_complete(squery->request, status, squery->timeouts, NULL);
+}
+
+/* End a search query from its continuation.  The callback gets the response
+ * the continuation got. */
+static void end_squery_response(struct search_query *squery,
+                                ares_status_t        status)
+{
+  ares_request_complete_step(squery->request, status, squery->timeouts);
 }
 
 static void search_callback(void *arg, ares_status_t status, size_t timeouts,
-                            ares_dns_record_t *dnsrec);
+                            const ares_dns_record_t *dnsrec);
 
 /* Send the query for the next name in the search list.  Every outcome is
  * taken care of, see ares_request_send(). */
@@ -91,7 +97,7 @@ static ares_status_t ares_search_next(struct search_query *squery)
   status = ares_dns_record_query_set_name(
     squery->dnsrec, 0, squery->names[squery->next_name_idx++]);
   if (status != ARES_SUCCESS) {
-    end_squery(squery, status, NULL);
+    end_squery(squery, status);
     return status;
   }
 
@@ -103,7 +109,7 @@ static ares_status_t ares_search_next(struct search_query *squery)
  * and ares_destroy() end the request directly, and with it the query, so the
  * query never ends with their status. */
 static void search_callback(void *arg, ares_status_t status, size_t timeouts,
-                            ares_dns_record_t *dnsrec)
+                            const ares_dns_record_t *dnsrec)
 {
   struct search_query *squery = (struct search_query *)arg;
   ares_status_t        mystatus;
@@ -127,17 +133,14 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
       /* Issue #852, systemd-resolved may return SERVFAIL or REFUSED on a
        * single label domain name. */
       if (ares_name_label_cnt(squery->names[squery->next_name_idx - 1]) != 1) {
-        end_squery(squery, mystatus, dnsrec);
+        end_squery_response(squery, mystatus);
         return;
       }
       break;
     default:
-      end_squery(squery, mystatus, dnsrec);
+      end_squery_response(squery, mystatus);
       return;
   }
-
-  /* Not handed to the application */
-  ares_dns_record_destroy(dnsrec);
 
   /* If we ever get ARES_ENODATA along the way, record that; if the search
    * should run to the very end and we got at least one ARES_ENODATA,
@@ -156,11 +159,11 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
 
   /* We have no more domains to search, return an appropriate response. */
   if (mystatus == ARES_ENOTFOUND && squery->ever_got_nodata) {
-    end_squery(squery, ARES_ENODATA, NULL);
+    end_squery(squery, ARES_ENODATA);
     return;
   }
 
-  end_squery(squery, mystatus, NULL);
+  end_squery(squery, mystatus);
 }
 
 /* Determine if the domain should be looked up as-is, or if it is eligible
@@ -416,7 +419,7 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   return ares_search_next(squery);
 
 fail:
-  end_squery(squery, status, NULL);
+  end_squery(squery, status);
   return status;
 }
 

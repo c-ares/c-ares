@@ -315,6 +315,12 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  channel->queries_by_merge_key = ares_htable_binvp_create(NULL);
+  if (channel->queries_by_merge_key == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
   channel->requests_by_id = ares_htable_u64vp_create(NULL);
   if (channel->requests_by_id == NULL) {
     status = ARES_ENOMEM;
@@ -472,6 +478,10 @@ ares_status_t ares_reinit(ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
+  /* A request made from now on does not join a transaction started before,
+   * even if a reinit is already in process. */
+  channel->merge_generation++;
+
   /* If a reinit is already in process, lets not do it again. Or if we are
    * shutting down, skip. */
   if (!channel->sys_up || channel->reinit_pending) {
@@ -527,6 +537,11 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
   ares_channel_lock(channel);
 
   ares_rand_state_reinit(channel->rand_state);
+
+  /* As ares_reinit(): a request made from now on does not join a transaction
+   * started before, which another restored copy may answer on the shared
+   * source port. */
+  channel->merge_generation++;
 
   ares_deferred_cb_enter(channel);
 

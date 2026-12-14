@@ -863,6 +863,11 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
    * nested reconfiguration is distinguishable from our own work. */
   channel->servers_generation++;
 
+  /* A request made from now on does not join a transaction started with the
+   * old server list, so a shared answer always comes from the current one.
+   * The transactions themselves go on for the requests that share them. */
+  channel->merge_generation++;
+
   /* NOTE: a NULL or zero entry server list is considered valid due to
    *       real-world people needing support for this for their test harnesses
    */

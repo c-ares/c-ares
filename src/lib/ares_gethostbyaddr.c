@@ -56,7 +56,7 @@ struct addr_query {
 
 static void next_lookup(struct addr_query *aquery);
 static void addr_callback(void *arg, ares_status_t status, size_t timeouts,
-                          ares_dns_record_t *dnsrec);
+                          const ares_dns_record_t *dnsrec);
 static void end_aquery(struct addr_query *aquery, ares_status_t status,
                        struct hostent *host);
 static ares_status_t file_lookup(ares_channel_t         *channel,
@@ -193,7 +193,7 @@ static void next_lookup(struct addr_query *aquery)
  * end the request directly, and with it the query, so the query never ends
  * with their status. */
 static void addr_callback(void *arg, ares_status_t status, size_t timeouts,
-                          ares_dns_record_t *dnsrec)
+                          const ares_dns_record_t *dnsrec)
 {
   struct addr_query *aquery = (struct addr_query *)arg;
   struct hostent    *host;
@@ -215,7 +215,6 @@ static void addr_callback(void *arg, ares_status_t status, size_t timeouts,
   } else {
     next_lookup(aquery);
   }
-  ares_dns_record_destroy(dnsrec);
 }
 
 static void end_aquery(struct addr_query *aquery, ares_status_t status,

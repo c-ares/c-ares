@@ -1116,7 +1116,7 @@ ares_status_t ares_requeue_query(ares_query_t *query, ares_status_t status,
     query->try_count++;
   }
 
-  if (query->try_count < max_tries && !query->no_retries) {
+  if (query->try_count < max_tries && ares_query_retry_wanted(query)) {
     ares_dns_record_destroy(dnsrec);
     ares_query_set_retry(query, NULL);
     return ARES_SUCCESS;
@@ -1730,6 +1730,15 @@ void ares_detach_query(ares_query_t *query)
       channel->num_probes--;
     }
   }
+
+  /* No new request can join it from now on.  The key is the query's own:
+   * only a query that found no transaction under it registers it. */
+  if (query->merge_key != NULL) {
+    ares_htable_binvp_remove(channel->queries_by_merge_key, query->merge_key,
+                             query->merge_key_len);
+    ares_free(query->merge_key);
+    query->merge_key = NULL;
+  }
 }
 
 static void end_query(ares_server_t *server, ares_query_t *query,
@@ -1752,6 +1761,8 @@ static void end_query(ares_server_t *server, ares_query_t *query,
 
 void ares_free_query(ares_query_t *query)
 {
+  /* A transaction shared with other requests goes on for them */
+  query = ares_query_share_leave(query);
   ares_detach_query(query);
   /* Wherever the query is listed: all_queries, or the queue of continuations
    * still to run. */
