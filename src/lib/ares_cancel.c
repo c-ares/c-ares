@@ -69,13 +69,13 @@ void ares_cancel(ares_channel_t *channel)
        * before running user code.  Otherwise a reentrant teardown from
        * within the callback -- ares_set_servers_csv(), or a new query
        * hitting a connection error -- still finds this query, ends it a
-       * second time and frees it, and the ares_free_query() below then
+       * second time and frees it, and the ares_request_free() below then
        * double-frees. */
       ares_detach_query(query);
 
       /* NOTE: its possible this may enqueue new queries */
-      query->callback(query->arg, ARES_ECANCELLED, 0, NULL);
-      ares_free_query(query);
+      query->request->callback(query->request->arg, ARES_ECANCELLED, 0, NULL);
+      ares_request_free(query->request);
     }
   }
 

@@ -828,11 +828,11 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
         /* Detach the query from all lookup lists BEFORE invoking the callback.
          * Otherwise a reentrant ares_cancel() from within the callback would
          * find this query still linked in all_queries/queries_by_qid, free it,
-         * and the ares_free_query() below would then double-free it. */
+         * and the ares_request_free() below would then double-free it. */
         ares_detach_query(query);
-        query->callback(query->arg, entry.status, query->timeouts,
-                        entry.dnsrec);
-        ares_free_query(query);
+        query->request->callback(query->request->arg, entry.status,
+                                 query->timeouts, entry.dnsrec);
+        ares_request_free(query->request);
       }
       ares_dns_record_destroy(entry.dnsrec);
     }
@@ -1887,7 +1887,7 @@ void ares_detach_query(ares_query_t *query)
   ares_query_remove_from_conn(query);
   /* Only release the qid slot if it is still ours.  A query detached before
    * its callback can have its qid reissued to a lookup started from within
-   * that callback, and the ares_free_query() that follows detaches a second
+   * that callback, and the ares_request_free() that follows detaches a second
    * time -- which would otherwise evict the new lookup instead. */
   if (ares_htable_szvp_get_direct(query->channel->queries_by_qid, query->qid) ==
       query) {
@@ -1895,6 +1895,12 @@ void ares_detach_query(ares_query_t *query)
   }
   ares_llist_node_destroy(query->node_all_queries);
   query->node_all_queries = NULL;
+  /* The request leaves the table before any callback runs, so a lookup of its
+   * ID from inside the callback is a miss.  NULL only for a transaction that
+   * ares_send_nolock() failed to build before it created the request. */
+  if (query->request != NULL) {
+    ares_request_unlink(query->request);
+  }
 }
 
 static void end_query(ares_channel_t *channel, ares_server_t *server,
@@ -1917,7 +1923,7 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
 
   /* Detach from all lookup lists before the callback, otherwise a reentrant
    * ares_cancel() from within it would find this query still linked, free it,
-   * and the ares_free_query() below would double-free.  Mirrors
+   * and the ares_request_free() below would double-free.  Mirrors
    * ares_flush_requeue() for every synchronous path that reaches here with a
    * NULL requeue: connection teardown via handle_conn_error(), and server
    * removal via ares_servers_update() and ares_destroy_servers_state(), both
@@ -1926,8 +1932,9 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
   ares_detach_query(query);
 
   /* Invoke the callback. */
-  query->callback(query->arg, status, query->timeouts, dnsrec);
-  ares_free_query(query);
+  query->request->callback(query->request->arg, status, query->timeouts,
+                           dnsrec);
+  ares_request_free(query->request);
 
   /* Check and notify if no other queries are enqueued on the channel.  This
    * must come after the callback and freeing the query for 2 reasons.
@@ -1941,9 +1948,6 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
 void ares_free_query(ares_query_t *query)
 {
   ares_detach_query(query);
-  /* Zero out some important stuff, to help catch bugs */
-  query->callback = NULL;
-  query->arg      = NULL;
   /* Deallocate the memory associated with the query */
   ares_dns_record_destroy(query->query);
   ares_free(query->qcache_key);

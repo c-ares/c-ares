@@ -318,6 +318,13 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  channel->requests_by_id = ares_htable_u64vp_create(NULL);
+  if (channel->requests_by_id == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+  channel->next_request_id = 1;
+
   channel->queries_by_timeout =
     ares_slist_create(channel->rand_state, ares_query_timeout_cmp_cb, NULL);
   if (channel->queries_by_timeout == NULL) {

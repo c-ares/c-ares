@@ -38,8 +38,13 @@
 #  include <unistd.h>
 #endif
 
+#include <set>
 #include <sstream>
 #include <vector>
+
+extern "C" {
+#include "ares_private.h"
+}
 
 using testing::InvokeWithoutArgs;
 using testing::DoAll;
@@ -7792,6 +7797,369 @@ std::string PrintFamily(const testing::TestParamInfo<int> &info)
   name += af_tostr(info.param);
   return name;
 }
+
+#ifndef CARES_SYMBOL_HIDING
+// Request objects: each public send/query call creates a request that the
+// channel owns, keyed by a 64-bit ID that is never reused.  A request leaves
+// the channel's table before its callback runs, so a stale ID is a lookup
+// miss.
+
+struct RequestIdArg {
+  ares_channel_t *channel;
+  ares_uint64_t   id;
+  int             calls;
+  ares_status_t   status;
+  bool            found_in_callback;
+  // channel->next_request_id as the callback saw it: equal to id when the
+  // request had not been created yet, id + 1 when it had.
+  ares_uint64_t   next_id_in_callback;
+  // Set to start another query from inside the callback.
+  bool            resubmit;
+  ares_uint64_t   resubmit_id;
+};
+
+static void IgnoreCallback(void *data, ares_status_t status, size_t timeouts,
+                           const ares_dns_record_t *dnsrec)
+{
+  (void)data;
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+}
+
+static void RequestIdCallback(void *data, ares_status_t status, size_t timeouts,
+                              const ares_dns_record_t *dnsrec)
+{
+  RequestIdArg *arg = (RequestIdArg *)data;
+  (void)timeouts;
+  (void)dnsrec;
+  arg->calls++;
+  arg->status            = status;
+  arg->found_in_callback = (ares_request_find(arg->channel, arg->id) != NULL);
+  arg->next_id_in_callback = arg->channel->next_request_id;
+  if (arg->resubmit) {
+    arg->resubmit    = false;
+    arg->resubmit_id = arg->channel->next_request_id;
+    ares_query_dnsrec(arg->channel, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, IgnoreCallback, NULL, NULL);
+  }
+}
+
+static RequestIdArg MakeRequestIdArg(ares_channel_t *channel)
+{
+  RequestIdArg arg;
+  memset(&arg, 0, sizeof(arg));
+  arg.channel = channel;
+  return arg;
+}
+
+class MockRequestTest : public MockChannelTest {
+public:
+  void SetGoogleReply()
+  {
+    reply_.set_response().set_aa()
+      .add_question(new DNSQuestion("www.google.com", T_A))
+      .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}));
+    ON_CALL(server_, OnRequest("www.google.com", T_A))
+      .WillByDefault(SetReply(&server_, &reply_));
+  }
+
+  DNSPacket reply_;
+};
+
+TEST_P(MockRequestTest, QueryCreatesRequestRemovedBeforeCallback)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  /* Outstanding: the channel owns it and finds it by ID. */
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)1, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  EXPECT_EQ(arg.id + 1, channel_->next_request_id);
+
+  Process();
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_EQ(ARES_SUCCESS, arg.status);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+}
+
+TEST_P(MockRequestTest, SendCreatesRequestRemovedBeforeCallback)
+{
+  SetGoogleReply();
+
+  ares_dns_record_t *req = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&req, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(req, "www.google.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel_, req, RequestIdCallback, &arg, NULL));
+  ares_dns_record_destroy(req);
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+
+  Process();
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+}
+
+TEST_P(MockRequestTest, LegacyQueryCreatesRequest)
+{
+  SetGoogleReply();
+
+  SearchResult  result;
+  ares_uint64_t id = channel_->next_request_id;
+  ares_query(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+             SearchCallback, &result);
+  EXPECT_EQ(id + 1, channel_->next_request_id);
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, id));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, id));
+}
+
+TEST_P(MockRequestTest, IdsAreNeverReused)
+{
+  SetGoogleReply();
+
+  std::set<ares_uint64_t> seen;
+  ares_uint64_t           prev = 0;
+  for (int i = 0; i < 20; i++) {
+    RequestIdArg arg = MakeRequestIdArg(channel_);
+    arg.id           = channel_->next_request_id;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+    EXPECT_TRUE(seen.insert(arg.id).second) << "id " << arg.id << " reused";
+    EXPECT_GT(arg.id, prev);
+    prev = arg.id;
+    /* The channel owns a request with exactly this ID while it is outstanding */
+    ares_request_t *request = ares_request_find(channel_, arg.id);
+    ASSERT_NE((void *)NULL, request);
+    EXPECT_EQ(arg.id, request->id);
+    Process();
+    EXPECT_EQ(1, arg.calls);
+    /* Completion does not free the ID for reuse */
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+    EXPECT_GT(channel_->next_request_id, arg.id);
+  }
+
+  /* IDs of completed requests stay misses once later requests exist. */
+  for (std::set<ares_uint64_t>::iterator it = seen.begin(); it != seen.end();
+       ++it) {
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, *it));
+  }
+}
+
+TEST_P(MockRequestTest, ConcurrentRequestsGetDistinctIds)
+{
+  SetGoogleReply();
+
+  RequestIdArg args[5];
+  for (size_t i = 0; i < 5; i++) {
+    args[i]    = MakeRequestIdArg(channel_);
+    args[i].id = channel_->next_request_id;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, RequestIdCallback, &args[i],
+                                NULL));
+  }
+  EXPECT_EQ((size_t)5, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  for (size_t i = 0; i < 5; i++) {
+    EXPECT_NE((void *)NULL, ares_request_find(channel_, args[i].id));
+    if (i > 0) {
+      EXPECT_GT(args[i].id, args[i - 1].id);
+    }
+  }
+  Process();
+  for (size_t i = 0; i < 5; i++) {
+    EXPECT_EQ(1, args[i].calls);
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, args[i].id));
+  }
+}
+
+TEST_P(MockRequestTest, RequestStartedFromCallbackGetsNewId)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  arg.resubmit     = true;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  Process();
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_GT(arg.resubmit_id, arg.id);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+}
+
+TEST_P(MockRequestTest, CancelRemovesRequestBeforeCallback)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+
+  ares_cancel(channel_);
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_EQ(ARES_ECANCELLED, arg.status);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+}
+
+TEST_P(MockRequestTest, DestroyRemovesRequestBeforeCallback)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+
+  ares_destroy(channel_);
+  channel_ = nullptr;
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_EQ(ARES_EDESTRUCTION, arg.status);
+  EXPECT_FALSE(arg.found_in_callback);
+}
+
+static void NoopRequestCallback(void *data, ares_status_t status,
+                                size_t timeouts, const ares_dns_record_t *dnsrec)
+{
+  (void)data;
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+}
+
+// Fail each allocation made by ares_request_create() in turn.  The first one
+// is the request itself, the rest belong to registering it in the table.  A
+// failed create returns NULL, consumes no ID and leaves nothing in the table.
+TEST_P(MockRequestTest, RequestCreateAllocFailures)
+{
+  const int kMax = 16;
+  int       ii;
+
+  for (ii = 1; ii <= kMax; ii++) {
+    ares_uint64_t   id = channel_->next_request_id;
+    ares_request_t *request;
+
+    ClearFails();
+    SetAllocFail(ii);
+    request = ares_request_create(channel_, NoopRequestCallback, NULL);
+    ClearFails();
+
+    if (request != NULL) {
+      EXPECT_EQ(id, request->id);
+      EXPECT_EQ(id + 1, channel_->next_request_id);
+      EXPECT_EQ(request, ares_request_find(channel_, id));
+      /* Not ares_request_free(): this request has no transaction attached */
+      ares_request_unlink(request);
+      ares_free(request);
+      break;
+    }
+    EXPECT_EQ(id, channel_->next_request_id) << "alloc #" << ii;
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, id)) << "alloc #" << ii;
+    EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id))
+      << "alloc #" << ii;
+  }
+
+  /* Alloc #1 is the request and the table insert allocates at least once
+   * more, so creation failed at least twice before it succeeded.  Reaching a
+   * success below kMax shows every allocation of the create was failed. */
+  EXPECT_GE(ii, 3);
+  EXPECT_LE(ii, kMax);
+}
+
+// Fail each of the first allocations of the synchronous send path in turn.
+// Every failure must be reported once, as ARES_ENOMEM, and leave no request
+// behind.  The sweep covers the allocation of the request, its insert into the
+// table, the insert into all_queries and the insert by qid.
+//
+// The sweep runs twice.  Within a pass, a failed list-node allocation in the
+// request table leaves an empty list in that table slot.  The next iteration
+// reuses the same request ID, hence the same slot, and so needs one allocation
+// fewer: every later allocation moves one place earlier, and the pass steps
+// over the all_queries insert.  Whether a slot already holds a list depends on
+// the table's random seed, so the second pass reaching the all_queries insert
+// is likely rather than guaranteed.  (The window is capped at 64 allocations by
+// SetAllocFail(), which is short of the connection setup that follows;
+// RequestCreateAllocFailures above covers creation exactly.)
+TEST_P(MockRequestTest, SendOutOfMemory)
+{
+  SetGoogleReply();
+
+  const int kCount        = 64;
+  int       before_create = 0;
+  int       after_create  = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int ii = 1; ii <= kCount; ii++) {
+      RequestIdArg arg = MakeRequestIdArg(channel_);
+      arg.id           = channel_->next_request_id;
+
+      ClearFails();
+      SetAllocFail(ii);
+      ares_status_t status =
+        ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                          ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL);
+      ClearFails();
+
+      if (status == ARES_ENOMEM) {
+        /* Reported synchronously, exactly once */
+        EXPECT_EQ(1, arg.calls) << "pass " << pass << " alloc #" << ii;
+        EXPECT_EQ(ARES_ENOMEM, arg.status) << "pass " << pass << " alloc #" << ii;
+        if (arg.next_id_in_callback == arg.id) {
+          before_create++;
+        } else {
+          EXPECT_EQ(arg.id + 1, arg.next_id_in_callback)
+            << "pass " << pass << " alloc #" << ii;
+          after_create++;
+        }
+      } else {
+        EXPECT_EQ(ARES_SUCCESS, status) << "pass " << pass << " alloc #" << ii;
+      }
+      Process();
+      EXPECT_EQ(1, arg.calls) << "pass " << pass << " alloc #" << ii;
+      EXPECT_FALSE(arg.found_in_callback) << "pass " << pass << " alloc #" << ii;
+      EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id))
+        << "pass " << pass << " alloc #" << ii;
+      EXPECT_EQ((size_t)0,
+                ares_htable_u64vp_num_keys(channel_->requests_by_id))
+        << "pass " << pass << " alloc #" << ii;
+      EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+        << "pass " << pass << " alloc #" << ii;
+    }
+  }
+  /* The request is not yet created for some failures and exists for others. */
+  EXPECT_GE(before_create, 4);
+  EXPECT_GE(after_create, 4);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRequestTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
+#endif /* !CARES_SYMBOL_HIDING */
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, NoDNS0x20MockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 

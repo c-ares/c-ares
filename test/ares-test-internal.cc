@@ -6188,6 +6188,15 @@ TEST_F(LibraryTest, HtableSzvpMisuse) {
   EXPECT_EQ((size_t)0, ares_htable_szvp_num_keys(NULL));
 }
 
+TEST_F(LibraryTest, HtableU64vpMisuse) {
+  EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_insert(NULL, 0, NULL));
+  EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_get(NULL, 0, NULL));
+  EXPECT_EQ((void *)NULL, ares_htable_u64vp_get_direct(NULL, 0));
+  EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_remove(NULL, 0));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(NULL));
+  ares_htable_u64vp_destroy(NULL);
+}
+
 TEST_F(LibraryTest, HtableVpvpMisuse) {
   EXPECT_EQ(ARES_FALSE, ares_htable_vpvp_insert(NULL, NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_vpvp_get(NULL, NULL, NULL));
@@ -6444,6 +6453,105 @@ TEST_F(LibraryTest, HtableVpvp) {
 
   ares_llist_destroy(l);
   ares_htable_vpvp_destroy(h);
+}
+
+static size_t u64vp_freed = 0;
+
+static void u64vp_count_free(void *val)
+{
+  u64vp_freed++;
+  ares_free(val);
+}
+
+/* The key is 64 bits wide on every target: keys that differ only above bit 31
+ * stay distinct. */
+TEST_F(LibraryTest, HtableU64vp) {
+  ares_htable_u64vp_t *h = NULL;
+  ares_uint64_t        base = ((ares_uint64_t)1) << 32;
+  void                *val  = NULL;
+  size_t               i;
+
+#define U64VP_TABLE_SIZE 1000
+
+  u64vp_freed = 0;
+  h           = ares_htable_u64vp_create(u64vp_count_free);
+  ASSERT_NE((void *)NULL, h);
+
+  for (i = 0; i < U64VP_TABLE_SIZE; i++) {
+    void *p = ares_malloc_zero(4);
+    ASSERT_NE((void *)NULL, p);
+    /* Alternate between keys with and without the high word set */
+    EXPECT_TRUE(ares_htable_u64vp_insert(h, (i % 2) ? base + i : i, p));
+  }
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE, ares_htable_u64vp_num_keys(h));
+
+  /* The same low word with a different high word is a different key */
+  EXPECT_TRUE(ares_htable_u64vp_get(h, 2, &val));
+  EXPECT_NE((void *)NULL, val);
+  EXPECT_FALSE(ares_htable_u64vp_get(h, base + 2, &val));
+  EXPECT_EQ((void *)NULL, val);
+  EXPECT_EQ((void *)NULL, ares_htable_u64vp_get_direct(h, base + 2));
+  EXPECT_TRUE(ares_htable_u64vp_get(h, base + 3, NULL));
+  EXPECT_FALSE(ares_htable_u64vp_get(h, 3, NULL));
+
+  /* Replacing a key releases the old value */
+  EXPECT_TRUE(ares_htable_u64vp_insert(h, 2, ares_malloc_zero(4)));
+  EXPECT_EQ((size_t)1, u64vp_freed);
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE, ares_htable_u64vp_num_keys(h));
+
+  /* Removal releases the value, and a second removal is a miss */
+  EXPECT_TRUE(ares_htable_u64vp_remove(h, 2));
+  EXPECT_FALSE(ares_htable_u64vp_remove(h, 2));
+  EXPECT_FALSE(ares_htable_u64vp_get(h, 2, NULL));
+  EXPECT_EQ((size_t)2, u64vp_freed);
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE - 1, ares_htable_u64vp_num_keys(h));
+
+  /* Destroying releases the rest */
+  ares_htable_u64vp_destroy(h);
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE + 1, u64vp_freed);
+}
+
+TEST_F(LibraryTest, HtableU64vpMaxKeyAndNullValue) {
+  ares_htable_u64vp_t *h   = ares_htable_u64vp_create(NULL);
+  ares_uint64_t        max = ~((ares_uint64_t)0);
+  void                *val = &max;
+
+  ASSERT_NE((void *)NULL, h);
+  EXPECT_TRUE(ares_htable_u64vp_insert(h, max, NULL));
+  EXPECT_TRUE(ares_htable_u64vp_insert(h, 0, &val));
+  EXPECT_TRUE(ares_htable_u64vp_get(h, max, &val));
+  EXPECT_EQ((void *)NULL, val);
+  EXPECT_EQ(&val, ares_htable_u64vp_get_direct(h, 0));
+  ares_htable_u64vp_destroy(h);
+}
+
+TEST_F(LibraryTest, HtableU64vpOutOfMemory) {
+  ares_htable_u64vp_t *h = NULL;
+  size_t               i;
+
+  /* Creation fails cleanly */
+  for (i = 1; i <= 3; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    h = ares_htable_u64vp_create(NULL);
+    ClearFails();
+    if (h != NULL) {
+      ares_htable_u64vp_destroy(h);
+    }
+  }
+
+  /* Insertion reports failure and leaves the table usable and consistent */
+  h = ares_htable_u64vp_create(NULL);
+  ASSERT_NE((void *)NULL, h);
+  for (i = 1; i <= 3; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    if (!ares_htable_u64vp_insert(h, i, &i)) {
+      EXPECT_FALSE(ares_htable_u64vp_get(h, i, NULL));
+    }
+    ClearFails();
+  }
+  ares_htable_u64vp_destroy(h);
 }
 
 TEST_F(LibraryTest, BufSplitStr) {

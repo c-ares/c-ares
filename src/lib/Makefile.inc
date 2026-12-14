@@ -27,6 +27,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
   ares_process.c			\
   ares_qcache.c				\
   ares_query.c				\
+  ares_request.c			\
   ares_search.c				\
   ares_send.c				\
   ares_set_socket_functions.c		\
@@ -50,6 +51,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
   dsa/ares_htable_dict.c		\
   dsa/ares_htable_strvp.c		\
   dsa/ares_htable_szvp.c		\
+  dsa/ares_htable_u64vp.c		\
   dsa/ares_htable_vpstr.c		\
   dsa/ares_htable_vpvp.c		\
   dsa/ares_llist.c			\
@@ -115,6 +117,7 @@ HHEADERS = ares_android.h			\
   include/ares_htable_dict.h		\
   include/ares_htable_strvp.h		\
   include/ares_htable_szvp.h		\
+  include/ares_htable_u64vp.h		\
   include/ares_htable_vpstr.h		\
   include/ares_htable_vpvp.h		\
   include/ares_llist.h			\

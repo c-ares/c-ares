@@ -50,6 +50,7 @@
 #include "dsa/ares_slist.h"
 #include "ares_htable_strvp.h"
 #include "ares_htable_szvp.h"
+#include "ares_htable_u64vp.h"
 #include "ares_htable_asvp.h"
 #include "ares_htable_dict.h"
 #include "ares_htable_vpvp.h"
@@ -145,6 +146,26 @@ W32_FUNC const char *_w32_GetHostsFile(void);
 struct ares_query;
 typedef struct ares_query ares_query_t;
 
+struct ares_request;
+typedef struct ares_request ares_request_t;
+
+/*! A request is the caller-visible unit of one public lookup call.  The channel
+ *  owns it and finds it by its ID in ares_channel_t.requests_by_id.
+ *
+ *  The ID comes from a channel-wide 64-bit counter and is never reused, so an
+ *  ID that is not in the table belongs to a request that has already ended.
+ *  No reference count is needed to tell the two apart.
+ *
+ *  A request owns its transactions (ares_query_t, the wire queries).  Today a
+ *  request owns exactly one, created by ares_send_nolock(). */
+struct ares_request {
+  ares_channel_t      *channel;
+  ares_uint64_t        id; /*!< Never reused for the life of the channel */
+  ares_callback_dnsrec callback; /*!< User callback, run once at the end */
+  void                *arg;      /*!< User callback argument */
+  ares_query_t        *query;    /*!< The transaction this request owns */
+};
+
 /* State to represent a DNS query */
 struct ares_query {
   /* Query ID from qbuf, for faster lookup, and current timeout */
@@ -167,14 +188,15 @@ struct ares_query {
   ares_llist_node_t   *node_queries_to_conn;
   ares_llist_node_t   *node_all_queries;
 
+  /*! The request this transaction belongs to.  NULL only while
+   *  ares_send_nolock() is still building the transaction. */
+  ares_request_t      *request;
+
   /* connection handle query is associated with */
   ares_conn_t         *conn;
 
   /* Query */
   ares_dns_record_t   *query;
-
-  ares_callback_dnsrec callback;
-  void                *arg;
 
   /* Query status */
   size_t        try_count; /* Number of times we tried this query already. */
@@ -253,6 +275,12 @@ struct ares_channeldata {
   /*! Monotonic source for ares_query_t.serial.  Never reused for the life of
    *  the channel, so a recycled query id cannot impersonate an older query. */
   size_t               query_serial;
+
+  /*! Requests bucketed by ID. */
+  ares_htable_u64vp_t *requests_by_id;
+  /*! ID given to the next request.  Starts at 1 and only increases, so an ID
+   *  is never reused for the life of the channel. */
+  ares_uint64_t        next_request_id;
 
   /* Queries bucketed by timeout, for quickly handling timeouts: */
   ares_slist_t        *queries_by_timeout;
@@ -410,7 +438,48 @@ void ares_dnsrec_convert_cb(void *arg, ares_status_t status, size_t timeouts,
  */
 void ares_detach_query(ares_query_t *query);
 
+/*! Free a transaction that has been detached.
+ *
+ *  Does not free the request that owns it, see ares_request_free().
+ *
+ *  \param[in] query  Query to free.
+ */
 void ares_free_query(ares_query_t *query);
+
+/*! Create a request and register it in the channel's request table under a new
+ *  ID.
+ *
+ *  \param[in] channel   Channel that owns the request.  Lock must be held.
+ *  \param[in] callback  User callback, run once when the request ends.
+ *  \param[in] arg       User argument for the callback.
+ *  \return the request, or NULL on out of memory.  No ID is consumed then.
+ */
+ares_request_t *ares_request_create(ares_channel_t      *channel,
+                                    ares_callback_dnsrec callback, void *arg);
+
+/*! Look up a request by ID.
+ *
+ *  \param[in] channel  Channel that owns the request.  Lock must be held.
+ *  \param[in] id       Request ID.
+ *  \return the request, or NULL if no such request is outstanding.  An ID
+ *          that was issued but whose request has ended is not found.
+ */
+ares_request_t *ares_request_find(const ares_channel_t *channel,
+                                  ares_uint64_t         id);
+
+/*! Remove a request from the channel's request table, so a later lookup of its
+ *  ID is a miss.  Must run before the request's callback.
+ *
+ *  \param[in] request  Request to remove.  Safe to call more than once.
+ */
+void ares_request_unlink(ares_request_t *request);
+
+/*! Free a request together with the transaction it owns.  Detaches both first,
+ *  so it is safe on a request that is still linked.
+ *
+ *  \param[in] request  Request to free.
+ */
+void ares_request_free(ares_request_t *request);
 
 unsigned short ares_generate_new_id(ares_rand_state *state);
 ares_status_t ares_expand_name_validated(const unsigned char *encoded,
