@@ -174,6 +174,95 @@ void ares_request_fail_query(ares_request_t *request, ares_status_t status,
   }
 }
 
+/* Is an active slot free?  A query holds an ID in queries_by_qid exactly while
+ * it is on the wire, including while it waits to be retried, so counting the
+ * table's keys, less the recovery probes, counts the slots in use without
+ * walking any list. */
+static ares_bool_t ares_queue_slot_free(const ares_channel_t *channel)
+{
+  size_t active;
+
+  if (channel->queue_max_active == 0) {
+    return ARES_TRUE;
+  }
+
+  active =
+    ares_htable_szvp_num_keys(channel->queries_by_qid) - channel->num_probes;
+  return (active < channel->queue_max_active) ? ARES_TRUE : ARES_FALSE;
+}
+
+/* Put a transaction on the wire: give it a query ID that no query on the wire
+ * holds, register it under that ID and send it.  It holds an active slot from
+ * here until it ends, unless it is a recovery probe.  Its timeout starts with
+ * the send. */
+static ares_status_t ares_query_activate(ares_query_t   *query,
+                                         ares_server_t  *server,
+                                         unsigned short *qid)
+{
+  ares_channel_t *channel = query->channel;
+  ares_timeval_t  now;
+  ares_status_t   status;
+  unsigned short  id = generate_unique_qid(channel);
+
+  query->qid    = id;
+  query->serial = ++channel->query_serial;
+  ares_dns_record_set_id(query->query, id);
+
+  /* Keep track of queries bucketed by qid, so we can process DNS
+   * responses quickly.
+   */
+  if (!ares_htable_szvp_insert(channel->queries_by_qid, query->qid, query)) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    ares_request_end_query(query, ARES_ENOMEM, NULL);
+    return ARES_ENOMEM;
+    /* LCOV_EXCL_STOP */
+  }
+  if (query->probe) {
+    channel->num_probes++;
+  }
+
+  ares_tvnow(&now);
+
+  /* Perform the first query action. */
+
+  /* Sending opens and writes to connections and can mark a server down, both
+   * of which notify, and can end the query.  This bracket keeps any
+   * connection or server unlinked during the send readable until it returns.
+   * It is never the outermost one: every public entry point that can get
+   * here, and query processing, holds its own, so delivery waits until the
+   * caller -- which may still be holding its own lookup state, as
+   * ares_getaddrinfo() does -- has unwound too. */
+  ares_deferred_cb_enter(channel);
+  status = ares_send_query(server, query, &now);
+  ares_deferred_cb_leave(channel);
+
+  if (status == ARES_SUCCESS && qid) {
+    *qid = id;
+  }
+
+  return status;
+}
+
+ares_bool_t ares_request_can_promote(const ares_channel_t *channel)
+{
+  if (ares_llist_len(channel->queries_waiting) == 0) {
+    return ARES_FALSE;
+  }
+  return ares_queue_slot_free(channel);
+}
+
+void ares_request_promote(ares_channel_t *channel)
+{
+  ares_query_t *query = ares_llist_first_val(channel->queries_waiting);
+
+  ares_llist_node_destroy(query->node_waiting);
+  query->node_waiting = NULL;
+
+  /* Recovery probes never wait, so the query goes to the server that normal
+   * selection picks, as it would have when it was submitted. */
+  ares_query_activate(query, NULL, NULL);
+}
+
 ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
                                 ares_send_flags_t        flags,
                                 const ares_dns_record_t *dnsrec,
@@ -184,7 +273,6 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
   ares_query_t      *query;
   ares_timeval_t     now;
   ares_status_t      status;
-  unsigned short     id;
   ares_dns_record_t *dnsrec_resp = NULL;
 
   /* A composite lookup can start several transactions in one go, and sending
@@ -224,19 +312,19 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
     }
   }
 
-  id = generate_unique_qid(channel);
-
   if (query->qcache_key != NULL && !(flags & ARES_SEND_FLAG_NOCACHE)) {
     /* Check query cache */
     status = ares_qcache_fetch(channel, &now, query->qcache_key, &dnsrec_resp);
     if (status != ARES_ENOTFOUND) {
       /* ARES_SUCCESS means we retrieved the cache, anything else is a critical
        * failure, all result in termination.  The query never goes on the
-       * wire, so it is not registered under the ID.
+       * wire, so it takes no active slot and is not registered under an ID,
+       * even when the queue is full.
        *
        * The cached record carries the ID of the original response; report
-       * this request's unique ID instead, as the network path does. */
+       * a unique ID instead, as the network path does. */
       if (dnsrec_resp != NULL) {
+        unsigned short id = generate_unique_qid(channel);
         ares_dns_record_set_id(dnsrec_resp, id);
         if (qid) {
           *qid = id;
@@ -247,8 +335,6 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
     }
   }
 
-  query->qid          = id;
-  query->serial       = ++channel->query_serial;
   query->timeout.sec  = 0;
   query->timeout.usec = 0;
   query->using_tcp =
@@ -265,8 +351,6 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
     }
     goto fail;
   }
-
-  ares_dns_record_set_id(query->query, id);
 
   if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
     status = ares_apply_dns0x20(channel, query->query);
@@ -285,36 +369,41 @@ ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
   query->error_status = ARES_SUCCESS;
   query->timeouts     = 0;
 
-  /* Keep track of queries bucketed by qid, so we can process DNS
-   * responses quickly.
-   */
-  if (!ares_htable_szvp_insert(channel->queries_by_qid, query->qid, query)) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
+  /* Only ares_probe_failed_server() names a server.  A recovery probe runs
+   * outside the queue limits, or a failed server could not return to
+   * rotation while the channel is busy. */
+  if (server != NULL) {
+    query->probe = ARES_TRUE;
+    return ares_query_activate(query, server, qid);
   }
 
-  /* Perform the first query action. */
-
-  /* Sending opens and writes to connections and can mark a server down, both
-   * of which notify, and can end the query.  This bracket keeps any
-   * connection or server unlinked during the send readable until it returns.
-   * It is never the outermost one: every public entry point that can get
-   * here, and query processing, holds its own, so delivery waits until the
-   * caller -- which may still be holding its own lookup state, as
-   * ares_getaddrinfo() does -- has unwound too. */
-  ares_deferred_cb_enter(channel);
-  status = ares_send_query(server, query, &now);
-  ares_deferred_cb_leave(channel);
-
-  if (status == ARES_SUCCESS && qid) {
-    *qid = id;
+  /* Go on the wire at once only if nothing is waiting ahead, so waiting
+   * queries are promoted in the order they were submitted. */
+  if (ares_llist_len(channel->queries_waiting) == 0 &&
+      ares_queue_slot_free(channel)) {
+    return ares_query_activate(query, NULL, qid);
   }
 
-  return status;
+  /* The queue is full.  Fail the request, not just this transaction: a
+   * composite lookup would otherwise carry on with part of its answer. */
+  if (channel->queue_max_pending != 0 &&
+      ares_llist_len(channel->queries_waiting) >= channel->queue_max_pending) {
+    ares_request_complete(request, ARES_ENOMEM, 0, NULL);
+    return ARES_ENOMEM;
+  }
+
+  query->node_waiting = ares_llist_insert_last(channel->queries_waiting, query);
+  if (query->node_waiting == NULL) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    ares_request_complete(request, ARES_ENOMEM, 0, NULL);
+    return ARES_ENOMEM;
+    /* LCOV_EXCL_STOP */
+  }
+
+  return ARES_SUCCESS;
 
 fail:
-  /* Takes the query off the wire if it got that far.  The callback or
-   * continuation runs once the outermost call unwinds. */
+  /* The callback or continuation runs once the outermost call unwinds. */
   ares_request_end_query(query, status, NULL);
   return status;
 }

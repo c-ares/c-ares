@@ -337,6 +337,12 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  channel->queries_waiting = ares_llist_create(NULL);
+  if (channel->queries_waiting == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
   channel->queries_by_timeout =
     ares_slist_create(channel->rand_state, ares_query_timeout_cmp_cb, NULL);
   if (channel->queries_by_timeout == NULL) {

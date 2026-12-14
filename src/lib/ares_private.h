@@ -235,6 +235,12 @@ struct ares_query {
   ares_llist_node_t   *node_all_queries;
   /*! In ares_request_t.queries of the request that owns this query */
   ares_llist_node_t   *node_request;
+  /*! In ares_channel_t.queries_waiting while the query waits for an active
+   *  slot, NULL otherwise.  A waiting query has no query ID and no timeout. */
+  ares_llist_node_t   *node_waiting;
+  /*! A recovery probe, sent to a named server outside the queue limits.  See
+   *  ares_channel_t.num_probes. */
+  ares_bool_t          probe;
 
   /*! The request this transaction belongs to */
   ares_request_t      *request;
@@ -328,6 +334,19 @@ struct ares_channeldata {
   /*! Monotonic source for ares_query_t.serial.  Never reused for the life of
    *  the channel, so a recycled query id cannot impersonate an older query. */
   size_t               query_serial;
+
+  /*! Queries waiting for an active slot, oldest first.  Promoted by
+   *  ares_request_promote() from the outermost ares_deferred_cb_leave(). */
+  ares_llist_t        *queries_waiting;
+  /*! Maximum number of queries on the wire, recovery probes excluded.  0 means
+   *  unlimited. */
+  size_t               queue_max_active;
+  /*! Maximum number of queries in queries_waiting.  0 means unlimited. */
+  size_t               queue_max_pending;
+  /*! Recovery probes holding a query ID.  A query holds an ID in
+   *  queries_by_qid exactly while it is on the wire, so the queries that hold
+   *  an active slot are the keys of that table minus these. */
+  size_t               num_probes;
 
   /*! Outstanding requests bucketed by ID. */
   ares_htable_u64vp_t *requests_by_id;
@@ -599,12 +618,20 @@ typedef enum {
   ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
 } ares_send_flags_t;
 
-/*! Start a transaction for a request and send it.
+/*! Start a transaction for a request and send it, or queue it.
+ *
+ *  A cache hit ends the transaction at once and takes no slot.  Otherwise the
+ *  transaction goes on the wire now if an active slot is free and no other
+ *  query is waiting, else it waits in ares_channel_t.queries_waiting, with no
+ *  query ID and no timeout, until ares_request_promote() sends it.  A
+ *  transaction sent to \a server, a recovery probe, is outside the limits and
+ *  never waits.
  *
  *  Every outcome is taken care of, so the caller need not act on the returned
  *  status.  A failure after the transaction exists ends the transaction like
  *  any other outcome, see ares_request_end_query().  If the transaction itself
- *  cannot be allocated, the request ends with ARES_ENOMEM.
+ *  cannot be allocated, or cannot wait because the pending limit is reached or
+ *  memory is short, the request ends with ARES_ENOMEM.
  *
  *  Must be called inside an ares_deferred_cb_enter() region.
  *
@@ -616,9 +643,11 @@ typedef enum {
  *  \param[in]  step      Continuation run when the transaction ends, or NULL
  *                        if its outcome is the outcome of the request.
  *  \param[in]  step_arg  Argument for the continuation.
- *  \param[out] qid       Query ID used, if not NULL.  Set on success only.
- *  \return ARES_SUCCESS if the transaction is on its way, otherwise the
- *          status it or the request ended with.
+ *  \param[out] qid       Query ID used, if not NULL.  Set only when the
+ *                        transaction went on the wire or was answered from
+ *                        the cache; a waiting transaction has none yet.
+ *  \return ARES_SUCCESS if the transaction is on its way or waiting,
+ *          otherwise the status it or the request ended with.
  */
 ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
                                 ares_send_flags_t        flags,
@@ -673,11 +702,32 @@ void ares_request_query(ares_request_t *request, const char *name,
 void ares_request_end_query(ares_query_t *query, ares_status_t status,
                             ares_dns_record_t *dnsrec);
 
+/*! Can a waiting query go on the wire?  True when one is waiting and an
+ *  active slot is free.  Constant time.
+ *
+ *  \param[in] channel  Initialized ares channel.  Lock must be held.
+ *  \return ARES_TRUE if ares_request_promote() has work to do.
+ */
+ares_bool_t ares_request_can_promote(const ares_channel_t *channel);
+
+/*! Put the oldest waiting query on the wire: give it a query ID and send it,
+ *  which starts its timeout.  Every outcome of the send is taken care of as
+ *  in ares_request_send().  Only call when ares_request_can_promote() is true.
+ *
+ *  Runs only from ares_request_dispatch(), so no answer, timeout or
+ *  connection-close processing is under way.
+ *
+ *  \param[in] channel  Initialized ares channel.  Lock must be held.
+ */
+void ares_request_promote(ares_channel_t *channel);
+
 /*! Run the continuations of ended transactions and the callbacks of completed
  *  requests, each in the order they were queued, and free each request after
  *  its callback.  Continuations run first, as they belong to lookups that
- *  have not ended yet.  Whatever a continuation or callback queues runs in
- *  this same loop.  Called only from the shared deferred-callback flush.
+ *  have not ended yet.  Once neither is left, promote waiting queries into the
+ *  active slots that are free.  Whatever a continuation, callback or promotion
+ *  queues runs in this same loop.  Called only from the shared
+ *  deferred-callback flush.
  *
  *  \param[in] channel  Initialized ares channel.
  */

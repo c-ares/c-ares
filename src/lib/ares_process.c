@@ -1827,14 +1827,20 @@ done:
 
 void ares_detach_query(ares_query_t *query)
 {
+  ares_channel_t *channel = query->channel;
+
   /* Remove the query from its connection and the timeout list */
   ares_query_remove_from_conn(query);
   /* Only release the qid slot if it is still ours.  A query detached once
    * can have its qid reissued to a new lookup, and a second detach would
-   * otherwise evict the new lookup instead. */
-  if (ares_htable_szvp_get_direct(query->channel->queries_by_qid, query->qid) ==
+   * otherwise evict the new lookup instead.  Releasing it also frees the
+   * query's active slot, or ends its count as a probe. */
+  if (ares_htable_szvp_get_direct(channel->queries_by_qid, query->qid) ==
       query) {
-    ares_htable_szvp_remove(query->channel->queries_by_qid, query->qid);
+    ares_htable_szvp_remove(channel->queries_by_qid, query->qid);
+    if (query->probe) {
+      channel->num_probes--;
+    }
   }
 }
 
@@ -1863,6 +1869,7 @@ void ares_free_query(ares_query_t *query)
    * still to run. */
   ares_llist_node_destroy(query->node_all_queries);
   ares_llist_node_destroy(query->node_request);
+  ares_llist_node_destroy(query->node_waiting);
   /* Deallocate the memory associated with the query */
   ares_dns_record_destroy(query->query);
   ares_dns_record_destroy(query->step_dnsrec);
