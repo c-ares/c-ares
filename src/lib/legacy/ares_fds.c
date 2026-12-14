@@ -61,13 +61,17 @@ int ares_fds(const ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
         continue;
       }
 
+#ifndef USE_WINSOCK
       /* select()-style fd_set can only hold descriptors below FD_SETSIZE;
        * FD_SET() on a higher descriptor writes past the end of the caller's
        * fd_set.  Skip the connection, matching the guard in
-       * ares_event_select.c.  The query then waits out its timeout. */
+       * ares_event_select.c.  The query then waits out its timeout.  This
+       * is POSIX-only: on Windows FD_SETSIZE is the capacity of the set,
+       * not a bound on the handle value. */
       if (conn->fd >= (ares_socket_t)FD_SETSIZE) {
         continue;
       }
+#endif
 
       /* Always wait on read */
       FD_SET(conn->fd, read_fds);
