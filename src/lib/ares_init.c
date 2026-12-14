@@ -330,12 +330,6 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
-  channel->queries_being_cancelled = ares_llist_create(NULL);
-  if (channel->queries_being_cancelled == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
-  }
-
   channel->queries_by_qid = ares_htable_szvp_create(NULL);
   if (channel->queries_by_qid == NULL) {
     status = ARES_ENOMEM;
@@ -348,6 +342,18 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
   channel->next_request_id = 1;
+
+  channel->requests = ares_llist_create(NULL);
+  if (channel->requests == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  channel->completions = ares_llist_create(NULL);
+  if (channel->completions == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
 
   channel->queries_by_timeout =
     ares_slist_create(channel->rand_state, ares_query_timeout_cmp_cb, NULL);

@@ -91,11 +91,17 @@ struct iovec {
  * must go through the matching callbacks, so the functions cannot change while
  * any descriptor they opened remains open -- including one whose connection is
  * already gone but whose close notification has not been delivered yet -- or
- * while the channel has queries or a pending reinit. */
+ * while the channel has lookups, recovery probes or a pending reinit.
+ *
+ * Count requests rather than all_queries: the query of an outstanding request
+ * can be in another list.  A request leaves the table when it ends, and waits
+ * in the completion list until its callback runs.  The request whose callback
+ * is running is in neither. */
 static ares_bool_t ares_sock_funcs_in_use(const ares_channel_t *channel)
 {
   if (channel->sock_open_count != 0 ||
-      ares_llist_len(channel->all_queries) != 0 || channel->reinit_pending) {
+      ares_htable_u64vp_num_keys(channel->requests_by_id) != 0 ||
+      ares_llist_len(channel->completions) != 0 || channel->reinit_pending) {
     return ARES_TRUE;
   }
   return ARES_FALSE;

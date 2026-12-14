@@ -87,33 +87,31 @@ void ares_destroy(ares_channel_t *channel)
    * callbacks need to hold a channel lock. */
   ares_channel_lock(channel);
 
-  /* The ARES_EDESTRUCTION callbacks below run inside a region too, so an
-   * ares_destroy() from within one of them is ignored by the check above
-   * rather than tearing the channel down underneath this loop.  The same
-   * region also covers the server teardown. */
-  ares_deferred_cb_enter(channel);
-
-  /* Destroy all queries.
+  /* End every outstanding request.  Their callbacks run when the region is
+   * left, after all of them have ended, so no callback can find a request
+   * that is part-way through being torn down.
    *
-   * The loop re-reads the first node each iteration rather than caching the
-   * next one, since a callback can cause other queries in this same list to
-   * be ended and their nodes destroyed.  No list swap is needed: sys_up is
-   * already cleared above, so ares_send_nolock() refuses new queries and
-   * nothing can be added while we drain. */
+   * sys_up is already cleared above, so a request started from one of those
+   * callbacks is refused by ares_request_start() and joins the same delivery
+   * rather than this loop.  The callbacks run with deferred_cb_depth still
+   * raised, so an ares_destroy() from within one of them is ignored by the
+   * check above rather than tearing the channel down underneath this call. */
+  ares_deferred_cb_enter(channel);
   while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
-    ares_finish_query(ares_llist_node_val(node), ARES_EDESTRUCTION, 0, NULL);
+    ares_query_t *query = ares_llist_node_val(node);
+    ares_request_complete(query->request, ARES_EDESTRUCTION, 0, NULL);
   }
-
-  ares_queue_notify_empty(channel);
+  ares_deferred_cb_leave(channel);
 
 #ifndef NDEBUG
   /* Freeing the query should remove it from all the lists in which it sits,
    * so all query lists should be empty now.
    */
   assert(ares_llist_len(channel->all_queries) == 0);
-  assert(ares_llist_len(channel->queries_being_cancelled) == 0);
   assert(ares_htable_szvp_num_keys(channel->queries_by_qid) == 0);
   assert(ares_htable_u64vp_num_keys(channel->requests_by_id) == 0);
+  assert(ares_llist_len(channel->requests) == 0);
+  assert(ares_llist_len(channel->completions) == 0);
   assert(ares_slist_len(channel->queries_by_timeout) == 0);
 #endif
 
@@ -121,6 +119,7 @@ void ares_destroy(ares_channel_t *channel)
    * rely on being told about those closures so they can drop the descriptors
    * from their own event loop, so the notifications are still delivered here
    * rather than discarded -- just after the teardown instead of during it. */
+  ares_deferred_cb_enter(channel);
   ares_destroy_servers_state(channel);
   ares_deferred_cb_leave(channel);
 
@@ -155,7 +154,8 @@ void ares_destroy(ares_channel_t *channel)
   ares_array_destroy(channel->domains);
 
   ares_llist_destroy(channel->all_queries);
-  ares_llist_destroy(channel->queries_being_cancelled);
+  ares_llist_destroy(channel->requests);
+  ares_llist_destroy(channel->completions);
   ares_slist_destroy(channel->queries_by_timeout);
   ares_htable_szvp_destroy(channel->queries_by_qid);
   ares_htable_u64vp_destroy(channel->requests_by_id);

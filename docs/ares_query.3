@@ -52,9 +52,20 @@ the values defined in \fB<arpa/nameser.h>\fP.
 
 When the query is complete or has failed, the ares library will invoke
 .IR callback .
-Completion or failure of the query may happen immediately (even before the
-return of the function call), or may happen during a later call to
-\fBares_process(3)\fP or \fBares_destroy(3)\fP.
+Completion or failure of the query may happen before the function returns, or
+during a later call to \fBares_process(3)\fP or \fBares_destroy(3)\fP.  The
+callback never runs while c-ares is part-way through changing its internal
+state.  A result that is known at once, such as an answer from the query cache,
+a name that cannot be queried or a channel with no servers, is delivered just
+before the function returns, after the function has finished its own work.  If
+the function is called from within another c-ares callback, the new callback
+runs after that callback returns, before the outermost c-ares call returns.
+Callbacks that a callback causes are delivered by the same loop, so a callback
+that starts a new query each time it runs does not make the stack grow.
+
+There is one exception.  If the memory for the request itself cannot be
+allocated, the callback is invoked with \fIARES_ENOMEM\fP immediately, from
+within the function, before the function changes any channel state.
 
 If this is called from a thread other than which the main program event loop is
 running, care needs to be taken to ensure any file descriptor lists are updated
