@@ -194,7 +194,9 @@ The server returned a response with an error code that has no more
 specific status mapping, or the response was malformed.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted, or all 65,536 query IDs on the channel were in use.
+Memory was exhausted, all 65,536 query IDs on the channel were in use, or the
+queue of waiting lookups is full.  See
+.BR ares_set_query_queue_options (3).
 .TP 19
 .B ARES_ESERVICE
 The textual service name provided could not be dereferenced into a port.
