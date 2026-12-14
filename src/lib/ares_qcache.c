@@ -388,9 +388,19 @@ static unsigned int ares_qcache_calc_minttl(ares_dns_record_t *dnsrec)
       ares_dns_rec_type_t type = ares_dns_rr_get_type(rr);
       unsigned int        ttl  = ares_dns_rr_get_ttl(rr);
 
-      /* TTL is meaningless on these record types */
-      if (type == ARES_REC_TYPE_OPT || type == ARES_REC_TYPE_SOA ||
-          type == ARES_REC_TYPE_SIG) {
+      /* The TTL field is meaningless on OPT records.  The TTL of SOA
+       * (and SIG) records is likewise not a cache lifetime in the
+       * authority section of a negative response, where RFC 2308
+       * Section 5 derives the negative-caching TTL from the SOA
+       * MINIMUM field instead (see ares_qcache_soa_minimum()).  In
+       * the answer and additional sections, however, these records
+       * are (part of) the answer itself -- e.g. a direct SOA query --
+       * so their TTL must bound the cache lifetime like any other
+       * record; skipping them there cached positive SOA answers for
+       * max_ttl regardless of their own TTL. */
+      if (type == ARES_REC_TYPE_OPT ||
+          ((type == ARES_REC_TYPE_SOA || type == ARES_REC_TYPE_SIG) &&
+           (ares_dns_section_t)sect == ARES_SECTION_AUTHORITY)) {
         continue;
       }
 
