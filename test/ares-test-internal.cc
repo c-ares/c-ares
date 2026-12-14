@@ -2365,6 +2365,229 @@ TEST_F(LibraryTest, BufAppendHexBytes)
   ares_buf_destroy(buf);
 }
 
+TEST_F(LibraryTest, BufAppendNumHexLower)
+{
+  static const size_t nums[] = { 0,      1,      0xA,        0xAB,    0xABC,
+                                 0xFFFF, 0x1000, 0xDEADBEEF, SIZE_MAX };
+  static const size_t lens[] = { 0, 1, 2, 4, 8, sizeof(size_t) * 2 + 4 };
+  ares_buf_t         *buf;
+  char               *str;
+  size_t              i;
+  size_t              j;
+
+  /* Same digits as ares_buf_append_num_hex(), with a-f in lowercase, for
+   * natural width, zero padding, and truncation alike */
+  for (i = 0; i < sizeof(nums) / sizeof(*nums); i++) {
+    for (j = 0; j < sizeof(lens) / sizeof(*lens); j++) {
+      ares_buf_t *ref;
+      char       *refstr;
+
+      buf = ares_buf_create();
+      ASSERT_NE(nullptr, buf);
+      ref = ares_buf_create();
+      ASSERT_NE(nullptr, ref);
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_buf_append_num_hex_lower(buf, nums[i], lens[j]));
+      EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex(ref, nums[i], lens[j]));
+      str = ares_buf_finish_str(buf, NULL);
+      ASSERT_NE(nullptr, str);
+      refstr = ares_buf_finish_str(ref, NULL);
+      ASSERT_NE(nullptr, refstr);
+      ares_str_lower(refstr);
+      EXPECT_STREQ(refstr, str);
+      ares_free(str);
+      ares_free(refstr);
+    }
+  }
+
+  /* Spot checks that don't depend on the uppercase helper */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0xABCDEF, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, ' '));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, ' '));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0xAB, 4));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, ' '));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_num_hex_lower(buf, 0xAB, 1));
+  str = ares_buf_finish_str(buf, NULL);
+  ASSERT_NE(nullptr, str);
+  EXPECT_STREQ("abcdef 0 00ab b", str);
+  ares_free(str);
+
+  /* Misuse */
+  EXPECT_NE(ARES_SUCCESS, ares_buf_append_num_hex_lower(NULL, 0xAB, 0));
+}
+
+TEST_F(LibraryTest, BufInitFixed)
+{
+  ares_buf_t     buf;
+  unsigned char  storage[8];
+  unsigned char  tiny[1];
+  unsigned char  fetched[4];
+  char           str[16];
+  unsigned char *ptr;
+  size_t         len;
+  int            i;
+
+  /* None of this may allocate.  Fail every allocation attempted while the
+   * buffer is in use, so one would show up as a failed operation. */
+  for (i = 1; i <= 16; i++) {
+    SetAllocFail(i);
+  }
+
+  memset(storage, 0xAA, sizeof(storage));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_init_fixed(&buf, storage, sizeof(storage)));
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+
+  /* One byte is held back for the NULL terminator, so 7 of the 8 bytes hold
+   * data.  The append that doesn't fit fails and appends nothing. */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(&buf, "abc"));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(&buf, "defg"));
+  EXPECT_EQ((size_t)7, ares_buf_len(&buf));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, 'h'));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_str(&buf, "hi"));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_num_dec(&buf, 12345, 0));
+  EXPECT_EQ((size_t)7, ares_buf_len(&buf));
+  len = 1;
+  EXPECT_EQ(nullptr, ares_buf_append_start(&buf, &len));
+
+  /* The data went into the caller's storage */
+  EXPECT_EQ(0, memcmp(storage, "abcdefg", 7));
+
+  /* Reading it back as a string */
+  ares_buf_tag(&buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(&buf, ares_buf_len(&buf)));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_string(&buf, str, sizeof(str),
+                                                    ARES_BUF_CHARSET_ASCII));
+  EXPECT_STREQ("abcdefg", str);
+  /* Destination one byte too small for the text and its terminator */
+  memset(str, 'x', sizeof(str));
+  EXPECT_NE(ARES_SUCCESS,
+            ares_buf_tag_fetch_string(&buf, str, 7, ARES_BUF_CHARSET_ASCII));
+  EXPECT_EQ('x', str[0]);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_rollback(&buf));
+
+  /* Ownership of an allocation can't be handed over, there isn't one.  The
+   * buffer stays usable. */
+  len = 0;
+  EXPECT_EQ(nullptr, ares_buf_finish_bin(&buf, &len));
+  EXPECT_EQ(nullptr, ares_buf_finish_str(&buf, NULL));
+  EXPECT_EQ((size_t)7, ares_buf_len(&buf));
+
+  /* Consumed data is reclaimed within the same storage rather than growing */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(&buf, fetched, 3));
+  EXPECT_EQ(0, memcmp(fetched, "abc", 3));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(&buf, "xyz"));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, '!'));
+  EXPECT_EQ((size_t)7, ares_buf_len(&buf));
+  EXPECT_EQ(ARES_TRUE,
+            ares_buf_begins_with(&buf, (const unsigned char *)"defgxyz", 7));
+
+  /* Direct writes, shortening, and replacing all stay within the storage */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_length(&buf, 4));
+  EXPECT_EQ((size_t)4, ares_buf_len(&buf));
+  len = 2;
+  ptr = ares_buf_append_start(&buf, &len);
+  ASSERT_NE(nullptr, ptr);
+  EXPECT_EQ((size_t)3, len);
+  memcpy(ptr, "hi", 2);
+  ares_buf_append_finish(&buf, 2);
+  EXPECT_EQ(ARES_TRUE,
+            ares_buf_begins_with(&buf, (const unsigned char *)"defghi", 6));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_replace(&buf, (const unsigned char *)"hi", 2,
+                                           (const unsigned char *)"HI!", 3));
+  EXPECT_EQ(ARES_TRUE,
+            ares_buf_begins_with(&buf, (const unsigned char *)"defgHI!", 7));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_replace(&buf, (const unsigned char *)"!", 1,
+                                          (const unsigned char *)"!!", 2));
+  EXPECT_EQ((size_t)7, ares_buf_len(&buf));
+
+  /* Destroying is optional.  It frees nothing and detaches the storage, after
+   * which the object reads as empty and can't be appended to. */
+  ares_buf_destroy(&buf);
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, 'a'));
+  ares_buf_destroy(&buf);
+
+  /* Storage with only room for the terminator holds no data */
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_init_fixed(&buf, tiny, sizeof(tiny)));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, 'a'));
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+
+  /* Misuse.  A non-NULL object is still left safe to use. */
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_init_fixed(NULL, storage, sizeof(storage)));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_init_fixed(&buf, NULL, sizeof(storage)));
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, 'a'));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_init_fixed(&buf, storage, 0));
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, 'a'));
+  ares_buf_destroy(&buf);
+
+  ClearFails();
+}
+
+TEST_F(LibraryTest, BufInitConst)
+{
+  static const unsigned char data[] = { 0x12, 0x34, 'h', 'e', 'l', 'l', 'o' };
+  ares_buf_t                 buf;
+  unsigned short             u16 = 0;
+  unsigned char              b   = 0;
+  char                       str[16];
+  size_t                     len;
+  int                        i;
+
+  /* Same as BufInitFixed: any allocation attempted would fail */
+  for (i = 1; i <= 16; i++) {
+    SetAllocFail(i);
+  }
+
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_init_const(&buf, data, sizeof(data)));
+  EXPECT_EQ(sizeof(data), ares_buf_len(&buf));
+
+  /* Parses like a buffer from ares_buf_create_const() */
+  ares_buf_tag(&buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(&buf, &u16));
+  EXPECT_EQ(0x1234, u16);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_rollback(&buf));
+  EXPECT_EQ(sizeof(data), ares_buf_len(&buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(&buf, 2));
+  ares_buf_tag(&buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(&buf, 5));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_string(&buf, str, sizeof(str),
+                                                    ARES_BUF_CHARSET_ASCII));
+  EXPECT_STREQ("hello", str);
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+  EXPECT_NE(ARES_SUCCESS, ares_buf_fetch_bytes(&buf, &b, 1));
+
+  /* Read-only, and there is no allocation to hand over */
+  EXPECT_NE(ARES_SUCCESS, ares_buf_append_byte(&buf, 'a'));
+  len = 0;
+  EXPECT_EQ(nullptr, ares_buf_finish_bin(&buf, &len));
+  EXPECT_EQ(nullptr, ares_buf_finish_str(&buf, NULL));
+
+  /* Destroying is optional, frees nothing, and detaches the data */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_position(&buf, 0));
+  EXPECT_EQ(sizeof(data), ares_buf_len(&buf));
+  ares_buf_destroy(&buf);
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+  EXPECT_NE(ARES_SUCCESS, ares_buf_fetch_bytes(&buf, &b, 1));
+  ares_buf_destroy(&buf);
+
+  /* Misuse.  A non-NULL object is still left safe to use. */
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_init_const(NULL, data, sizeof(data)));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_init_const(&buf, NULL, sizeof(data)));
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+  EXPECT_NE(ARES_SUCCESS, ares_buf_fetch_bytes(&buf, &b, 1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_init_const(&buf, data, 0));
+  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
+  EXPECT_NE(ARES_SUCCESS, ares_buf_append_byte(&buf, 'a'));
+  ares_buf_destroy(&buf);
+
+  ClearFails();
+}
+
 #endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, InetPtoN) {

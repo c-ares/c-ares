@@ -30,19 +30,6 @@
 #  include <stdint.h>
 #endif
 
-struct ares_buf {
-  const unsigned char *data;          /*!< pointer to start of data buffer */
-  size_t               data_len;      /*!< total size of data in buffer */
-
-  unsigned char       *alloc_buf;     /*!< Pointer to allocated data buffer,
-                                       *   not used for const buffers */
-  size_t               alloc_buf_len; /*!< Size of allocated data buffer */
-
-  size_t               offset;        /*!< Current working offset in buffer */
-  size_t               tag_offset;    /*!< Tagged offset in buffer. Uses
-                                       *   SIZE_MAX if not set. */
-};
-
 ares_buf_t *ares_buf_create(void)
 {
   ares_buf_t *buf = ares_malloc_zero(sizeof(*buf));
@@ -73,11 +60,66 @@ ares_buf_t *ares_buf_create_const(const unsigned char *data, size_t data_len)
   return buf;
 }
 
+/* Put a caller-provided object into the empty no_alloc state: reads see no
+ * data, appends fail, and nothing is ever allocated or freed. */
+static void ares_buf_init_no_alloc(ares_buf_t *buf)
+{
+  memset(buf, 0, sizeof(*buf));
+  buf->tag_offset = SIZE_MAX;
+  buf->no_alloc   = ARES_TRUE;
+}
+
+ares_status_t ares_buf_init_fixed(ares_buf_t *buf, unsigned char *storage,
+                                  size_t storage_len)
+{
+  if (buf == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_buf_init_no_alloc(buf);
+
+  if (storage == NULL || storage_len == 0) {
+    return ARES_EFORMERR;
+  }
+
+  buf->data          = storage;
+  buf->alloc_buf     = storage;
+  buf->alloc_buf_len = storage_len;
+
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_buf_init_const(ares_buf_t *buf, const unsigned char *data,
+                                  size_t data_len)
+{
+  if (buf == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_buf_init_no_alloc(buf);
+
+  if (data == NULL || data_len == 0) {
+    return ARES_EFORMERR;
+  }
+
+  buf->data     = data;
+  buf->data_len = data_len;
+
+  return ARES_SUCCESS;
+}
+
 void ares_buf_destroy(ares_buf_t *buf)
 {
   if (buf == NULL) {
     return;
   }
+
+  /* Neither the object nor its data buffer is ours to free */
+  if (buf->no_alloc) {
+    ares_buf_init_no_alloc(buf);
+    return;
+  }
+
   ares_free(buf->alloc_buf);
   ares_free(buf);
 }
@@ -178,6 +220,11 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
   remaining_size = buf->alloc_buf_len - buf->data_len;
   if (remaining_size >= needed_size) {
     return ARES_SUCCESS;
+  }
+
+  /* Caller-provided storage has a fixed size */
+  if (buf->no_alloc) {
+    return ARES_ENOMEM;
   }
 
   alloc_size = buf->alloc_buf_len;
@@ -397,6 +444,12 @@ unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len)
 {
   unsigned char *ptr = NULL;
   if (buf == NULL || len == NULL || ares_buf_is_const(buf)) {
+    return NULL;
+  }
+
+  /* The data buffer belongs to the caller, there is no allocation to hand
+   * over */
+  if (buf->no_alloc) {
     return NULL;
   }
 
@@ -1709,11 +1762,13 @@ ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num, size_t len)
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
+static ares_status_t ares_buf_append_num_hex_int(ares_buf_t *buf, size_t num,
+                                                 size_t len, ares_bool_t lower)
 {
   size_t                     i;
-  const size_t               max_nibbles = sizeof(num) * 2;
-  static const unsigned char hexbytes[]  = "0123456789ABCDEF";
+  const size_t               max_nibbles      = sizeof(num) * 2;
+  static const unsigned char hexbytes_upper[] = "0123456789ABCDEF";
+  static const unsigned char hexbytes_lower[] = "0123456789abcdef";
 
   if (len == 0) {
     len = ares_count_hexdigits(num);
@@ -1726,7 +1781,8 @@ ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
     if (i > max_nibbles) {
       ch = '0';
     } else {
-      ch = hexbytes[(num >> ((i - 1) * 4)) & 0xF];
+      size_t nibble = (num >> ((i - 1) * 4)) & 0xF;
+      ch            = lower ? hexbytes_lower[nibble] : hexbytes_upper[nibble];
     }
 
     status = ares_buf_append_byte(buf, ch);
@@ -1735,6 +1791,17 @@ ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
     }
   }
   return ARES_SUCCESS;
+}
+
+ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
+{
+  return ares_buf_append_num_hex_int(buf, num, len, ARES_FALSE);
+}
+
+ares_status_t ares_buf_append_num_hex_lower(ares_buf_t *buf, size_t num,
+                                            size_t len)
+{
+  return ares_buf_append_num_hex_int(buf, num, len, ARES_TRUE);
 }
 
 ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,

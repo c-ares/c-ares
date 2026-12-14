@@ -50,6 +50,33 @@ struct ares_buf;
 /*! Opaque data type for generic hash table implementation */
 typedef struct ares_buf ares_buf_t;
 
+/*! Buffer object.  Treat it as opaque: the members are private to ares_buf.c
+ *  and must not be read or written anywhere else.
+ *
+ *  The definition is only visible so that a buffer object can be declared on
+ *  the stack and handed to ares_buf_init_fixed() or ares_buf_init_const().
+ *  That is for code which must not allocate, and so must not be able to fail
+ *  with out of memory.  Everything else should use ares_buf_create() or
+ *  ares_buf_create_const().
+ */
+struct ares_buf {
+  const unsigned char *data;          /*!< pointer to start of data buffer */
+  size_t               data_len;      /*!< total size of data in buffer */
+
+  unsigned char       *alloc_buf;     /*!< Pointer to writable data buffer,
+                                       *   not used for const buffers */
+  size_t               alloc_buf_len; /*!< Size of writable data buffer */
+
+  size_t               offset;        /*!< Current working offset in buffer */
+  size_t               tag_offset;    /*!< Tagged offset in buffer. Uses
+                                       *   SIZE_MAX if not set. */
+  ares_bool_t          no_alloc;      /*!< The object and its data buffer
+                                       *   belong to the caller (see
+                                       *   ares_buf_init_fixed() and
+                                       *   ares_buf_init_const()).  Never
+                                       *   allocate, grow, or free them. */
+};
+
 /*! Create a new buffer object that dynamically allocates buffers for data.
  *
  *  \return initialized buffer object or NULL if out of memory.
@@ -68,8 +95,61 @@ CARES_EXTERN ares_buf_t *ares_buf_create(void);
 CARES_EXTERN ares_buf_t *ares_buf_create_const(const unsigned char *data,
                                                size_t               data_len);
 
+/*! Initialize a caller-provided buffer object that writes into caller-provided
+ *  storage of a fixed size.  Nothing is allocated, here or by any later
+ *  operation on the object, so this can be used where an allocation or an out
+ *  of memory failure is not acceptable.
+ *
+ *  The buffer never grows.  As with a dynamic buffer one byte is held back for
+ *  a NULL terminator, so the storage holds at most storage_len - 1 bytes of
+ *  data.  An append that does not fit fails with ARES_ENOMEM.
+ *
+ *  The object and the storage must both outlive every use of the buffer.
+ *  There is nothing to release: ares_buf_destroy() does not need to be called,
+ *  and if it is it frees nothing and only detaches the storage.
+ *  ares_buf_finish_bin() and ares_buf_finish_str() hand ownership of an
+ *  allocation to the caller, so they fail on this kind of buffer.  Read the
+ *  result with the fetch or tag functions instead, such as
+ *  ares_buf_tag_fetch_string().
+ *
+ *  \param[out] buf         Buffer object to initialize, typically on the
+ *                          stack.  Must not be NULL.
+ *  \param[in]  storage     Memory the buffer writes to, must not be NULL.
+ *  \param[in]  storage_len Size of storage in bytes, must be > 0.
+ *
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR on misuse.  On misuse a
+ *          non-NULL buf is still left in a safe state where reads see no data
+ *          and appends fail.
+ */
+CARES_EXTERN ares_status_t ares_buf_init_fixed(ares_buf_t    *buf,
+                                               unsigned char *storage,
+                                               size_t         storage_len);
 
-/*! Destroy an initialized buffer object.
+/*! Initialize a caller-provided buffer object for parsing a user-provided data
+ *  pointer.  This is ares_buf_create_const() without the allocation, so it
+ *  cannot fail with out of memory.  The data provided will not be manipulated,
+ *  and cannot be appended to.
+ *
+ *  The object and the data must both outlive every use of the buffer.  There
+ *  is nothing to release: ares_buf_destroy() does not need to be called, and
+ *  if it is it frees nothing and only detaches the data.
+ *
+ *  \param[out] buf      Buffer object to initialize, typically on the stack.
+ *                       Must not be NULL.
+ *  \param[in]  data     Data to provide to buffer, must not be NULL.
+ *  \param[in]  data_len Size of buffer provided, must be > 0
+ *
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR on misuse.  On misuse a
+ *          non-NULL buf is still left in a safe state where reads see no data.
+ */
+CARES_EXTERN ares_status_t ares_buf_init_const(ares_buf_t          *buf,
+                                               const unsigned char *data,
+                                               size_t               data_len);
+
+
+/*! Destroy an initialized buffer object.  For a buffer object set up with
+ *  ares_buf_init_fixed() or ares_buf_init_const() nothing is freed; the
+ *  caller's storage is only detached from it.
  *
  *  \param[in] buf  Initialized buf object
  */
@@ -146,7 +226,8 @@ CARES_EXTERN ares_status_t ares_buf_append_codepoint(ares_buf_t  *buf,
 CARES_EXTERN ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num,
                                                    size_t len);
 
-/*! Append a number in ASCII hexadecimal form.
+/*! Append a number in ASCII hexadecimal form.  The digits above 9 are
+ *  uppercase (A-F); see ares_buf_append_num_hex_lower() for lowercase.
  *
  *  \param[in] buf  Initialized buffer object
  *  \param[in] num  Number to print
@@ -155,6 +236,20 @@ CARES_EXTERN ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num,
  */
 CARES_EXTERN ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num,
                                                    size_t len);
+
+/*! Append a number in ASCII hexadecimal form using lowercase digits (a-f).
+ *  Otherwise the same as ares_buf_append_num_hex().  Lowercase is the form
+ *  RFC 5952 section 4.3 calls for in IPv6 addresses, and the one used in
+ *  ip6.arpa names.
+ *
+ *  \param[in] buf  Initialized buffer object
+ *  \param[in] num  Number to print
+ *  \param[in] len  Length to output, use 0 for no padding
+ *  \return ARES_SUCCESS on success
+ */
+CARES_EXTERN ares_status_t ares_buf_append_num_hex_lower(ares_buf_t *buf,
+                                                         size_t      num,
+                                                         size_t      len);
 
 /*! Append each byte of data as two uppercase hexadecimal digits, the same
  *  digits ares_buf_append_num_hex(buf, byte, 2) produces.
@@ -223,7 +318,8 @@ CARES_EXTERN ares_status_t ares_buf_hexdump(ares_buf_t          *buf,
  *  is the responsibility of the  caller to ares_free() the returned buffer.
  *  The passed in buf parameter is invalidated by this call.
  *
- * \param[in]  buf    Initialized buffer object. Can not be a "const" buffer.
+ * \param[in]  buf    Initialized buffer object. Can not be a "const" buffer,
+ *                    or one set up with ares_buf_init_fixed().
  * \param[out] len    Length of data returned
  * \return pointer to unprocessed data (may be zero length) or NULL on error.
  */
@@ -239,7 +335,8 @@ CARES_EXTERN unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len);
  *  NULL terminators.  It is assumed that the caller will either validate that
  *  themselves or has built this buffer with only a valid character set.
  *
- * \param[in]  buf    Initialized buffer object. Can not be a "const" buffer.
+ * \param[in]  buf    Initialized buffer object. Can not be a "const" buffer,
+ *                    or one set up with ares_buf_init_fixed().
  * \param[out] len    Optional. Length of data returned, or NULL if not needed.
  * \return pointer to unprocessed data or NULL on error.
  */
