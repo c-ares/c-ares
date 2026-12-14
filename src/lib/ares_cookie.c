@@ -400,8 +400,14 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
   resp_cookie = ares_dns_cookie_fetch(dnsresp, &resp_cookie_len);
 
-  /* Invalid cookie length, drop */
-  if (resp_cookie && (resp_cookie_len < 8 || resp_cookie_len > 40)) {
+  /* Invalid cookie length, drop.  RFC 7873 Section 4 requires the
+   * Server Cookie to be 8 to 32 bytes, so a complete cookie option
+   * (the 8-byte Client Cookie followed by the Server Cookie) is 16
+   * to 40 bytes; this is also the valid range given in step 9.1 of
+   * the implementation plan at the top of this file.  A shorter
+   * option carries a Server Cookie below the RFC minimum and must
+   * not be stored or replayed. */
+  if (resp_cookie && (resp_cookie_len < 16 || resp_cookie_len > 40)) {
     return ARES_EBADRESP;
   }
 
