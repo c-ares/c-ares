@@ -247,8 +247,11 @@ struct ares_request {
   /*! A failed-server recovery probe, which no application started.  See
    *  ares_channel_t.num_probe_requests. */
   ares_bool_t          probe;
-  /*! Set once one of its transactions has gone on the wire.  A later
-   *  transaction of the request that has to wait for a slot waits in
+  /*! Set once one of its transactions has gone on the wire: when the request
+   *  sends one, when it joins a shared transaction that is on the wire or
+   *  waits to be sent again, or when a shared transaction it joined while
+   *  waiting is promoted, which sets it for every owner.  A later transaction
+   *  of the request that has to wait for a slot waits in
    *  ares_channel_t.queries_followup, ahead of the transactions of requests
    *  that have not started. */
   ares_bool_t          active;

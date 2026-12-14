@@ -7851,8 +7851,8 @@ static void RequestIdCallback(void *data, ares_status_t status, size_t timeouts,
   (void)timeouts;
   (void)dnsrec;
   arg->calls++;
-  arg->status            = status;
-  arg->found_in_callback = (ares_request_find(arg->channel, arg->id) != NULL);
+  arg->status              = status;
+  arg->found_in_callback   = (ares_request_find(arg->channel, arg->id) != NULL);
   arg->next_id_in_callback = arg->channel->next_request_id;
   if (arg->resubmit) {
     arg->resubmit    = false;
@@ -7874,9 +7874,10 @@ class MockRequestTest : public MockChannelTest {
 public:
   void SetGoogleReply()
   {
-    reply_.set_response().set_aa()
+    reply_.set_response()
+      .set_aa()
       .add_question(new DNSQuestion("www.google.com", T_A))
-      .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}));
+      .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
     ON_CALL(server_, OnRequest("www.google.com", T_A))
       .WillByDefault(SetReply(&server_, &reply_));
   }
@@ -7957,13 +7958,13 @@ TEST_P(MockRequestTest, IdsAreNeverReused)
   for (int i = 0; i < 20; i++) {
     RequestIdArg arg = MakeRequestIdArg(channel_);
     arg.id           = channel_->next_request_id;
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
-                                ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+    EXPECT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, "www.google.com",
+                                              ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                              RequestIdCallback, &arg, NULL));
     EXPECT_TRUE(seen.insert(arg.id).second) << "id " << arg.id << " reused";
     EXPECT_GT(arg.id, prev);
     prev = arg.id;
-    /* The channel owns a request with exactly this ID while it is outstanding */
+    /* While outstanding, the channel owns a request with exactly this ID */
     ares_request_t *request = ares_request_find(channel_, arg.id);
     ASSERT_NE((void *)NULL, request);
     EXPECT_EQ(arg.id, request->id);
@@ -8064,7 +8065,8 @@ TEST_P(MockRequestTest, DestroyRemovesRequestBeforeCallback)
 }
 
 static void NoopRequestCallback(void *data, ares_status_t status,
-                                size_t timeouts, const ares_dns_record_t *dnsrec)
+                                size_t                   timeouts,
+                                const ares_dns_record_t *dnsrec)
 {
   (void)data;
   (void)status;
@@ -8149,7 +8151,8 @@ TEST_P(MockRequestTest, SendOutOfMemory)
       if (status == ARES_ENOMEM) {
         /* Reported synchronously, exactly once */
         EXPECT_EQ(1, arg.calls) << "pass " << pass << " alloc #" << ii;
-        EXPECT_EQ(ARES_ENOMEM, arg.status) << "pass " << pass << " alloc #" << ii;
+        EXPECT_EQ(ARES_ENOMEM, arg.status)
+          << "pass " << pass << " alloc #" << ii;
         if (arg.next_id_in_callback == arg.id) {
           before_create++;
         } else {
@@ -8162,11 +8165,11 @@ TEST_P(MockRequestTest, SendOutOfMemory)
       }
       Process();
       EXPECT_EQ(1, arg.calls) << "pass " << pass << " alloc #" << ii;
-      EXPECT_FALSE(arg.found_in_callback) << "pass " << pass << " alloc #" << ii;
+      EXPECT_FALSE(arg.found_in_callback)
+        << "pass " << pass << " alloc #" << ii;
       EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id))
         << "pass " << pass << " alloc #" << ii;
-      EXPECT_EQ((size_t)0,
-                ares_htable_u64vp_num_keys(channel_->requests_by_id))
+      EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id))
         << "pass " << pass << " alloc #" << ii;
       EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
         << "pass " << pass << " alloc #" << ii;
@@ -8177,7 +8180,9 @@ TEST_P(MockRequestTest, SendOutOfMemory)
   EXPECT_GE(after_create, 4);
 }
 
-INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRequestTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRequestTest,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
 #endif /* !CARES_SYMBOL_HIDING */
 
 // Deferred callbacks.  A callback never runs inline from inside a c-ares state

@@ -6188,7 +6188,8 @@ TEST_F(LibraryTest, HtableSzvpMisuse) {
   EXPECT_EQ((size_t)0, ares_htable_szvp_num_keys(NULL));
 }
 
-TEST_F(LibraryTest, HtableU64vpMisuse) {
+TEST_F(LibraryTest, HtableU64vpMisuse)
+{
   EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_insert(NULL, 0, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_get(NULL, 0, NULL));
   EXPECT_EQ((void *)NULL, ares_htable_u64vp_get_direct(NULL, 0));
@@ -6465,8 +6466,9 @@ static void u64vp_count_free(void *val)
 
 /* The key is 64 bits wide on every target: keys that differ only above bit 31
  * stay distinct. */
-TEST_F(LibraryTest, HtableU64vp) {
-  ares_htable_u64vp_t *h = NULL;
+TEST_F(LibraryTest, HtableU64vp)
+{
+  ares_htable_u64vp_t *h    = NULL;
   ares_uint64_t        base = ((ares_uint64_t)1) << 32;
   void                *val  = NULL;
   size_t               i;
@@ -6511,7 +6513,8 @@ TEST_F(LibraryTest, HtableU64vp) {
   EXPECT_EQ((size_t)U64VP_TABLE_SIZE + 1, u64vp_freed);
 }
 
-TEST_F(LibraryTest, HtableU64vpMaxKeyAndNullValue) {
+TEST_F(LibraryTest, HtableU64vpMaxKeyAndNullValue)
+{
   ares_htable_u64vp_t *h   = ares_htable_u64vp_create(NULL);
   ares_uint64_t        max = ~((ares_uint64_t)0);
   void                *val = &max;
@@ -6525,7 +6528,8 @@ TEST_F(LibraryTest, HtableU64vpMaxKeyAndNullValue) {
   ares_htable_u64vp_destroy(h);
 }
 
-TEST_F(LibraryTest, HtableU64vpOutOfMemory) {
+TEST_F(LibraryTest, HtableU64vpOutOfMemory)
+{
   ares_htable_u64vp_t *h = NULL;
   size_t               i;
 

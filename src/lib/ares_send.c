@@ -191,10 +191,6 @@ static ares_bool_t ares_queue_slot_free(const ares_channel_t *channel)
   return (active < channel->queue_max_active) ? ARES_TRUE : ARES_FALSE;
 }
 
-/* Put a transaction on the wire: give it a query ID that no query on the wire
- * holds, register it under that ID and send it.  It holds an active slot from
- * here until it ends, unless it is a recovery probe.  Its timeout starts with
- * the send. */
 /* Every request that owns the transaction is active from here on.  Requests
  * join a waiting transaction in constant time each, so marking them all when
  * it goes on the wire costs no more than their joins did. */
@@ -214,6 +210,10 @@ static void ares_query_mark_active(const ares_query_t *query)
   }
 }
 
+/* Put a transaction on the wire: give it a query ID that no query on the wire
+ * holds, register it under that ID and send it.  It holds an active slot from
+ * here until it ends, unless it is a recovery probe.  Its timeout starts with
+ * the send. */
 static ares_status_t ares_query_activate(ares_query_t   *query,
                                          ares_server_t  *server,
                                          unsigned short *qid)
@@ -301,6 +301,10 @@ static void ares_query_joined(const ares_query_t *query)
     return;
   }
 
+  /* Accepted limit: the transaction keeps this place if the active request
+   * leaves it later, for example when that request ends with ARES_ENOMEM, so
+   * the requests left in it stay ahead of earlier ones.  Moving it back would
+   * need a walk over the owners each time one leaves. */
   if (query->request->active &&
       ares_llist_node_parent(wire->node_waiting) == channel->queries_waiting) {
     ares_llist_node_mvparent_last(wire->node_waiting,
