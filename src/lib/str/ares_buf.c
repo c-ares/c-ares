@@ -1400,6 +1400,23 @@ ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
   return ARES_TRUE;
 }
 
+ares_bool_t ares_buf_begins_with_ci(const ares_buf_t    *buf,
+                                    const unsigned char *data, size_t data_len)
+{
+  size_t               remaining_len = 0;
+  const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
+
+  if (ptr == NULL || data == NULL || data_len == 0) {
+    return ARES_FALSE;
+  }
+
+  if (data_len > remaining_len) {
+    return ARES_FALSE;
+  }
+
+  return ares_memeq_ci(ptr, data, data_len);
+}
+
 ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf, const ares_buf_t *other)
 {
   size_t               len       = 0;

@@ -1251,17 +1251,34 @@ TEST_F(LibraryTest, IDNAAllocFail) {
 
   /* Every allocation point in the idna/punycode path must fail cleanly with
    * ARES_ENOMEM (ASAN/LSAN CI verifies no leak at any failure point) */
-  for (ii = 1; ii <= 30; ii++) {
+  for (ii = 1; ii <= 35; ii++) {
     char         *out = NULL;
     ares_status_t status;
 
     ClearFails();
     SetAllocFail(ii);
-    status = ares_idna_encode_domain("bücher.München.example", &out);
+    status = ares_idna_encode_domain(
+      "B\303\234CHER\343\200\202M\303\234NCHEN.example", &out);
     if (status == ARES_SUCCESS) {
       EXPECT_STREQ("xn--bcher-kva.xn--mnchen-3ya.example", out);
     } else {
-      EXPECT_EQ(ARES_ENOMEM, status) << "attempt " << ii;
+      EXPECT_EQ(ARES_ENOMEM, status) << "encode attempt " << ii;
+    }
+    ares_free(out);
+  }
+
+  for (ii = 1; ii <= 35; ii++) {
+    char         *out = NULL;
+    ares_status_t status;
+
+    ClearFails();
+    SetAllocFail(ii);
+    status =
+      ares_punycode_decode_domain("xn--bcher-kva.xN--mnchen-3ya.example", &out);
+    if (status == ARES_SUCCESS) {
+      EXPECT_STREQ("b\303\274cher.m\303\274nchen.example", out);
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, status) << "decode attempt " << ii;
     }
     ares_free(out);
   }
@@ -1761,6 +1778,90 @@ TEST_F(LibraryTest, BufPeekEqual)
   ares_buf_destroy(a);
   ares_buf_destroy(b);
   ares_buf_destroy(c);
+  ares_buf_destroy(empty);
+}
+
+TEST_F(LibraryTest, BufBeginsWithCi)
+{
+  static const char * const prefixes[] = { "xn--", "XN--", "Xn--", "xN--" };
+  ares_buf_t               *buf        = ares_buf_create();
+  ares_buf_t               *empty      = ares_buf_create();
+  size_t                    i;
+  ASSERT_NE(nullptr, buf);
+  ASSERT_NE(nullptr, empty);
+
+  /* NULL and zero-length handling */
+  EXPECT_EQ(ARES_FALSE, ares_buf_begins_with_ci(NULL, NULL, 0));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(NULL, (const unsigned char *)"xn--", 4));
+  EXPECT_EQ(ARES_FALSE, ares_buf_begins_with_ci(buf, NULL, 4));
+
+  /* An empty buffer begins with nothing */
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(empty, (const unsigned char *)"xn--", 4));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, "..Xn--Fsq.COM"));
+  EXPECT_EQ(ARES_FALSE, ares_buf_begins_with_ci(buf, NULL, 0));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"", 0));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"..", 0));
+
+  /* Compared from the current position, not from the start of the data */
+  EXPECT_EQ(ARES_TRUE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"..xn--", 6));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"xn--", 4));
+  ares_buf_tag(buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 2));
+
+  /* Every case combination matches; only the same case matches the
+   * case-sensitive variant */
+  for (i = 0; i < sizeof(prefixes) / sizeof(*prefixes); i++) {
+    const unsigned char *prefix = (const unsigned char *)prefixes[i];
+    EXPECT_EQ(ARES_TRUE, ares_buf_begins_with_ci(buf, prefix, 4))
+      << prefixes[i];
+    EXPECT_EQ(i == 2 ? ARES_TRUE : ARES_FALSE,
+              ares_buf_begins_with(buf, prefix, 4))
+      << prefixes[i];
+  }
+
+  /* A mismatch at the first, a middle, and the last byte */
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"yn--", 4));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"xm--", 4));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"xn-_", 4));
+
+  /* The whole of the remaining data matches, one byte more does not */
+  EXPECT_EQ(ARES_TRUE, ares_buf_begins_with_ci(
+                         buf, (const unsigned char *)"XN--FSQ.com", 11));
+  EXPECT_EQ(ARES_FALSE, ares_buf_begins_with_ci(
+                          buf, (const unsigned char *)"XN--FSQ.com.", 12));
+
+  /* The position and the tag are unchanged */
+  EXPECT_EQ((size_t)11, ares_buf_len(buf));
+  EXPECT_EQ((size_t)2, ares_buf_tag_length(buf));
+
+  /* Only ASCII letters fold.  '@' and '`', and '[' and '{', differ by the
+   * same 0x20 as 'A' and 'a' but are not letters, and bytes with the high
+   * bit set (here UTF-8 for U+00DC and U+00FC) must match exactly. */
+  ares_buf_destroy(buf);
+  buf = ares_buf_create_const((const unsigned char *)"@[z\303\234", 5);
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_TRUE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"@[Z", 3));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"`[Z", 3));
+  EXPECT_EQ(ARES_FALSE,
+            ares_buf_begins_with_ci(buf, (const unsigned char *)"@{Z", 3));
+  EXPECT_EQ(ARES_TRUE, ares_buf_begins_with_ci(
+                         buf, (const unsigned char *)"@[Z\303\234", 5));
+  EXPECT_EQ(ARES_FALSE, ares_buf_begins_with_ci(
+                          buf, (const unsigned char *)"@[Z\303\274", 5));
+
+  ares_buf_destroy(buf);
   ares_buf_destroy(empty);
 }
 
@@ -5466,6 +5567,7 @@ TEST_F(LibraryTest, BufMisuse) {
             ares_buf_consume_last_charset(NULL, NULL, 0, ARES_FALSE));
   EXPECT_EQ(SIZE_MAX, ares_buf_consume_last_charset(NULL, NULL, 0, ARES_TRUE));
   EXPECT_EQ(ARES_FALSE, ares_buf_begins_with(NULL, NULL, 0));
+  EXPECT_EQ(ARES_FALSE, ares_buf_begins_with_ci(NULL, NULL, 0));
   EXPECT_EQ((size_t)0, ares_buf_get_position(NULL));
   EXPECT_NE(ARES_SUCCESS, ares_buf_set_position(NULL, 0));
   EXPECT_NE(ARES_SUCCESS, ares_buf_parse_dns_binstr(NULL, 0, NULL, NULL));
