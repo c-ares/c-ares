@@ -479,6 +479,9 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
   }
 }
 
+static void host_callback(void *arg, ares_status_t status, size_t timeouts,
+                          const ares_dns_record_t *dnsrec);
+
 static void terminate_retries(const struct host_query *hquery,
                               unsigned short           qid)
 {
@@ -492,8 +495,10 @@ static void terminate_retries(const struct host_query *hquery,
     return;
   }
 
+  /* The other query may already have ended, with its callback still to run,
+   * and its ID handed to an unrelated lookup since.  Only stop our own. */
   query = ares_htable_szvp_get_direct(channel->queries_by_qid, term_qid);
-  if (query == NULL) {
+  if (query == NULL || !ares_query_nolock_owns(query, host_callback, hquery)) {
     return;
   }
 
@@ -811,9 +816,7 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
       break;
     case AF_UNSPEC:
       hquery->remaining += 2;
-      /* AAAA first, as RFC 8305 section 3 recommends.  It also matters here:
-       * an A answer from the query cache is delivered inline, and
-       * terminate_retries() can only stop an AAAA query that already exists */
+      /* AAAA first, as RFC 8305 section 3 recommends */
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
                         ARES_REC_TYPE_AAAA, host_callback, hquery,
                         &hquery->qid_aaaa);

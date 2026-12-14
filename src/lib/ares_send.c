@@ -128,34 +128,18 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   ares_dns_record_t *dnsrec_resp = NULL;
   char              *qcache_key  = NULL;
 
-  /* A channel being destroyed accepts no new queries.  ares_destroy(3)
-   * documents that a callback must not add new requests to a channel being
-   * destroyed.  Refuse it, but still notify: ARES_EDESTRUCTION is documented
-   * in ares_query(3), ares_send(3), ares_search(3) and ares_getaddrinfo(3) as
-   * a status delivered to the callback, and every caller frees its own
-   * context from there.
-   *
-   * Not notified if we are already inside such a notification: an application
-   * whose callback starts a replacement lookup on every invocation would
-   * otherwise re-enter here from within the callback without bound and
-   * exhaust the stack.  At that depth it is already past the contract
-   * ares_destroy(3) documents.  Public lookup functions that allocate state for
-   * a request check ares_channel_refuses_silently() first, as nothing would
-   * release it after a silent refusal. */
-  if (!channel->sys_up) {
-    if (!channel->in_shutdown_refusal) {
-      channel->in_shutdown_refusal = ARES_TRUE;
-      callback(arg, ARES_EDESTRUCTION, 0, NULL);
-      channel->in_shutdown_refusal = ARES_FALSE;
-    }
-    return ARES_EDESTRUCTION;
+  /* Start the request before anything else, so every outcome below can be
+   * delivered through the completion list. */
+  status = ares_request_start(channel, callback, arg, &request);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   ares_tvnow(&now);
 
   if (ares_slist_len(channel->servers) == 0) {
-    callback(arg, ARES_ENOSERVER, 0, NULL);
-    return ARES_ENOSERVER;
+    status = ARES_ENOSERVER;
+    goto fail;
   }
 
   /* Derive the cache key once, from the caller's request, and only when the
@@ -171,8 +155,8 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
       ares_dns_record_get_opcode(dnsrec) == ARES_OPCODE_QUERY) {
     qcache_key = ares_qcache_calc_key(dnsrec);
     if (qcache_key == NULL) {
-      callback(arg, ARES_ENOMEM, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
-      return ARES_ENOMEM;                  /* LCOV_EXCL_LINE: OutOfMemory */
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
@@ -191,22 +175,21 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
           *qid = id;
         }
       }
-      callback(arg, status, 0, dnsrec_resp);
-      ares_dns_record_destroy(dnsrec_resp);
+      /* The request takes the response and frees it after the callback. */
+      ares_request_complete(request, status, 0, dnsrec_resp);
       return status;
     }
   }
 
-  /* Allocate space for query and allocated fields. */
-  query = ares_malloc(sizeof(ares_query_t));
+  /* Allocate space for query and allocated fields.  The request owns it from
+   * here on, and ares_request_complete() frees it. */
+  query = ares_malloc_zero(sizeof(ares_query_t));
   if (!query) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    ares_free(qcache_key);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    return ARES_ENOMEM;
-    /* LCOV_EXCL_STOP */
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
-  memset(query, 0, sizeof(*query));
+  request->query = query;
+  query->request = request;
 
   query->channel      = channel;
   query->qid          = id;
@@ -216,7 +199,6 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   query->using_tcp =
     (channel->flags & ARES_FLAG_USEVC) ? ARES_TRUE : ARES_FALSE;
 
-  /* Duplicate Query */
   /* The query adopts the key derived above; ares_free_query() releases it. */
   query->qcache_key = qcache_key;
   qcache_key        = NULL;
@@ -224,17 +206,13 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   status = ares_dns_record_duplicate_ex(&query->query, dnsrec);
   if (status != ARES_SUCCESS) {
     /* Sometimes we might get a EBADRESP response from duplicate due to
-     * the way it works (write and parse), rewrite it to EBADQUERY. */
+     * the way it works (write and parse), rewrite it to EBADQUERY.  Reachable
+     * without memory pressure -- a name that is not a valid hostname fails
+     * the duplicate. */
     if (status == ARES_EBADRESP) {
       status = ARES_EBADQUERY;
     }
-    /* ares_free_query() rather than ares_free(): the query was zeroed above,
-     * so detaching finds every node NULL and the qid not yet registered, and
-     * it also releases qcache_key.  Reachable without memory pressure -- a
-     * name that is not a valid hostname fails the duplicate. */
-    ares_free_query(query);
-    callback(arg, status, 0, NULL);
-    return status;
+    goto fail;
   }
 
   ares_dns_record_set_id(query->query, id);
@@ -242,27 +220,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
     status = ares_apply_dns0x20(channel, query->query);
     if (status != ARES_SUCCESS) {
-      /* LCOV_EXCL_START: OutOfMemory */
-      callback(arg, status, 0, NULL);
-      ares_free_query(query);
-      return status;
-      /* LCOV_EXCL_STOP */
+      goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
-
-  /* The channel owns the request from here on and finds it by its ID.  It owns
-   * the transaction: whoever ends the lookup frees both with
-   * ares_request_free(). */
-  request = ares_request_create(channel, callback, arg);
-  if (request == NULL) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    ares_free_query(query);
-    return ARES_ENOMEM;
-    /* LCOV_EXCL_STOP */
-  }
-  request->query = query;
-  query->request = request;
 
   /* Initialize query status. */
   query->try_count = 0;
@@ -281,40 +241,27 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   /* Chain the query into the list of all queries. */
   query->node_all_queries = ares_llist_insert_last(channel->all_queries, query);
   if (query->node_all_queries == NULL) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    ares_request_unlink(request);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    ares_request_free(request);
-    return ARES_ENOMEM;
-    /* LCOV_EXCL_STOP */
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Keep track of queries bucketed by qid, so we can process DNS
    * responses quickly.
    */
   if (!ares_htable_szvp_insert(channel->queries_by_qid, query->qid, query)) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    /* The query is already chained into all_queries, so a reentrant
-     * ares_cancel() from the callback below would find it, run the
-     * application callback a second time for one lookup, and free it -- and
-     * the ares_request_free() here would then double-free.  Same ordering as
-     * ares_cancel() and ares_destroy(): unlink first, notify second. */
-    ares_detach_query(query);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    ares_request_free(request);
-    return ARES_ENOMEM;
-    /* LCOV_EXCL_STOP */
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Perform the first query action. */
 
   /* Sending opens and writes to connections and can mark a server down, both
-   * of which notify.  This bracket keeps any connection or server unlinked
-   * during the send readable until it returns.  It is never the outermost
-   * one: every public entry point that can get here, and query processing,
-   * holds its own, so delivery waits until the caller -- which may still be
-   * holding its own lookup state, as ares_getaddrinfo() does -- has unwound
-   * too. */
+   * of which notify, and can end the request.  This bracket keeps any
+   * connection or server unlinked during the send readable until it returns.
+   * It is never the outermost one: every public entry point that can get
+   * here, and query processing, holds its own, so delivery waits until the
+   * caller -- which may still be holding its own lookup state, as
+   * ares_getaddrinfo() does -- has unwound too. */
   ares_deferred_cb_enter(channel);
   status = ares_send_query(server, query, &now);
   ares_deferred_cb_leave(channel);
@@ -323,6 +270,14 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     *qid = id;
   }
 
+  return status;
+
+fail:
+  /* Ends the request and frees the query if there is one, which unlinks it
+   * from wherever it got to.  The callback runs once the outermost call
+   * unwinds. */
+  ares_free(qcache_key);
+  ares_request_complete(request, status, 0, NULL);
   return status;
 }
 
@@ -355,44 +310,47 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
                ares_callback callback, void *arg)
 {
   ares_dns_record_t *dnsrec = NULL;
-  ares_status_t      status;
-  ares_bool_t        refused;
-  void              *carg = NULL;
+  ares_status_t      status = ARES_EBADQUERY;
+  void              *carg   = NULL;
 
   if (channel == NULL) {
     return;
   }
 
-  /* Verify that the query is at least long enough to hold the header. */
-  if (qlen < HFIXEDSZ || qlen >= (1 << 16)) {
-    callback(arg, ARES_EBADQUERY, 0, NULL, 0);
-    return;
-  }
-
   ares_channel_lock(channel);
-  refused = ares_channel_refuses_silently(channel);
-  ares_channel_unlock(channel);
-  if (refused) {
-    return;
+  /* Notifications raised along the way, and the callback of a request that
+   * fails here, are delivered once this whole call has unwound.  See
+   * ares_deferred_cb_enter(). */
+  ares_deferred_cb_enter(channel);
+
+  /* Nothing would free carg */
+  if (ares_channel_refuses_silently(channel)) {
+    goto done;
   }
 
-  status = ares_dns_parse(qbuf, (size_t)qlen, 0, &dnsrec);
-  if (status != ARES_SUCCESS) {
-    callback(arg, (int)status, 0, NULL, 0);
-    return;
-  }
-
+  /* Part of allocating the request: on failure it is reported inline, before
+   * any channel state changes, as ares_send(3) documents. */
   carg = ares_dnsrec_convert_arg(callback, arg);
   if (carg == NULL) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    status = ARES_ENOMEM;
-    ares_dns_record_destroy(dnsrec);
-    callback(arg, (int)status, 0, NULL, 0);
-    return;
-    /* LCOV_EXCL_STOP */
+    callback(arg, ARES_ENOMEM, 0, NULL, 0); /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;                              /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  ares_send_dnsrec(channel, dnsrec, ares_dnsrec_convert_cb, carg, NULL);
+  /* Verify that the query is at least long enough to hold the header. */
+  if (qlen >= HFIXEDSZ && qlen < (1 << 16)) {
+    status = ares_dns_parse(qbuf, (size_t)qlen, 0, &dnsrec);
+  }
+
+  if (status == ARES_SUCCESS) {
+    ares_send_nolock(channel, NULL, 0, dnsrec, ares_dnsrec_convert_cb, carg,
+                     NULL);
+  } else {
+    ares_request_fail(channel, ares_dnsrec_convert_cb, carg, status);
+  }
+
+done:
+  ares_deferred_cb_leave(channel);
+  ares_channel_unlock(channel);
 
   ares_dns_record_destroy(dnsrec);
 }

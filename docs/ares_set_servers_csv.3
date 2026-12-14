@@ -128,8 +128,10 @@ removed.
 
 .SH REENTRANCY
 These functions may be called from within a c-ares callback. Removing a server
-closes its connections, which ends the lookups that were using it and invokes
-their callbacks, so a reconfiguration can be requested from inside one.
+closes its connections, which ends the lookups that were using it.  Their
+callbacks run once the reconfiguration is complete, before the call returns, or
+after the calling callback returns when the call is made from within one.  They
+may request another reconfiguration.
 
 A nested call reconciles the whole server list, and the outer call leaves that
 result in place rather than deleting the servers the nested call installed.

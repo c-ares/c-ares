@@ -33,56 +33,27 @@
  */
 void ares_cancel(ares_channel_t *channel)
 {
+  ares_llist_node_t *node;
+
   if (channel == NULL) {
     return;
   }
 
   ares_channel_lock(channel);
+
+  /* End every outstanding request.  Their callbacks run when the region is
+   * left, after all of them have ended, so no callback can find a request
+   * that is part-way through being torn down.  A request started from one of
+   * those callbacks is not in this loop, and so is not cancelled. */
   ares_deferred_cb_enter(channel);
-
-  if (ares_llist_len(channel->all_queries) > 0) {
-    ares_llist_node_t *node = NULL;
-
-    /* Move the current queries to the cancellation list, so that only those
-     * queries which were present on entry into this function are cancelled.
-     * New queries added by callbacks of queries being cancelled will not be
-     * cancelled themselves unless a callback calls ares_cancel() again.
-     */
-    while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
-      ares_llist_node_mvparent_last(node, channel->queries_being_cancelled);
-    }
-
-    /* Re-read the head each iteration rather than caching the next node: a
-     * callback below may cause other queries in this same list to be ended
-     * and their nodes destroyed. */
-    while ((node = ares_llist_node_first(channel->queries_being_cancelled)) !=
-           NULL) {
-      ares_query_t *query;
-
-      query = ares_llist_node_claim(node);
-
-      /* Must come first: node_claim() already destroyed this node, so
-       * ares_detach_query() would otherwise destroy it a second time. */
-      query->node_all_queries = NULL;
-
-      /* Detach from queries_by_qid, the connection and the timeout list
-       * before running user code.  Otherwise a reentrant teardown from
-       * within the callback -- ares_set_servers_csv(), or a new query
-       * hitting a connection error -- still finds this query, ends it a
-       * second time and frees it, and the ares_request_free() below then
-       * double-frees. */
-      ares_detach_query(query);
-
-      /* NOTE: its possible this may enqueue new queries */
-      query->request->callback(query->request->arg, ARES_ECANCELLED, 0, NULL);
-      ares_request_free(query->request);
-    }
+  while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
+    ares_query_t *query = ares_llist_node_val(node);
+    ares_request_complete(query->request, ARES_ECANCELLED, 0, NULL);
   }
 
-  /* See if the connections should be cleaned up */
-  ares_check_cleanup_conns(channel);
-
-  ares_queue_notify_empty(channel);
+  /* See if the connections should be cleaned up, once the callbacks have run */
+  channel->conn_cleanup_pending = ARES_TRUE;
   ares_deferred_cb_leave(channel);
+
   ares_channel_unlock(channel);
 }

@@ -28,6 +28,12 @@ failure by retrying cannot recurse without bound; its argument is not handed
 back. This applies as of c-ares version 1.35.0, and c-ares version 1.34.9 on
 the 1.34 branch.
 
+Every pending query ends with \fIARES_EDESTRUCTION\fP before the first of
+these callbacks runs.  All of the callbacks, including the refusal
+notifications, run before \fBares_destroy(3)\fP returns.  The notification
+for a refused request runs after the callback that made the request returns,
+not from within it.
+
 There is no ability to make this function thread-safe.  No additional calls
 using this channel may be made once this function is called.
 .SH SEE ALSO

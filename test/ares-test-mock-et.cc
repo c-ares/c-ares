@@ -1316,6 +1316,128 @@ TEST_P(MockUDPEventThreadTest, Resend) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+// Deferred callbacks with the event thread.  A lookup that ends without going
+// on the wire, started from a callback the event thread runs, has its callback
+// run once that callback returns, not from inside the call that started it.
+struct ETDeferredData {
+  ares_channel_t          *channel;
+  std::vector<std::string> events;
+  bool                     inner_done;
+  int                      calls;
+  int                      depth;
+  int                      max_depth;
+  int                      resubmit;
+};
+
+static void ETDeferredEnter(ETDeferredData *data)
+{
+  data->calls++;
+  data->depth++;
+  if (data->depth > data->max_depth) {
+    data->max_depth = data->depth;
+  }
+}
+
+static void ETDeferredInnerCallback(void *arg, ares_status_t status,
+                                    size_t                   timeouts,
+                                    const ares_dns_record_t *dnsrec)
+{
+  ETDeferredData *data = static_cast<ETDeferredData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  ETDeferredEnter(data);
+  data->inner_done = true;
+  data->events.push_back(std::string("inner:") + ares_strerror((int)status));
+  data->depth--;
+}
+
+static void ETDeferredOuterCallback(void *arg, ares_status_t status,
+                                    size_t                   timeouts,
+                                    const ares_dns_record_t *dnsrec)
+{
+  ETDeferredData *data = static_cast<ETDeferredData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  ETDeferredEnter(data);
+  EXPECT_EQ(ARES_SUCCESS, status);
+  data->events.push_back("outer-begin");
+  ares_query_dnsrec(data->channel, "example.onion", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, ETDeferredInnerCallback, data, NULL);
+  data->events.push_back(data->inner_done ? "returned-after-inner"
+                                          : "returned");
+  data->events.push_back("outer-end");
+  data->depth--;
+}
+
+TEST_P(MockEventThreadTest, DeferredSyncFailureFromCallback)
+{
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &reply));
+
+  ETDeferredData data;
+  data.channel    = channel_;
+  data.inner_done = false;
+  data.calls      = 0;
+  data.depth      = 0;
+  data.max_depth  = 0;
+  data.resubmit   = 0;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    ETDeferredOuterCallback, &data, NULL);
+  Process();
+
+  std::vector<std::string> expected;
+  expected.push_back("outer-begin");
+  expected.push_back("returned");
+  expected.push_back("outer-end");
+  expected.push_back(std::string("inner:") + ares_strerror(ARES_ENOTFOUND));
+  EXPECT_EQ(expected, data.events);
+  EXPECT_EQ(2, data.calls);
+  EXPECT_EQ(1, data.max_depth);
+}
+
+static void ETDeferredResubmitCallback(void *arg, ares_status_t status,
+                                       size_t                   timeouts,
+                                       const ares_dns_record_t *dnsrec)
+{
+  ETDeferredData *data = static_cast<ETDeferredData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  ETDeferredEnter(data);
+  EXPECT_EQ(ARES_ENOTFOUND, status);
+  if (data->resubmit > 0) {
+    data->resubmit--;
+    ares_query_dnsrec(data->channel, "example.onion", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, ETDeferredResubmitCallback, data, NULL);
+  }
+  data->depth--;
+}
+
+// A callback that starts another lookup which fails at once, many times over.
+// Every callback runs from one loop before the first call returns, so the stack
+// does not grow.
+TEST_P(MockEventThreadTest, DeferredResubmitChainDoesNotRecurse)
+{
+  const int      kChain = 20000;
+  ETDeferredData data;
+  data.channel    = channel_;
+  data.inner_done = false;
+  data.calls      = 0;
+  data.depth      = 0;
+  data.max_depth  = 0;
+  data.resubmit   = kChain;
+  ares_query_dnsrec(channel_, "example.onion", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    ETDeferredResubmitCallback, &data, NULL);
+
+  EXPECT_EQ(kChain + 1, data.calls);
+  EXPECT_EQ(1, data.max_depth);
+  EXPECT_EQ(0, data.resubmit);
+}
+
 TEST_P(MockEventThreadTest, CancelImmediate) {
   HostResult result;
   ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);

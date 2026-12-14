@@ -58,6 +58,24 @@ static void ares_query_dnsrec_cb(void *arg, ares_status_t status,
   ares_free(qquery);
 }
 
+ares_bool_t ares_query_nolock_owns(const ares_query_t  *query,
+                                   ares_callback_dnsrec callback,
+                                   const void          *arg)
+{
+  const ares_query_dnsrec_arg_t *qquery;
+
+  if (query->request->callback != ares_query_dnsrec_cb) {
+    return ARES_FALSE;
+  }
+
+  qquery = query->request->arg;
+  if (qquery->callback != callback || qquery->arg != arg) {
+    return ARES_FALSE;
+  }
+
+  return ARES_TRUE;
+}
+
 ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
                                 ares_dns_class_t     dnsclass,
                                 ares_dns_rec_type_t  type,
@@ -69,18 +87,19 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
   ares_dns_flags_t         flags  = 0;
   ares_query_dnsrec_arg_t *qquery = NULL;
 
-  if (channel == NULL || name == NULL || callback == NULL) {
-    /* LCOV_EXCL_START: DefensiveCoding */
-    status = ARES_EFORMERR;
-    if (callback != NULL) {
-      callback(arg, status, 0, NULL);
-    }
-    return status;
-    /* LCOV_EXCL_STOP */
+  if (channel == NULL || callback == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
+  /* Nothing would free the state allocated below */
   if (ares_channel_refuses_silently(channel)) {
     return ARES_EDESTRUCTION;
+  }
+
+  /* Input errors and allocation failures below are delivered through the
+   * completion list, as every other outcome is. */
+  if (name == NULL) {
+    return ares_request_fail(channel, callback, arg, ARES_EFORMERR);
   }
 
   if (!(channel->flags & ARES_FLAG_NORECURSE)) {
@@ -91,17 +110,15 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
     &dnsrec, name, dnsclass, type, 0, flags,
     (size_t)(channel->flags & ARES_FLAG_EDNS) ? channel->ednspsz : 0);
   if (status != ARES_SUCCESS) {
-    callback(arg, status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
-    return status;                  /* LCOV_EXCL_LINE: OutOfMemory */
+    /* A ".onion" name (RFC 7686), or out of memory */
+    return ares_request_fail(channel, callback, arg, status);
   }
 
   qquery = ares_malloc(sizeof(*qquery));
   if (qquery == NULL) {
     /* LCOV_EXCL_START: OutOfMemory */
-    status = ARES_ENOMEM;
-    callback(arg, status, 0, NULL);
     ares_dns_record_destroy(dnsrec);
-    return status;
+    return ares_request_fail(channel, callback, arg, ARES_ENOMEM);
     /* LCOV_EXCL_STOP */
   }
 
@@ -142,27 +159,34 @@ ares_status_t ares_query_dnsrec(ares_channel_t *channel, const char *name,
 void ares_query(ares_channel_t *channel, const char *name, int dnsclass,
                 int type, ares_callback callback, void *arg)
 {
-  void       *carg = NULL;
-  ares_bool_t refused;
+  void *carg = NULL;
 
   if (channel == NULL) {
     return;
   }
 
   ares_channel_lock(channel);
-  refused = ares_channel_refuses_silently(channel);
-  ares_channel_unlock(channel);
-  if (refused) {
-    return;
+  /* See ares_query_dnsrec() */
+  ares_deferred_cb_enter(channel);
+
+  /* Nothing would free carg */
+  if (ares_channel_refuses_silently(channel)) {
+    goto done;
   }
 
+  /* Part of allocating the request: on failure it is reported inline, before
+   * any channel state changes, as ares_query(3) documents. */
   carg = ares_dnsrec_convert_arg(callback, arg);
   if (carg == NULL) {
     callback(arg, ARES_ENOMEM, 0, NULL, 0); /* LCOV_EXCL_LINE: OutOfMemory */
-    return;                                 /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;                              /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  ares_query_dnsrec(channel, name, (ares_dns_class_t)dnsclass,
+  ares_query_nolock(channel, name, (ares_dns_class_t)dnsclass,
                     (ares_dns_rec_type_t)type, ares_dnsrec_convert_cb, carg,
                     NULL);
+
+done:
+  ares_deferred_cb_leave(channel);
+  ares_channel_unlock(channel);
 }
