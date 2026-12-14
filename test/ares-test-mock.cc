@@ -4468,6 +4468,12 @@ struct FakeSockData {
   unsigned short     recv_port; /* network order; 0 reports the peer's port */
   bool               recv_no_port; /* report the peer's address with port 0 */
   size_t             recv_calls;
+  bool               recv_refuse_after_answer;
+  size_t             close_calls;
+  size_t             send_calls;
+  ares_socket_t      closed_fds[8];
+  size_t             n_closed;
+  bool               reuse_closed_fd;
   size_t             bad_fd_calls;
   size_t             sock_state_bad;
   bool               done;
@@ -4483,6 +4489,15 @@ static void FakeSockSetErrno(bool wouldblock)
 #endif
 }
 
+static void FakeSockSetErrnoRefused(void)
+{
+#ifdef USE_WINSOCK
+  WSASetLastError(WSAECONNREFUSED);
+#else
+  errno = ECONNREFUSED;
+#endif
+}
+
 static ares_socket_t FakeSockSocket(int domain, int type, int protocol,
                                     void *user_data)
 {
@@ -4490,12 +4505,32 @@ static ares_socket_t FakeSockSocket(int domain, int type, int protocol,
   (void)domain;
   (void)type;
   (void)protocol;
+  if (d->reuse_closed_fd && d->n_closed > 0) {
+    ares_socket_t fd = d->closed_fds[0];
+    size_t        i;
+    for (i = 1; i < d->n_closed; i++) {
+      if (d->closed_fds[i] < fd) {
+        fd = d->closed_fds[i];
+      }
+    }
+    for (i = 0; i < d->n_closed; i++) {
+      if (d->closed_fds[i] == fd) {
+        d->closed_fds[i] = d->closed_fds[--d->n_closed];
+        break;
+      }
+    }
+    return fd;
+  }
   return d->next_fd++;
 }
 
 static int FakeSockClose(ares_socket_t sock, void *user_data)
 {
   FakeSockData *d = static_cast<FakeSockData *>(user_data);
+  d->close_calls++;
+  if (sock != ARES_SOCKET_BAD && d->n_closed < 8) {
+    d->closed_fds[d->n_closed++] = sock;
+  }
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
   }
@@ -4546,6 +4581,14 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
   }
+  if (d->recv_refuse_after_answer && !d->recv_answer) {
+    /* Answer the first buffered query (recv_answer lets the generic answer
+     * path below run), then report ECONNREFUSED in the same pass.  The
+     * deferred error must be applied after the answer callback runs, not
+     * swallowed by read_answers()'s "drained" status. */
+    FakeSockSetErrnoRefused();
+    return -1;
+  }
   if (d->query_len < 12 || length < d->query_len) {
     FakeSockSetErrno(true);
     return -1;
@@ -4594,6 +4637,7 @@ static ares_ssize_t FakeSockSendto(ares_socket_t sock, const void *buffer,
   (void)flags;
   (void)address;
   (void)address_len;
+  d->send_calls++;
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
   }
@@ -4816,6 +4860,77 @@ TEST_F(LibraryTest, ReconfigureInRecvDropsBufferedAnswer) {
   ares_cancel(chan);
   EXPECT_TRUE(data.done);
   EXPECT_EQ(ARES_ECANCELLED, data.status);
+  ares_destroy(chan);
+}
+
+// A read pass that delivers an answer and then reports ECONNREFUSED on the
+// same connection must apply the deferred error after the answer callback
+// runs: the connection is closed and the other query is resent.  Before the
+// fix, read_answers() returned the buffer helpers' "bad response" status on
+// the normal drained exit and process_read() returned before the deferred
+// error could be applied, leaving the connection open.
+TEST_F(LibraryTest, UDPDeferredErrorAfterAnswerClosesConnection)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  data.recv_refuse_after_answer = true;
+  data.recv_answer              = true;
+
+  ares_query_dnsrec(chan, "one.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ares_query_dnsrec(chan, "two.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ASSERT_EQ((size_t)2, ares_queue_active_queries(chan));
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+
+  // The answer arrived, then the refusal: the connection must be gone and
+  // the remaining query must have been sent again on a new one.
+  EXPECT_GE(data.close_calls, (size_t)1);
+  EXPECT_GE(data.send_calls, (size_t)3);
+
+  ares_cancel(chan);
+  EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  EXPECT_EQ((size_t)0, data.sock_state_bad);
+  ares_destroy(chan);
+}
+
+// A callback that reconfigures the servers frees the connection that
+// reported the deferred error, and the socket layer can hand the new
+// connection the same descriptor number.  The deferred error must not be
+// applied to that new connection: it stays open, and the query stays in
+// flight on it.
+TEST_F(LibraryTest, DeferredErrorNotAppliedToReusedFd)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  data.reuse_closed_fd              = true;
+  data.recv_answer_then_reconfigure = true;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ASSERT_NE((size_t)0, data.query_len);
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_FALSE(data.recv_answer_then_reconfigure);
+
+  // The old connection's descriptor was closed and handed to the new
+  // connection; that one must still be open and hold the query.
+  EXPECT_GE(data.close_calls, (size_t)1);
+  EXPECT_FALSE(data.done);
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  ares_cancel(chan);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_ECANCELLED, data.status);
+  EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  EXPECT_EQ((size_t)0, data.sock_state_bad);
   ares_destroy(chan);
 }
 

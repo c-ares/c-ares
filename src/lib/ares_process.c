@@ -878,6 +878,12 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     status = ares_buf_fetch_be16(conn->in_buf, &dns_len);
     if (status != ARES_SUCCESS) {
       ares_buf_tag_rollback(conn->in_buf);
+      /* Drained: no more complete frames are buffered.  This is the normal
+       * end of the loop, not an error, so don't leak the ARES_EBADRESP from
+       * the buffer helpers to the caller: process_read() treats any
+       * non-success status as fatal and would never apply a deferred
+       * connection error reported by read_conn_packets(). */
+      status = ARES_SUCCESS;
       break;
     }
 
@@ -885,6 +891,9 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     status = ares_buf_consume(conn->in_buf, dns_len);
     if (status != ARES_SUCCESS) {
       ares_buf_tag_rollback(conn->in_buf);
+      /* Partial frame: wait for the rest of it to arrive.  Same reasoning
+       * as above, this is not an error. */
+      status = ARES_SUCCESS;
       break;
     }
 
@@ -951,8 +960,21 @@ static ares_status_t process_read(ares_channel_t       *channel,
   }
 
   if (conn_error) {
-    conn = ares_conn_from_fd(channel, read_fd);
-    if (conn != NULL) {
+    ares_conn_t *cur = ares_conn_from_fd(channel, read_fd);
+
+    /* read_answers() flushes deferred callbacks, and application code run
+     * from those callbacks may reconfigure the channel: the connection
+     * that reported the deferred error can be torn down and its fd number
+     * recycled by a brand-new connection before we get here.  Only apply
+     * the deferred error if the connection currently registered for the
+     * fd is still the very same connection object that reported it (and
+     * it has not been torn down in the meantime); applying it to any
+     * other connection would kill a healthy connection with a stale
+     * error and bump the wrong server's failure counter.  The captured
+     * pointer cannot have been freed and reused for a different
+     * connection while we are inside the deferred-callback bracket of
+     * ares_process_fds_nolock(), so pointer identity is a sound check. */
+    if (cur != NULL && cur == conn && !(conn->flags & ARES_CONN_FLAG_DEAD)) {
       handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
     }
   }
