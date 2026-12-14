@@ -233,6 +233,12 @@ ares_status_t ares_parse_sortlist(struct apattern **sortlist, size_t *nsort,
   *sortlist = NULL;
   *nsort    = 0;
 
+  /* An empty string is an empty sortlist.  ares_buf_create_const() rejects a
+   * zero length, which must not be reported as an allocation failure. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
   buf = ares_buf_create_const((const unsigned char *)str, ares_strlen(str));
   if (buf == NULL) {
     status = ARES_ENOMEM;
@@ -445,6 +451,7 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
   const char   *key;
   const char   *val;
   unsigned int  valint = 0;
+  size_t        timeout_ms = 0;
   ares_status_t status;
 
   /* Split on : */
@@ -479,7 +486,16 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
       status = ARES_EFORMERR;
       goto done;
     }
-    sysconfig->timeout_ms = valint * 1000;
+    /* valint spans the full unsigned int range, so the conversion to
+     * milliseconds must be done in size_t: evaluated in 32-bit
+     * unsigned int it wrapped (e.g. timeout:4294968 became 704ms
+     * instead of 4294968000ms, and values wrapping to 0 silently fell
+     * back to the default timeout).  Saturate on overflow, like the
+     * backoff saturation in ares_process.c, rather than wrap. */
+    if (ares_size_t_mul_overflow((size_t)valint, 1000, &timeout_ms)) {
+      timeout_ms = SIZE_MAX;
+    }
+    sysconfig->timeout_ms = timeout_ms;
   } else if (ares_streq(key, "retry") || ares_streq(key, "attempts")) {
     if (valint == 0 || valint > 255) {
       /* A bogus attempt count must not become an effectively unbounded

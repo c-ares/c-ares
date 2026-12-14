@@ -334,9 +334,15 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
     /* Apparently some integrations were passing -1 to tell c-ares to use
      * the default instead of just omitting the optmask */
     if (options->timeout > 0) {
-      /* Convert to milliseconds */
-      optmask          |= ARES_OPT_TIMEOUTMS;
-      channel->timeout  = (unsigned int)options->timeout * 1000;
+      /* Convert to milliseconds.  Perform the conversion in size_t:
+       * evaluated in unsigned int it wrapped for large values (e.g.
+       * 5000000 seconds became 705032704ms instead of 5000000000ms).
+       * Saturate on overflow rather than wrap. */
+      optmask |= ARES_OPT_TIMEOUTMS;
+      if (ares_size_t_mul_overflow((size_t)options->timeout, 1000,
+                                   &channel->timeout)) {
+        channel->timeout = SIZE_MAX;
+      }
     }
   }
 
