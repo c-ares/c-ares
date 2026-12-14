@@ -1429,6 +1429,11 @@ static ares_status_t ares_dns_parse_rr(ares_buf_t *buf, unsigned int flags,
     type = ARES_REC_TYPE_RAW_RR;
   }
 
+  if (type == ARES_REC_TYPE_OPT && sect != ARES_SECTION_ADDITIONAL) {
+    status = ARES_EBADRESP;
+    goto done;
+  }
+
   /* Pull into another buffer for safety */
   if (rdlength > ares_buf_len(buf)) {
     status = ARES_EBADRESP;

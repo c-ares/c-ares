@@ -108,6 +108,27 @@ TEST_F(LibraryTest, StringLengthWithoutNullTerminator) {
   }
 }
 
+TEST_F(LibraryTest, DnsParseRejectsOptOutsideAdditionalSection) {
+  std::vector<unsigned char> answer = {
+    0x12, 0x34, 0x84, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x01, 'a', 0x00, 0x00, 0x01, 0x00, 0x01,
+    0xC0, 0x0C, 0x00, 0x29, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00
+  };
+  ares_dns_record_t *rec = NULL;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_parse(answer.data(), answer.size(), 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  std::vector<unsigned char> additional = answer;
+  additional[7]  = 0x00;
+  additional[11] = 0x01;
+  rec = NULL;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_parse(additional.data(), additional.size(), 0, &rec));
+  ASSERT_NE(nullptr, rec);
+  ares_dns_record_destroy(rec);
+}
+
 TEST_F(LibraryTest, StrParseUint) {
   unsigned int v = 42;
 
