@@ -134,6 +134,12 @@ ares_request_t *ares_request_find(const ares_channel_t *channel,
   return ares_htable_u64vp_get_direct(channel->requests_by_id, id);
 }
 
+size_t ares_request_num_app(const ares_channel_t *channel)
+{
+  return ares_htable_u64vp_num_keys(channel->requests_by_id) -
+         channel->num_probe_requests;
+}
+
 void ares_request_complete(ares_request_t *request, ares_status_t status,
                            size_t timeouts, ares_dns_record_t *dnsrec)
 {
@@ -150,6 +156,9 @@ void ares_request_complete(ares_request_t *request, ares_status_t status,
    * by ID cannot evict a different request.  Removed now rather than when the
    * callback runs: the request has ended, so a lookup of its ID is a miss. */
   ares_htable_u64vp_remove(channel->requests_by_id, request->id);
+  if (request->probe) {
+    channel->num_probe_requests--;
+  }
 
   /* Nothing reads the transactions after this point, so none outlives the
    * request.  Freeing one also unlinks it from every lookup structure, so

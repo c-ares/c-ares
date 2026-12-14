@@ -1253,6 +1253,41 @@ CARES_EXTERN ares_status_t ares_queue_wait_empty(ares_channel_t *channel,
  */
 CARES_EXTERN size_t ares_queue_active_queries(const ares_channel_t *channel);
 
+/*! Set the limits of the channel's request queue and whether identical
+ *  queries are merged.  The options can only be changed while the channel is
+ *  idle.  ares_dup() copies them.
+ *
+ *  \param[in] channel      Initialized ares channel
+ *  \param[in] max_active   Maximum number of queries on the wire.  0 means
+ *                          unlimited, the default.
+ *  \param[in] max_pending  Maximum number of queries waiting for a slot.  0
+ *                          means unlimited, the default.  Must be 0 if
+ *                          max_active is 0.
+ *  \param[in] merge        ARES_TRUE, the default, to let identical queries
+ *                          share one transaction, ARES_FALSE for one each.
+ *  \return ARES_SUCCESS, or ARES_EFORMERR for a NULL channel, a pending limit
+ *          without an active limit, or a channel that is not idle.  A change
+ *          that fails leaves the options as they were.
+ */
+CARES_EXTERN ares_status_t ares_set_query_queue_options(ares_channel_t *channel,
+                                                        size_t      max_active,
+                                                        size_t      max_pending,
+                                                        ares_bool_t merge);
+
+/*! Read the options of the channel's request queue.
+ *
+ *  \param[in]  channel      Initialized ares channel
+ *  \param[out] max_active   Maximum number of queries on the wire, 0 for
+ *                           unlimited.
+ *  \param[out] max_pending  Maximum number of queries waiting for a slot, 0
+ *                           for unlimited.
+ *  \param[out] merge        Whether identical queries are merged.
+ *  \return ARES_SUCCESS, or ARES_EFORMERR if any argument is NULL.
+ */
+CARES_EXTERN ares_status_t ares_get_query_queue_options(
+  const ares_channel_t *channel, size_t *max_active, size_t *max_pending,
+  ares_bool_t *merge);
+
 #ifdef __cplusplus
 }
 #endif

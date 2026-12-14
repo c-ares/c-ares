@@ -275,6 +275,9 @@ int ares_init_options(ares_channel_t           **channelptr,
   /* One option where zero is valid, so set default value here */
   channel->ndots = 1;
 
+  /* Merging is on unless ares_set_query_queue_options() turns it off */
+  channel->queue_merge = ARES_TRUE;
+
   status = ares_channel_threading_init(channel);
   if (status != ARES_SUCCESS) {
     goto done;
@@ -608,6 +611,10 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
   ares_strcpy((*dest)->local_dev_name, src->local_dev_name,
               sizeof((*dest)->local_dev_name));
   (*dest)->local_ip4 = src->local_ip4;
+  /* The queue options, but not the work that is outstanding */
+  (*dest)->queue_max_active  = src->queue_max_active;
+  (*dest)->queue_max_pending = src->queue_max_pending;
+  (*dest)->queue_merge       = src->queue_merge;
   memcpy((*dest)->local_ip6, src->local_ip6, sizeof(src->local_ip6));
   ares_channel_unlock(src);
 

@@ -41,12 +41,6 @@
 #include <string>
 #include <vector>
 
-extern "C" {
-#include "ares_private.h"
-}
-
-#ifndef CARES_SYMBOL_HIDING
-
 namespace ares {
 namespace test {
 
@@ -107,15 +101,34 @@ long long MsBetween(QueueClock::time_point from, QueueClock::time_point to)
     .count();
 }
 
-/* Internal hook for the queue limits until the public setter exists.  Only
- * set while the channel is idle. */
+/* Set the queue limits and leave the merging switch as it is.  Only works while
+ * the channel is idle. */
 void SetQueueLimits(ares_channel_t *channel, size_t max_active,
                     size_t max_pending)
 {
-  ares_channel_lock(channel);
-  channel->queue_max_active  = max_active;
-  channel->queue_max_pending = max_pending;
-  ares_channel_unlock(channel);
+  size_t      active;
+  size_t      pending;
+  ares_bool_t merge;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_get_query_queue_options(channel, &active, &pending, &merge));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_query_queue_options(channel, max_active,
+                                                       max_pending, merge));
+}
+
+/* The queue options are what the test expects */
+void ExpectQueueOptions(const ares_channel_t *channel, size_t max_active,
+                        size_t max_pending, ares_bool_t merge)
+{
+  size_t      active  = 99;
+  size_t      pending = 99;
+  ares_bool_t merging = ARES_FALSE;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_get_query_queue_options(channel, &active, &pending, &merging));
+  EXPECT_EQ(max_active, active);
+  EXPECT_EQ(max_pending, pending);
+  EXPECT_EQ(merge, merging);
 }
 
 /* Arm every allocation the library makes next to fail */
@@ -719,6 +732,129 @@ TEST_P(QueueTest, DestroyRefusesLookupFromWaitingRequestCallback)
   EXPECT_EQ(1, retries);
 }
 
+/* AC2: the options only change while the channel is idle.  A request that is
+ * on the wire or waiting, and a completion that is undelivered, each make it
+ * busy, and a refused change leaves the options as they were. */
+TEST_P(QueueTest, OptionsRejectedWhileRequestsAreOutstanding)
+{
+  WireLog     log(&server_, 1);
+  DNSPacket   reply_a;
+  DNSPacket   reply_b;
+  QueueResult a;
+  QueueResult b;
+
+  SetQueueLimits(channel_, 1, 0);
+  SetAnswer(&reply_a, "a.example");
+  SetAnswer(&reply_b, "b.example");
+  log.Reply("a.example", &reply_a);
+  log.Reply("b.example", &reply_b);
+  log.Track("a.example", &a);
+  log.Track("b.example", &b);
+  Route(&log);
+
+  /* b.example still waits when a.example's completion is delivered, and its own
+   * completion is the last one: it is being delivered, not yet delivered. */
+  a.on_done = [&]() {
+    EXPECT_EQ(ARES_EFORMERR,
+              ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  };
+  b.on_done = [&]() {
+    EXPECT_EQ(ARES_EFORMERR,
+              ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  };
+
+  EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  ExpectQueueOptions(channel_, 1, 0, ARES_TRUE);
+  Process();
+
+  ExpectResult(a, ARES_SUCCESS);
+  ExpectResult(b, ARES_SUCCESS);
+  ExpectQueueOptions(channel_, 1, 0, ARES_TRUE);
+
+  /* Idle again */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  ExpectQueueOptions(channel_, 2, 3, ARES_FALSE);
+}
+
+/* AC2: completions that wait for their callbacks keep the channel busy, even
+ * when no request is left outstanding. */
+TEST_P(QueueTest, OptionsRejectedWhileCompletionsAreUndelivered)
+{
+  WireLog     log(&server_, 1);
+  QueueResult a;
+  QueueResult b;
+  QueueResult c;
+
+  SetQueueLimits(channel_, 1, 0);
+  log.Track("a.example", &a);
+  log.Track("b.example", &b);
+  log.Track("c.example", &c);
+  Route(&log);
+
+  /* ares_cancel() completes all three before it delivers the first */
+  a.on_done = [&]() {
+    EXPECT_EQ(ARES_EFORMERR,
+              ares_set_query_queue_options(channel_, 0, 0, ARES_TRUE));
+  };
+  c.on_done = [&]() {
+    EXPECT_EQ(ARES_EFORMERR,
+              ares_set_query_queue_options(channel_, 0, 0, ARES_TRUE));
+  };
+
+  EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
+  EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
+  EXPECT_EQ(ARES_SUCCESS, Start("c.example", &c));
+  ares_cancel(channel_);
+  DrainServer();
+
+  ExpectResult(a, ARES_ECANCELLED);
+  ExpectResult(b, ARES_ECANCELLED);
+  ExpectResult(c, ARES_ECANCELLED);
+  ExpectQueueOptions(channel_, 1, 0, ARES_TRUE);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_TRUE));
+  ExpectQueueOptions(channel_, 0, 0, ARES_TRUE);
+}
+
+/* AC2: the options of a duplicate are those of the original, and its work is
+ * not: it is idle, so its options can change while the original's cannot. */
+TEST_P(QueueTest, DuplicateCopiesOptionsButNotWork)
+{
+  WireLog         log(&server_, 1);
+  QueueResult     a;
+  QueueResult     b;
+  ares_channel_t *dup = nullptr;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 1, 2, ARES_FALSE));
+  log.Track("a.example", &a);
+  log.Track("b.example", &b);
+  Route(&log);
+
+  EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
+  EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
+  EXPECT_EQ(size_t{ 2 }, ares_queue_active_queries(channel_));
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel_));
+  ExpectQueueOptions(dup, 1, 2, ARES_FALSE);
+  EXPECT_EQ(size_t{ 0 }, ares_queue_active_queries(dup));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_query_queue_options(dup, 4, 0, ARES_TRUE));
+  ExpectQueueOptions(dup, 4, 0, ARES_TRUE);
+  ExpectQueueOptions(channel_, 1, 2, ARES_FALSE);
+  ares_destroy(dup);
+
+  ares_cancel(channel_);
+  DrainServer();
+  ExpectResult(a, ARES_ECANCELLED);
+  ExpectResult(b, ARES_ECANCELLED);
+}
+
 class QueueCacheTest
   : public MockChannelOptsTest,
     public ::testing::WithParamInterface<std::pair<int, bool>> {
@@ -904,6 +1040,82 @@ TEST_P(QueueProbeTest, FailedServerRecoversWhileRequestsWait)
   EXPECT_EQ(ARES_SUCCESS, Start("after.example", &after));
   Process();
   ExpectResult(after, ARES_SUCCESS);
+}
+
+/* AC2: a recovery probe is c-ares' own request, not one the application
+ * started.  With the probe still on the wire and every lookup done, the channel
+ * is idle and the options can change. */
+TEST_P(QueueProbeTest, RecoveryProbeDoesNotMakeTheChannelBusy)
+{
+  DNSPacket   servfail;
+  DNSPacket   seed_reply;
+  DNSPacket   after_reply;
+  QueueResult seed;
+  QueueResult after;
+  bool        probe_seen = false;
+  int         extra      = 3;
+
+  /* Make the first server fail once, so it sorts behind the second */
+  servfail.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("seed.example", T_A));
+  SetAnswer(&seed_reply, "seed.example");
+  EXPECT_CALL(*servers_[0], OnRequest("seed.example", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &servfail));
+  EXPECT_CALL(*servers_[1], OnRequest("seed.example", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &seed_reply));
+  EXPECT_EQ(ARES_SUCCESS, Start("seed.example", &seed));
+  Process();
+  ExpectResult(seed, ARES_SUCCESS);
+  ares_sleep_time(10);
+
+  /* The healthy server answers after.example.  The probe repeats it to the
+   * failed server, which never answers, so it stays on the wire. */
+  SetAnswer(&after_reply, "after.example");
+  EXPECT_CALL(*servers_[1], OnRequest("after.example", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &after_reply));
+  EXPECT_CALL(*servers_[0], OnRequest("after.example", T_A))
+    .WillOnce([this, &probe_seen](const std::string &, int) {
+      probe_seen = true;
+      servers_[0]->SetReplyData(std::vector<byte>());
+    });
+  EXPECT_EQ(ARES_SUCCESS, Start("after.example", &after));
+
+  /* Process() would run until the probe times out.  Stop a few rounds after
+   * the lookup is done, so the server has seen the probe. */
+  for (int i = 0; i < 500 && extra > 0; i++) {
+    fd_set                  readers;
+    fd_set                  writers;
+    struct timeval          tv = { 0, 20000 };
+    std::set<ares_socket_t> serverfds;
+    int                     nfds;
+
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds      = ares_fds(channel_, &readers, &writers);
+    serverfds = fds();
+    for (ares_socket_t fd : serverfds) {
+      FD_SET(fd, &readers);
+      if ((int)fd >= nfds) {
+        nfds = (int)fd + 1;
+      }
+    }
+    select(nfds, &readers, &writers, nullptr, &tv);
+    for (ares_socket_t fd : serverfds) {
+      if (FD_ISSET(fd, &readers)) {
+        ProcessFD(fd);
+      }
+    }
+    ares_process(channel_, &readers, &writers);
+    if (after.calls != 0) {
+      extra--;
+    }
+  }
+
+  ExpectResult(after, ARES_SUCCESS);
+  EXPECT_TRUE(probe_seen);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  ExpectQueueOptions(channel_, 2, 3, ARES_FALSE);
 }
 
 /* AC1, AC5 for a composite lookup: getaddrinfo() with AF_UNSPEC sends two
@@ -1138,6 +1350,38 @@ TEST_P(QueueEventThreadTest, PromotesInOrderAndCancelsWaiting)
   }
 }
 
+/* AC2 with the event thread: a waiting request keeps the channel busy, and the
+ * options change once the cancel has completed it. */
+TEST_P(QueueEventThreadTest, OptionsRejectedWhileRequestsAreOutstanding)
+{
+  QueueResult hold;
+  QueueResult waiting;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 1, 0, ARES_TRUE));
+  EXPECT_CALL(server_, OnRequest(testing::_, T_A))
+    .WillRepeatedly([this](const std::string &, int) {
+      server_.SetReplyData(std::vector<byte>());
+    });
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "hold.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueueCallback, &hold, NULL));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "waiting.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueueCallback, &waiting, NULL));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  ExpectQueueOptions(channel_, 1, 0, ARES_TRUE);
+
+  ares_cancel(channel_);
+  ExpectResult(hold, ARES_ECANCELLED);
+  ExpectResult(waiting, ARES_ECANCELLED);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 2, 3, ARES_FALSE));
+  ExpectQueueOptions(channel_, 2, 3, ARES_FALSE);
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, QueueEventThreadTest,
                          ::testing::ValuesIn(ares::test::families_modes),
                          PrintFamilyMode);
@@ -1161,5 +1405,3 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, QueueLoadTest,
 
 } /* namespace test */
 } /* namespace ares */
-
-#endif /* !CARES_SYMBOL_HIDING */

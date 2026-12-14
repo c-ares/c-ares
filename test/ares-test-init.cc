@@ -183,6 +183,120 @@ TEST_F(LibraryTest, DefaultQueryCacheNotSaved) {
   ares_destroy(channel);
 }
 
+namespace {
+
+struct QueueSettings {
+  size_t      max_active  = 99;
+  size_t      max_pending = 99;
+  ares_bool_t merge       = ARES_FALSE;
+};
+
+ares_status_t GetQueueSettings(const ares_channel_t *channel,
+                               QueueSettings        *settings)
+{
+  return ares_get_query_queue_options(channel, &settings->max_active,
+                                      &settings->max_pending, &settings->merge);
+}
+
+}  // namespace
+
+// The queue has no limits and merges identical queries until set otherwise,
+// and what was set is what is read.
+TEST_F(LibraryTest, QueueOptionsDefaultsAndRoundTrip)
+{
+  ares_channel_t *channel = nullptr;
+  QueueSettings   settings;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  ASSERT_EQ(ARES_SUCCESS, GetQueueSettings(channel, &settings));
+  EXPECT_EQ(size_t{ 0 }, settings.max_active);
+  EXPECT_EQ(size_t{ 0 }, settings.max_pending);
+  EXPECT_EQ(ARES_TRUE, settings.merge);
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel, 3, 5, ARES_FALSE));
+  ASSERT_EQ(ARES_SUCCESS, GetQueueSettings(channel, &settings));
+  EXPECT_EQ(size_t{ 3 }, settings.max_active);
+  EXPECT_EQ(size_t{ 5 }, settings.max_pending);
+  EXPECT_EQ(ARES_FALSE, settings.merge);
+
+  // No pending limit, and a limit above the 16-bit query ID space
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel, 100000, 0, ARES_TRUE));
+  ASSERT_EQ(ARES_SUCCESS, GetQueueSettings(channel, &settings));
+  EXPECT_EQ(size_t{ 100000 }, settings.max_active);
+  EXPECT_EQ(size_t{ 0 }, settings.max_pending);
+  EXPECT_EQ(ARES_TRUE, settings.merge);
+
+  // Back to no limits
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel, 0, 0, ARES_TRUE));
+  ASSERT_EQ(ARES_SUCCESS, GetQueueSettings(channel, &settings));
+  EXPECT_EQ(size_t{ 0 }, settings.max_active);
+  EXPECT_EQ(size_t{ 0 }, settings.max_pending);
+  EXPECT_EQ(ARES_TRUE, settings.merge);
+
+  ares_destroy(channel);
+}
+
+// An invalid argument fails with ARES_EFORMERR and changes nothing.
+TEST_F(LibraryTest, QueueOptionsInvalidArguments)
+{
+  ares_channel_t *channel = nullptr;
+  QueueSettings   settings;
+  size_t          max_active  = 0;
+  size_t          max_pending = 0;
+  ares_bool_t     merge       = ARES_FALSE;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel, 2, 4, ARES_FALSE));
+
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_query_queue_options(nullptr, 2, 4, ARES_FALSE));
+  // A pending limit needs an active limit, or nothing could ever wait
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_query_queue_options(channel, 0, 1, ARES_TRUE));
+
+  EXPECT_EQ(ARES_EFORMERR, ares_get_query_queue_options(nullptr, &max_active,
+                                                        &max_pending, &merge));
+  EXPECT_EQ(ARES_EFORMERR, ares_get_query_queue_options(channel, nullptr,
+                                                        &max_pending, &merge));
+  EXPECT_EQ(ARES_EFORMERR, ares_get_query_queue_options(channel, &max_active,
+                                                        nullptr, &merge));
+  EXPECT_EQ(ARES_EFORMERR, ares_get_query_queue_options(channel, &max_active,
+                                                        &max_pending, nullptr));
+
+  ASSERT_EQ(ARES_SUCCESS, GetQueueSettings(channel, &settings));
+  EXPECT_EQ(size_t{ 2 }, settings.max_active);
+  EXPECT_EQ(size_t{ 4 }, settings.max_pending);
+  EXPECT_EQ(ARES_FALSE, settings.merge);
+
+  ares_destroy(channel);
+}
+
+// ares_dup() copies the queue options, which ares_save_options() cannot hold.
+TEST_F(LibraryTest, QueueOptionsDuplicated)
+{
+  ares_channel_t *channel  = nullptr;
+  ares_channel_t *channel2 = nullptr;
+  QueueSettings   settings;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel, 2, 4, ARES_FALSE));
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&channel2, channel));
+  ASSERT_EQ(ARES_SUCCESS, GetQueueSettings(channel2, &settings));
+  EXPECT_EQ(size_t{ 2 }, settings.max_active);
+  EXPECT_EQ(size_t{ 4 }, settings.max_pending);
+  EXPECT_EQ(ARES_FALSE, settings.merge);
+
+  ares_destroy(channel);
+  ares_destroy(channel2);
+}
+
 // Search domains beyond the cap are ignored rather than failing init.
 TEST_F(LibraryTest, OptionsChannelCapsSearchDomains)
 {

@@ -56,6 +56,9 @@ Both functions take an initialized ares channel identified by
 The \fIares_send_dnsrec(3)\fP also can be supplied an optional output parameter of
 .IR qid
 to populate the query id as it was placed on the wire.
+The query id is not written while the query waits for an active slot because of
+the limits set with \fIares_set_query_queue_options(3)\fP, as it has none until it
+goes on the wire.
 
 The \fIares_send_dnsrec(3)\fP function returns an \fIares_status_t\fP response
 code.  This may be useful to know that the query was enqueued properly.  The
@@ -112,7 +115,8 @@ No name servers responded within the timeout period.
 No name servers could be contacted.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or the queue of waiting lookups is full.  See
+.BR ares_set_query_queue_options (3).
 .TP 19
 .B ARES_ECANCELLED
 The query was cancelled.
@@ -169,6 +173,7 @@ does not reflect as much about the response as for other query functions.
 \fBares_send_dnsrec(3)\fP was introduced in c-ares 1.28.0.
 
 .SH SEE ALSO
+.BR ares_set_query_queue_options (3),
 .BR ares_dns_record_create (3),
 .BR ares_process (3),
 .BR ares_search (3),

@@ -123,7 +123,8 @@ The address
 was not found.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or the queue of waiting lookups is full.  See
+.BR ares_set_query_queue_options (3).
 .TP 19
 .B ARES_ECANCELLED
 The query was cancelled.

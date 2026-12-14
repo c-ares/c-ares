@@ -138,7 +138,8 @@ No name servers responded to a query within the timeout period.
 No name servers could be contacted.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or the queue of waiting lookups is full.  See
+.BR ares_set_query_queue_options (3).
 .TP 19
 .B ARES_ECANCELLED
 The query was cancelled.

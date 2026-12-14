@@ -424,6 +424,13 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     return status;
   }
 
+  /* Only ares_probe_failed_server() names a server.  No application started a
+   * recovery probe, so it does not count as outstanding work. */
+  if (server != NULL) {
+    request->probe = ARES_TRUE;
+    channel->num_probe_requests++;
+  }
+
   return ares_request_send(request, server, flags, dnsrec, NULL, NULL, qid);
 }
 
@@ -499,6 +506,59 @@ done:
   ares_channel_unlock(channel);
 
   ares_dns_record_destroy(dnsrec);
+}
+
+ares_status_t ares_set_query_queue_options(ares_channel_t *channel,
+                                           size_t          max_active,
+                                           size_t          max_pending,
+                                           ares_bool_t     merge)
+{
+  ares_status_t status = ARES_SUCCESS;
+
+  /* With no active limit nothing ever waits, so a pending limit is a mistake
+   * rather than a setting. */
+  if (channel == NULL || (max_active == 0 && max_pending != 0)) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock(channel);
+
+  /* Busy: an application request is outstanding, waiting ones included, or the
+   * channel is delivering notifications.  The second covers undelivered
+   * completions, which exist only while an outermost call is delivering them,
+   * and the callback that is running, which has left the request table but has
+   * not returned. */
+  if (ares_request_num_app(channel) != 0 || channel->deferred_cb_depth != 0) {
+    status = ARES_EFORMERR;
+    goto done;
+  }
+
+  channel->queue_max_active  = max_active;
+  channel->queue_max_pending = max_pending;
+  channel->queue_merge       = (merge == ARES_FALSE) ? ARES_FALSE : ARES_TRUE;
+
+done:
+  ares_channel_unlock(channel);
+  return status;
+}
+
+ares_status_t ares_get_query_queue_options(const ares_channel_t *channel,
+                                           size_t               *max_active,
+                                           size_t               *max_pending,
+                                           ares_bool_t          *merge)
+{
+  if (channel == NULL || max_active == NULL || max_pending == NULL ||
+      merge == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock(channel);
+  *max_active  = channel->queue_max_active;
+  *max_pending = channel->queue_max_pending;
+  *merge       = channel->queue_merge;
+  ares_channel_unlock(channel);
+
+  return ARES_SUCCESS;
 }
 
 size_t ares_queue_active_queries(const ares_channel_t *channel)

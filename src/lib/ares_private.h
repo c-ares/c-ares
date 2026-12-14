@@ -208,6 +208,9 @@ struct ares_request {
   /*! Refused because the channel is being destroyed.  See
    *  ares_channel_t.in_shutdown_refusal. */
   ares_bool_t          shutdown_refusal;
+  /*! A failed-server recovery probe, which no application started.  See
+   *  ares_channel_t.num_probe_requests. */
+  ares_bool_t          probe;
 };
 
 /* State to represent a DNS query */
@@ -343,10 +346,17 @@ struct ares_channeldata {
   size_t               queue_max_active;
   /*! Maximum number of queries in queries_waiting.  0 means unlimited. */
   size_t               queue_max_pending;
+  /*! Whether identical queries share a transaction.  Set by
+   *  ares_set_query_queue_options(); on by default. */
+  ares_bool_t          queue_merge;
   /*! Recovery probes holding a query ID.  A query holds an ID in
    *  queries_by_qid exactly while it is on the wire, so the queries that hold
    *  an active slot are the keys of that table minus these. */
   size_t               num_probes;
+  /*! Outstanding requests that are recovery probes.  They are in
+   *  requests_by_id like any request, so the requests an application started
+   *  are the keys of that table minus these.  See ares_request_num_app(). */
+  size_t               num_probe_requests;
 
   /*! Outstanding requests bucketed by ID. */
   ares_htable_u64vp_t *requests_by_id;
@@ -594,6 +604,14 @@ ares_status_t ares_request_fail(ares_channel_t      *channel,
  */
 ares_request_t *ares_request_find(const ares_channel_t *channel,
                                   ares_uint64_t         id);
+
+/*! Count the outstanding requests that an application started, waiting ones
+ *  included.  Internal recovery probes are not counted.  Constant time.
+ *
+ *  \param[in] channel  Channel that owns the requests.  Lock must be held.
+ *  \return the number of outstanding application requests.
+ */
+size_t ares_request_num_app(const ares_channel_t *channel);
 
 /*! End a request.  Frees every transaction it still owns, so none outlives
  *  it, removes it from the request table and queues it on the channel's

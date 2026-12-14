@@ -168,7 +168,8 @@ The
 was not found.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or the queue of waiting lookups is full.  See
+.BR ares_set_query_queue_options (3).
 .TP 19
 .B ARES_ESERVICE
 The textual service name provided could not be dereferenced into a port.
