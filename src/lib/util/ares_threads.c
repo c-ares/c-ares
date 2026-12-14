@@ -763,6 +763,18 @@ void ares_channel_lock(const ares_channel_t *channel)
 void ares_channel_unlock(const ares_channel_t *channel)
 {
   ares_thread_mutex_unlock(channel->lock);
+
+  /* A teardown requested from within a callback leaves the channel as a
+   * husk -- struct and lock only -- because the requesting frame still
+   * had this unlock to run.  That frame's unlock is the last touch the
+   * library ever makes on the channel: every public entry point pairs
+   * exactly one lock with the deferred region whose leave ran the
+   * teardown, so the count is back to this one acquisition here.
+   * Release what is left. */
+  if (channel->destroyed) {
+    ares_channel_threading_destroy((ares_channel_t *)(void *)channel);
+    ares_free((void *)channel);
+  }
 }
 
 /* Must not be holding a channel lock already, public function only */

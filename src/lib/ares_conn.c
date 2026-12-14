@@ -158,6 +158,19 @@ void ares_deferred_cb_leave(ares_channel_t *channel)
     channel->deferred_cb_depth--;
   }
   ares_deferred_cb_flush(channel);
+
+  /* A callback delivered above -- or any callback run by the frame that is
+   * unwinding now -- may have called ares_destroy().  It could not run
+   * there: that frame still holds the channel and the query whose callback
+   * was running.  Now that the outermost frame has unwound, nothing can
+   * still be holding either, so run the queued teardown here.  Only the
+   * outermost leave can see the flag: nested leaves return from the flush
+   * above with the depth still non-zero and never get here with a teardown
+   * still owed to an outer frame. */
+  if (channel->deferred_cb_depth == 0 && channel->destroy_pending) {
+    channel->destroy_pending = ARES_FALSE;
+    ares_destroy_teardown(channel, ARES_TRUE);
+  }
 }
 
 ares_bool_t ares_conn_sock_state_cb_close(ares_conn_t *conn)

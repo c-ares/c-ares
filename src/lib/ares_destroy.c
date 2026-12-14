@@ -31,16 +31,55 @@
 
 void ares_destroy(ares_channel_t *channel)
 {
-  size_t             i;
-  ares_llist_node_t *node = NULL;
-
   if (channel == NULL) {
     return;
   }
 
+  ares_channel_lock(channel);
+
+  /* A teardown is already running -- we were called from one of its own
+   * callbacks -- or one is already queued.  Nothing more to do. */
+  if (channel->destroying || channel->destroy_pending) {
+    ares_channel_unlock(channel);
+    return;
+  }
+
+  /* Called from within an application callback -- a query callback, a
+   * socket-state or server-state callback, a getaddrinfo callback -- or
+   * from any other nested library frame.  The documentation directs
+   * channel destruction to exactly those callbacks, but the frames above
+   * us still hold this channel, the query whose callback is running and
+   * its connection.  The deferred reclaim that already exists only ever
+   * protected connections and servers, never queries or the channel
+   * itself, so freeing here would leave those frames using freed memory.
+   *
+   * Queue the teardown instead, on that same deferred machinery: no new
+   * work starts (sys_up is cleared here, and ares_send_nolock() refuses
+   * new queries on a channel that is not up), in-flight work runs to a
+   * consistent state, and ares_deferred_cb_leave() runs the teardown
+   * once the outermost frame has unwound and nothing can still be
+   * holding the channel. */
+  if (channel->deferred_cb_depth > 0) {
+    channel->destroy_pending = ARES_TRUE;
+    channel->sys_up          = ARES_FALSE;
+    ares_channel_unlock(channel);
+    return;
+  }
+
+  ares_channel_unlock(channel);
+
+  ares_destroy_teardown(channel, ARES_FALSE);
+}
+
+void ares_destroy_teardown(ares_channel_t *channel, ares_bool_t deferred)
+{
+  size_t             i;
+  ares_llist_node_t *node = NULL;
+
   /* Mark as being shutdown */
   ares_channel_lock(channel);
-  channel->sys_up = ARES_FALSE;
+  channel->destroying = ARES_TRUE;
+  channel->sys_up     = ARES_FALSE;
   ares_channel_unlock(channel);
 
   /* Disable configuration change monitoring.  We can't hold a lock because
@@ -165,6 +204,16 @@ void ares_destroy(ares_channel_t *channel)
   ares_hosts_file_destroy(channel->hf);
 
   ares_qcache_destroy(channel->qcache);
+
+  if (deferred) {
+    /* The frame whose callback requested this teardown still has to run
+     * its own epilogue -- an ares_channel_unlock() -- on this channel, so
+     * the struct and its lock have to outlive the teardown itself.  Leave
+     * them behind as a husk; ares_channel_unlock() performs the final
+     * release.  Everything else has been freed above. */
+    channel->destroyed = ARES_TRUE;
+    return;
+  }
 
   ares_channel_threading_destroy(channel);
 

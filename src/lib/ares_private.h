@@ -357,6 +357,25 @@ struct ares_channeldata {
    *  channel being destroyed.  Bounds the recursion at one frame when the
    *  application's callback responds by starting another lookup. */
   ares_bool_t                         in_shutdown_refusal;
+
+  /*! Set by ares_destroy() when it is called from within an application
+   *  callback (or any other nested library frame): frames above the caller
+   *  still hold this channel, its queries and its connections, so the
+   *  teardown cannot run yet.  sys_up is cleared at the same time so no new
+   *  work starts, and ares_deferred_cb_leave() runs the teardown once the
+   *  outermost frame unwinds.  See ares_destroy(). */
+  ares_bool_t                         destroy_pending;
+
+  /*! Set for the duration of the teardown itself, so an ares_destroy()
+   *  issued from a callback the teardown runs is a no-op rather than a
+   *  recursive teardown. */
+  ares_bool_t                         destroying;
+
+  /*! Set when a deferred teardown has run and only the channel struct and
+   *  its lock remain: the frame that requested the teardown still has to
+   *  run its own epilogue on the channel, so the final release is deferred
+   *  to ares_channel_unlock(). */
+  ares_bool_t                         destroyed;
 };
 
 /* Does the domain end in ".onion" or ".onion."? Case-insensitive. */
@@ -381,8 +400,8 @@ size_t ares_name_label_cnt(const char *name);
  *  \param[in]  channel   initialized ares channel
  *  \param[in]  name      initial name being searched
  *  \param[out] names     array of names to attempt, use ares_strsplit_free()
- *                        when no longer needed.
- *  \param[out] names_len number of names in array
+ *                        when no longer needed. NULL on failure.
+ *  \param[out] names_len number of names in array, zero on failure
  *  \return ARES_SUCCESS on success, otherwise one of the other error codes.
  */
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
@@ -504,7 +523,14 @@ ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,
 ares_bool_t ares_parse_port(const char *str, unsigned short *port,
                             ares_bool_t allow_zero);
 
-ares_status_t ares_cat_domain(const char *name, const char *domain, char **s);
+/*! Append a name and a search suffix.
+ *  \param[in] buf    Destination buffer.
+ *  \param[in] name   Name to qualify.
+ *  \param[in] domain Search suffix, or "." for the root.
+ *  \return ARES_SUCCESS or a c-ares error code.
+ */
+ares_status_t ares_cat_domain(ares_buf_t *buf, const char *name,
+                              const char *domain);
 ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
                                 struct ares_addrinfo_node *list_sentinel);
 
@@ -730,11 +756,24 @@ void ares_server_reap(ares_server_t *server);
 void ares_deferred_cb_enter(ares_channel_t *channel);
 
 /*! Leave such a region.  The outermost leave delivers the queues, at which
- *  point the library holds no connection a reentrant call could free.
+ *  point the library holds no connection a reentrant call could free.  If a
+ *  callback delivered along the way requested channel destruction, the
+ *  outermost leave also runs that teardown; see ares_destroy().
  *
  *  \param[in] channel  Initialized ares channel.
  */
 void ares_deferred_cb_leave(ares_channel_t *channel);
+
+/*! Run the channel teardown itself.  Split from ares_destroy() because a
+ *  destruction requested from within a callback can only run later, from
+ *  ares_deferred_cb_leave().  With \a deferred set, everything is released
+ *  except the channel struct and its lock, which ares_channel_unlock()
+ *  releases once the requesting frame has unwound past its own epilogue.
+ *
+ *  \param[in] channel   Initialized ares channel.
+ *  \param[in] deferred  Teardown was requested from within a callback.
+ */
+void ares_destroy_teardown(ares_channel_t *channel, ares_bool_t deferred);
 
 /*! Deliver every server-state notification the channel has queued.  Called
  *  only from the shared deferred-callback flush.
@@ -747,6 +786,25 @@ void ares_server_state_dispatch(ares_channel_t *channel);
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
 
+/*! Return the number of leading bits two addresses of the same family have
+ *  in common.
+ *
+ *  \param[in] a  First address
+ *  \param[in] b  Second address, of the same family as a
+ *  \return Common prefix length in bits (0 to 32 for IPv4, 0 to 128 for IPv6).
+ *          0 if either address is NULL, the families differ, or the family is
+ *          neither AF_INET nor AF_INET6.
+ */
+size_t ares_addr_common_prefix_len(const struct ares_addr *a,
+                                   const struct ares_addr *b);
+
+/*! Check whether an address is inside a subnet.
+ *
+ *  \param[in] addr     Address to test
+ *  \param[in] subnet   Subnet base address, of the same family as addr
+ *  \param[in] netmask  Prefix length of the subnet in bits
+ *  \return ARES_TRUE if the first netmask bits of addr and subnet are equal
+ */
 ares_bool_t ares_subnet_match(const struct ares_addr *addr,
                               const struct ares_addr *subnet,
                               unsigned char           netmask);
