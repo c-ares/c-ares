@@ -1328,7 +1328,7 @@ TEST_P(QueueLoadTest, MoreWaitingTransactionsThanQueryIds)
   }
 }
 
-#  ifdef CARES_THREADS
+#ifdef CARES_THREADS
 class QueueEventThreadTest
   : public MockEventThreadOptsTest,
     public ::testing::WithParamInterface<std::pair<int, bool>> {
@@ -1429,7 +1429,7 @@ TEST_P(QueueEventThreadTest, OptionsRejectedWhileRequestsAreOutstanding)
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, QueueEventThreadTest,
                          ::testing::ValuesIn(ares::test::families_modes),
                          PrintFamilyMode);
-#  endif
+#endif
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, QueueTest,
                          ::testing::ValuesIn(ares::test::families_modes),
