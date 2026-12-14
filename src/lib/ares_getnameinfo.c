@@ -53,6 +53,13 @@
 
 #include "ares_ipv6.h"
 
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+#  define IPBUFSIZ \
+    (sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255") + IF_NAMESIZE)
+#else
+#  define IPBUFSIZ (sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"))
+#endif
+
 struct nameinfo_query {
   ares_nameinfo_callback callback;
   void                  *arg;
@@ -65,14 +72,14 @@ struct nameinfo_query {
   int          family;
   unsigned int flags;
   size_t       timeouts;
-};
 
-#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
-#  define IPBUFSIZ \
-    (sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255") + IF_NAMESIZE)
-#else
-#  define IPBUFSIZ (sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"))
-#endif
+  /* Result of a lookup answered without DNS, for nameinfo_deliver().  node
+   * and service point into the buffers or are NULL. */
+  char         ipbuf[IPBUFSIZ];
+  char         srvbuf[33];
+  char        *node;
+  char        *service;
+};
 
 static void nameinfo_callback(void *arg, int status, int timeouts,
                               struct hostent *host);
@@ -83,6 +90,27 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
                            char *buf, size_t buflen);
 #endif
 
+/* Callback of the request of a lookup answered without DNS from within a
+ * callback; see ares_getnameinfo_int().  A lookup that needs DNS is a
+ * gethostbyaddr lookup instead, which owns the request, and
+ * nameinfo_callback() gets its result. */
+static void nameinfo_deliver(void *arg, ares_status_t status, size_t timeouts,
+                             const ares_dns_record_t *dnsrec)
+{
+  struct nameinfo_query *niquery = arg;
+
+  (void)timeouts;
+  (void)dnsrec;
+
+  if (status == ARES_SUCCESS) {
+    niquery->callback(niquery->arg, ARES_SUCCESS, 0, niquery->node,
+                      niquery->service);
+  } else {
+    niquery->callback(niquery->arg, (int)status, 0, NULL, NULL);
+  }
+  ares_free(niquery);
+}
+
 static void ares_getnameinfo_int(ares_channel_t        *channel,
                                  const struct sockaddr *sa,
                                  ares_socklen_t salen, int flags_int,
@@ -91,9 +119,16 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
   const struct sockaddr_in  *addr  = NULL;
   const struct sockaddr_in6 *addr6 = NULL;
   struct nameinfo_query     *niquery;
-  unsigned short             port  = 0;
-  unsigned int               flags = (unsigned int)flags_int;
+  ares_request_t            *request;
+  unsigned short             port   = 0;
+  unsigned int               flags  = (unsigned int)flags_int;
+  ares_status_t              status = ARES_SUCCESS;
+  char                       ipbuf[IPBUFSIZ];
+  char                       srvbuf[33];
+  char                      *node    = NULL;
+  char                      *service = NULL;
 
+  /* Nothing would free the state allocated below */
   if (ares_channel_refuses_silently(channel)) {
     return;
   }
@@ -108,8 +143,8 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
     addr6 = CARES_INADDR_CAST(const struct sockaddr_in6 *, sa);
     port  = addr6->sin6_port;
   } else {
-    callback(arg, ARES_ENOTIMP, 0, NULL, NULL);
-    return;
+    status = ARES_ENOTIMP;
+    goto done;
   }
 
   /* If neither, assume they want a host */
@@ -119,72 +154,98 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
 
   /* All they want is a service, no need for DNS */
   if ((flags & ARES_NI_LOOKUPSERVICE) && !(flags & ARES_NI_LOOKUPHOST)) {
-    char  buf[33];
-    char *service;
+    service = lookup_service((unsigned short)(port & 0xffff), flags, srvbuf,
+                             sizeof(srvbuf));
+    goto done;
+  }
 
-    service =
-      lookup_service((unsigned short)(port & 0xffff), flags, buf, sizeof(buf));
-    callback(arg, ARES_SUCCESS, 0, NULL, service);
+  /* They want a host lookup.  A numeric host can be handled without DNS */
+  if (flags & ARES_NI_NUMERICHOST) {
+    /* Specifying not to lookup a host, but then saying a host
+     * is required has to be illegal.
+     */
+    if (flags & ARES_NI_NAMEREQD) {
+      status = ARES_EBADFLAGS;
+      goto done;
+    }
+    if (sa->sa_family == AF_INET6) {
+      ares_inet_ntop(AF_INET6, &addr6->sin6_addr, ipbuf, IPBUFSIZ);
+      /* If the system supports scope IDs, use it */
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+      append_scopeid(addr6, flags, ipbuf, sizeof(ipbuf));
+#endif
+    } else {
+      ares_inet_ntop(AF_INET, &addr->sin_addr, ipbuf, IPBUFSIZ);
+    }
+    node = ipbuf;
+    /* They also want a service */
+    if (flags & ARES_NI_LOOKUPSERVICE) {
+      service = lookup_service((unsigned short)(port & 0xffff), flags, srvbuf,
+                               sizeof(srvbuf));
+    }
+    goto done;
+  }
+
+  /* This is where a DNS lookup becomes necessary.  It is a gethostbyaddr
+   * lookup and shares its request: nameinfo_callback() runs exactly once and
+   * frees niquery.  Part of allocating the request: on failure it is reported
+   * inline, before any channel state changes, as ares_getnameinfo(3)
+   * documents. */
+  niquery = ares_malloc_zero(sizeof(*niquery));
+  if (!niquery) {
+    callback(arg, ARES_ENOMEM, 0, NULL, NULL);
+    return;
+  }
+  niquery->callback = callback;
+  niquery->arg      = arg;
+  niquery->flags    = flags;
+  if (sa->sa_family == AF_INET) {
+    niquery->family = AF_INET;
+    memcpy(&niquery->addr.addr4, addr, sizeof(niquery->addr.addr4));
+    ares_gethostbyaddr_nolock(channel, &addr->sin_addr, sizeof(struct in_addr),
+                              AF_INET, nameinfo_callback, niquery);
+  } else {
+    niquery->family = AF_INET6;
+    memcpy(&niquery->addr.addr6, addr6, sizeof(niquery->addr.addr6));
+    ares_gethostbyaddr_nolock(channel, &addr6->sin6_addr,
+                              sizeof(struct ares_in6_addr), AF_INET6,
+                              nameinfo_callback, niquery);
+  }
+  return;
+
+done:
+  /* Answered without DNS, or failed.  Called from the top level, the only
+   * region open is the one ares_getnameinfo() opened itself, so nothing else
+   * is part-way through and the callback can run now.  This needs no
+   * allocation: getnameinfo is called once per address, for example to format
+   * log lines, and a numeric result must not cost memory or fail with
+   * ARES_ENOMEM. */
+  if (channel->deferred_cb_depth == 1) {
+    callback(arg, (int)status, 0, node, service);
     return;
   }
 
-  /* They want a host lookup */
-  if (flags & ARES_NI_LOOKUPHOST) {
-    /* A numeric host can be handled without DNS */
-    if (flags & ARES_NI_NUMERICHOST) {
-      char  ipbuf[IPBUFSIZ];
-      char  srvbuf[33];
-      char *service = NULL;
-      ipbuf[0]      = 0;
-
-      /* Specifying not to lookup a host, but then saying a host
-       * is required has to be illegal.
-       */
-      if (flags & ARES_NI_NAMEREQD) {
-        callback(arg, ARES_EBADFLAGS, 0, NULL, NULL);
-        return;
-      }
-      if (sa->sa_family == AF_INET6) {
-        ares_inet_ntop(AF_INET6, &addr6->sin6_addr, ipbuf, IPBUFSIZ);
-        /* If the system supports scope IDs, use it */
-#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
-        append_scopeid(addr6, flags, ipbuf, sizeof(ipbuf));
-#endif
-      } else {
-        ares_inet_ntop(AF_INET, &addr->sin_addr, ipbuf, IPBUFSIZ);
-      }
-      /* They also want a service */
-      if (flags & ARES_NI_LOOKUPSERVICE) {
-        service = lookup_service((unsigned short)(port & 0xffff), flags, srvbuf,
-                                 sizeof(srvbuf));
-      }
-      callback(arg, ARES_SUCCESS, 0, ipbuf, service);
-      return;
-    } else {
-      /* This is where a DNS lookup becomes necessary */
-      niquery = ares_malloc(sizeof(struct nameinfo_query));
-      if (!niquery) {
-        callback(arg, ARES_ENOMEM, 0, NULL, NULL);
-        return;
-      }
-      niquery->callback = callback;
-      niquery->arg      = arg;
-      niquery->flags    = flags;
-      niquery->timeouts = 0;
-      if (sa->sa_family == AF_INET) {
-        niquery->family = AF_INET;
-        memcpy(&niquery->addr.addr4, addr, sizeof(niquery->addr.addr4));
-        ares_gethostbyaddr_nolock(channel, &addr->sin_addr,
-                                  sizeof(struct in_addr), AF_INET,
-                                  nameinfo_callback, niquery);
-      } else {
-        niquery->family = AF_INET6;
-        memcpy(&niquery->addr.addr6, addr6, sizeof(niquery->addr.addr6));
-        ares_gethostbyaddr_nolock(channel, &addr6->sin6_addr,
-                                  sizeof(struct ares_in6_addr), AF_INET6,
-                                  nameinfo_callback, niquery);
-      }
-    }
+  /* Called from within a callback, which must return first: deliver through
+   * the completion list like any other result.  From here on the request owns
+   * niquery. */
+  niquery = ares_malloc_zero(sizeof(*niquery));
+  if (!niquery) {
+    callback(arg, ARES_ENOMEM, 0, NULL, NULL);
+    return;
+  }
+  niquery->callback = callback;
+  niquery->arg      = arg;
+  if (node != NULL) {
+    ares_strcpy(niquery->ipbuf, node, sizeof(niquery->ipbuf));
+    niquery->node = niquery->ipbuf;
+  }
+  if (service != NULL) {
+    ares_strcpy(niquery->srvbuf, service, sizeof(niquery->srvbuf));
+    niquery->service = niquery->srvbuf;
+  }
+  if (ares_request_start(channel, nameinfo_deliver, niquery, &request) ==
+      ARES_SUCCESS) {
+    ares_request_complete(request, status, 0, NULL);
   }
 }
 

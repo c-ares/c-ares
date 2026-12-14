@@ -31,8 +31,21 @@ give the address as a series of bytes, and
 .I family
 gives the type of address.  When the query is complete or has failed, the ares
 library will invoke \fIcallback\fP.  Completion or failure of the query may
-happen immediately, or may happen during a later call to
+happen before the function returns, or during a later call to
 \fIares_process(3)\fP, \fIares_destroy(3)\fP or \fIares_cancel(3)\fP.
+The callback never runs while c-ares is part-way through changing its
+internal state.  A result that is known at once, such as an entry in the hosts file or invalid arguments, is delivered just
+before the function returns, after the function has finished its own work.  If
+the function is called from within another c-ares callback, the new callback
+runs after that callback returns, before the outermost c-ares call returns.
+.PP
+There is one exception.  If the memory for the lookup itself cannot be
+allocated, the callback is invoked with \fIARES_ENOMEM\fP immediately, from
+within the function, before the function changes any channel state.
+.PP
+A lookup that tries both DNS and the hosts file is a single request, however many queries it sends.  The callback
+runs exactly once, including when \fIares_cancel(3)\fP or
+\fIares_destroy(3)\fP ends the lookup between two of its queries.
 .PP
 The callback argument
 .I arg

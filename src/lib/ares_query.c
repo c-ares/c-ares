@@ -36,44 +36,72 @@ typedef struct {
   void                *arg;
 } ares_query_dnsrec_arg_t;
 
+ares_status_t ares_query_reply_status(ares_status_t            status,
+                                      const ares_dns_record_t *dnsrec)
+{
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  /* Pull the response code and answer count from the packet and convert any
+   * errors. */
+  return ares_dns_query_reply_tostatus(
+    ares_dns_record_get_rcode(dnsrec),
+    ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+}
+
 static void ares_query_dnsrec_cb(void *arg, ares_status_t status,
                                  size_t                   timeouts,
                                  const ares_dns_record_t *dnsrec)
 {
   ares_query_dnsrec_arg_t *qquery = arg;
 
-  if (status != ARES_SUCCESS) {
-    qquery->callback(qquery->arg, status, timeouts, dnsrec);
-  } else {
-    size_t           ancount;
-    ares_dns_rcode_t rcode;
-    /* Pull the response code and answer count from the packet and convert any
-     * errors.
-     */
-    rcode   = ares_dns_record_get_rcode(dnsrec);
-    ancount = ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
-    status  = ares_dns_query_reply_tostatus(rcode, ancount);
-    qquery->callback(qquery->arg, status, timeouts, dnsrec);
-  }
+  qquery->callback(qquery->arg, ares_query_reply_status(status, dnsrec),
+                   timeouts, dnsrec);
   ares_free(qquery);
 }
 
-ares_bool_t ares_query_nolock_owns(const ares_query_t  *query,
-                                   ares_callback_dnsrec callback,
-                                   const void          *arg)
+/* Build the query ares_query() sends for a name */
+static ares_status_t ares_query_create(const ares_channel_t *channel,
+                                       const char           *name,
+                                       ares_dns_class_t      dnsclass,
+                                       ares_dns_rec_type_t   type,
+                                       ares_dns_record_t   **dnsrec)
 {
-  const ares_query_dnsrec_arg_t *qquery;
+  ares_dns_flags_t flags = 0;
 
-  if (query->request->callback != ares_query_dnsrec_cb) {
-    return ARES_FALSE;
+  if (!(channel->flags & ARES_FLAG_NORECURSE)) {
+    flags |= ARES_FLAG_RD;
   }
 
-  qquery = query->request->arg;
-  if (qquery->callback != callback || qquery->arg != arg) {
-    return ARES_FALSE;
+  return ares_dns_record_create_query(
+    dnsrec, name, dnsclass, type, 0, flags,
+    (size_t)(channel->flags & ARES_FLAG_EDNS) ? channel->ednspsz : 0);
+}
+
+void ares_request_query(ares_request_t *request, const char *name,
+                        ares_dns_class_t dnsclass, ares_dns_rec_type_t type,
+                        ares_request_step_t step, void *step_arg)
+{
+  ares_status_t      status;
+  ares_dns_record_t *dnsrec = NULL;
+
+  /* See ares_request_send() */
+  if (request->ended) {
+    return;
   }
 
-  return ARES_TRUE;
+  status = ares_query_create(request->channel, name, dnsclass, type, &dnsrec);
+  if (status != ARES_SUCCESS) {
+    /* A ".onion" name (RFC 7686), such as one a search domain produced, or
+     * out of memory.  An outcome of this transaction, not of the lookup: the
+     * continuation goes on to the next name or source. */
+    ares_request_fail_query(request, status, step, step_arg);
+    return;
+  }
+
+  ares_request_send(request, NULL, 0, dnsrec, step, step_arg, NULL);
+  ares_dns_record_destroy(dnsrec);
 }
 
 ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
@@ -84,7 +112,6 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
 {
   ares_status_t            status;
   ares_dns_record_t       *dnsrec = NULL;
-  ares_dns_flags_t         flags  = 0;
   ares_query_dnsrec_arg_t *qquery = NULL;
 
   if (channel == NULL || callback == NULL) {
@@ -102,13 +129,7 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
     return ares_request_fail(channel, callback, arg, ARES_EFORMERR);
   }
 
-  if (!(channel->flags & ARES_FLAG_NORECURSE)) {
-    flags |= ARES_FLAG_RD;
-  }
-
-  status = ares_dns_record_create_query(
-    &dnsrec, name, dnsclass, type, 0, flags,
-    (size_t)(channel->flags & ARES_FLAG_EDNS) ? channel->ednspsz : 0);
+  status = ares_query_create(channel, name, dnsclass, type, &dnsrec);
   if (status != ARES_SUCCESS) {
     /* A ".onion" name (RFC 7686), or out of memory */
     return ares_request_fail(channel, callback, arg, status);

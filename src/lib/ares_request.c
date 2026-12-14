@@ -42,30 +42,36 @@ ares_request_t *ares_request_create(ares_channel_t      *channel,
   request->callback = callback;
   request->arg      = arg;
 
+  request->queries = ares_llist_create(NULL);
+  if (request->queries == NULL) {
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   /* Allocate the node now: completing the request only moves it to the
    * completion list, so delivering a result can never fail for lack of
    * memory. */
   request->node = ares_llist_insert_last(channel->requests, request);
   if (request->node == NULL) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    ares_free(request);
-    return NULL;
-    /* LCOV_EXCL_STOP */
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   if (!ares_htable_u64vp_insert(channel->requests_by_id, request->id,
                                 request)) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    ares_llist_node_claim(request->node);
-    ares_free(request);
-    return NULL;
-    /* LCOV_EXCL_STOP */
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Only advance once the ID is registered.  The counter never goes back, so
    * an ID is never handed out twice. */
   channel->next_request_id++;
   return request;
+
+/* LCOV_EXCL_START: OutOfMemory */
+fail:
+  ares_llist_node_claim(request->node);
+  ares_llist_destroy(request->queries);
+  ares_free(request);
+  return NULL;
+  /* LCOV_EXCL_STOP */
 }
 
 ares_status_t ares_request_start(ares_channel_t      *channel,
@@ -131,22 +137,26 @@ ares_request_t *ares_request_find(const ares_channel_t *channel,
 void ares_request_complete(ares_request_t *request, ares_status_t status,
                            size_t timeouts, ares_dns_record_t *dnsrec)
 {
-  ares_channel_t *channel = request->channel;
+  ares_channel_t    *channel = request->channel;
+  ares_llist_node_t *node;
 
   /* Only a region delivers the completion list.  Outside one the callback
    * would wait for some later, unrelated call. */
   assert(channel->deferred_cb_depth > 0);
+  assert(!request->ended);
+  request->ended = ARES_TRUE;
 
   /* The table does not own the request, and an ID is never reused, so removing
    * by ID cannot evict a different request.  Removed now rather than when the
    * callback runs: the request has ended, so a lookup of its ID is a miss. */
   ares_htable_u64vp_remove(channel->requests_by_id, request->id);
 
-  /* Nothing reads the transaction after this point.  Freeing it here also
-   * unlinks it from every lookup structure, so nothing can end it again. */
-  if (request->query != NULL) {
-    ares_free_query(request->query);
-    request->query = NULL;
+  /* Nothing reads the transactions after this point, so none outlives the
+   * request.  Freeing one also unlinks it from every lookup structure, so
+   * nothing can end it again, and drops it from ares_channel_t.steps if its
+   * continuation has not run yet. */
+  while ((node = ares_llist_node_first(request->queries)) != NULL) {
+    ares_free_query(ares_llist_node_val(node));
   }
 
   request->status   = status;
@@ -155,19 +165,75 @@ void ares_request_complete(ares_request_t *request, ares_status_t status,
   ares_llist_node_mvparent_last(request->node, channel->completions);
 }
 
+void ares_request_end_query(ares_query_t *query, ares_status_t status,
+                            ares_dns_record_t *dnsrec)
+{
+  ares_channel_t *channel = query->channel;
+
+  assert(channel->deferred_cb_depth > 0);
+
+  if (query->step == NULL) {
+    ares_request_complete(query->request, status, query->timeouts, dnsrec);
+    return;
+  }
+
+  /* The request goes on.  Its continuation decides what comes next, but not
+   * from here, in the middle of processing: take the query off the wire and
+   * queue it.  Moving the node it already has never allocates. */
+  ares_detach_query(query);
+  query->step_status = status;
+  query->step_dnsrec = dnsrec;
+  ares_llist_node_mvparent_last(query->node_all_queries, channel->steps);
+}
+
+static void ares_request_run_step(ares_query_t *query)
+{
+  ares_request_step_t step     = query->step;
+  void               *arg      = query->step_arg;
+  ares_status_t       status   = query->step_status;
+  size_t              timeouts = query->timeouts;
+  ares_dns_record_t  *dnsrec   = query->step_dnsrec;
+
+  /* The query is done, and the continuation may end the request, which frees
+   * whatever transactions it still owns.  Free this one first, so neither can
+   * reach it.  Its request has not ended: ending it would have freed this
+   * query and dropped it from the list. */
+  query->step_dnsrec = NULL;
+  ares_free_query(query);
+
+  step(arg, status, timeouts, dnsrec);
+}
+
 void ares_request_dispatch(ares_channel_t *channel)
 {
   ares_llist_node_t *node;
 
-  if (ares_llist_len(channel->completions) == 0) {
+  if (ares_llist_len(channel->steps) == 0 &&
+      ares_llist_len(channel->completions) == 0) {
     return;
   }
 
-  /* Re-read the head each time: a callback may start a request that
-   * completes at once, and it is appended to this same list.  It runs in this
-   * loop rather than in a nested one, so the stack does not grow. */
-  while ((node = ares_llist_node_first(channel->completions)) != NULL) {
-    ares_request_t *request = ares_llist_node_claim(node);
+  /* Re-read the heads each time: a continuation or a callback may queue more,
+   * and it is appended to these same lists.  It runs in this loop rather than
+   * in a nested one, so the stack does not grow.
+   *
+   * Continuations go first.  They only advance lookups that have not ended,
+   * so each lookup sends its next transaction, or ends, before the callbacks
+   * queued with it run. */
+  for (;;) {
+    ares_request_t *request;
+
+    node = ares_llist_node_first(channel->steps);
+    if (node != NULL) {
+      ares_request_run_step(ares_llist_node_val(node));
+      continue;
+    }
+
+    node = ares_llist_node_first(channel->completions);
+    if (node == NULL) {
+      break;
+    }
+    request = ares_llist_node_claim(node);
 
     /* ares_destroy(3): a request made from inside a refusal notification is
      * refused without another one. */
@@ -177,6 +243,7 @@ void ares_request_dispatch(ares_channel_t *channel)
     channel->in_shutdown_refusal = ARES_FALSE;
 
     ares_dns_record_destroy(request->dnsrec);
+    ares_llist_destroy(request->queries);
     ares_free(request);
   }
 
