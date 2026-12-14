@@ -110,15 +110,17 @@ static void ares_deferred_cb_flush(ares_channel_t *channel)
   }
   channel->deferred_cb_depth++;
 
-  /* Request completions and both kinds of deferred notification share this
-   * one delivery point.  Loop rather than calling each once: any of these
-   * callbacks may put the library on a path that queues another kind, and
-   * that belongs to this delivery point rather than the next one.
+  /* Request completions, the continuations of composite lookups and both
+   * kinds of deferred notification share this one delivery point.  Loop
+   * rather than calling each once: any of these callbacks may put the library
+   * on a path that queues another kind, and that belongs to this delivery
+   * point rather than the next one.
    *
    * Completions go first.  A lookup callback used to run inline, before any
    * notification the same call queued, and this keeps that order. */
   for (;;) {
-    while (ares_llist_len(channel->completions) > 0 ||
+    while (ares_llist_len(channel->steps) > 0 ||
+           ares_llist_len(channel->completions) > 0 ||
            ares_array_len(channel->sock_state_queue) > 0 ||
            ares_array_len(channel->server_state_queue) > 0) {
       ares_request_dispatch(channel);

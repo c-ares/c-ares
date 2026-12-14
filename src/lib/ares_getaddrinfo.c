@@ -60,6 +60,9 @@
 
 struct host_query {
   ares_channel_t            *channel;
+  /* The request for this lookup.  It owns this structure: its callback,
+   * hquery_deliver(), frees it. */
+  ares_request_t            *request;
   char                      *name;
   unsigned short             port; /* in host order */
   ares_addrinfo_callback     callback;
@@ -77,8 +80,6 @@ struct host_query {
   size_t      next_name_idx;       /* next name index being attempted */
 
   struct ares_addrinfo *ai;        /* store results between lookups */
-  unsigned short        qid_a;     /* qid for A request */
-  unsigned short        qid_aaaa;  /* qid for AAAA request */
 
   size_t                remaining; /* number of DNS answers waiting for */
 
@@ -257,20 +258,20 @@ static unsigned short
   return port;
 }
 
-/* If the name looks like an IP address or an error occurred,
- * fake up a host entry, end the query immediately, and return true.
- * Otherwise return false.
+/* If the name looks like an IP address, fake up a host entry in ai, set
+ * *status to the outcome and return true.  Otherwise return false.
  */
 static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
                                  const struct ares_addrinfo_hints *hints,
                                  struct ares_addrinfo             *ai,
-                                 ares_addrinfo_callback callback, void *arg)
+                                 ares_status_t                    *status)
 {
   struct ares_addrinfo_cname *cname;
-  ares_status_t               status = ARES_SUCCESS;
   ares_bool_t                 result = ARES_FALSE;
   int                         family = hints->ai_family;
   struct ares_addrinfo_node  *tail   = NULL;
+
+  *status = ARES_SUCCESS;
 
   if (name == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -300,12 +301,10 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
       result =
         ares_inet_pton(AF_INET, name, &addr4) < 1 ? ARES_FALSE : ARES_TRUE;
       if (result) {
-        status =
+        *status =
           ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes, &tail);
-        if (status != ARES_SUCCESS) {
-          ares_freeaddrinfo(ai);
-          callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
-          return ARES_TRUE;                    /* LCOV_EXCL_LINE: OutOfMemory */
+        if (*status != ARES_SUCCESS) {
+          return ARES_TRUE; /* LCOV_EXCL_LINE: OutOfMemory */
         }
       }
     }
@@ -316,12 +315,10 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     result =
       ares_inet_pton(AF_INET6, name, &addr6) < 1 ? ARES_FALSE : ARES_TRUE;
     if (result) {
-      status =
+      *status =
         ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
-      if (status != ARES_SUCCESS) {
-        ares_freeaddrinfo(ai);
-        callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
-        return ARES_TRUE;                    /* LCOV_EXCL_LINE: OutOfMemory */
+      if (*status != ARES_SUCCESS) {
+        return ARES_TRUE; /* LCOV_EXCL_LINE: OutOfMemory */
       }
     }
   }
@@ -333,18 +330,14 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   if (hints->ai_flags & ARES_AI_CANONNAME) {
     cname = ares_append_addrinfo_cname(&ai->cnames);
     if (!cname) {
-      /* LCOV_EXCL_START: OutOfMemory */
-      ares_freeaddrinfo(ai);
-      callback(arg, ARES_ENOMEM, 0, NULL);
-      return ARES_TRUE;
-      /* LCOV_EXCL_STOP */
+      *status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_TRUE;      /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
     /* Duplicate the name, to avoid a constness violation. */
     cname->name = ares_strdup(name);
     if (!cname->name) {
-      ares_freeaddrinfo(ai);
-      callback(arg, ARES_ENOMEM, 0, NULL);
+      *status = ARES_ENOMEM;
       return ARES_TRUE;
     }
   }
@@ -352,47 +345,63 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   ai->nodes->ai_socktype = hints->ai_socktype;
   ai->nodes->ai_protocol = hints->ai_protocol;
 
-  callback(arg, ARES_SUCCESS, 0, ai);
   return ARES_TRUE;
 }
 
-static void hquery_free(struct host_query *hquery, ares_bool_t cleanup_ai)
+/* The request's callback.  Hands the result to the application and frees the
+ * lookup.  Runs exactly once: when the lookup ends, is cancelled or is
+ * refused, or inline if its request could not be allocated. */
+static void hquery_deliver(void *arg, ares_status_t status, size_t timeouts,
+                           const ares_dns_record_t *dnsrec)
 {
-  if (cleanup_ai) {
+  struct host_query *hquery = arg;
+
+  (void)timeouts; /* Counted in hquery across all its queries */
+  (void)dnsrec;
+
+  if (status != ARES_SUCCESS) {
+    /* Clean up what we have collected by so far. */
     ares_freeaddrinfo(hquery->ai);
+    hquery->ai = NULL;
   }
+
+  /* On success the application takes over hquery->ai */
+  hquery->callback(hquery->arg, (int)status, (int)hquery->timeouts, hquery->ai);
+
   ares_strsplit_free(hquery->names, hquery->names_cnt);
   ares_free(hquery->name);
   ares_free(hquery->lookups);
   ares_free(hquery);
 }
 
+/* End a lookup that went through the lookup sources */
 static void end_hquery(struct host_query *hquery, ares_status_t status)
 {
   struct ares_addrinfo_node  sentinel;
   struct ares_addrinfo_node *next;
 
-  if (status == ARES_SUCCESS) {
-    if (!(hquery->hints.ai_flags & ARES_AI_NOSORT) && hquery->ai->nodes) {
-      sentinel.ai_next = hquery->ai->nodes;
-      ares_sortaddrinfo(hquery->channel, &sentinel);
-      hquery->ai->nodes = sentinel.ai_next;
-    }
-    next = hquery->ai->nodes;
+  /* The callback runs later, at the outermost flush, so it still sees the
+   * sorting below.  Ending the request first means it is no longer pending
+   * while sorting runs the application's socket functions: an ares_cancel()
+   * from one of them leaves this answer its result, see ares_cancel(3). */
+  ares_request_complete(hquery->request, status, 0, NULL);
 
-    while (next) {
-      next->ai_socktype = hquery->hints.ai_socktype;
-      next->ai_protocol = hquery->hints.ai_protocol;
-      next              = next->ai_next;
-    }
-  } else {
-    /* Clean up what we have collected by so far. */
-    ares_freeaddrinfo(hquery->ai);
-    hquery->ai = NULL;
+  if (status != ARES_SUCCESS) {
+    return;
   }
 
-  hquery->callback(hquery->arg, (int)status, (int)hquery->timeouts, hquery->ai);
-  hquery_free(hquery, ARES_FALSE);
+  /* If sorting fails, the order is left unchanged and the lookup still
+   * succeeds. */
+  if (!(hquery->hints.ai_flags & ARES_AI_NOSORT) && hquery->ai->nodes) {
+    sentinel.ai_next = hquery->ai->nodes;
+    ares_sortaddrinfo(hquery->channel, &sentinel);
+    hquery->ai->nodes = sentinel.ai_next;
+  }
+
+  for (next = hquery->ai->nodes; next != NULL; next = next->ai_next) {
+    next->ai_socktype = hquery->hints.ai_socktype;
+    next->ai_protocol = hquery->hints.ai_protocol;
+  }
 }
 
 ares_bool_t ares_is_localhost(const char *name)
@@ -479,30 +488,18 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
   }
 }
 
-static void host_callback(void *arg, ares_status_t status, size_t timeouts,
-                          const ares_dns_record_t *dnsrec);
-
-static void terminate_retries(const struct host_query *hquery,
-                              unsigned short           qid)
+/* Stop retrying the other address family's query, if it is still
+ * outstanding.  The request owns it, and the query that just ended is no
+ * longer among its queries. */
+static void terminate_retries(const struct host_query *hquery)
 {
-  unsigned short term_qid =
-    (qid == hquery->qid_a) ? hquery->qid_aaaa : hquery->qid_a;
-  const ares_channel_t *channel = hquery->channel;
-  ares_query_t         *query   = NULL;
+  ares_llist_node_t *node;
 
-  /* No other outstanding queries, nothing to do */
-  if (!hquery->remaining) {
-    return;
+  for (node = ares_llist_node_first(hquery->request->queries); node != NULL;
+       node = ares_llist_node_next(node)) {
+    ares_query_t *query = ares_llist_node_val(node);
+    query->no_retries   = ARES_TRUE;
   }
-
-  /* The other query may already have ended, with its callback still to run,
-   * and its ID handed to an unrelated lookup since.  Only stop our own. */
-  query = ares_htable_szvp_get_direct(channel->queries_by_qid, term_qid);
-  if (query == NULL || !ares_query_nolock_owns(query, host_callback, hquery)) {
-    return;
-  }
-
-  query->no_retries = ARES_TRUE;
 }
 
 static ares_bool_t ai_has_ipv4(struct ares_addrinfo *ai)
@@ -517,21 +514,19 @@ static ares_bool_t ai_has_ipv4(struct ares_addrinfo *ai)
   return ARES_FALSE;
 }
 
+/* Continuation of one of the lookup's A or AAAA queries */
 static void host_callback(void *arg, ares_status_t status, size_t timeouts,
-                          const ares_dns_record_t *dnsrec)
+                          ares_dns_record_t *dnsrec)
 {
   struct host_query *hquery         = (struct host_query *)arg;
   ares_status_t      addinfostatus  = ARES_SUCCESS;
   hquery->timeouts                 += timeouts;
   hquery->remaining--;
 
+  status = ares_query_reply_status(status, dnsrec);
   if (status == ARES_SUCCESS) {
-    if (dnsrec == NULL) {
-      addinfostatus = ARES_EBADRESP; /* LCOV_EXCL_LINE: DefensiveCoding */
-    } else {
-      addinfostatus =
-        ares_parse_into_addrinfo(dnsrec, ARES_TRUE, hquery->port, hquery->ai);
-    }
+    addinfostatus =
+      ares_parse_into_addrinfo(dnsrec, ARES_TRUE, hquery->port, hquery->ai);
 
     /* We sent out ipv4 and ipv6 requests simultaneously.  If we got a
      * successful ipv4 response, we want to go ahead and tell the ipv6 request
@@ -553,17 +548,14 @@ static void host_callback(void *arg, ares_status_t status, size_t timeouts,
      * reliable we can drop this ipv4 check.
      */
     if (addinfostatus == ARES_SUCCESS && ai_has_ipv4(hquery->ai)) {
-      terminate_retries(hquery, ares_dns_record_get_id(dnsrec));
+      terminate_retries(hquery);
     }
   }
 
+  /* ares_cancel() and ares_destroy() end the request directly, and with it
+   * every query it owns, so no query ends with their status. */
   if (!hquery->remaining) {
-    if (status == ARES_EDESTRUCTION || status == ARES_ECANCELLED) {
-      /* must make sure we don't do next_lookup() on destroy or cancel,
-       * and return the appropriate status.  We won't return a partial
-       * result in this case. */
-      end_hquery(hquery, status);
-    } else if (addinfostatus != ARES_SUCCESS && addinfostatus != ARES_ENODATA) {
+    if (addinfostatus != ARES_SUCCESS && addinfostatus != ARES_ENODATA) {
       /* error in parsing result e.g. no memory */
       if (addinfostatus == ARES_EBADRESP && hquery->ai->nodes) {
         /* We got a bad response from server, but at least one query
@@ -593,6 +585,7 @@ static void host_callback(void *arg, ares_status_t status, size_t timeouts,
   }
 
   /* at this point we keep on waiting for the next query to finish */
+  ares_dns_record_destroy(dnsrec);
 }
 
 /* Per POSIX getaddrinfo(), when no node/hostname is provided the returned
@@ -652,12 +645,12 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
                                  const struct ares_addrinfo_hints *hints,
                                  ares_addrinfo_callback callback, void *arg)
 {
-  struct host_query    *hquery;
-  unsigned short        port = 0;
-  int                   family;
-  struct ares_addrinfo *ai;
-  ares_status_t         status;
+  struct host_query *hquery;
+  unsigned short     port = 0;
+  int                family;
+  ares_status_t      status;
 
+  /* Nothing would free hquery */
   if (ares_channel_refuses_silently(channel)) {
     return;
   }
@@ -666,25 +659,46 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     hints = &default_hints;
   }
 
+  /* Part of allocating the request: on failure it is reported inline, before
+   * any channel state changes, as ares_getaddrinfo(3) documents. */
+  hquery = ares_malloc_zero(sizeof(*hquery));
+  if (!hquery) {
+    callback(arg, ARES_ENOMEM, 0, NULL);
+    return;
+  }
+
+  hquery->channel     = channel;
+  hquery->hints       = *hints;
+  hquery->sent_family = -1; /* nothing is sent yet */
+  hquery->callback    = callback;
+  hquery->arg         = arg;
+
+  /* From here on the request owns hquery, and every outcome, including the
+   * input errors below, is delivered through the completion list. */
+  if (ares_request_start(channel, hquery_deliver, hquery, &hquery->request) !=
+      ARES_SUCCESS) {
+    return;
+  }
+
   family = hints->ai_family;
 
   /* Right now we only know how to look up Internet addresses
      and unspec means try both basically. */
   if (family != AF_INET && family != AF_INET6 && family != AF_UNSPEC) {
-    callback(arg, ARES_ENOTIMP, 0, NULL);
-    return;
+    status = ARES_ENOTIMP;
+    goto done;
   }
 
   /* POSIX getaddrinfo() requires that at least one of node (name) or service
    * be provided. */
   if (name == NULL && service == NULL) {
-    callback(arg, ARES_ENOTFOUND, 0, NULL);
-    return;
+    status = ARES_ENOTFOUND;
+    goto done;
   }
 
   if (ares_is_onion_domain(name)) {
-    callback(arg, ARES_ENOTFOUND, 0, NULL);
-    return;
+    status = ARES_ENOTFOUND;
+    goto done;
   }
 
   if (service) {
@@ -694,82 +708,63 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
      * would come back as 1755 (#1374). */
     if (!ares_parse_port(service, &port, ARES_TRUE)) {
       if ((hints->ai_flags & ARES_AI_NUMERICSERV) || ares_str_isnum(service)) {
-        callback(arg, ARES_ESERVICE, 0, NULL);
-        return;
+        status = ARES_ESERVICE;
+        goto done;
       }
       port = lookup_service_hints(service, hints);
       if (!port) {
-        callback(arg, ARES_ESERVICE, 0, NULL);
-        return;
+        status = ARES_ESERVICE;
+        goto done;
       }
     }
   }
+  hquery->port = port;
 
-  ai = ares_malloc_zero(sizeof(*ai));
-  if (!ai) {
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    return;
+  hquery->ai = ares_malloc_zero(sizeof(*hquery->ai));
+  if (!hquery->ai) {
+    status = ARES_ENOMEM;
+    goto done;
   }
 
   /* No node/hostname was provided (service-only lookup): synthesize wildcard
    * or loopback addresses from the resolved port instead of issuing a query. */
   if (name == NULL) {
-    status = ares_append_nulladdr(port, hints, ai);
-    if (status != ARES_SUCCESS) {
-      ares_freeaddrinfo(ai);               /* LCOV_EXCL_LINE: OutOfMemory */
-      callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
-      return;                              /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-    callback(arg, ARES_SUCCESS, 0, ai);
-    return;
+    status = ares_append_nulladdr(port, hints, hquery->ai);
+    goto done;
   }
 
-  if (fake_addrinfo(name, port, hints, ai, callback, arg)) {
-    return;
+  if (fake_addrinfo(name, port, hints, hquery->ai, &status)) {
+    goto done;
   }
 
-  /* Allocate and fill in the host query structure. */
-  hquery = ares_malloc_zero(sizeof(*hquery));
-  if (!hquery) {
-    ares_freeaddrinfo(ai);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    return;
-  }
-
-  hquery->port        = port;
-  hquery->channel     = channel;
-  hquery->hints       = *hints;
-  hquery->sent_family = -1; /* nothing is sent yet */
-  hquery->callback    = callback;
-  hquery->arg         = arg;
-  hquery->ai          = ai;
-  hquery->name        = ares_strdup(name);
+  hquery->name = ares_strdup(name);
   if (hquery->name == NULL) {
-    hquery_free(hquery, ARES_TRUE);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    return;
+    status = ARES_ENOMEM;
+    goto done;
   }
 
   status =
     ares_search_name_list(channel, name, &hquery->names, &hquery->names_cnt);
   if (status != ARES_SUCCESS) {
-    hquery_free(hquery, ARES_TRUE);
-    callback(arg, (int)status, 0, NULL);
-    return;
+    goto done;
   }
   hquery->next_name_idx = 0;
 
 
   hquery->lookups = ares_strdup(channel->lookups);
   if (hquery->lookups == NULL) {
-    hquery_free(hquery, ARES_TRUE);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    return;
+    status = ARES_ENOMEM;
+    goto done;
   }
   hquery->remaining_lookups = hquery->lookups;
 
   /* Start performing lookups according to channel->lookups. */
   next_lookup(hquery, ARES_ECONNREFUSED /* initial error code */);
+  return;
+
+done:
+  /* Answered without a lookup, or failed before one */
+  ares_request_complete(hquery->request, status, 0, NULL);
 }
 
 void ares_getaddrinfo(ares_channel_t *channel, const char *name,
@@ -800,28 +795,27 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
 
   name = hquery->names[hquery->next_name_idx++];
 
-  /* NOTE: hquery may be invalidated during the call to ares_query_qid(),
-   *       so should not be referenced after this point */
+  /* The continuations run later, from ares_channel_t.steps, and the request's
+   * callback, which frees hquery, from the completion list.  So hquery stays
+   * valid here whatever the queries do, even if one ends the request. */
   switch (hquery->hints.ai_family) {
     case AF_INET:
       hquery->remaining += 1;
-      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
-                        host_callback, hquery, &hquery->qid_a);
+      ares_request_query(hquery->request, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                         host_callback, hquery);
       break;
     case AF_INET6:
       hquery->remaining += 1;
-      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
-                        ARES_REC_TYPE_AAAA, host_callback, hquery,
-                        &hquery->qid_aaaa);
+      ares_request_query(hquery->request, name, ARES_CLASS_IN,
+                         ARES_REC_TYPE_AAAA, host_callback, hquery);
       break;
     case AF_UNSPEC:
       hquery->remaining += 2;
       /* AAAA first, as RFC 8305 section 3 recommends */
-      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
-                        ARES_REC_TYPE_AAAA, host_callback, hquery,
-                        &hquery->qid_aaaa);
-      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
-                        host_callback, hquery, &hquery->qid_a);
+      ares_request_query(hquery->request, name, ARES_CLASS_IN,
+                         ARES_REC_TYPE_AAAA, host_callback, hquery);
+      ares_request_query(hquery->request, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                         host_callback, hquery);
       break;
     default:
       break;

@@ -1438,6 +1438,140 @@ TEST_P(MockEventThreadTest, DeferredResubmitChainDoesNotRecurse)
   EXPECT_EQ(0, data.resubmit);
 }
 
+// Composite lookups with the event thread.  Each is one request: a callback
+// that cancels while one is part-way through ends it exactly once, and a
+// result known without the network, started from a callback, is delivered
+// after that callback returns.
+struct ETCompositeData {
+  ares_channel_t          *channel;
+  std::vector<std::string> events;
+  int                      search_calls;
+  int                      search_status;
+  bool                     cancel_started;
+};
+
+static void ETCompositeSearchCallback(void *arg, int status, int timeouts,
+                                      unsigned char *abuf, int alen)
+{
+  ETCompositeData *data = static_cast<ETCompositeData *>(arg);
+  (void)timeouts;
+  (void)abuf;
+  (void)alen;
+  data->search_calls++;
+  data->search_status = status;
+}
+
+static void ETCompositeCancellingCallback(void *arg, ares_status_t status,
+                                          size_t                   timeouts,
+                                          const ares_dns_record_t *dnsrec)
+{
+  ETCompositeData *data = static_cast<ETCompositeData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS, status);
+  ares_cancel(data->channel);
+}
+
+ACTION_P(ETCompositeStartCanceller, data)
+{
+  if (!data->cancel_started) {
+    data->cancel_started = true;
+    ares_query_dnsrec(data->channel, "cancel.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, ETCompositeCancellingCallback, data,
+                      NULL);
+  }
+}
+
+// The search is answered NXDOMAIN for www.first.com and is waiting for
+// www.second.org, with www.third.gov still to come, when another lookup's
+// callback cancels.
+TEST_P(MockEventThreadTest, CompositeCancelFromCallbackMidLookup)
+{
+  ETCompositeData data;
+  data.channel        = channel_;
+  data.search_calls   = 0;
+  data.search_status  = -1;
+  data.cancel_started = false;
+
+  DNSPacket nofirst;
+  nofirst.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("www.first.com", T_A));
+  DNSPacket cancel;
+  cancel.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("cancel.example.com", T_A))
+    .add_answer(new DNSARR("cancel.example.com", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("www.first.com", T_A))
+    .WillRepeatedly(SetReply(&server_, &nofirst));
+  EXPECT_CALL(server_, OnRequest("www.second.org", T_A))
+    .WillRepeatedly(ETCompositeStartCanceller(&data));
+  EXPECT_CALL(server_, OnRequest("cancel.example.com", T_A))
+    .WillRepeatedly(SetReply(&server_, &cancel));
+  EXPECT_CALL(server_, OnRequest("www.third.gov", T_A)).Times(0);
+
+  ares_search(channel_, "www", ARES_CLASS_IN, ARES_REC_TYPE_A,
+              ETCompositeSearchCallback, &data);
+  Process();
+
+  EXPECT_TRUE(data.cancel_started);
+  EXPECT_EQ(1, data.search_calls);
+  EXPECT_EQ(ARES_ECANCELLED, data.search_status);
+}
+
+static void ETCompositeInnerCallback(void *arg, int status, int timeouts,
+                                     struct ares_addrinfo *ai)
+{
+  ETCompositeData *data = static_cast<ETCompositeData *>(arg);
+  (void)timeouts;
+  data->events.push_back(std::string("inner:") + ares_strerror(status));
+  ares_freeaddrinfo(ai);
+}
+
+static void ETCompositeOuterCallback(void *arg, ares_status_t status,
+                                     size_t                   timeouts,
+                                     const ares_dns_record_t *dnsrec)
+{
+  ETCompositeData           *data = static_cast<ETCompositeData *>(arg);
+  struct ares_addrinfo_hints hints;
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS, status);
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  data->events.push_back("outer-begin");
+  ares_getaddrinfo(data->channel, "10.1.2.3", NULL, &hints,
+                   ETCompositeInnerCallback, data);
+  data->events.push_back("outer-end");
+}
+
+// A numeric getaddrinfo started from a callback the event thread runs
+TEST_P(MockEventThreadTest, CompositeSyncResultFromCallbackRunsAfterIt)
+{
+  ETCompositeData data;
+  data.channel        = channel_;
+  data.search_calls   = 0;
+  data.search_status  = -1;
+  data.cancel_started = false;
+
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &reply));
+
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    ETCompositeOuterCallback, &data, NULL);
+  Process();
+
+  std::vector<std::string> expected;
+  expected.push_back("outer-begin");
+  expected.push_back("outer-end");
+  expected.push_back(std::string("inner:") + ares_strerror(ARES_SUCCESS));
+  EXPECT_EQ(expected, data.events);
+}
+
 TEST_P(MockEventThreadTest, CancelImmediate) {
   HostResult result;
   ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);

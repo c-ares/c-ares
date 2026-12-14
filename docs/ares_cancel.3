@@ -24,7 +24,9 @@ current invocation of \fBares_cancel(3)\fP.
 
 The callbacks run after every pending query has been cancelled, before
 \fBares_cancel(3)\fP returns.  If \fBares_cancel(3)\fP is called from within
-a c-ares callback, they run after that callback returns.
+a c-ares callback, they run after that callback returns.  They run in the
+order the lookups were started, once per lookup however many queries it has
+pending.
 
 A query whose answer was already processed is not pending, even if its
 callback has not run yet.  If an earlier callback from the same processing

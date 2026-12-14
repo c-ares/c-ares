@@ -46,9 +46,8 @@ void ares_cancel(ares_channel_t *channel)
    * that is part-way through being torn down.  A request started from one of
    * those callbacks is not in this loop, and so is not cancelled. */
   ares_deferred_cb_enter(channel);
-  while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
-    ares_query_t *query = ares_llist_node_val(node);
-    ares_request_complete(query->request, ARES_ECANCELLED, 0, NULL);
+  while ((node = ares_llist_node_first(channel->requests)) != NULL) {
+    ares_request_complete(ares_llist_node_val(node), ARES_ECANCELLED, 0, NULL);
   }
 
   /* See if the connections should be cleaned up, once the callbacks have run */

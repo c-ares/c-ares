@@ -48,11 +48,26 @@ give the class and type of the query using the values defined in
 When the query sequence is complete or has failed, the ares library
 will invoke
 .IR callback .
-Completion or failure of the query sequence may happen immediately, or
-may happen during a later call to
-.BR ares_process (3)
+Completion or failure of the query sequence may happen before the function
+returns, or during a later call to
+.BR ares_process (3),
+.BR ares_cancel (3)
 or
 .BR ares_destroy (3).
+The callback never runs while c-ares is part-way through changing its
+internal state.  A result that is known at once, such as a name that must not be looked up, an invalid query or a channel with
+no servers, is delivered just
+before the function returns, after the function has finished its own work.  If
+the function is called from within another c-ares callback, the new callback
+runs after that callback returns, before the outermost c-ares call returns.
+.PP
+There is one exception.  If the memory for the lookup itself cannot be
+allocated, the callback is invoked with \fIARES_ENOMEM\fP immediately, from
+within the function, before the function changes any channel state.
+.PP
+The query sequence is a single request, however many queries it sends.  The callback
+runs exactly once, including when \fIares_cancel(3)\fP or
+\fIares_destroy(3)\fP ends the lookup between two of its queries.
 .PP
 If this is called from a thread other than which the main program event loop is
 running, care needs to be taken to ensure any file descriptor lists are updated

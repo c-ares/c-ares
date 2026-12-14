@@ -77,9 +77,9 @@ void ares_destroy(ares_channel_t *channel)
    * callbacks is refused by ares_request_start() and joins the same delivery
    * rather than this loop. */
   ares_deferred_cb_enter(channel);
-  while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
-    ares_query_t *query = ares_llist_node_val(node);
-    ares_request_complete(query->request, ARES_EDESTRUCTION, 0, NULL);
+  while ((node = ares_llist_node_first(channel->requests)) != NULL) {
+    ares_request_complete(ares_llist_node_val(node), ARES_EDESTRUCTION, 0,
+                          NULL);
   }
   ares_deferred_cb_leave(channel);
 
@@ -91,6 +91,7 @@ void ares_destroy(ares_channel_t *channel)
   assert(ares_htable_szvp_num_keys(channel->queries_by_qid) == 0);
   assert(ares_htable_u64vp_num_keys(channel->requests_by_id) == 0);
   assert(ares_llist_len(channel->requests) == 0);
+  assert(ares_llist_len(channel->steps) == 0);
   assert(ares_llist_len(channel->completions) == 0);
   assert(ares_slist_len(channel->queries_by_timeout) == 0);
 #endif
@@ -139,6 +140,7 @@ void ares_destroy(ares_channel_t *channel)
 
   ares_llist_destroy(channel->all_queries);
   ares_llist_destroy(channel->requests);
+  ares_llist_destroy(channel->steps);
   ares_llist_destroy(channel->completions);
   ares_slist_destroy(channel->queries_by_timeout);
   ares_htable_szvp_destroy(channel->queries_by_qid);

@@ -46,18 +46,42 @@ struct addr_query {
   struct ares_addr   addr;
   ares_host_callback callback;
   void              *arg;
+  /* The request for this lookup.  It owns this structure: its callback,
+   * aquery_deliver(), frees it. */
+  ares_request_t    *request;
   ares_buf_t        *lookups; /* Own the lookup order across ares_reinit(). */
   size_t             timeouts;
+  struct hostent    *host;    /* Result, handed to the callback */
 };
 
 static void next_lookup(struct addr_query *aquery);
 static void addr_callback(void *arg, ares_status_t status, size_t timeouts,
-                          const ares_dns_record_t *dnsrec);
+                          ares_dns_record_t *dnsrec);
 static void end_aquery(struct addr_query *aquery, ares_status_t status,
                        struct hostent *host);
 static ares_status_t file_lookup(ares_channel_t         *channel,
                                  const struct ares_addr *addr,
                                  struct hostent        **host);
+
+/* The request's callback.  Hands the result to the application and frees the
+ * lookup.  Runs exactly once: when the lookup ends, is cancelled or is
+ * refused, or inline if its request could not be allocated. */
+static void aquery_deliver(void *arg, ares_status_t status, size_t timeouts,
+                           const ares_dns_record_t *dnsrec)
+{
+  struct addr_query *aquery = arg;
+
+  (void)timeouts; /* Counted in aquery across all its queries */
+  (void)dnsrec;
+
+  aquery->callback(aquery->arg, (int)status, (int)aquery->timeouts,
+                   aquery->host);
+  if (aquery->host) {
+    ares_free_hostent(aquery->host);
+  }
+  ares_buf_destroy(aquery->lookups);
+  ares_free(aquery);
+}
 
 void ares_gethostbyaddr_nolock(ares_channel_t *channel, const void *addr,
                                int addrlen, int family,
@@ -65,46 +89,48 @@ void ares_gethostbyaddr_nolock(ares_channel_t *channel, const void *addr,
 {
   struct addr_query *aquery;
 
+  /* Nothing would free aquery */
   if (ares_channel_refuses_silently(channel)) {
     return;
   }
 
-  if (family != AF_INET && family != AF_INET6) {
-    callback(arg, ARES_ENOTIMP, 0, NULL);
-    return;
-  }
-
-  if ((family == AF_INET && addrlen != sizeof(aquery->addr.addr.addr4)) ||
-      (family == AF_INET6 && addrlen != sizeof(aquery->addr.addr.addr6))) {
-    callback(arg, ARES_ENOTIMP, 0, NULL);
-    return;
-  }
-
-  aquery = ares_malloc(sizeof(struct addr_query));
+  /* Part of allocating the request: on failure it is reported inline, before
+   * any channel state changes, as ares_gethostbyaddr(3) documents. */
+  aquery = ares_malloc_zero(sizeof(*aquery));
   if (!aquery) {
     callback(arg, ARES_ENOMEM, 0, NULL);
     return;
   }
+  aquery->channel  = channel;
+  aquery->callback = callback;
+  aquery->arg      = arg;
+
+  /* From here on the request owns aquery, and every outcome, including the
+   * input errors below, is delivered through the completion list. */
+  if (ares_request_start(channel, aquery_deliver, aquery, &aquery->request) !=
+      ARES_SUCCESS) {
+    return;
+  }
+
+  if ((family != AF_INET && family != AF_INET6) ||
+      (family == AF_INET && addrlen != sizeof(aquery->addr.addr.addr4)) ||
+      (family == AF_INET6 && addrlen != sizeof(aquery->addr.addr.addr6))) {
+    end_aquery(aquery, ARES_ENOTIMP, NULL);
+    return;
+  }
+
   aquery->lookups = ares_buf_create();
   if (aquery->lookups == NULL ||
       ares_buf_append_str(aquery->lookups, channel->lookups) != ARES_SUCCESS) {
-    /* LCOV_EXCL_START: OutOfMemory */
-    ares_buf_destroy(aquery->lookups);
-    ares_free(aquery);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    return;
-    /* LCOV_EXCL_STOP */
+    end_aquery(aquery, ARES_ENOMEM, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+    return;                                /* LCOV_EXCL_LINE: OutOfMemory */
   }
-  aquery->channel = channel;
   if (family == AF_INET) {
     memcpy(&aquery->addr.addr.addr4, addr, sizeof(aquery->addr.addr.addr4));
   } else {
     memcpy(&aquery->addr.addr.addr6, addr, sizeof(aquery->addr.addr.addr6));
   }
   aquery->addr.family = family;
-  aquery->callback    = callback;
-  aquery->arg         = arg;
-  aquery->timeouts    = 0;
 
   next_lookup(aquery);
 }
@@ -141,8 +167,8 @@ static void next_lookup(struct addr_query *aquery)
                      NULL); /* LCOV_EXCL_LINE: OutOfMemory */
           return;           /* LCOV_EXCL_LINE: OutOfMemory */
         }
-        ares_query_nolock(aquery->channel, name, ARES_CLASS_IN,
-                          ARES_REC_TYPE_PTR, addr_callback, aquery, NULL);
+        ares_request_query(aquery->request, name, ARES_CLASS_IN,
+                           ARES_REC_TYPE_PTR, addr_callback, aquery);
         ares_free(name);
         return;
       case 'f':
@@ -163,14 +189,18 @@ static void next_lookup(struct addr_query *aquery)
   end_aquery(aquery, ARES_ENOTFOUND, NULL);
 }
 
+/* Continuation of the lookup's PTR query.  ares_cancel() and ares_destroy()
+ * end the request directly, and with it the query, so the query never ends
+ * with their status. */
 static void addr_callback(void *arg, ares_status_t status, size_t timeouts,
-                          const ares_dns_record_t *dnsrec)
+                          ares_dns_record_t *dnsrec)
 {
   struct addr_query *aquery = (struct addr_query *)arg;
   struct hostent    *host;
   size_t             addrlen;
 
   aquery->timeouts += timeouts;
+  status            = ares_query_reply_status(status, dnsrec);
   if (status == ARES_SUCCESS) {
     if (aquery->addr.family == AF_INET) {
       addrlen = sizeof(aquery->addr.addr.addr4);
@@ -182,22 +212,17 @@ static void addr_callback(void *arg, ares_status_t status, size_t timeouts,
                                             (int)addrlen, AF_INET6, &host);
     }
     end_aquery(aquery, status, host);
-  } else if (status == ARES_EDESTRUCTION || status == ARES_ECANCELLED) {
-    end_aquery(aquery, status, NULL);
   } else {
     next_lookup(aquery);
   }
+  ares_dns_record_destroy(dnsrec);
 }
 
 static void end_aquery(struct addr_query *aquery, ares_status_t status,
                        struct hostent *host)
 {
-  aquery->callback(aquery->arg, (int)status, (int)aquery->timeouts, host);
-  if (host) {
-    ares_free_hostent(host);
-  }
-  ares_buf_destroy(aquery->lookups);
-  ares_free(aquery);
+  aquery->host = host;
+  ares_request_complete(aquery->request, status, 0, NULL);
 }
 
 static ares_status_t file_lookup(ares_channel_t         *channel,

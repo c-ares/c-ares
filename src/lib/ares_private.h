@@ -149,6 +149,22 @@ typedef struct ares_query ares_query_t;
 struct ares_request;
 typedef struct ares_request ares_request_t;
 
+/*! Continuation of a composite lookup, run when one of the transactions of its
+ *  request ends.  It runs from the delivery of the completion list, never from
+ *  inside processing, so it may start the lookup's next transaction with
+ *  ares_request_send() or end the request with ares_request_complete().
+ *
+ *  It does not run once its request has ended: ending a request drops the
+ *  transactions whose continuation has not run yet.
+ *
+ *  \param[in] arg       Argument given to ares_request_send().
+ *  \param[in] status    Outcome of the transaction.
+ *  \param[in] timeouts  Number of timeouts the transaction saw.
+ *  \param[in] dnsrec    Response, or NULL.  The continuation takes ownership.
+ */
+typedef void (*ares_request_step_t)(void *arg, ares_status_t status,
+                                    size_t timeouts, ares_dns_record_t *dnsrec);
+
 /*! A request is the caller-visible unit of one public lookup call.  The channel
  *  owns it and finds it by its ID in ares_channel_t.requests_by_id.
  *
@@ -156,25 +172,35 @@ typedef struct ares_request ares_request_t;
  *  ID that is not in the table belongs to a request that has already ended.
  *  No reference count is needed to tell the two apart.
  *
- *  A request owns its transactions (ares_query_t, the wire queries).  Today a
- *  request owns at most one, created by ares_send_nolock().
+ *  A request owns its transactions (ares_query_t, the wire queries).  A plain
+ *  send or query owns one, and its outcome is the request's outcome.  A
+ *  composite lookup (getaddrinfo, search, gethostbyaddr and the lookups built
+ *  on them) owns several over its life, each with an ares_request_step_t
+ *  continuation that decides what comes next.  Internal chains, such as
+ *  ares_getnameinfo() on top of ares_gethostbyaddr(), share one request.
  *
- *  A request ends with ares_request_complete(), which records the outcome and
- *  puts the request on the channel's completion list.  Its callback runs later,
- *  when the outermost library call delivers that list; see
- *  ares_deferred_cb_enter(). */
+ *  A request ends with ares_request_complete(), which frees every transaction
+ *  it still owns, records the outcome and puts the request on the channel's
+ *  completion list.  Its callback runs later, when the outermost library call
+ *  delivers that list; see ares_deferred_cb_enter(). */
 struct ares_request {
   ares_channel_t      *channel;
   ares_uint64_t        id; /*!< Never reused for the life of the channel */
-  ares_callback_dnsrec callback; /*!< User callback, run once at the end */
-  void                *arg;      /*!< User callback argument */
-  /*! The transaction this request owns.  NULL if it never had one or once the
-   *  request has completed. */
-  ares_query_t        *query;
+  /*! Run once at the end.  The user callback, or for a composite lookup a
+   *  function that hands the lookup's result to the user callback and frees
+   *  the lookup's state. */
+  ares_callback_dnsrec callback;
+  void                *arg; /*!< Argument for the callback */
+  /*! Transactions this request owns: on the wire, or ended with their
+   *  continuation still to run.  Empty once the request has ended. */
+  ares_llist_t        *queries;
   /*! In ares_channel_t.requests while outstanding, then moved to
    *  ares_channel_t.completions.  Allocated with the request, so completing
    *  it never allocates. */
   ares_llist_node_t   *node;
+  /*! Set by ares_request_complete().  The request is waiting for its callback
+   *  and takes no new transactions. */
+  ares_bool_t          ended;
   /* Outcome recorded on completion and passed to the callback. */
   ares_status_t        status;
   size_t               timeouts;
@@ -204,10 +230,22 @@ struct ares_query {
    */
   ares_slist_node_t   *node_queries_by_timeout;
   ares_llist_node_t   *node_queries_to_conn;
+  /*! In ares_channel_t.all_queries until the query ends.  If it ends with a
+   *  continuation still to run, the node moves to ares_channel_t.steps. */
   ares_llist_node_t   *node_all_queries;
+  /*! In ares_request_t.queries of the request that owns this query */
+  ares_llist_node_t   *node_request;
 
   /*! The request this transaction belongs to */
   ares_request_t      *request;
+  /*! Continuation run when this query ends, or NULL if its outcome is the
+   *  outcome of its request. */
+  ares_request_step_t  step;
+  void                *step_arg;
+  /*! Outcome kept for the continuation while the query waits in
+   *  ares_channel_t.steps.  The response is owned. */
+  ares_status_t        step_status;
+  ares_dns_record_t   *step_dnsrec;
 
   /* connection handle query is associated with */
   ares_conn_t         *conn;
@@ -296,6 +334,10 @@ struct ares_channeldata {
   /*! Outstanding requests, oldest first.  Holds each request's list node until
    *  the request completes. */
   ares_llist_t        *requests;
+  /*! Queries of outstanding requests that have ended with a continuation
+   *  still to run, oldest first.  Run before the completions by the outermost
+   *  ares_deferred_cb_leave(), see ares_request_step_t. */
+  ares_llist_t        *steps;
   /*! Completed requests whose callbacks have not run yet, in completion
    *  order.  Delivered by the outermost ares_deferred_cb_leave(). */
   ares_llist_t        *completions;
@@ -454,7 +496,14 @@ void *ares_dnsrec_convert_arg(ares_callback callback, void *arg);
 void ares_dnsrec_convert_cb(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec);
 
-/*! Detach and free a transaction.
+/*! Take a query off the wire: remove it from its connection, the timeout list
+ *  and the query ID table.  Its query ID can be handed out again afterwards.
+ *
+ *  \param[in] query  Query to detach.  Safe to call more than once.
+ */
+void ares_detach_query(ares_query_t *query);
+
+/*! Detach and free a transaction, and remove it from its request.
  *
  *  Does not free the request that owns it, see ares_request_complete().
  *
@@ -527,10 +576,10 @@ ares_status_t ares_request_fail(ares_channel_t      *channel,
 ares_request_t *ares_request_find(const ares_channel_t *channel,
                                   ares_uint64_t         id);
 
-/*! End a request.  Frees the transaction it owns, removes it from the request
- *  table and queues it on the channel's completion list.  The callback does
- *  not run here; the outermost ares_deferred_cb_leave() runs it.  Never
- *  allocates, so it cannot fail.
+/*! End a request.  Frees every transaction it still owns, so none outlives
+ *  it, removes it from the request table and queues it on the channel's
+ *  completion list.  The callback does not run here; the outermost
+ *  ares_deferred_cb_leave() runs it.  Never allocates, so it cannot fail.
  *
  *  Must be called inside an ares_deferred_cb_enter() region, at most once per
  *  request.
@@ -544,10 +593,91 @@ ares_request_t *ares_request_find(const ares_channel_t *channel,
 void ares_request_complete(ares_request_t *request, ares_status_t status,
                            size_t timeouts, ares_dns_record_t *dnsrec);
 
-/*! Run the callback of every completed request, in completion order, and free
- *  each request after its callback.  Requests that complete during a callback
- *  join the same list and run in this same loop.  Called only from the
- *  shared deferred-callback flush.
+/*! Flags controlling behavior for ares_send_nolock() and ares_request_send() */
+typedef enum {
+  ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
+  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
+} ares_send_flags_t;
+
+/*! Start a transaction for a request and send it.
+ *
+ *  Every outcome is taken care of, so the caller need not act on the returned
+ *  status.  A failure after the transaction exists ends the transaction like
+ *  any other outcome, see ares_request_end_query().  If the transaction itself
+ *  cannot be allocated, the request ends with ARES_ENOMEM.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in]  request   Request that owns the transaction.  Lock must be
+ *                        held.  Nothing is sent if it has already ended.
+ *  \param[in]  server    Server to send to, or NULL for normal selection.
+ *  \param[in]  flags     Flags from ares_send_flags_t.
+ *  \param[in]  dnsrec    Query to send.  Duplicated, not taken over.
+ *  \param[in]  step      Continuation run when the transaction ends, or NULL
+ *                        if its outcome is the outcome of the request.
+ *  \param[in]  step_arg  Argument for the continuation.
+ *  \param[out] qid       Query ID used, if not NULL.  Set on success only.
+ *  \return ARES_SUCCESS if the transaction is on its way, otherwise the
+ *          status it or the request ended with.
+ */
+ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
+                                ares_send_flags_t        flags,
+                                const ares_dns_record_t *dnsrec,
+                                ares_request_step_t step, void *step_arg,
+                                unsigned short *qid);
+
+/*! Start a transaction for a request that failed before it could be sent,
+ *  and end it with that status, see ares_request_end_query().  Its
+ *  continuation sees the failure as the outcome of the transaction.  If the
+ *  transaction itself cannot be allocated, the request ends with ARES_ENOMEM.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in] request   Request that owns the transaction.  Lock must be held.
+ *                       Nothing happens if it has already ended.
+ *  \param[in] status    Why the transaction failed.
+ *  \param[in] step      Continuation run with the failure.
+ *  \param[in] step_arg  Argument for the continuation.
+ */
+void ares_request_fail_query(ares_request_t *request, ares_status_t status,
+                             ares_request_step_t step, void *step_arg);
+
+/*! Build a query for a name the way ares_query() does and send it as a
+ *  transaction of a request, see ares_request_send().  If the query cannot be
+ *  built, the transaction fails with that status, see
+ *  ares_request_fail_query().
+ *
+ *  \param[in] request   Request that owns the transaction.  Lock must be held.
+ *  \param[in] name      Name to query.
+ *  \param[in] dnsclass  Class of the query.
+ *  \param[in] type      Type of the query.
+ *  \param[in] step      Continuation run when the transaction ends.
+ *  \param[in] step_arg  Argument for the continuation.
+ */
+void ares_request_query(ares_request_t *request, const char *name,
+                        ares_dns_class_t dnsclass, ares_dns_rec_type_t type,
+                        ares_request_step_t step, void *step_arg);
+
+/*! End a transaction.  Without a continuation, this ends its request with the
+ *  same outcome.  Otherwise the query is taken off the wire and queued on
+ *  ares_channel_t.steps, and its continuation runs when the outermost
+ *  ares_deferred_cb_leave() delivers.  Never allocates.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region, at most once per
+ *  query.
+ *
+ *  \param[in] query   Query that ended.  Lock must be held.
+ *  \param[in] status  Outcome.
+ *  \param[in] dnsrec  Response, or NULL.  Ownership is taken.
+ */
+void ares_request_end_query(ares_query_t *query, ares_status_t status,
+                            ares_dns_record_t *dnsrec);
+
+/*! Run the continuations of ended transactions and the callbacks of completed
+ *  requests, each in the order they were queued, and free each request after
+ *  its callback.  Continuations run first, as they belong to lookups that
+ *  have not ended yet.  Whatever a continuation or callback queues runs in
+ *  this same loop.  Called only from the shared deferred-callback flush.
  *
  *  \param[in] channel  Initialized ares channel.
  */
@@ -762,28 +892,16 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
                                 ares_callback_dnsrec callback, void *arg,
                                 unsigned short *qid);
 
-/*! Was this transaction started by ares_query_nolock() for this callback and
- *  argument?
+/*! The status ares_query() reports for an outcome: a response is converted
+ *  from its response code and answer count, see
+ *  ares_dns_query_reply_tostatus().
  *
- *  A query ID names a slot, not a query: once a query ends, its ID can be
- *  handed to an unrelated lookup before the ended query's callback runs.  A
- *  caller that finds a query by an ID it saved earlier checks this before it
- *  acts on the query.
- *
- *  \param[in] query     Outstanding transaction.
- *  \param[in] callback  Callback given to ares_query_nolock().
- *  \param[in] arg       Argument given to ares_query_nolock().
- *  \return ARES_TRUE if the transaction belongs to that call.
+ *  \param[in] status  Outcome of the query.
+ *  \param[in] dnsrec  Response.  Not NULL when status is ARES_SUCCESS.
+ *  \return the status to report.
  */
-ares_bool_t ares_query_nolock_owns(const ares_query_t  *query,
-                                   ares_callback_dnsrec callback,
-                                   const void          *arg);
-
-/*! Flags controlling behavior for ares_send_nolock() */
-typedef enum {
-  ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
-  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
-} ares_send_flags_t;
+ares_status_t ares_query_reply_status(ares_status_t            status,
+                                      const ares_dns_record_t *dnsrec);
 
 /* Similar to ares_send_dnsrec() except does not take a channel lock, allows
  * specifying a particular server to use, and also flags controlling behavior.
@@ -822,7 +940,9 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
                                       size_t nevents, unsigned int flags);
 
 /* Same as ares_gethostbyaddr() except does not take a channel lock.  Use this
- * if a channel lock is already held */
+ * if a channel lock is already held, inside an ares_deferred_cb_enter()
+ * region.  Creates the lookup's request; a caller that chains its own result
+ * onto the callback shares it. */
 void ares_gethostbyaddr_nolock(ares_channel_t *channel, const void *addr,
                                int addrlen, int family,
                                ares_host_callback callback, void *arg);

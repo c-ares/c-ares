@@ -325,6 +325,12 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  channel->steps = ares_llist_create(NULL);
+  if (channel->steps == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
   channel->completions = ares_llist_create(NULL);
   if (channel->completions == NULL) {
     status = ARES_ENOMEM;

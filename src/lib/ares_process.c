@@ -1825,10 +1825,9 @@ done:
   return rv;
 }
 
-/*! Unlink a query from every list and table that tracks it. */
-static void ares_detach_query(ares_query_t *query)
+void ares_detach_query(ares_query_t *query)
 {
-  /* Remove the query from all the lists in which it is linked */
+  /* Remove the query from its connection and the timeout list */
   ares_query_remove_from_conn(query);
   /* Only release the qid slot if it is still ours.  A query detached once
    * can have its qid reissued to a new lookup, and a second detach would
@@ -1837,8 +1836,6 @@ static void ares_detach_query(ares_query_t *query)
       query) {
     ares_htable_szvp_remove(query->channel->queries_by_qid, query->qid);
   }
-  ares_llist_node_destroy(query->node_all_queries);
-  query->node_all_queries = NULL;
 }
 
 static void end_query(ares_server_t *server, ares_query_t *query,
@@ -1852,19 +1849,23 @@ static void end_query(ares_server_t *server, ares_query_t *query,
 
   ares_metrics_record(query, server, status, dnsrec);
 
-  /* Ends the request and frees the query, which unlinks it from every lookup
-   * structure, so nothing can end it a second time.  The callback does not
-   * run here, in the middle of processing, but when the outermost library
-   * call delivers the completion list.  The request takes ownership of
-   * dnsrec. */
-  ares_request_complete(query->request, status, query->timeouts, dnsrec);
+  /* Takes the query off the wire, so nothing can end it a second time.  The
+   * callback, or the continuation of a composite lookup, does not run here,
+   * in the middle of processing, but when the outermost library call delivers
+   * the completion list.  Ownership of dnsrec is taken. */
+  ares_request_end_query(query, status, dnsrec);
 }
 
 void ares_free_query(ares_query_t *query)
 {
   ares_detach_query(query);
+  /* Wherever the query is listed: all_queries, or the queue of continuations
+   * still to run. */
+  ares_llist_node_destroy(query->node_all_queries);
+  ares_llist_node_destroy(query->node_request);
   /* Deallocate the memory associated with the query */
   ares_dns_record_destroy(query->query);
+  ares_dns_record_destroy(query->step_dnsrec);
   ares_free(query->qcache_key);
 
   ares_free(query);
