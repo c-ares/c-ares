@@ -501,13 +501,17 @@ static ares_socket_t high_fd_asocket(int af, int type, int protocol,
   if (fd == ARES_SOCKET_BAD) {
     return ARES_SOCKET_BAD;
   }
-  int target = (int)FD_SETSIZE + 3;
-  if (dup2((int)fd, target) == -1) {
+  int           target = (int)FD_SETSIZE + 3;
+  /* F_DUPFD returns the lowest free descriptor at or above target, so,
+   * unlike dup2(), it never closes a descriptor c-ares already opened
+   * there. */
+  int           moved  = fcntl((int)fd, F_DUPFD, target);
+  if (moved == -1) {
     close((int)fd);
     return ARES_SOCKET_BAD;
   }
   close((int)fd);
-  return (ares_socket_t)target;
+  return (ares_socket_t)moved;
 }
 
 // ares_fds() must skip connections whose descriptor is at or above
