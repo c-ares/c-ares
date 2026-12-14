@@ -677,10 +677,10 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
   /* At this point we have a string option and a string value, both trimmed
    * of leading and trailing whitespace.  Lets try to evaluate them */
   if (ares_streq(option, "domain")) {
-    /* Domain is legacy, don't overwrite an existing config set by search */
-    if (sysconfig->domains == NULL) {
-      status = config_search(sysconfig, value, 1);
-    }
+    /* resolv.conf(5): domain is an obsolete name for search that takes a
+     * single entry.  The keywords are mutually exclusive and the last
+     * instance of either one wins, as with glibc, musl and the BSDs. */
+    status = config_search(sysconfig, value, 1);
   } else if (ares_streq(option, "lookup") ||
              ares_streq(option, "hostresorder")) {
     ares_buf_t *value_buf =
