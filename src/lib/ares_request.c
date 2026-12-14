@@ -209,17 +209,23 @@ void ares_request_dispatch(ares_channel_t *channel)
   ares_llist_node_t *node;
 
   if (ares_llist_len(channel->steps) == 0 &&
-      ares_llist_len(channel->completions) == 0) {
+      ares_llist_len(channel->completions) == 0 &&
+      !ares_request_can_promote(channel)) {
     return;
   }
 
-  /* Re-read the heads each time: a continuation or a callback may queue more,
-   * and it is appended to these same lists.  It runs in this loop rather than
-   * in a nested one, so the stack does not grow.
+  /* Re-read the heads each time: a continuation, a callback or a promotion
+   * may queue more, and it is appended to these same lists.  It runs in this
+   * loop rather than in a nested one, so the stack does not grow.
    *
    * Continuations go first.  They only advance lookups that have not ended,
    * so each lookup sends its next transaction, or ends, before the callbacks
-   * queued with it run. */
+   * queued with it run.
+   *
+   * Waiting queries are promoted last, once every callback has run, so a
+   * callback that cancels them does so before they reach the wire.  This is
+   * the only place a waiting query is sent: answer, timeout and
+   * connection-close processing have unwound by now. */
   for (;;) {
     ares_request_t *request;
 
@@ -231,7 +237,11 @@ void ares_request_dispatch(ares_channel_t *channel)
 
     node = ares_llist_node_first(channel->completions);
     if (node == NULL) {
-      break;
+      if (!ares_request_can_promote(channel)) {
+        break;
+      }
+      ares_request_promote(channel);
+      continue;
     }
     request = ares_llist_node_claim(node);
 
