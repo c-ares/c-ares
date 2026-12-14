@@ -6666,6 +6666,35 @@ TEST_F(LibraryTest, SocketFunctionsRefusedWithStepToRun)
   EXPECT_EQ((size_t)0, swap.next.close_calls);
 }
 
+// The other lookup has tries left, so removing its server makes it wait to be
+// sent again to the new one.
+TEST_F(LibraryTest, SocketFunctionsRefusedWithRetryPending)
+{
+  FakeSockData           data;
+  SockSwapInCallbackData swap;
+  QueryResult            other;
+
+  SockSwapInCallbackInit(&swap, &data, 0);
+  ares_query_dnsrec(swap.channel, "b.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &other, NULL);
+  ares_query_dnsrec(swap.channel, "a.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    SockSwapInCallback, &swap, NULL);
+  EXPECT_EQ((size_t)2, data.send_calls);
+
+  data.recv_answer = true;
+  ares_process_fd(swap.channel, 100, ARES_SOCKET_BAD);
+
+  EXPECT_EQ(std::vector<int>({ ARES_EFORMERR }), swap.swap_status);
+  /* The retry went out through the functions still installed */
+  EXPECT_FALSE(other.done_);
+  EXPECT_EQ((size_t)3, data.send_calls);
+  EXPECT_EQ((size_t)0, swap.next.send_calls);
+
+  ares_destroy(swap.channel);
+  EXPECT_TRUE(other.done_);
+  EXPECT_EQ((size_t)0, swap.next.close_calls);
+}
+
 struct LegacySockCounts {
   unsigned int asocket;
   unsigned int aclose;

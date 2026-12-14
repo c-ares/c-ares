@@ -380,23 +380,19 @@ ares_bool_t ares_cookie_expected(const ares_query_t *query,
 
 /* Send the query to the same server over TCP, which doesn't rely on cookies.
  * Don't use ares_requeue_query(), this isn't a retry due to failure so must not
- * be subject to query->no_retries.  Returns ARES_EBADRESP on success, as the
- * response at hand needs to be dropped. */
+ * be subject to query->no_retries.  Returns ARES_EBADRESP, as the response at
+ * hand needs to be dropped. */
 static ares_status_t ares_cookie_retry_tcp(ares_query_t  *query,
-                                           ares_server_t *server,
-                                           ares_array_t **requeue)
+                                           ares_server_t *server)
 {
   query->using_tcp = ARES_TRUE;
-  if (ares_append_requeue(requeue, query, server) != ARES_SUCCESS) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
+  ares_query_set_retry(query, server);
   return ARES_EBADRESP;
 }
 
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
-                                   ares_conn_t *conn, const ares_timeval_t *now,
-                                   ares_array_t **requeue)
+                                   ares_conn_t *conn, const ares_timeval_t *now)
 {
   ares_server_t           *server = conn->server;
   ares_cookie_t           *cookie = &server->cookie;
@@ -426,7 +422,7 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
    * on every UDP retry.  RFC 7873 section 1: falling back to TCP is reasonable
    * where cookies are not available. */
   if (resp_cookie && memcmp(req_cookie, resp_cookie, 8) != 0) {
-    return ares_cookie_retry_tcp(query, server, requeue);
+    return ares_cookie_retry_tcp(query, server);
   }
 
   if (resp_cookie && resp_cookie_len > 8) {
@@ -457,12 +453,10 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     }
 
     /* Resend the request, hopefully it will work the next time as we should
-     * have recorded a server cookie */
-    if (ares_requeue_query(query, now, ARES_SUCCESS,
-                           ARES_FALSE /* Don't increment try count */, NULL,
-                           requeue) == ARES_ENOMEM) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
+     * have recorded a server cookie.  This records the retry; the query is
+     * sent once processing has unwound. */
+    ares_requeue_query(query, ARES_SUCCESS,
+                       ARES_FALSE /* Don't increment try count */, NULL);
 
     /* Parent needs to drop this response */
     return ARES_EBADRESP;
@@ -484,7 +478,7 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
      * available.  It may be spoofed, but a forwarder relaying cookies from only
      * some of its upstreams also looks like this and would do the same on every
      * UDP retry. */
-    return ares_cookie_retry_tcp(query, server, requeue);
+    return ares_cookie_retry_tcp(query, server);
   }
 
   if (cookie->state == ARES_COOKIE_GENERATED) {

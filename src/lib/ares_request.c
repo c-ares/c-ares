@@ -217,17 +217,23 @@ void ares_request_dispatch(ares_channel_t *channel)
 {
   ares_llist_node_t *node;
 
-  if (ares_llist_len(channel->steps) == 0 &&
+  if (ares_llist_len(channel->retries) == 0 &&
+      ares_llist_len(channel->steps) == 0 &&
       ares_llist_len(channel->completions) == 0 &&
       !ares_request_can_promote(channel)) {
     return;
   }
 
-  /* Re-read the heads each time: a continuation, a callback or a promotion
-   * may queue more, and it is appended to these same lists.  It runs in this
-   * loop rather than in a nested one, so the stack does not grow.
+  /* Re-read the heads each time: a retry, a continuation, a callback or a
+   * promotion may queue more, and it is appended to these same lists.  It runs
+   * in this loop rather than in a nested one, so the stack does not grow.
    *
-   * Continuations go first.  They only advance lookups that have not ended,
+   * Retries go first.  Answer, timeout and connection-close processing only
+   * recorded them, and this is the first point at which none of it is under
+   * way.  Their queries are still on the wire and hold their active slots, so
+   * they go out again as soon as main sent them, ahead of any waiting query.
+   *
+   * Continuations go next.  They only advance lookups that have not ended,
    * so each lookup sends its next transaction, or ends, before the callbacks
    * queued with it run.
    *
@@ -237,6 +243,12 @@ void ares_request_dispatch(ares_channel_t *channel)
    * connection-close processing have unwound by now. */
   for (;;) {
     ares_request_t *request;
+
+    node = ares_llist_node_first(channel->retries);
+    if (node != NULL) {
+      ares_query_resend(ares_llist_node_val(node));
+      continue;
+    }
 
     node = ares_llist_node_first(channel->steps);
     if (node != NULL) {
