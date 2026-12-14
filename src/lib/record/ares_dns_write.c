@@ -1457,6 +1457,15 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
     goto done;
   }
 
+  /* RFC 1035 4.2.2 caps a DNS message at 65535 bytes, even over TCP, and
+   * ares_dns_parse_buf() rejects anything larger on read.  A message past
+   * that point also can't express its own RDLENGTH and section counts, so
+   * reject it rather than emit something unreadable. */
+  if (ares_buf_len(buf) - orig_len > 65535) {
+    status = ARES_EBADQUERY;
+    goto done;
+  }
+
 done:
   ares_llist_destroy(namelist);
   if (status != ARES_SUCCESS) {
@@ -1489,7 +1498,7 @@ ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
   /* Write message */
   status = ares_dns_write_buf(dnsrec, buf);
   if (status != ARES_SUCCESS) {
-    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;
   }
 
   len     = ares_buf_len(buf);

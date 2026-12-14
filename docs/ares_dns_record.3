@@ -458,7 +458,10 @@ is returned on success,
 .B ARES_ENOMEM
 is returned on out of memory,
 .B ARES_EFORMERR
-is returned on misuse.
+is returned on misuse,
+.B ARES_EBADQUERY
+is returned by \fIares_dns_write(3)\fP when the message is too large to
+encode.
 
 \fIares_dns_record_get_id(3)\fP, \fIares_dns_record_set_id(3)\fP,
 \fIares_dns_record_get_flags(3)\fP, \fIares_dns_record_get_opcode(3)\fP,
