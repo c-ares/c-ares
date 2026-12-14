@@ -32,6 +32,10 @@
  *  whole address.
  *
  *  How it differs from ares_inet_pton():
+ *   - Hexadecimal and partial IPv4 forms are accepted here;
+ *     ares_inet_pton() accepts only the canonical dotted quad
+ *     (exactly four decimal octets, no leading zeros), including
+ *     for an IPv4 tail embedded in an IPv6 address.
  *   - A "/bits" prefix length is accepted (0-32 for IPv4, 0-128 for IPv6).
  *   - The return value is the prefix length, not 1.  Without "/bits", IPv6
  *     returns 128 and IPv4 infers it from the address class, widened to

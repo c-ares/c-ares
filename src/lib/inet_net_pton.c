@@ -55,6 +55,9 @@ const struct ares_in6_addr ares_in6addr_any = { { { 0, 0, 0, 0, 0, 0, 0, 0, 0,
  *      convert IPv4 network number from presentation to network format.
  *      accepts hex octets, hex strings, decimal octets, and, if
  *      "allow_cidr" is true, /CIDR.  "size" is in bytes and describes "dst".
+ *      If "strict_addr" is true the input is instead parsed as an
+ *      address by ares_inet_pton_ipv4_strict() and none of the network
+ *      forms are accepted.
  * return:
  *      number of bits, either imputed classfully or specified with /CIDR,
  *      or -1 if some failure occurred (check errno).  ENOENT means it was
@@ -71,8 +74,68 @@ const struct ares_in6_addr ares_in6addr_any = { { { 0, 0, 0, 0, 0, 0, 0, 0, 0,
  * author:
  *      Paul Vixie (ISC), June 1996
  */
+/* Strict IPv4 address parser for ares_inet_pton(): the canonical
+ * dotted-quad form of RFC 3986 Section 3.2.2 / POSIX inet_pton().
+ * Exactly four decimal octets, no leading zeros (an octet is "0" or
+ * starts with 1-9), no hexadecimal or partial forms.  Returns 32 on
+ * success, -1 with SOCKERRNO set on failure, like the network parser.
+ */
+static int ares_inet_pton_ipv4_strict(const char *src, unsigned char *dst,
+                                      size_t size)
+{
+  size_t octet;
+
+  if (size < 4) {
+    goto emsgsize;
+  }
+  memset(dst, 0, size);
+  for (octet = 0; octet < 4; octet++) {
+    int val     = 0;
+    int ndigits = 0;
+
+    if (!ares_isascii(*src) || !ares_isdigit(*src)) {
+      goto enoent;
+    }
+    /* Leading zeros are ambiguous (octal to some parsers, decimal to
+     * others), so inet_pton() rejects them outright. */
+    if (*src == '0' && ares_isascii(src[1]) && ares_isdigit(src[1])) {
+      goto enoent;
+    }
+    while (ares_isascii(*src) && ares_isdigit(*src)) {
+      val = val * 10 + (*src - '0');
+      if (val > 255) {
+        goto enoent;
+      }
+      src++;
+      ndigits++;
+    }
+    if (ndigits > 3) {
+      goto enoent;
+    }
+    *dst++ = (unsigned char)val;
+    if (octet < 3) {
+      if (*src != '.') {
+        goto enoent;
+      }
+      src++;
+    } else if (*src != '\0') {
+      goto enoent;
+    }
+  }
+  return 32;
+
+enoent:
+  SET_SOCKERRNO(ENOENT);
+  return -1;
+
+emsgsize:
+  SET_SOCKERRNO(EMSGSIZE);
+  return -1;
+}
+
 static int ares_inet_net_pton_ipv4(const char *src, unsigned char *dst,
-                                   size_t size, ares_bool_t allow_cidr)
+                                   size_t size, ares_bool_t allow_cidr,
+                                   ares_bool_t strict_addr)
 {
   static const char    xdigits[] = "0123456789abcdef";
   static const char    digits[]  = "0123456789";
@@ -82,6 +145,13 @@ static int ares_inet_net_pton_ipv4(const char *src, unsigned char *dst,
   int                  dirty;
   int                  bits;
   const unsigned char *odst = dst;
+
+  /* Address callers (ares_inet_pton) get the strict parser; the
+   * network grammar below (hex, partial octets, classful widths) is
+   * only for ares_inet_net_pton(). */
+  if (strict_addr) {
+    return ares_inet_pton_ipv4_strict(src, dst, size);
+  }
 
   memset(dst, 0, size);
   ch = *src++;
@@ -252,7 +322,8 @@ static int getbits(const char *src, size_t *bitsp)
   return 1;
 }
 
-static int ares_inet_pton6(const char *src, unsigned char *dst)
+static int ares_inet_pton6(const char *src, unsigned char *dst,
+                           ares_bool_t strict_addr)
 {
   static const char xdigits_l[] = "0123456789abcdef";
   static const char xdigits_u[] = "0123456789ABCDEF";
@@ -320,7 +391,8 @@ static int ares_inet_pton6(const char *src, unsigned char *dst)
       continue;
     }
     if (ch == '.' && ((tp + NS_INADDRSZ) <= endp) &&
-        ares_inet_net_pton_ipv4(curtok, tp, NS_INADDRSZ, ARES_FALSE) > 0) {
+        ares_inet_net_pton_ipv4(curtok, tp, NS_INADDRSZ, ARES_FALSE,
+                                strict_addr) > 0) {
       tp         += NS_INADDRSZ;
       saw_xdigit  = 0;
       break; /* '\0' was seen by inet_pton4(). */
@@ -384,7 +456,7 @@ static int ares_inet_net_pton_ipv6(const char *src, unsigned char *dst,
     *sep++ = '\0';
   }
 
-  ret = ares_inet_pton6(buf, (unsigned char *)&in6);
+  ret = ares_inet_pton6(buf, (unsigned char *)&in6, ARES_FALSE);
   if (ret != 1) {
     return -1;
   }
@@ -419,7 +491,7 @@ int ares_inet_net_pton(int af, const char *src, void *dst, size_t size)
 {
   switch (af) {
     case AF_INET:
-      return ares_inet_net_pton_ipv4(src, dst, size, ARES_TRUE);
+      return ares_inet_net_pton_ipv4(src, dst, size, ARES_TRUE, ARES_FALSE);
     case AF_INET6:
       return ares_inet_net_pton_ipv6(src, dst, size);
     default:
@@ -431,9 +503,15 @@ int ares_inet_net_pton(int af, const char *src, void *dst, size_t size)
  * int
  * inet_pton(af, src, dst)
  *      convert an address (not a network) from presentation to network
- *      format, like POSIX inet_pton().  A "/bits" prefix length denotes a
- *      prefix, not an address (RFC 4291 Section 2.3 vs. the address text
- *      forms of Section 2.2), and is rejected; dst is always fully written
+ *      format, like POSIX inet_pton().  For IPv4 only the canonical
+ *      dotted-quad form is accepted: exactly four decimal octets with
+ *      no leading zeros, no hexadecimal form and no partial (1-3
+ *      octet) forms; those network forms are reserved for
+ *      ares_inet_net_pton().  The same strictness applies to an IPv4
+ *      tail embedded in an IPv6 address.  A "/bits" prefix length
+ *      denotes a prefix, not an address (RFC 4291 Section 2.3 vs. the
+ *      address text forms of Section 2.2), and is rejected; dst is
+ *      always fully written
  *      on success (4 bytes for AF_INET, 16 bytes for AF_INET6).
  *      For a network with a prefix length, use ares_inet_net_pton().
  * return:
@@ -446,10 +524,10 @@ int ares_inet_pton(int af, const char *src, void *dst)
   int result;
 
   if (af == AF_INET) {
-    result =
-      ares_inet_net_pton_ipv4(src, dst, sizeof(struct in_addr), ARES_FALSE);
+    result = ares_inet_net_pton_ipv4(src, dst, sizeof(struct in_addr),
+                                      ARES_FALSE, ARES_TRUE);
   } else if (af == AF_INET6) {
-    result = ares_inet_pton6(src, dst);
+    result = ares_inet_pton6(src, dst, ARES_TRUE);
   } else {
     SET_SOCKERRNO(EAFNOSUPPORT);
     return -1;

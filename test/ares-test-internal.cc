@@ -501,20 +501,164 @@ TEST(Math, SizeTAddOverflow)
   EXPECT_EQ(SIZE_MAX - 1, res);
 }
 
-TEST_F(LibraryTest, CatDomain) {
-  char *s;
+TEST_F(LibraryTest, CatDomain)
+{
+  const struct {
+    const char *domain;
+    const char *expected;
+  } cases[] = {
+    { "example.net",  "foo.example.net"  },
+    { ".",            "foo."             },
+    { "example.net.", "foo.example.net." }
+  };
 
-  ares_cat_domain("foo", "example.net", &s);
-  EXPECT_STREQ("foo.example.net", s);
-  ares_free(s);
+  for (const auto &test : cases) {
+    ares_buf_t *buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    ASSERT_EQ(ARES_SUCCESS, ares_cat_domain(buf, "foo", test.domain));
+    char *s = ares_buf_finish_str(buf, nullptr);
+    EXPECT_STREQ(test.expected, s);
+    ares_free(s);
+  }
+}
 
-  ares_cat_domain("foo", ".", &s);
-  EXPECT_STREQ("foo.", s);
-  ares_free(s);
+TEST_F(LibraryTest, CatDomainAllocFail)
+{
+  const std::string name(100, 'a');
+  const std::string domain(200, 'b');
+  const std::string expected  = name + "." + domain;
+  bool              succeeded = false;
 
-  ares_cat_domain("foo", "example.net.", &s);
-  EXPECT_STREQ("foo.example.net.", s);
-  ares_free(s);
+  for (int ii = 1; ii <= 64; ii++) {
+    ares_buf_t *buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    ClearFails();
+    SetAllocFail(ii);
+    ares_status_t status = ares_cat_domain(buf, name.c_str(), domain.c_str());
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      char *out = ares_buf_finish_str(buf, nullptr);
+      EXPECT_STREQ(expected.c_str(), out);
+      ares_free(out);
+      succeeded = true;
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, status) << "allocation " << ii;
+    ares_buf_destroy(buf);
+  }
+  EXPECT_TRUE(succeeded);
+}
+
+TEST_F(LibraryTest, SearchNameListReuse)
+{
+  /* Exercise growth, a short suffix after a long one, the root suffix, and
+   * bytes outside printable ASCII and UTF-8 on both output paths. */
+  char           first[] = "a\200";
+  char           root[]  = ".";
+  char           last[]  = "z\377";
+  std::string    long_domain(120, 'b');
+  char          *domains[] = { first, &long_domain[0], root, last };
+  ares_channel_t channel   = {};
+  char         **names     = nullptr;
+  size_t         count     = 0;
+  channel.flags            = ARES_FLAG_NOALIASES;
+  channel.domains          = domains;
+  channel.ndomains         = 4;
+  channel.ndots            = 1;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_search_name_list(&channel, "n\200", &names, &count));
+  ASSERT_EQ(5U, count);
+  EXPECT_STREQ("n\200.a\200", names[0]);
+  EXPECT_STREQ(("n\200." + long_domain).c_str(), names[1]);
+  EXPECT_STREQ("n\200.", names[2]);
+  EXPECT_STREQ("n\200.z\377", names[3]);
+  EXPECT_STREQ("n\200", names[4]);
+  ares_strsplit_free(names, count);
+}
+
+TEST_F(LibraryTest, SearchNameListOrder)
+{
+  char  first[]   = "first.example";
+  char  root[]    = ".";
+  char *domains[] = { first, root };
+
+  struct {
+    const char              *name;
+    unsigned int             ndots;
+    int                      flags;
+    std::vector<std::string> expected;
+  } cases[] = {
+    { "www",         1, 0,                  { "www.first.example", "www.", "www" } },
+    { "www",         0, 0,                  { "www", "www.first.example", "www." } },
+    { "www.example",
+     1,                 0,
+     { "www.example", "www.example.first.example", "www.example." }                },
+    { "www.",        1, 0,                  { "www." }                             },
+    { "www",         1, ARES_FLAG_NOSEARCH, { "www" }                              },
+  };
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    ares_channel_t channel = {};
+    channel.flags          = ARES_FLAG_NOALIASES | tc.flags;
+    channel.ndots          = tc.ndots;
+    channel.domains        = domains;
+    channel.ndomains       = 2;
+    char **names           = nullptr;
+    size_t count           = 0;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_search_name_list(&channel, tc.name, &names, &count));
+    EXPECT_EQ(tc.expected.size(), count);
+    for (size_t i = 0; i < count && i < tc.expected.size(); i++) {
+      EXPECT_STREQ(tc.expected[i].c_str(), names[i]);
+    }
+    ares_strsplit_free(names, count);
+  }
+}
+
+TEST_F(LibraryTest, SearchNameListAllocFail)
+{
+  char           first[]   = "first.example";
+  char           second[]  = "second.example";
+  char          *domains[] = { first, second };
+  ares_channel_t channel   = {};
+  channel.flags            = ARES_FLAG_NOALIASES;
+  channel.domains          = domains;
+  channel.ndomains         = 2;
+
+  /* Exercise partial lists with the bare name first and last, as well as
+   * the single-entry path for an absolute name. */
+  for (unsigned int ndots : { 0U, 1U }) {
+    channel.ndots = ndots;
+    SCOPED_TRACE(ndots);
+    for (const char *name : { "www", "www." }) {
+      SCOPED_TRACE(name);
+      bool succeeded = false;
+      for (int ii = 1; ii <= 64; ii++) {
+        char  *sentinel = nullptr;
+        char **names    = &sentinel;
+        size_t count    = 123;
+        ClearFails();
+        SetAllocFail(ii);
+        ares_status_t status =
+          ares_search_name_list(&channel, name, &names, &count);
+        ClearFails();
+        if (status == ARES_SUCCESS) {
+          EXPECT_NE(nullptr, names);
+          EXPECT_EQ(ares_streq(name, "www.") ? size_t{ 1 } : size_t{ 3 },
+                    count);
+          ares_strsplit_free(names, count);
+          succeeded = true;
+          break;
+        }
+        EXPECT_EQ(ARES_ENOMEM, status) << "allocation " << ii;
+        EXPECT_EQ(nullptr, names) << "allocation " << ii;
+        EXPECT_EQ(size_t{ 0 }, count) << "allocation " << ii;
+      }
+      EXPECT_TRUE(succeeded);
+    }
+  }
 }
 
 TEST_F(LibraryTest, SlistMisuse) {
@@ -632,54 +776,78 @@ TEST_F(LibraryTest, URI) {
     const char *uri;
     const char *alt_match_uri;
   } tests[] = {
-    { ARES_TRUE,  "https://www.example.com",                                                               NULL },
-    { ARES_TRUE,  "https://www.example.com:8443",                                                          NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com",                                                 NULL },
-    { ARES_TRUE,  "https://user%25:password@www.example.com",                                              NULL },
-    { ARES_TRUE,  "https://user:password%25@www.example.com",                                              NULL },
-    { ARES_TRUE,  "https://user@www.example.com",                                                          NULL },
-    { ARES_TRUE,  "https://user@www.example.com:8443",                                                     NULL },
-    { ARES_TRUE,  "dns://user@[fe80::1]:53",                                                               NULL },
-    { ARES_FALSE, "https://user@www.example.com:8443@evil.example.com",                                    NULL }, /* ambiguous authority, '@' not valid in host */
-    { ARES_TRUE,  "https://www.example.com/path",                                                          NULL },
-    { ARES_TRUE,  "https://www.example.com/path/",                                                         NULL },
-    { ARES_TRUE,  "https://www.example.com/a/../",                                                         "https://www.example.com/" },
-    { ARES_TRUE,  "https://www.example.com/../a/",                                                         "https://www.example.com/a/" },
-    { ARES_TRUE,  "https://www.example.com/.././../a/",                                                    "https://www.example.com/a/" },
-    { ARES_TRUE,  "https://www.example.com/.././../a//b/c/d/../../",                                       "https://www.example.com/a/b/" },
-    { ARES_TRUE,  "https://www.example.com?key=val",                                                       NULL },
-    { ARES_TRUE,  "https://www.example.com?key",                                                           NULL },
-    { ARES_TRUE,  "https://www.example.com?key=",                                                          "https://www.example.com?key" },
-    { ARES_TRUE,  "https://www.example.com#fragment",                                                      NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path",                                            NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path#fragment",                                   NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val",                                    NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val#fragment",                           NULL },
-    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val#fragment/with?chars",                NULL },
-    { ARES_TRUE,  "HTTPS://www.example.com",                                                               "https://www.example.com" },
-    { ARES_TRUE,  "https://www.example.com?key=hello+world",                                               "https://www.example.com?key=hello%20world" },
-    { ARES_TRUE,  "https://www.example.com?key=val%26",                                                    NULL },
-    { ARES_TRUE,  "https://www.example.com?key%26=val",                                                    NULL },
-    { ARES_TRUE,  "https://www.example.com?key=Aa2-._~/?!$'()*,;:@",                                       NULL },
-    { ARES_TRUE,  "https://www.example.com?key1=val1&key2=val2&key3=val3&key4=val4",                       "ignore" }, /* keys get randomized, can't match */
-    { ARES_TRUE,  "https://www.example.com?key=%41%61%32%2D%2E%5f%7e%2F%3F%21%24%27%28%29%2a%2C%3b%3a%40", "https://www.example.com?key=Aa2-._~/?!$'()*,;:@" },
-    { ARES_TRUE,  "dns+tls://192.168.1.1:53",                                                              NULL },
-    { ARES_TRUE,  "dns+tls://[fe80::1]:53",                                                                NULL },
-    { ARES_TRUE,  "dns://[fe80::b542:84df:1719:65e3%en0]",                                                 NULL },
-    { ARES_TRUE,  "dns+tls://[fe80:00::00:1]:53",                                                          "dns+tls://[fe80::1]:53" },
-    { ARES_TRUE,  "d.n+s-tls://www.example.com",                                                           NULL },
-    { ARES_FALSE, "dns*tls://www.example.com",                                                             NULL }, /* invalid scheme character */
-    { ARES_FALSE, "0dns://www.example.com",                                                                NULL }, /* dns can't start with digits */
-    { ARES_FALSE, "https://www.example.com?key=val%01",                                                    NULL }, /* non-printable character */
-    { ARES_FALSE, "abcdef0123456789://www.example.com",                                                    NULL }, /* scheme too long */
-    { ARES_FALSE, "www.example.com",                                                                       NULL }, /* missing scheme */
-    { ARES_FALSE, "https://www.example.com?key=val%0",                                                     NULL }, /* truncated uri-encoding */
-    { ARES_FALSE, "https://www.example.com?key=val%AZ",                                                    NULL }, /* invalid uri-encoding sequence */
-    { ARES_FALSE, "https://www.example.com?key=hello world",                                               NULL }, /* invalid character in query value */
-    { ARES_FALSE, "https://:password@www.example.com",                                                     NULL }, /* can't have password without username */
-    { ARES_FALSE, "dns+tls://[fe8G::1]",                                                                   NULL }, /* invalid ipv6 address */
+    { ARES_TRUE,  "https://www.example.com",                                     NULL                                              },
+    { ARES_TRUE,  "https://www.example.com:8443",                                NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com",                       NULL                                              },
+    { ARES_TRUE,  "https://user%25:password@www.example.com",                    NULL                                              },
+    { ARES_TRUE,  "https://user:password%25@www.example.com",                    NULL                                              },
+    { ARES_TRUE,  "https://user@www.example.com",                                NULL                                              },
+    { ARES_TRUE,  "https://user@www.example.com:8443",                           NULL                                              },
+    { ARES_TRUE,  "dns://user@[fe80::1]:53",                                     NULL                                              },
+    { ARES_FALSE, "https://user@www.example.com:8443@evil.example.com",
+     NULL                                                                                                                          }, /* ambiguous authority, '@' not valid in host */
+    { ARES_TRUE,  "https://www.example.com/path",                                NULL                                              },
+    { ARES_TRUE,  "https://www.example.com/path/",                               NULL                                              },
+    { ARES_TRUE,  "https://www.example.com/a/../",                               "https://www.example.com/"                        },
+    { ARES_TRUE,  "https://www.example.com/../a/",
+     "https://www.example.com/a/"                                                                                                  },
+    { ARES_TRUE,  "https://www.example.com/.././../a/",
+     "https://www.example.com/a/"                                                                                                  },
+    { ARES_TRUE,  "https://www.example.com/.././../a//b/c/d/../../",
+     "https://www.example.com/a/b/"                                                                                                },
+    { ARES_TRUE,  "https://www.example.com?key=val",                             NULL                                              },
+    { ARES_TRUE,  "https://www.example.com?key",                                 NULL                                              },
+    { ARES_TRUE,
+     "https://www.example.com?key=",                                             "https://www.example.com?key"                     },
+    { ARES_TRUE,  "https://www.example.com#fragment",                            NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path",                  NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path#fragment",         NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val",          NULL                                              },
+    { ARES_TRUE,  "https://user:password@www.example.com/path?key=val#fragment",
+     NULL                                                                                                                          },
+    { ARES_TRUE,
+     "https://user:password@www.example.com/path?key=val#fragment/with?chars",   NULL                                              },
+    { ARES_TRUE,  "HTTPS://www.example.com",                                     "https://www.example.com"                         },
+    { ARES_TRUE,  "https://www.example.com?key=hello+world",
+     "https://www.example.com?key=hello%20world"                                                                                   },
+    { ARES_TRUE,  "https://www.example.com?key=val%26",                          NULL                                              },
+    { ARES_TRUE,  "https://www.example.com?key%26=val",                          NULL                                              },
+    { ARES_TRUE,  "https://www.example.com?key=Aa2-._~/?!$'()*,;:@",             NULL                                              },
+    { ARES_TRUE,
+     "https://www.example.com?key1=val1&key2=val2&key3=val3&key4=val4",          "ignore"                                          }, /* keys get randomized, can't match */
+    { ARES_TRUE,
+     "https://"
+      "www.example.com?key=%41%61%32%2D%2E%5f%7e%2F%3F%21%24%27%28%29%2a%2C%3b%"
+      "3a%40",                                                                   "https://www.example.com?key=Aa2-._~/?!$'()*,;:@" },
+    { ARES_TRUE,  "dns+tls://192.168.1.1:53",                                    NULL                                              },
+    { ARES_TRUE,  "dns+tls://[fe80::1]:53",                                      NULL                                              },
+    { ARES_TRUE,  "dns://[fe80::b542:84df:1719:65e3%en0]",                       NULL                                              },
+    /* RFC 6874 section 2 unreserved character in a zone identifier */
+    { ARES_TRUE,  "dns://[fe80::1%br-test0]:53",                                 NULL                                              },
+    /* A space is not an unreserved character */
+    { ARES_FALSE, "dns://[fe80::1%br test0]",                                    NULL                                              },
+    { ARES_TRUE,  "dns+tls://[fe80:00::00:1]:53",                                "dns+tls://[fe80::1]:53"                          },
+    { ARES_TRUE,  "d.n+s-tls://www.example.com",                                 NULL                                              },
+    { ARES_FALSE, "dns*tls://www.example.com",
+     NULL                                                                                                                          }, /* invalid scheme character */
+    { ARES_FALSE, "0dns://www.example.com",
+     NULL                                                                                                                          }, /* dns can't start with digits */
+    { ARES_FALSE, "https://www.example.com?key=val%01",
+     NULL                                                                                                                          }, /* non-printable character */
+    { ARES_FALSE, "abcdef0123456789://www.example.com",
+     NULL                                                                                                                          }, /* scheme too long */
+    { ARES_FALSE, "www.example.com",                                             NULL                                              }, /* missing scheme */
+    { ARES_FALSE, "https://www.example.com?key=val%0",
+     NULL                                                                                                                          }, /* truncated uri-encoding */
+    { ARES_FALSE, "https://www.example.com?key=val%AZ",
+     NULL                                                                                                                          }, /* invalid uri-encoding sequence */
+    { ARES_FALSE, "https://www.example.com?key=hello world",
+     NULL                                                                                                                          }, /* invalid character in query value */
+    { ARES_FALSE, "https://:password@www.example.com",
+     NULL                                                                                                                          }, /* can't have password without username */
+    { ARES_FALSE, "dns+tls://[fe8G::1]",                                         NULL                                              }, /* invalid ipv6 address */
 
-    { ARES_FALSE, NULL, NULL }
+    { ARES_FALSE, NULL,                                                          NULL                                              }
   };
   size_t i;
 
@@ -729,6 +897,57 @@ TEST_F(LibraryTest, URI) {
   EXPECT_NE(ARES_SUCCESS, ares_uri_write(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_parse_buf(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_parse_buf(NULL, NULL));
+}
+
+TEST_F(LibraryTest, URIScopeIdCharset)
+{
+  /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
+   * made of unreserved characters (letters, digits, '-', '.', '_', '~').
+   * Accepting unreserved characters instead of only letters and digits allows
+   * common interface names such as "br-test0" and "veth_1.2" to survive
+   * ares_get_servers_csv() and ares_dup() without emitting characters that are
+   * invalid in a URI authority. */
+  static const char unreserved[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_~";
+  static const char *bad[] = {
+    "fe80::1%",          /* empty */
+    "fe80::1%br test0",  /* space */
+    "fe80::1%br/test0",  /* path delimiter */
+    "fe80::1%br%test0",  /* second % */
+    "fe80::1%br,test0",  /* server delimiter */
+    "fe80::1%br]test0",  /* closes the address */
+    "fe80::1%br\\test0", /* backslash */
+    "fe80::1%br:test0",  /* colon */
+    "fe80::1%br{test0",  /* left brace */
+    "fe80::1%br}test0",  /* right brace */
+  };
+  ares_uri_t *uri = ares_uri_create();
+  size_t      i;
+  char        host[64];
+
+  ASSERT_NE(nullptr, uri);
+
+  /* Every character of the unreserved set, on its own and all together */
+  for (i = 0; unreserved[i] != 0; i++) {
+    snprintf(host, sizeof(host), "fe80::1%%x%cx", unreserved[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, host))
+      << "character " << unreserved[i];
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%az09.-_~"));
+  EXPECT_STREQ("fe80::1%az09.-_~", ares_uri_get_host(uri));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%br-test0"));
+  EXPECT_STREQ("fe80::1%br-test0", ares_uri_get_host(uri));
+
+  /* Nothing outside the class */
+  for (i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+    SCOPED_TRACE(bad[i]);
+    EXPECT_NE(ARES_SUCCESS, ares_uri_set_host(uri, bad[i]));
+  }
+
+  /* A zone identifier is still only allowed on an IPv6 literal */
+  EXPECT_NE(ARES_SUCCESS, ares_uri_set_host(uri, "192.0.2.1%br-test0"));
+
+  ares_uri_destroy(uri);
 }
 
 TEST_F(LibraryTest, PUNYCODE) {
@@ -2193,6 +2412,42 @@ TEST_F(LibraryTest, InetPtoNRejectsPrefixLength) {
   memset(a4, 0x41, sizeof(a4));
   EXPECT_EQ(1, ares_inet_pton(AF_INET, "1.2.3.4", a4));
   EXPECT_EQ("1.2.3.4", AddressToString(a4, 4));
+}
+
+// ares_inet_pton() must also reject the other network forms the
+// underlying inet_net_pton grammar accepts: a whole-string hexadecimal
+// form, partial (1-3 octet) forms, and octets with leading zeros.  Other
+// parsers disagree on those forms (inet_aton() reads 0177.0.0.1 as the
+// loopback address 127.0.0.1, the network parser read it as 177.0.0.1),
+// so an address parser must not accept them at all.  The network parser
+// keeps accepting them: they are its documented grammar.
+TEST_F(LibraryTest, InetPtoNRejectsNonCanonicalForms) {
+  const char *cases4[] = { "0x7f000001", "127.1",     "127.0.1",
+                           "127",        "0177.0.0.1", "1.2.3.010",
+                           "00.1.2.3",   "1.2.3.04",   "0x7f.0.0.1" };
+  const char *cases6[] = { "::ffff:127.1", "::ffff:0177.0.0.1",
+                           "::ffff:1.2.3.010" };
+  unsigned char a4[4];
+  unsigned char a6[16];
+  size_t        i;
+
+  for (i = 0; i < sizeof(cases4) / sizeof(*cases4); i++) {
+    EXPECT_EQ(0, ares_inet_pton(AF_INET, cases4[i], a4)) << cases4[i];
+  }
+  for (i = 0; i < sizeof(cases6) / sizeof(*cases6); i++) {
+    EXPECT_EQ(0, ares_inet_pton(AF_INET6, cases6[i], a6)) << cases6[i];
+  }
+
+  // Canonical forms are unaffected, including a zero octet.
+  EXPECT_EQ(1, ares_inet_pton(AF_INET, "0.0.0.0", a4));
+  EXPECT_EQ(1, ares_inet_pton(AF_INET, "255.255.255.255", a4));
+  EXPECT_EQ(1, ares_inet_pton(AF_INET6, "::ffff:1.2.3.4", a6));
+
+  // The network parser keeps its grammar, CIDR included.
+  EXPECT_EQ(4 * 8, ares_inet_net_pton(AF_INET, "0x01020304", a4, sizeof(a4)));
+  EXPECT_EQ(3 * 8, ares_inet_net_pton(AF_INET, "127.0.1", a4, sizeof(a4)));
+  EXPECT_EQ(16 * 8,
+            ares_inet_net_pton(AF_INET6, "12:34::ffff:0.2", a6, sizeof(a6)));
 }
 
 TEST_F(LibraryTest, FreeCorruptData) {
@@ -6149,6 +6404,493 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
   parts = ares_strsplit(ascii, ", ", &n);
   EXPECT_EQ(nullptr, parts);
   EXPECT_EQ((size_t)0, n);
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
+#ifndef CARES_SYMBOL_HIDING
+/* ares_sortaddrinfo() learns the source address for each destination by
+ * connecting a UDP socket to it and calling getsockname().  These socket
+ * functions answer from a table instead, so the RFC 6724 ordering can be
+ * tested without depending on the addresses and routes of the test host. */
+struct SortAddrinfoSockets {
+  /* destination -> source address, both in presentation format */
+  std::map<std::string, std::string>   src;
+  /* destinations for which connect() fails */
+  std::set<std::string>                unreachable;
+  /* destinations for which getsockname() fails */
+  std::set<std::string>                fatal;
+  /* destination each open socket is connected to */
+  std::map<ares_socket_t, std::string> connected;
+  ares_socket_t                        next_sock = 1000;
+};
+
+static std::string SortAddrinfoAddrStr(const struct sockaddr *sa)
+{
+  char buf[INET6_ADDRSTRLEN] = "";
+
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *sin =
+      (const struct sockaddr_in *)(const void *)sa;
+    ares_inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
+  } else {
+    const struct sockaddr_in6 *sin6 =
+      (const struct sockaddr_in6 *)(const void *)sa;
+    ares_inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf));
+  }
+  return buf;
+}
+
+static void SortAddrinfoFillAddr(const std::string &addr, struct sockaddr *sa,
+                                 ares_socklen_t *len)
+{
+  if (addr.find(':') == std::string::npos) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    EXPECT_EQ(1, ares_inet_pton(AF_INET, addr.c_str(), &sin.sin_addr));
+    memcpy(sa, &sin, sizeof(sin));
+    *len = (ares_socklen_t)sizeof(sin);
+  } else {
+    struct sockaddr_in6 sin6;
+    memset(&sin6, 0, sizeof(sin6));
+    sin6.sin6_family = AF_INET6;
+    EXPECT_EQ(1, ares_inet_pton(AF_INET6, addr.c_str(), &sin6.sin6_addr));
+    memcpy(sa, &sin6, sizeof(sin6));
+    *len = (ares_socklen_t)sizeof(sin6);
+  }
+}
+
+static ares_socket_t SortAddrinfoSocket(int domain, int type, int protocol,
+                                        void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  return socks->next_sock++;
+}
+
+static int SortAddrinfoClose(ares_socket_t sock, void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  socks->connected.erase(sock);
+  return 0;
+}
+
+static int SortAddrinfoConnect(ares_socket_t          sock,
+                               const struct sockaddr *address,
+                               ares_socklen_t address_len, unsigned int flags,
+                               void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  std::string          dest  = SortAddrinfoAddrStr(address);
+  (void)address_len;
+  (void)flags;
+
+  if (socks->unreachable.count(dest)) {
+#  ifdef _WIN32
+    WSASetLastError(WSAENETUNREACH);
+#  else
+    errno = ENETUNREACH;
+#  endif
+    return -1;
+  }
+  socks->connected[sock] = dest;
+  return 0;
+}
+
+static int SortAddrinfoGetsockname(ares_socket_t sock, struct sockaddr *address,
+                                   ares_socklen_t *address_len, void *user_data)
+{
+  SortAddrinfoSockets *socks = (SortAddrinfoSockets *)user_data;
+  const std::string   &dest  = socks->connected[sock];
+
+  if (socks->fatal.count(dest)) {
+    return -1;
+  }
+  SortAddrinfoFillAddr(socks->src[dest], address, address_len);
+  return 0;
+}
+
+class SortAddrinfoTest : public LibraryTest {
+public:
+  SortAddrinfoTest() : channel_(nullptr)
+  {
+    struct ares_socket_functions_ex funcs;
+
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel_));
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.version      = 1;
+    funcs.asocket      = SortAddrinfoSocket;
+    funcs.aclose       = SortAddrinfoClose;
+    funcs.aconnect     = SortAddrinfoConnect;
+    funcs.agetsockname = SortAddrinfoGetsockname;
+    /* Required by ares_set_socket_functions_ex(), never called here */
+    funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                           ares_socklen_t, void *) -> int { return 0; };
+    funcs.arecvfrom = [](ares_socket_t, void *, size_t, int, struct sockaddr *,
+                         ares_socklen_t *,
+                         void *) -> ares_ssize_t { return -1; };
+    funcs.asendto   = [](ares_socket_t, const void *, size_t, int,
+                         const struct sockaddr *, ares_socklen_t,
+                         void *) -> ares_ssize_t { return -1; };
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_socket_functions_ex(channel_, &funcs, &socks_));
+  }
+
+  ~SortAddrinfoTest()
+  {
+    ares_destroy(channel_);
+  }
+
+  /* Destination with the source address the host would use to reach it.  An
+   * empty source makes the destination unreachable. */
+  void Add(const std::string &dest, const std::string &src)
+  {
+    ares_socklen_t len = 0;
+
+    nodes_.emplace_back();
+    addrs_.emplace_back();
+    memset(&nodes_.back(), 0, sizeof(nodes_.back()));
+    memset(&addrs_.back(), 0, sizeof(addrs_.back()));
+    SortAddrinfoFillAddr(dest, (struct sockaddr *)(void *)&addrs_.back(), &len);
+    nodes_.back().ai_family =
+      (dest.find(':') == std::string::npos) ? AF_INET : AF_INET6;
+    nodes_.back().ai_addr    = (struct sockaddr *)(void *)&addrs_.back();
+    nodes_.back().ai_addrlen = len;
+    if (src.empty()) {
+      socks_.unreachable.insert(dest);
+    } else {
+      socks_.src[dest] = src;
+    }
+  }
+
+  /* Link the nodes in the order added, sort, and return the resulting order */
+  std::vector<std::string> Sort(ares_status_t expected = ARES_SUCCESS)
+  {
+    std::vector<std::string>   result;
+    struct ares_addrinfo_node  sentinel;
+    struct ares_addrinfo_node *prev = &sentinel;
+
+    memset(&sentinel, 0, sizeof(sentinel));
+    for (auto &node : nodes_) {
+      prev->ai_next = &node;
+      node.ai_next  = nullptr;
+      prev          = &node;
+    }
+
+    EXPECT_EQ(expected, ares_sortaddrinfo(channel_, &sentinel));
+
+    for (const struct ares_addrinfo_node *node = sentinel.ai_next;
+         node != nullptr; node                 = node->ai_next) {
+      result.push_back(SortAddrinfoAddrStr(node->ai_addr));
+    }
+    /* Every socket opened must have been closed again */
+    EXPECT_TRUE(socks_.connected.empty());
+    return result;
+  }
+
+protected:
+  ares_channel_t                      *channel_;
+  SortAddrinfoSockets                  socks_;
+  std::list<struct ares_addrinfo_node> nodes_;
+  std::list<struct sockaddr_in6>       addrs_;
+};
+
+TEST_F(SortAddrinfoTest, EmptyList)
+{
+  EXPECT_EQ(std::vector<std::string>(), Sort(ARES_ENODATA));
+}
+
+TEST_F(SortAddrinfoTest, SingleAddress)
+{
+  Add("192.0.2.1", "192.0.2.100");
+  EXPECT_EQ(std::vector<std::string>({ "192.0.2.1" }), Sort());
+}
+
+/* RFC 6724 section 6, rule 1: avoid unusable destinations */
+TEST_F(SortAddrinfoTest, UnreachableLast)
+{
+  Add("198.51.100.121", "");
+  Add("2001:db8:1::1", "");
+  Add("192.0.2.1", "192.0.2.100");
+  /* The two unreachable ones still rank by precedence between themselves */
+  EXPECT_EQ(std::vector<std::string>(
+              { "192.0.2.1", "2001:db8:1::1", "198.51.100.121" }),
+            Sort());
+}
+
+/* RFC 6724 section 10.2, first example: prefer matching scope */
+TEST_F(SortAddrinfoTest, PreferMatchingScope)
+{
+  Add("198.51.100.121", "169.254.13.78");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  EXPECT_EQ(std::vector<std::string>({ "2001:db8:1::1", "198.51.100.121" }),
+            Sort());
+}
+
+/* RFC 6724 section 10.2: prefer matching label, then higher precedence */
+TEST_F(SortAddrinfoTest, PreferMatchingLabelAndPrecedence)
+{
+  /* 6to4 destination reached from a native source: labels differ */
+  Add("2002:c633:6401::1", "2001:db8:1::2");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  EXPECT_EQ(std::vector<std::string>({ "2001:db8:1::1", "2002:c633:6401::1" }),
+            Sort());
+
+  /* Both labels match their source: IPv6 has higher precedence than IPv4 */
+  nodes_.clear();
+  addrs_.clear();
+  Add("198.51.100.121", "198.51.100.117");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  EXPECT_EQ(std::vector<std::string>({ "2001:db8:1::1", "198.51.100.121" }),
+            Sort());
+}
+
+/* RFC 6724 section 2.1 policy table: every destination is reached from a
+ * source with the same label and scope, so precedence decides the order */
+TEST_F(SortAddrinfoTest, PolicyTablePrecedence)
+{
+  Add("fec0::1", "fec0::2");                     /* site-local, precedence 1 */
+  Add("3ffe::1", "3ffe::2");                     /* 6bone, 1 */
+  Add("::192.0.2.1", "::192.0.2.2");             /* IPv4-compatible, 1 */
+  Add("fd00::1", "fd00::2");                     /* ULA, 3 */
+  Add("2001::1", "2001::2");                     /* Teredo, 5 */
+  Add("2002:c633:6401::1", "2002:c633:6401::2"); /* 6to4, 30 */
+  Add("::ffff:192.0.2.1", "::ffff:192.0.2.2");   /* IPv4-mapped, 35 */
+  Add("2001:db8:1::1", "2001:db8:1::2");         /* everything else, 40 */
+  EXPECT_EQ(std::vector<std::string>({
+              "2001:db8:1::1",
+              "::ffff:192.0.2.1",
+              "2002:c633:6401::1",
+              "2001::1",
+              "fd00::1",
+              "fec0::1",
+              "3ffe::1",
+              "::192.0.2.1",
+            }),
+            Sort());
+}
+
+/* RFC 6724 section 6, rule 8: prefer smaller scope */
+TEST_F(SortAddrinfoTest, PreferSmallerScope)
+{
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  Add("fe80::1", "fe80::2");
+  EXPECT_EQ(std::vector<std::string>({ "fe80::1", "2001:db8:1::1" }), Sort());
+}
+
+/* RFC 6724 section 6, rule 9: use longest matching prefix.  The destinations
+ * first differ from the source at a bit in each quarter of the address. */
+TEST_F(SortAddrinfoTest, LongestMatchingPrefix)
+{
+  const std::string src = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff";
+
+  Add("2001:db8:aaaa:bbbb:cccc:dddd:6eee:ffff", src); /* 96 bits in common */
+  Add("2001:db9:aaaa:bbbb:cccc:dddd:eeee:ffff", src); /* 31 */
+  Add("2001:db8:aaaa:bbbb:cccc:dddd:eeee:fffe", src); /* 127 */
+  Add("2001:db8:aaaa:bbba:cccc:dddd:eeee:ffff", src); /* 63 */
+  Add("2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff", src); /* 128 */
+  Add("2001:db8:aaab:bbbb:cccc:dddd:eeee:ffff", src); /* 47 */
+  Add("2001:db8:aaaa:bbbb:4ccc:dddd:eeee:ffff", src); /* 64 */
+  Add("2001:db8:aaaa:bbbb:cccc:ddd5:eeee:ffff", src); /* 92 */
+  Add("2001:db8:2aaa:bbbb:cccc:dddd:eeee:ffff", src); /* 32 */
+  EXPECT_EQ(std::vector<std::string>({
+              "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff",
+              "2001:db8:aaaa:bbbb:cccc:dddd:eeee:fffe",
+              "2001:db8:aaaa:bbbb:cccc:dddd:6eee:ffff",
+              "2001:db8:aaaa:bbbb:cccc:ddd5:eeee:ffff",
+              "2001:db8:aaaa:bbbb:4ccc:dddd:eeee:ffff",
+              "2001:db8:aaaa:bbba:cccc:dddd:eeee:ffff",
+              "2001:db8:aaab:bbbb:cccc:dddd:eeee:ffff",
+              "2001:db8:2aaa:bbbb:cccc:dddd:eeee:ffff",
+              "2001:db9:aaaa:bbbb:cccc:dddd:eeee:ffff",
+            }),
+            Sort());
+}
+
+/* RFC 6724 section 6, rule 10: otherwise leave the order unchanged */
+TEST_F(SortAddrinfoTest, StableForEqualAddresses)
+{
+  std::vector<std::string> expected;
+
+  for (int i = 40; i > 0; i--) {
+    std::string addr = "192.0.2." + std::to_string(i);
+    Add(addr, "192.0.2.100");
+    expected.push_back(addr);
+  }
+  EXPECT_EQ(expected, Sort());
+}
+
+/* The list must be left as it was when sorting fails */
+TEST_F(SortAddrinfoTest, UnchangedOnFailure)
+{
+  const std::vector<std::string> expected = { "198.51.100.121", "2001:db8:1::1",
+                                              "192.0.2.1" };
+
+  Add("198.51.100.121", "169.254.13.78");
+  Add("2001:db8:1::1", "2001:db8:1::2");
+  Add("192.0.2.1", "192.0.2.100");
+
+  /* Every allocation failing in turn */
+  for (int fail = 1; fail <= 2; fail++) {
+    SCOPED_TRACE(fail);
+    SetAllocFail(fail);
+    EXPECT_EQ(expected, Sort(ARES_ENOMEM));
+    ClearFails();
+  }
+
+  /* getsockname() failing on the last address */
+  socks_.fatal.insert("192.0.2.1");
+  EXPECT_EQ(expected, Sort(ARES_ENOTFOUND));
+}
+
+static struct ares_addr TestAddr(const std::string &ip)
+{
+  struct ares_addr addr;
+
+  memset(&addr, 0, sizeof(addr));
+  if (ares_inet_pton(AF_INET, ip.c_str(), &addr.addr.addr4) == 1) {
+    addr.family = AF_INET;
+  } else {
+    EXPECT_EQ(1, ares_inet_pton(AF_INET6, ip.c_str(), &addr.addr.addr6)) << ip;
+    addr.family = AF_INET6;
+  }
+  return addr;
+}
+
+/* Return base with one bit inverted, bit 0 being the most significant */
+static struct ares_addr TestAddrFlipBit(struct ares_addr base, size_t bit)
+{
+  unsigned char bytes[16];
+  size_t        len = (base.family == AF_INET) ? 4 : 16;
+
+  memcpy(bytes, &base.addr, len);
+  bytes[bit / 8] = (unsigned char)(bytes[bit / 8] ^ (0x80 >> (bit % 8)));
+  memcpy(&base.addr, bytes, len);
+  return base;
+}
+
+/* ares_subnet_match() as it was before it used the shared prefix helper */
+static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
+                                            const struct ares_addr *subnet,
+                                            unsigned char           netmask)
+{
+  unsigned char a[16];
+  unsigned char s[16];
+  size_t        len = (addr->family == AF_INET) ? 4 : 16;
+  size_t        i;
+
+  if (addr->family != subnet->family || netmask > len * 8) {
+    return ARES_FALSE;
+  }
+  memcpy(a, &addr->addr, len);
+  memcpy(s, &subnet->addr, len);
+
+  for (i = 0; i < len && netmask > 0; i++) {
+    unsigned char mask = 0xff;
+    if (netmask < 8) {
+      mask    = (unsigned char)(mask << (8 - netmask));
+      netmask = 0;
+    } else {
+      netmask = (unsigned char)(netmask - 8);
+    }
+    if ((a[i] & mask) != (s[i] & mask)) {
+      return ARES_FALSE;
+    }
+  }
+  return ARES_TRUE;
+}
+
+TEST_F(LibraryTest, AddrCommonPrefixLen)
+{
+  const char *bases[] = {
+    "0.0.0.0", "255.255.255.255", "192.0.2.129",
+    "::",      "2001:db8:1::1",   "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+  };
+
+  for (const char *ip : bases) {
+    struct ares_addr base = TestAddr(ip);
+    size_t           bits = (base.family == AF_INET) ? 32 : 128;
+
+    SCOPED_TRACE(ip);
+    EXPECT_EQ(bits, ares_addr_common_prefix_len(&base, &base));
+
+    /* The first differing bit decides, no matter what follows it */
+    for (size_t bit = 0; bit < bits; bit++) {
+      struct ares_addr other = TestAddrFlipBit(base, bit);
+      EXPECT_EQ(bit, ares_addr_common_prefix_len(&base, &other)) << bit;
+      EXPECT_EQ(bit, ares_addr_common_prefix_len(&other, &base)) << bit;
+      if (bit + 1 < bits) {
+        other = TestAddrFlipBit(other, bits - 1);
+        EXPECT_EQ(bit, ares_addr_common_prefix_len(&base, &other)) << bit;
+      }
+    }
+  }
+
+  struct ares_addr v4  = TestAddr("192.0.2.1");
+  struct ares_addr v6  = TestAddr("2001:db8::1");
+  struct ares_addr v4b = TestAddr("192.0.2.129");
+  EXPECT_EQ((size_t)24, ares_addr_common_prefix_len(&v4, &v4b));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&v4, &v6));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&v6, &v4));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(NULL, &v4));
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&v4, NULL));
+
+  struct ares_addr unknown = v4;
+  unknown.family           = AF_UNSPEC;
+  EXPECT_EQ((size_t)0, ares_addr_common_prefix_len(&unknown, &unknown));
+}
+
+TEST_F(LibraryTest, SubnetMatch)
+{
+  struct ares_addr addr   = TestAddr("192.0.2.129");
+  struct ares_addr subnet = TestAddr("192.0.2.0");
+
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 0));
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 24));
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 25));
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 32));
+  EXPECT_TRUE(ares_subnet_match(&addr, &addr, 32));
+  EXPECT_FALSE(ares_subnet_match(&addr, &addr, 33));
+
+  addr   = TestAddr("fe80::1");
+  subnet = TestAddr("fe80::");
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 10));
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 127));
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 128));
+  EXPECT_TRUE(ares_subnet_match(&addr, &addr, 128));
+  EXPECT_FALSE(ares_subnet_match(&addr, &addr, 129));
+  EXPECT_TRUE(ares_addr_is_linklocal(&addr));
+  addr = TestAddr("fec0::1");
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 10));
+  EXPECT_TRUE(ares_subnet_match(&addr, &subnet, 9));
+  EXPECT_FALSE(ares_addr_is_linklocal(&addr));
+
+  /* Families must match */
+  subnet = TestAddr("0.0.0.0");
+  EXPECT_FALSE(ares_subnet_match(&addr, &subnet, 0));
+
+  /* Every netmask, with the addresses first differing at every bit */
+  const char *bases[] = { "198.51.100.77", "2001:db8:85a3::8a2e:370:7334" };
+  for (const char *ip : bases) {
+    struct ares_addr base = TestAddr(ip);
+    size_t           bits = (base.family == AF_INET) ? 32 : 128;
+
+    SCOPED_TRACE(ip);
+    for (size_t bit = 0; bit < bits; bit++) {
+      struct ares_addr other = TestAddrFlipBit(base, bit);
+      for (size_t netmask = 0; netmask <= bits + 1; netmask++) {
+        EXPECT_EQ(
+          TestSubnetMatchReference(&other, &base, (unsigned char)netmask),
+          ares_subnet_match(&other, &base, (unsigned char)netmask))
+          << bit << "/" << netmask;
+        EXPECT_EQ(bit >= netmask && netmask <= bits ? ARES_TRUE : ARES_FALSE,
+                  ares_subnet_match(&other, &base, (unsigned char)netmask))
+          << bit << "/" << netmask;
+      }
+    }
+  }
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
