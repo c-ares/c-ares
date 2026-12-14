@@ -145,6 +145,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                unsigned short *qid)
 {
   ares_query_t      *query;
+  ares_request_t    *request;
   ares_timeval_t     now;
   ares_status_t      status;
   unsigned short     id;
@@ -292,9 +293,19 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     }
   }
 
-  /* Fill in query arguments. */
-  query->callback = callback;
-  query->arg      = arg;
+  /* The channel owns the request from here on and finds it by its ID.  It owns
+   * the transaction: whoever ends the lookup frees both with
+   * ares_request_free(). */
+  request = ares_request_create(channel, callback, arg);
+  if (request == NULL) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    callback(arg, ARES_ENOMEM, 0, NULL);
+    ares_free_query(query);
+    return ARES_ENOMEM;
+    /* LCOV_EXCL_STOP */
+  }
+  request->query = query;
+  query->request = request;
 
   /* Initialize query status. */
   query->try_count = 0;
@@ -314,8 +325,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   query->node_all_queries = ares_llist_insert_last(channel->all_queries, query);
   if (query->node_all_queries == NULL) {
     /* LCOV_EXCL_START: OutOfMemory */
+    ares_request_unlink(request);
     callback(arg, ARES_ENOMEM, 0, NULL);
-    ares_free_query(query);
+    ares_request_free(request);
     return ARES_ENOMEM;
     /* LCOV_EXCL_STOP */
   }
