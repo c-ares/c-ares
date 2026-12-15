@@ -25,6 +25,9 @@
  */
 #include "ares_private.h"
 #include "ares_event.h"
+#ifdef HAVE_LIMITS_H
+#  include <limits.h>
+#endif
 
 #if defined(HAVE_POLL) && defined(CARES_THREADS)
 
@@ -71,6 +74,7 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
   ares_socket_t *fdlist  = ares_htable_asvp_keys(e->ev_sock_handles, &num_fds);
   struct pollfd *pollfd  = NULL;
   int            rv;
+  int            timeout;
   size_t         cnt = 0;
   size_t         i;
 
@@ -92,7 +96,15 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
     }
   }
 
-  rv = poll(pollfd, (nfds_t)num_fds, (timeout_ms == 0) ? -1 : (int)timeout_ms);
+  if (timeout_ms == 0) {
+    timeout = -1;
+  } else if (timeout_ms > (unsigned long)INT_MAX) {
+    timeout = INT_MAX;
+  } else {
+    timeout = (int)timeout_ms;
+  }
+
+  rv = poll(pollfd, (nfds_t)num_fds, timeout);
   if (rv <= 0) {
     goto done;
   }

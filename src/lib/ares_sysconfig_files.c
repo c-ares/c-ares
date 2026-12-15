@@ -481,11 +481,13 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
     }
     sysconfig->ndots = valint;
   } else if (ares_streq(key, "retrans") || ares_streq(key, "timeout")) {
-    if (valint == 0) {
+    if (valint == 0 || valint > (unsigned int)(INT_MAX / 1000)) {
+      /* Reject 0 or overflowing timeout values rather than wrapping 32-bit
+       * multiplication or overflowing int in event wait calls. */
       status = ARES_EFORMERR;
       goto done;
     }
-    sysconfig->timeout_ms = valint * 1000;
+    sysconfig->timeout_ms = (size_t)valint * 1000;
   } else if (ares_streq(key, "retry") || ares_streq(key, "attempts")) {
     if (valint == 0 || valint > 255) {
       /* A bogus attempt count must not become an effectively unbounded

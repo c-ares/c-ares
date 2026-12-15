@@ -25,6 +25,9 @@
  */
 #include "ares_private.h"
 #include "ares_event.h"
+#ifdef HAVE_LIMITS_H
+#  include <limits.h>
+#endif
 
 #ifdef CARES_THREADS
 static void ares_event_destroy_cb(void *arg)
@@ -383,8 +386,14 @@ static void *ares_event_thread(void *arg)
 
     tvout = ares_timeout(e->channel, NULL, &tv);
     if (tvout != NULL) {
-      timeout_ms =
-        (unsigned long)((tvout->tv_sec * 1000) + (tvout->tv_usec / 1000) + 1);
+      if (tvout->tv_sec < 0) {
+        timeout_ms = 1;
+      } else if ((unsigned long)tvout->tv_sec >= (ULONG_MAX - 1000UL) / 1000UL) {
+        timeout_ms = ULONG_MAX;
+      } else {
+        timeout_ms = ((unsigned long)tvout->tv_sec * 1000UL) +
+                     (unsigned long)(tvout->tv_usec / 1000) + 1UL;
+      }
     }
 
     e->ev_sys->wait(e, timeout_ms);

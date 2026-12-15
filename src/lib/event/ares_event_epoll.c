@@ -25,6 +25,9 @@
  */
 #include "ares_private.h"
 #include "ares_event.h"
+#ifdef HAVE_LIMITS_H
+#  include <limits.h>
+#endif
 
 #if defined(HAVE_EPOLL) && defined(CARES_THREADS)
 
@@ -147,10 +150,19 @@ static size_t ares_evsys_epoll_wait(ares_event_thread_t *e,
   size_t                    i;
   size_t                    cnt = 0;
 
+  int                       timeout;
+
   memset(events, 0, sizeof(events));
 
-  rv = epoll_wait(ep->epoll_fd, events, (int)nevents,
-                  (timeout_ms == 0) ? -1 : (int)timeout_ms);
+  if (timeout_ms == 0) {
+    timeout = -1;
+  } else if (timeout_ms > (unsigned long)INT_MAX) {
+    timeout = INT_MAX;
+  } else {
+    timeout = (int)timeout_ms;
+  }
+
+  rv = epoll_wait(ep->epoll_fd, events, (int)nevents, timeout);
   if (rv < 0) {
     return 0; /* LCOV_EXCL_LINE: UntestablePath */
   }

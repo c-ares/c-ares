@@ -483,6 +483,36 @@ TEST_F(LibraryTest, EnvInitBogusAttempts)
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, EnvInitBogusTimeout)
+{
+  ares_channel_t *channel = nullptr;
+  EnvValue v1("RES_OPTIONS", "options timeout:536870912 retrans:4294967295");
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  channel->optmask |= ARES_OPT_TIMEOUTMS;
+
+  struct ares_options opts;
+  memset(&opts, 0, sizeof(opts));
+  int optmask = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+  /* Overflowing timeout/retrans values must be ignored rather than wrapping
+   * 32-bit multiplication to 0 or overflowing int in event wait calls. */
+  EXPECT_EQ(2000, opts.timeout);
+  ares_destroy_options(&opts);
+  ares_destroy(channel);
+
+  channel = nullptr;
+  EnvValue v2("RES_OPTIONS", "options timeout:7");
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  channel->optmask |= ARES_OPT_TIMEOUTMS;
+  memset(&opts, 0, sizeof(opts));
+  optmask = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+  EXPECT_EQ(7000, opts.timeout);
+  ares_destroy_options(&opts);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, EnvInitModernOptions) {
   ares_channel_t *channel = nullptr;
   EnvValue v1("LOCALDOMAIN", "this.is.local");
