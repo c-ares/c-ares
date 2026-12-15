@@ -650,6 +650,10 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   struct ares_addrinfo *ai;
   ares_status_t         status;
 
+  if (ares_channel_refuses_silently(channel)) {
+    return;
+  }
+
   if (!hints) {
     hints = &default_hints;
   }

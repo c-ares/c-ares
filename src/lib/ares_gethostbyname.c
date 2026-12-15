@@ -101,12 +101,20 @@ void ares_gethostbyname(ares_channel_t *channel, const char *name, int family,
 {
   struct ares_addrinfo_hints hints;
   struct host_query         *ghbn_arg;
+  ares_bool_t                refused;
 
   if (channel == NULL) {
     return;
   }
 
   if (!callback) {
+    return;
+  }
+
+  ares_channel_lock(channel);
+  refused = ares_channel_refuses_silently(channel);
+  ares_channel_unlock(channel);
+  if (refused) {
     return;
   }
 
