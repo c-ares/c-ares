@@ -602,7 +602,6 @@ ares_dns_datatype_t ares_dns_rr_key_datatype(ares_dns_rr_key_t key)
     case ARES_RR_SVCB_TARGET:
     case ARES_RR_HTTPS_TARGET:
     case ARES_RR_NAPTR_REPLACEMENT:
-    case ARES_RR_URI_TARGET:
       return ARES_DATATYPE_NAME;
 
     case ARES_RR_HINFO_CPU:
@@ -611,6 +610,9 @@ ares_dns_datatype_t ares_dns_rr_key_datatype(ares_dns_rr_key_t key)
     case ARES_RR_NAPTR_SERVICES:
     case ARES_RR_NAPTR_REGEXP:
     case ARES_RR_CAA_TAG:
+    /* RFC 7553 sections 4.4 and 4.5: the URI target is a URI held as raw
+     * octets, not a domain name */
+    case ARES_RR_URI_TARGET:
       return ARES_DATATYPE_STR;
 
     case ARES_RR_SOA_SERIAL:
