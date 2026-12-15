@@ -188,12 +188,51 @@ size_t ares_htable_dict_num_keys(const ares_htable_dict_t *htable)
   return ares_htable_num_keys(htable->hash);
 }
 
+ares_array_t *ares_htable_dict_keys_array(const ares_htable_dict_t *htable)
+{
+  const void  **buckets = NULL;
+  size_t        cnt     = 0;
+  ares_array_t *out     = NULL;
+  size_t        i;
+
+  if (htable == NULL) {
+    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  buckets = ares_htable_all_buckets(htable->hash, &cnt);
+  if (buckets == NULL || cnt == 0) {
+    return NULL;
+  }
+
+  out = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (out == NULL) {
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (i = 0; i < cnt; i++) {
+    const ares_htable_dict_bucket_t *bucket = buckets[i];
+    char                            *key    = ares_strdup(bucket->key);
+    if (key == NULL) {
+      goto fail;
+    }
+    if (ares_array_insertdata_last(out, &key) != ARES_SUCCESS) {
+      ares_free(key); /* LCOV_EXCL_LINE: OutOfMemory */
+      goto fail;      /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  ares_free(buckets);
+  return out;
+
+fail:
+  ares_free(buckets);
+  ares_array_destroy(out);
+  return NULL;
+}
+
 char **ares_htable_dict_keys(const ares_htable_dict_t *htable, size_t *num)
 {
-  const void **buckets = NULL;
-  size_t       cnt     = 0;
-  char       **out     = NULL;
-  size_t       i;
+  ares_array_t *arr;
 
   if (htable == NULL || num == NULL) {
     return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -201,30 +240,10 @@ char **ares_htable_dict_keys(const ares_htable_dict_t *htable, size_t *num)
 
   *num = 0;
 
-  buckets = ares_htable_all_buckets(htable->hash, &cnt);
-  if (buckets == NULL || cnt == 0) {
+  arr = ares_htable_dict_keys_array(htable);
+  if (arr == NULL) {
     return NULL;
   }
 
-  out = ares_malloc_zero(sizeof(*out) * cnt);
-  if (out == NULL) {
-    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  for (i = 0; i < cnt; i++) {
-    out[i] = ares_strdup(((const ares_htable_dict_bucket_t *)buckets[i])->key);
-    if (out[i] == NULL) {
-      goto fail;
-    }
-  }
-
-  ares_free(buckets);
-  *num = cnt;
-  return out;
-
-fail:
-  *num = 0;
-  ares_free(buckets);
-  ares_free_array(out, cnt, ares_free);
-  return NULL;
+  return ares_array_finish(arr, num);
 }

@@ -267,52 +267,55 @@ void ares_uri_destroy(ares_uri_t *uri)
   ares_free(uri);
 }
 
-static ares_bool_t ares_uri_scheme_is_valid(const char *uri)
-{
-  size_t i;
-
-  if (ares_strlen(uri) == 0) {
-    return ARES_FALSE;
-  }
-
-  if (!ares_isalpha(*uri)) {
-    return ARES_FALSE;
-  }
-
-  for (i = 0; uri[i] != 0; i++) {
-    if (!ares_uri_chis_scheme(uri[i])) {
-      return ARES_FALSE;
-    }
-  }
-  return ARES_TRUE;
-}
-
-static ares_bool_t ares_uri_str_isvalid(const char *str, size_t max_len,
+static ares_bool_t ares_uri_buf_isvalid(ares_buf_t *buf,
                                         ares_bool_t (*ischr)(char))
 {
-  size_t i;
+  size_t        orig_pos;
+  unsigned char b;
+  ares_bool_t   valid = ARES_TRUE;
 
-  if (str == NULL) {
-    return ARES_FALSE;
+  if (buf == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; i != max_len && str[i] != 0; i++) {
-    if (!ischr(str[i])) {
-      return ARES_FALSE;
+  orig_pos = ares_buf_get_position(buf);
+  while (ares_buf_fetch_bytes(buf, &b, 1) == ARES_SUCCESS) {
+    if (!ischr((char)b)) {
+      valid = ARES_FALSE;
+      break;
     }
   }
-  return ARES_TRUE;
+  ares_buf_set_position(buf, orig_pos);
+  return valid;
 }
 
 ares_status_t ares_uri_set_scheme(ares_uri_t *uri, const char *scheme)
 {
+  ares_buf_t   *buf;
+  unsigned char b;
+  size_t        len;
+
   if (uri == NULL) {
     return ARES_EFORMERR;
   }
 
-  if (!ares_uri_scheme_is_valid(scheme)) {
+  len = ares_strlen(scheme);
+  if (len == 0 || len >= sizeof(uri->scheme)) {
     return ARES_EBADSTR;
   }
+
+  buf = ares_buf_create_const((const unsigned char *)scheme, len);
+  if (buf == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  if (ares_buf_peek_byte(buf, &b) != ARES_SUCCESS || !ares_isalpha((char)b) ||
+      !ares_uri_buf_isvalid(buf, ares_uri_chis_scheme)) {
+    ares_buf_destroy(buf);
+    return ARES_EBADSTR;
+  }
+
+  ares_buf_destroy(buf);
 
   ares_strcpy(uri->scheme, scheme, sizeof(uri->scheme));
   ares_str_lower(uri->scheme);
@@ -431,28 +434,47 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
 {
   struct ares_addr addr;
   size_t           addrlen;
+  size_t           host_len;
   char             hoststr[256];
-  char            *ll_scope;
+  ares_buf_t      *hostbuf   = NULL;
+  ares_bool_t      has_scope = ARES_FALSE;
+  ares_status_t    status    = ARES_SUCCESS;
 
-  if (uri == NULL || ares_strlen(host) == 0 ||
-      ares_strlen(host) >= sizeof(hoststr)) {
+  host_len = ares_strlen(host);
+  if (uri == NULL || host_len == 0 || host_len >= sizeof(hoststr)) {
     return ARES_EFORMERR;
   }
 
-  ares_strcpy(hoststr, host, sizeof(hoststr));
+  hostbuf = ares_buf_create_const((const unsigned char *)host, host_len);
+  if (hostbuf == NULL) {
+    return ARES_ENOMEM;
+  }
 
   /* Look for '%' which could be a link-local scope for ipv6 addresses and
    * parse it off */
-  ll_scope = strchr(hoststr, '%');
-  if (ll_scope != NULL) {
-    *ll_scope = 0;
-    ll_scope++;
+  ares_buf_tag(hostbuf);
+  if (ares_buf_consume_until_charset(hostbuf, (const unsigned char *)"%", 1,
+                                     ARES_TRUE) != SIZE_MAX) {
+    has_scope = ARES_TRUE;
+    status    = ares_buf_tag_fetch_string(hostbuf, hoststr, sizeof(hoststr),
+                                          ARES_BUF_CHARSET_ASCII);
+    if (status != ARES_SUCCESS) {
+      status = ARES_EBADNAME;
+      goto done;
+    }
+
+    /* Consume '%' */
+    ares_buf_consume(hostbuf, 1);
+
     /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
      * made of unreserved characters (letters, digits, '-', '.', '_', '~'). */
-    if (*ll_scope == 0 ||
-        !ares_uri_str_isvalid(ll_scope, SIZE_MAX, ares_uri_chis_unreserved)) {
-      return ARES_EBADNAME;
+    if (ares_buf_len(hostbuf) == 0 ||
+        !ares_uri_buf_isvalid(hostbuf, ares_uri_chis_unreserved)) {
+      status = ARES_EBADNAME;
+      goto done;
     }
+  } else {
+    ares_strcpy(hoststr, host, sizeof(hoststr));
   }
 
   /* If its an IP address, normalize it */
@@ -462,25 +484,59 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
     char ipaddr[INET6_ADDRSTRLEN];
     ares_inet_ntop(addr.family, &addr.addr, ipaddr, sizeof(ipaddr));
     /* Only IPv6 is allowed to have a scope */
-    if (ll_scope != NULL && addr.family != AF_INET6) {
-      return ARES_EBADNAME;
+    if (has_scope && addr.family != AF_INET6) {
+      status = ARES_EBADNAME;
+      goto done;
     }
 
-    if (ll_scope != NULL) {
-      snprintf(uri->host, sizeof(uri->host), "%s%%%s", ipaddr, ll_scope);
-    } else {
-      ares_strcpy(uri->host, ipaddr, sizeof(uri->host));
+    if (has_scope) {
+      ares_buf_t *outbuf;
+
+      if (ares_strlen(ipaddr) + 1 + ares_buf_len(hostbuf) >=
+          sizeof(uri->host)) {
+        status = ARES_EFORMERR;
+        goto done;
+      }
+
+      outbuf = ares_buf_create();
+      if (outbuf == NULL) {
+        status = ARES_ENOMEM;
+        goto done;
+      }
+
+      status = ares_buf_append_str(outbuf, ipaddr);
+      if (status == ARES_SUCCESS) {
+        status = ares_buf_append_byte(outbuf, '%');
+      }
+      if (status == ARES_SUCCESS) {
+        status =
+          ares_buf_fetch_bytes_into_buf(hostbuf, outbuf, ares_buf_len(hostbuf));
+      }
+      if (status == ARES_SUCCESS) {
+        ares_buf_tag(outbuf);
+        ares_buf_consume(outbuf, ares_buf_len(outbuf));
+        status = ares_buf_tag_fetch_string(outbuf, uri->host, sizeof(uri->host),
+                                           ARES_BUF_CHARSET_ASCII);
+      }
+      ares_buf_destroy(outbuf);
+      goto done;
     }
-    return ARES_SUCCESS;
+
+    ares_strcpy(uri->host, ipaddr, sizeof(uri->host));
+    goto done;
   }
 
   /* If its a hostname, make sure its a valid charset */
   if (!ares_is_hostname(host)) {
-    return ARES_EBADNAME;
+    status = ARES_EBADNAME;
+    goto done;
   }
 
   ares_strcpy(uri->host, host, sizeof(uri->host));
-  return ARES_SUCCESS;
+
+done:
+  ares_buf_destroy(hostbuf);
+  return status;
 }
 
 const char *ares_uri_get_host(const ares_uri_t *uri)
@@ -519,13 +575,23 @@ static char *ares_uri_path_normalize(const char *path)
   ares_ssize_t  i;
   size_t        j;
   size_t        len;
+  size_t        path_len;
+  unsigned char last_byte      = 0;
   ares_bool_t   trailing_slash = ARES_FALSE;
 
-  inpath =
-    ares_buf_create_const((const unsigned char *)path, ares_strlen(path));
+  path_len = ares_strlen(path);
+  inpath   = ares_buf_create_const((const unsigned char *)path, path_len);
   if (inpath == NULL) {
     status = ARES_ENOMEM;
     goto done;
+  }
+
+  if (ares_buf_set_position(inpath, path_len - 1) == ARES_SUCCESS) {
+    if (ares_buf_peek_byte(inpath, &last_byte) == ARES_SUCCESS &&
+        last_byte == '/') {
+      trailing_slash = ARES_TRUE;
+    }
+    ares_buf_set_position(inpath, 0);
   }
 
   outpath = ares_buf_create();
@@ -579,7 +645,7 @@ static char *ares_uri_path_normalize(const char *path)
 
     /* Path separator, but on the last entry, we need to check if it was
      * originally terminated or not because they have different meanings */
-    if (j != len - 1 || path[ares_strlen(path) - 1] == '/' || trailing_slash) {
+    if (j != len - 1 || trailing_slash) {
       status = ares_buf_append_byte(outpath, '/');
       if (status != ARES_SUCCESS) {
         goto done;
@@ -733,27 +799,46 @@ const char *ares_uri_get_fragment(const ares_uri_t *uri)
 static ares_status_t ares_uri_encode_buf(ares_buf_t *buf, const char *str,
                                          ares_bool_t (*ischr)(char))
 {
-  size_t i;
+  ares_buf_t   *src;
+  size_t        len;
+  unsigned char b;
+  ares_status_t status = ARES_SUCCESS;
 
   if (buf == NULL || str == NULL) {
-    return ARES_EFORMERR;
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    if (ischr(str[i])) {
-      if (ares_buf_append_byte(buf, (unsigned char)str[i]) != ARES_SUCCESS) {
-        return ARES_ENOMEM;
+  len = ares_strlen(str);
+  if (len == 0) {
+    return ARES_SUCCESS;
+  }
+
+  src = ares_buf_create_const((const unsigned char *)str, len);
+  if (src == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  while (ares_buf_fetch_bytes(src, &b, 1) == ARES_SUCCESS) {
+    if (ischr((char)b)) {
+      status = ares_buf_append_byte(buf, b);
+      if (status != ARES_SUCCESS) {
+        goto done;
       }
     } else {
-      if (ares_buf_append_byte(buf, '%') != ARES_SUCCESS) {
-        return ARES_ENOMEM;
+      status = ares_buf_append_byte(buf, '%');
+      if (status != ARES_SUCCESS) {
+        goto done;
       }
-      if (ares_buf_append_num_hex(buf, (size_t)str[i], 2) != ARES_SUCCESS) {
-        return ARES_ENOMEM;
+      status = ares_buf_append_num_hex(buf, (size_t)b, 2);
+      if (status != ARES_SUCCESS) {
+        goto done;
       }
     }
   }
-  return ARES_SUCCESS;
+
+done:
+  ares_buf_destroy(src);
+  return status;
 }
 
 static ares_status_t ares_uri_write_scheme(const ares_uri_t *uri,
@@ -804,7 +889,8 @@ static ares_status_t ares_uri_write_authority(const ares_uri_t *uri,
   }
 
   /* We need to write ipv6 addresses with [ ] */
-  if (strchr(uri->host, '%') != NULL) {
+  if (ares_memmem((const unsigned char *)uri->host, ares_strlen(uri->host),
+                  (const unsigned char *)"%", 1) != NULL) {
     /* If we have a % in the name, it must be ipv6 link local scope, so we
      * don't need to check anything else */
     is_ipv6 = ARES_TRUE;
@@ -879,18 +965,20 @@ static ares_status_t ares_uri_write_query(const ares_uri_t *uri,
                                           ares_buf_t       *buf)
 {
   ares_status_t status;
-  char        **keys;
-  size_t        num_keys = 0;
+  ares_array_t *keys;
+  size_t        num_keys;
   size_t        i;
 
   if (ares_htable_dict_num_keys(uri->query) == 0) {
     return ARES_SUCCESS;
   }
 
-  keys = ares_uri_get_query_keys(uri, &num_keys);
-  if (keys == NULL || num_keys == 0) {
+  keys = ares_htable_dict_keys_array(uri->query);
+  if (keys == NULL) {
     return ARES_ENOMEM;
   }
+
+  num_keys = ares_array_len(keys);
 
   status = ares_buf_append_byte(buf, '?');
   if (status != ARES_SUCCESS) {
@@ -898,7 +986,9 @@ static ares_status_t ares_uri_write_query(const ares_uri_t *uri,
   }
 
   for (i = 0; i < num_keys; i++) {
-    const char *val;
+    const char **keyptr = ares_array_at(keys, i);
+    const char  *key    = *keyptr;
+    const char  *val;
 
     if (i != 0) {
       status = ares_buf_append_byte(buf, '&');
@@ -907,12 +997,12 @@ static ares_status_t ares_uri_write_query(const ares_uri_t *uri,
       }
     }
 
-    status = ares_uri_encode_buf(buf, keys[i], ares_uri_chis_query);
+    status = ares_uri_encode_buf(buf, key, ares_uri_chis_query);
     if (status != ARES_SUCCESS) {
       goto done;
     }
 
-    val = ares_uri_get_query_key(uri, keys[i]);
+    val = ares_uri_get_query_key(uri, key);
     if (val != NULL) {
       status = ares_buf_append_byte(buf, '=');
       if (status != ARES_SUCCESS) {
@@ -927,7 +1017,7 @@ static ares_status_t ares_uri_write_query(const ares_uri_t *uri,
   }
 
 done:
-  ares_free_array(keys, num_keys, ares_free);
+  ares_array_destroy(keys);
   return status;
 }
 
@@ -1031,43 +1121,75 @@ ares_status_t ares_uri_write(char **out, const ares_uri_t *uri)
      ? (x - '0')          \
      : ((x >= 'A' && x <= 'F') ? (x - 'A' + 10) : (x - 'a' + 10)))
 
-static ares_status_t ares_uri_decode_inplace(char *str, ares_bool_t is_query,
-                                             ares_bool_t must_be_printable,
-                                             size_t     *out_len)
+static ares_status_t ares_uri_decode_buf(ares_buf_t *src, ares_bool_t is_query,
+                                         ares_bool_t must_be_printable,
+                                         char      **out)
 {
-  size_t i;
-  size_t len = 0;
+  ares_buf_t   *dst    = NULL;
+  ares_status_t status = ARES_SUCCESS;
+  unsigned char b;
+  unsigned char h1;
+  unsigned char h2;
+  unsigned char val;
 
-  for (i = 0; str[i] != 0; i++) {
-    if (is_query && str[i] == '+') {
-      str[len++] = ' ';
-      continue;
-    }
-
-    if (str[i] != '%') {
-      str[len++] = str[i];
-      continue;
-    }
-
-    if (!ares_isxdigit(str[i + 1]) || !ares_isxdigit(str[i + 2])) {
-      return ARES_EBADSTR;
-    }
-
-    str[len] = (char)(xdigit_val(str[i + 1]) << 4 | xdigit_val(str[i + 2]));
-
-    if (must_be_printable && !ares_isprint(str[len])) {
-      return ARES_EBADSTR;
-    }
-
-    len++;
-
-    i += 2;
+  if (src == NULL || out == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  str[len] = 0;
+  *out = NULL;
 
-  *out_len = len;
-  return ARES_SUCCESS;
+  dst = ares_buf_create();
+  if (dst == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  while (ares_buf_fetch_bytes(src, &b, 1) == ARES_SUCCESS) {
+    if (is_query && b == '+') {
+      status = ares_buf_append_byte(dst, ' ');
+      if (status != ARES_SUCCESS) {
+        goto done;
+      }
+      continue;
+    }
+
+    if (b != '%') {
+      status = ares_buf_append_byte(dst, b);
+      if (status != ARES_SUCCESS) {
+        goto done;
+      }
+      continue;
+    }
+
+    if (ares_buf_fetch_bytes(src, &h1, 1) != ARES_SUCCESS ||
+        ares_buf_fetch_bytes(src, &h2, 1) != ARES_SUCCESS ||
+        !ares_isxdigit((char)h1) || !ares_isxdigit((char)h2)) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+
+    val = (unsigned char)((xdigit_val(h1) << 4) | xdigit_val(h2));
+
+    if (must_be_printable && !ares_isprint((char)val)) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+
+    status = ares_buf_append_byte(dst, val);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
+  *out = ares_buf_finish_str(dst, NULL);
+  if (*out == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  dst = NULL;
+
+done:
+  ares_buf_destroy(dst);
+  return status;
 }
 
 static ares_status_t ares_uri_parse_scheme(ares_uri_t *uri, ares_buf_t *buf)
@@ -1080,7 +1202,7 @@ static ares_status_t ares_uri_parse_scheme(ares_uri_t *uri, ares_buf_t *buf)
 
   bytes =
     ares_buf_consume_until_seq(buf, (const unsigned char *)"://", 3, ARES_TRUE);
-  if (bytes == SIZE_MAX || bytes > sizeof(uri->scheme)) {
+  if (bytes == SIZE_MAX || bytes >= sizeof(uri->scheme)) {
     return ARES_EBADSTR;
   }
 
@@ -1105,10 +1227,11 @@ static ares_status_t ares_uri_parse_userinfo(ares_uri_t *uri, ares_buf_t *buf)
 {
   size_t        userinfo_len;
   size_t        username_len;
+  size_t        part_len;
   ares_bool_t   has_password = ARES_FALSE;
+  ares_buf_t   *part         = NULL;
   char         *temp         = NULL;
   ares_status_t status;
-  size_t        len;
 
   ares_buf_tag(buf);
 
@@ -1130,12 +1253,19 @@ static ares_status_t ares_uri_parse_userinfo(ares_uri_t *uri, ares_buf_t *buf)
                                                 1, ARES_TRUE);
   if (username_len < userinfo_len) {
     has_password = ARES_TRUE;
-    status = ares_buf_tag_fetch_strdup(buf, &temp, ARES_BUF_CHARSET_ASCII);
+    if (username_len == 0) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+
+    status = ares_buf_tag_fetch_constbuf(buf, &part);
     if (status != ARES_SUCCESS) {
       goto done;
     }
 
-    status = ares_uri_decode_inplace(temp, ARES_FALSE, ARES_TRUE, &len);
+    status = ares_uri_decode_buf(part, ARES_FALSE, ARES_TRUE, &temp);
+    ares_buf_destroy(part);
+    part = NULL;
     if (status != ARES_SUCCESS) {
       goto done;
     }
@@ -1156,15 +1286,30 @@ static ares_status_t ares_uri_parse_userinfo(ares_uri_t *uri, ares_buf_t *buf)
   }
 
   ares_buf_tag(buf);
-  ares_buf_consume_until_charset(buf, (const unsigned char *)"@", 1, ARES_TRUE);
-  status = ares_buf_tag_fetch_strdup(buf, &temp, ARES_BUF_CHARSET_ASCII);
-  if (status != ARES_SUCCESS) {
-    goto done;
-  }
+  part_len = ares_buf_consume_until_charset(buf, (const unsigned char *)"@", 1,
+                                            ARES_TRUE);
+  if (part_len == 0) {
+    if (!has_password) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+    temp = ares_strdup("");
+    if (temp == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
+    }
+  } else {
+    status = ares_buf_tag_fetch_constbuf(buf, &part);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
 
-  status = ares_uri_decode_inplace(temp, ARES_FALSE, ARES_TRUE, &len);
-  if (status != ARES_SUCCESS) {
-    goto done;
+    status = ares_uri_decode_buf(part, ARES_FALSE, ARES_TRUE, &temp);
+    ares_buf_destroy(part);
+    part = NULL;
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
   }
 
   if (has_password) {
@@ -1181,6 +1326,7 @@ static ares_status_t ares_uri_parse_userinfo(ares_uri_t *uri, ares_buf_t *buf)
   ares_buf_consume(buf, 1);
 
 done:
+  ares_buf_destroy(part);
   ares_free(temp);
   return status;
 }
@@ -1280,11 +1426,9 @@ static ares_status_t ares_uri_parse_hostport(ares_uri_t *uri, ares_buf_t *buf)
 
 static ares_status_t ares_uri_parse_authority(ares_uri_t *uri, ares_buf_t *buf)
 {
-  ares_status_t        status;
-  size_t               bytes;
-  ares_buf_t          *auth = NULL;
-  const unsigned char *ptr;
-  size_t               ptr_len;
+  ares_status_t status;
+  size_t        bytes;
+  ares_buf_t   *auth = NULL;
 
   ares_buf_tag(buf);
 
@@ -1299,9 +1443,7 @@ static ares_status_t ares_uri_parse_authority(ares_uri_t *uri, ares_buf_t *buf)
     goto done;
   }
 
-  ptr = ares_buf_peek(auth, &ptr_len);
-  if (!ares_uri_str_isvalid((const char *)ptr, ptr_len,
-                            ares_uri_chis_authority)) {
+  if (!ares_uri_buf_isvalid(auth, ares_uri_chis_authority)) {
     status = ARES_EBADSTR;
     goto done;
   }
@@ -1327,9 +1469,9 @@ done:
 static ares_status_t ares_uri_parse_path(ares_uri_t *uri, ares_buf_t *buf)
 {
   unsigned char b;
-  char         *path = NULL;
+  ares_buf_t   *pathbuf = NULL;
+  char         *path    = NULL;
   ares_status_t status;
-  size_t        len;
 
   if (ares_buf_len(buf) == 0) {
     return ARES_SUCCESS;
@@ -1348,17 +1490,17 @@ static ares_status_t ares_uri_parse_path(ares_uri_t *uri, ares_buf_t *buf)
   ares_buf_tag(buf);
   ares_buf_consume_until_charset(buf, (const unsigned char *)"?#", 2,
                                  ARES_FALSE);
-  status = ares_buf_tag_fetch_strdup(buf, &path, ARES_BUF_CHARSET_ASCII);
+  status = ares_buf_tag_fetch_constbuf(buf, &pathbuf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  if (!ares_uri_str_isvalid(path, SIZE_MAX, ares_uri_chis_path_enc)) {
+  if (!ares_uri_buf_isvalid(pathbuf, ares_uri_chis_path_enc)) {
     status = ARES_EBADSTR;
     goto done;
   }
 
-  status = ares_uri_decode_inplace(path, ARES_FALSE, ARES_TRUE, &len);
+  status = ares_uri_decode_buf(pathbuf, ARES_FALSE, ARES_TRUE, &path);
   if (status != ARES_SUCCESS) {
     goto done;
   }
@@ -1369,6 +1511,7 @@ static ares_status_t ares_uri_parse_path(ares_uri_t *uri, ares_buf_t *buf)
   }
 
 done:
+  ares_buf_destroy(pathbuf);
   ares_free(path);
   return status;
 }
@@ -1376,6 +1519,8 @@ done:
 static ares_status_t ares_uri_parse_query_buf(ares_uri_t *uri, ares_buf_t *buf)
 {
   ares_status_t status = ARES_SUCCESS;
+  ares_buf_t   *keybuf = NULL;
+  ares_buf_t   *valbuf = NULL;
   char         *key    = NULL;
   char         *val    = NULL;
 
@@ -1403,17 +1548,19 @@ static ares_status_t ares_uri_parse_query_buf(ares_uri_t *uri, ares_buf_t *buf)
       }
     }
 
-    status = ares_buf_tag_fetch_strdup(buf, &key, ARES_BUF_CHARSET_ASCII);
+    status = ares_buf_tag_fetch_constbuf(buf, &keybuf);
     if (status != ARES_SUCCESS) {
       goto done;
     }
 
-    if (!ares_uri_str_isvalid(key, SIZE_MAX, ares_uri_chis_query_enc)) {
+    if (!ares_uri_buf_isvalid(keybuf, ares_uri_chis_query_enc)) {
       status = ARES_EBADSTR;
       goto done;
     }
 
-    status = ares_uri_decode_inplace(key, ARES_TRUE, ARES_TRUE, &len);
+    status = ares_uri_decode_buf(keybuf, ARES_TRUE, ARES_TRUE, &key);
+    ares_buf_destroy(keybuf);
+    keybuf = NULL;
     if (status != ARES_SUCCESS) {
       goto done;
     }
@@ -1426,17 +1573,19 @@ static ares_status_t ares_uri_parse_query_buf(ares_uri_t *uri, ares_buf_t *buf)
       len = ares_buf_consume_until_charset(buf, (const unsigned char *)"&", 1,
                                            ARES_FALSE);
       if (len > 0) {
-        status = ares_buf_tag_fetch_strdup(buf, &val, ARES_BUF_CHARSET_ASCII);
+        status = ares_buf_tag_fetch_constbuf(buf, &valbuf);
         if (status != ARES_SUCCESS) {
           goto done;
         }
 
-        if (!ares_uri_str_isvalid(val, SIZE_MAX, ares_uri_chis_query_enc)) {
+        if (!ares_uri_buf_isvalid(valbuf, ares_uri_chis_query_enc)) {
           status = ARES_EBADSTR;
           goto done;
         }
 
-        status = ares_uri_decode_inplace(val, ARES_TRUE, ARES_TRUE, &len);
+        status = ares_uri_decode_buf(valbuf, ARES_TRUE, ARES_TRUE, &val);
+        ares_buf_destroy(valbuf);
+        valbuf = NULL;
         if (status != ARES_SUCCESS) {
           goto done;
         }
@@ -1460,6 +1609,8 @@ static ares_status_t ares_uri_parse_query_buf(ares_uri_t *uri, ares_buf_t *buf)
   }
 
 done:
+  ares_buf_destroy(keybuf);
+  ares_buf_destroy(valbuf);
   ares_free(key);
   ares_free(val);
   return status;
@@ -1512,7 +1663,6 @@ static ares_status_t ares_uri_parse_fragment(ares_uri_t *uri, ares_buf_t *buf)
   unsigned char b;
   char         *fragment = NULL;
   ares_status_t status;
-  size_t        len;
 
   if (ares_buf_len(buf) == 0) {
     return ARES_SUCCESS;
@@ -1534,19 +1684,11 @@ static ares_status_t ares_uri_parse_fragment(ares_uri_t *uri, ares_buf_t *buf)
     return ARES_SUCCESS;
   }
 
-  /* Rest of the buffer is the fragment */
-  status = ares_buf_fetch_str_dup(buf, ares_buf_len(buf), &fragment,
-                                  ARES_BUF_CHARSET_ASCII);
-  if (status != ARES_SUCCESS) {
-    goto done;
+  if (!ares_uri_buf_isvalid(buf, ares_uri_chis_fragment_enc)) {
+    return ARES_EBADSTR;
   }
 
-  if (!ares_uri_str_isvalid(fragment, SIZE_MAX, ares_uri_chis_fragment_enc)) {
-    status = ARES_EBADSTR;
-    goto done;
-  }
-
-  status = ares_uri_decode_inplace(fragment, ARES_FALSE, ARES_TRUE, &len);
+  status = ares_uri_decode_buf(buf, ARES_FALSE, ARES_TRUE, &fragment);
   if (status != ARES_SUCCESS) {
     goto done;
   }
