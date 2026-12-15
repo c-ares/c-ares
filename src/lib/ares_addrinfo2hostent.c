@@ -92,17 +92,69 @@ static size_t ai_naddr(const struct ares_addrinfo *ai, int af)
   return i;
 }
 
+/* Move an existing NULL-terminated pointer list into a newly sized ares_array_t
+ * with room for `extra` additional entries plus the trailing NULL terminator.
+ * Ownership of existing elements is transferred only after every element is
+ * copied, so any failure leaves `*list` intact for cleanup. */
+static ares_status_t hostent_ptrlist_to_array(char ***list, size_t existing,
+                                              size_t extra, ares_array_t **out)
+{
+  ares_array_t *arr = NULL;
+  size_t        total;
+  char        **old_list;
+  size_t        i;
+  ares_status_t status;
+
+  *out = NULL;
+
+  if (ares_size_t_add_overflow(existing, extra, &total) ||
+      ares_size_t_add_overflow(total, 1, &total)) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  arr = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (arr == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_array_set_size(arr, total);
+  if (status != ARES_SUCCESS) {
+    ares_array_destroy(arr);
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  old_list = *list;
+  for (i = 0; i < existing; i++) {
+    char *entry = old_list[i];
+    status      = ares_array_insertdata_last(arr, &entry);
+    if (status != ARES_SUCCESS) {
+      /* Capacity was pre-reserved, so insertion cannot fail. Discard only the
+       * temporary backing storage; `*list` still owns all original entries. */
+      size_t ignored_count = 0; /* LCOV_EXCL_LINE: DefensiveCoding */
+      ares_free(ares_array_finish(arr, &ignored_count));
+      return status;            /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+  }
+  ares_free(old_list);
+  *list = NULL;
+
+  *out = arr;
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_addrinfo2hostent(const struct ares_addrinfo *ai, int family,
                                     struct hostent **host)
 {
   struct ares_addrinfo_node *next;
-  char                     **aliases  = NULL;
-  char                     **addrs    = NULL;
+  ares_array_t              *aliases  = NULL;
+  ares_array_t              *addrs    = NULL;
+  char                      *entry    = NULL;
   size_t                     naliases = 0;
   size_t                     naddrs   = 0;
-  size_t                     i;
   size_t                     ealiases = 0;
   size_t                     eaddrs   = 0;
+  size_t                     tmp_cnt  = 0;
+  ares_status_t              status;
 
   if (ai == NULL || host == NULL) {
     return ARES_EBADQUERY; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -159,62 +211,94 @@ ares_status_t ares_addrinfo2hostent(const struct ares_addrinfo *ai, int family,
 
   naliases = ai_nalias(ai);
   ealiases = hostent_nalias(*host);
-  aliases  = ares_realloc_zero((*host)->h_aliases, ealiases * sizeof(char *),
-                               (naliases + ealiases + 1) * sizeof(char *));
-  if (!aliases) {
+  status =
+    hostent_ptrlist_to_array(&(*host)->h_aliases, ealiases, naliases, &aliases);
+  if (status != ARES_SUCCESS) {
     goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
   }
-  (*host)->h_aliases = aliases;
 
   if (naliases) {
     const struct ares_addrinfo_cname *cname;
-    i = ealiases;
     for (cname = ai->cnames; cname != NULL; cname = cname->next) {
       if (cname->alias == NULL) {
         continue;
       }
-      (*host)->h_aliases[i] = ares_strdup(cname->alias);
-      if ((*host)->h_aliases[i] == NULL) {
+      entry = ares_strdup(cname->alias);
+      if (entry == NULL) {
         goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
       }
-      i++;
+      status = ares_array_insertdata_last(aliases, &entry);
+      if (status != ARES_SUCCESS) {
+        goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      entry = NULL;
     }
   }
 
-  naddrs = ai_naddr(ai, family);
-  eaddrs = hostent_naddr(*host);
-  addrs  = ares_realloc_zero((*host)->h_addr_list, eaddrs * sizeof(char *),
-                             (naddrs + eaddrs + 1) * sizeof(char *));
-  if (addrs == NULL) {
+  /* h_aliases is NULL-terminated */
+  {
+    char *terminator = NULL;
+    status           = ares_array_insertdata_last(aliases, &terminator);
+  }
+  if (status != ARES_SUCCESS) {
     goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
   }
-  (*host)->h_addr_list = addrs;
+  (*host)->h_aliases = ares_array_finish(aliases, &tmp_cnt);
+  if ((*host)->h_aliases == NULL) {
+    goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  aliases = NULL;
+
+  naddrs = ai_naddr(ai, family);
+  eaddrs = hostent_naddr(*host);
+  status =
+    hostent_ptrlist_to_array(&(*host)->h_addr_list, eaddrs, naddrs, &addrs);
+  if (status != ARES_SUCCESS) {
+    goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   if (naddrs) {
-    i = eaddrs;
     for (next = ai->nodes; next != NULL; next = next->ai_next) {
       if (next->ai_family != family) {
         continue;
       }
-      (*host)->h_addr_list[i] = ares_malloc_zero((size_t)(*host)->h_length);
-      if ((*host)->h_addr_list[i] == NULL) {
+      entry = ares_malloc_zero((size_t)(*host)->h_length);
+      if (entry == NULL) {
         goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
       }
       if (family == AF_INET6) {
-        memcpy((*host)->h_addr_list[i],
+        memcpy(entry,
                &(CARES_INADDR_CAST(const struct sockaddr_in6 *, next->ai_addr)
                    ->sin6_addr),
                (size_t)(*host)->h_length);
       }
       if (family == AF_INET) {
-        memcpy((*host)->h_addr_list[i],
+        memcpy(entry,
                &(CARES_INADDR_CAST(const struct sockaddr_in *, next->ai_addr)
                    ->sin_addr),
                (size_t)(*host)->h_length);
       }
-      i++;
+      status = ares_array_insertdata_last(addrs, &entry);
+      if (status != ARES_SUCCESS) {
+        goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      entry = NULL;
     }
   }
+
+  /* h_addr_list is NULL-terminated */
+  {
+    char *terminator = NULL;
+    status           = ares_array_insertdata_last(addrs, &terminator);
+  }
+  if (status != ARES_SUCCESS) {
+    goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  (*host)->h_addr_list = ares_array_finish(addrs, &tmp_cnt);
+  if ((*host)->h_addr_list == NULL) {
+    goto enomem; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  addrs = NULL;
 
   if (naddrs + eaddrs == 0 && naliases + ealiases == 0) {
     ares_free_hostent(*host);
@@ -226,6 +310,9 @@ ares_status_t ares_addrinfo2hostent(const struct ares_addrinfo *ai, int family,
 
 /* LCOV_EXCL_START: OutOfMemory */
 enomem:
+  ares_free(entry);
+  ares_array_destroy(aliases);
+  ares_array_destroy(addrs);
   ares_free_hostent(*host);
   *host = NULL;
   return ARES_ENOMEM;
