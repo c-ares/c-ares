@@ -1234,7 +1234,7 @@ CARES_EXTERN unsigned short
                       size_t idx, const unsigned char **val, size_t *val_len);
 
 /*! Retrieve the option for the RR by the option key/id.  If the option
- *  appears more than once, the last occurrence is returned.
+ *  appears more than once, the first occurrence is returned.
  *
  *  \param[in]  dns_rr  Pointer to resource record
  *  \param[in]  key     DNS Resource Record Key

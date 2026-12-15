@@ -414,11 +414,13 @@ TEST_F(LibraryTest, ParseSingleOpt) {
 TEST_F(LibraryTest, ParseOptRepeatedOption)
 {
   DNSOptRR *optrr = new DNSOptRR(0, 0, 0, 1232, {}, {}, false);
-  /* INFO-CODE 3 Stale Answer, then 22 No Reachable Authority */
+  /* INFO-CODE 3 Stale Answer, an empty name server identifier option, then
+   * INFO-CODE 22 No Reachable Authority */
   optrr->opts_.push_back({
     ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
     { 0x00, 0x03 }
   });
+  optrr->opts_.push_back({ ARES_OPT_PARAM_NSID, {} });
   optrr->opts_.push_back({
     ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
     { 0x00, 0x16 }
@@ -448,7 +450,7 @@ TEST_F(LibraryTest, ParseOptRepeatedOption)
   for (ares_dns_record_t *rec : { dnsrec, dup }) {
     ares_dns_rr_t *rr = ares_dns_record_rr_get(rec, ARES_SECTION_ADDITIONAL, 0);
     ASSERT_NE(nullptr, rr);
-    ASSERT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+    ASSERT_EQ((size_t)3, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
 
     const unsigned char *val     = NULL;
     size_t               val_len = 0;
@@ -456,20 +458,24 @@ TEST_F(LibraryTest, ParseOptRepeatedOption)
               ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &val, &val_len));
     ASSERT_EQ((size_t)2, val_len);
     EXPECT_EQ(3, val[1]);
-    EXPECT_EQ(ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+    EXPECT_EQ(ARES_OPT_PARAM_NSID,
               ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 1, &val, &val_len));
+    EXPECT_EQ((size_t)0, val_len);
+    EXPECT_EQ(ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+              ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 2, &val, &val_len));
     ASSERT_EQ((size_t)2, val_len);
     EXPECT_EQ(22, val[1]);
 
-    /* Lookups by id see the last occurrence */
+    /* Lookups by id see the first occurrence (RFC 7873 section 5.3) */
     EXPECT_TRUE(ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS,
                                          ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
                                          &val, &val_len));
     ASSERT_EQ((size_t)2, val_len);
-    EXPECT_EQ(22, val[1]);
+    EXPECT_EQ(3, val[1]);
   }
 
-  /* Setting the option leaves it once, with the new value */
+  /* Setting the option leaves it once, in the place of the first occurrence,
+   * with the new value; the other option stays */
   ares_dns_rr_t *rr =
     ares_dns_record_rr_get(dnsrec, ARES_SECTION_ADDITIONAL, 0);
   const unsigned char ede_prohibited[] = { 0x00, 0x12 };
@@ -477,21 +483,24 @@ TEST_F(LibraryTest, ParseOptRepeatedOption)
             ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS,
                                 ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
                                 ede_prohibited, sizeof(ede_prohibited)));
-  EXPECT_EQ((size_t)1, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
   const unsigned char *val     = NULL;
   size_t               val_len = 0;
-  EXPECT_TRUE(ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS,
-                                       ARES_OPT_PARAM_EXTENDED_DNS_ERROR, &val,
-                                       &val_len));
+  EXPECT_EQ(ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &val, &val_len));
   ASSERT_EQ((size_t)2, val_len);
   EXPECT_EQ(18, val[1]);
+  EXPECT_EQ(ARES_OPT_PARAM_NSID,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 1, &val, &val_len));
 
-  /* Deleting the option removes every occurrence */
+  /* Deleting the option removes every occurrence; the other option stays */
   rr = ares_dns_record_rr_get(dup, ARES_SECTION_ADDITIONAL, 0);
   EXPECT_EQ(ARES_SUCCESS,
             ares_dns_rr_del_opt_byid(rr, ARES_RR_OPT_OPTIONS,
                                      ARES_OPT_PARAM_EXTENDED_DNS_ERROR));
-  EXPECT_EQ((size_t)0, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ((size_t)1, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ(ARES_OPT_PARAM_NSID,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &val, &val_len));
   EXPECT_EQ(ARES_ENOTFOUND,
             ares_dns_rr_del_opt_byid(rr, ARES_RR_OPT_OPTIONS,
                                      ARES_OPT_PARAM_EXTENDED_DNS_ERROR));

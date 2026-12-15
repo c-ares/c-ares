@@ -1244,11 +1244,13 @@ ares_bool_t ares_dns_rr_get_opt_byid(const ares_dns_rr_t *dns_rr,
     return ARES_FALSE;
   }
 
-  /* An EDNS option code may appear more than once (RFC 8914 section 3), a
-   * lookup by id returns the last occurrence */
+  /* An EDNS option code may appear more than once (RFC 8914 section 3).  A
+   * lookup by id returns the first occurrence: RFC 7873 section 5.3 says that
+   * in a reply with multiple COOKIE options "all but the first (the one
+   * closest to the DNS header) are ignored". */
   cnt = ares_array_len(*opts);
-  for (i = cnt; i > 0; i--) {
-    optptr = ares_array_at(*opts, i - 1);
+  for (i = 0; i < cnt; i++) {
+    optptr = ares_array_at(*opts, i);
     if (optptr == NULL) {
       return ARES_FALSE;
     }
@@ -1257,7 +1259,7 @@ ares_bool_t ares_dns_rr_get_opt_byid(const ares_dns_rr_t *dns_rr,
     }
   }
 
-  if (i == 0 || optptr == NULL) {
+  if (i >= cnt || optptr == NULL) {
     return ARES_FALSE;
   }
 
@@ -1588,21 +1590,16 @@ done:
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t    *dns_rr,
-                                      ares_dns_rr_key_t key, unsigned short opt,
+/* Only EDNS options may repeat, SvcParamKeys must be unique (RFC 9460
+ * section 2.2), so this only ever appends to ARES_RR_OPT_OPTIONS */
+ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
                                       unsigned char *val, size_t val_len)
 {
   ares_array_t     **options;
   ares_dns_optval_t *optptr = NULL;
   ares_status_t      status;
 
-  /* Only EDNS options may repeat, SvcParamKeys must be unique (RFC 9460
-   * section 2.2) */
-  if (key != ARES_RR_OPT_OPTIONS) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+  options = ares_dns_rr_data_ptr(dns_rr, ARES_RR_OPT_OPTIONS, NULL);
   if (options == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
