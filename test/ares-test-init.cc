@@ -904,6 +904,30 @@ CONTAINED_TEST_F(LibraryTest, ContainerMalformedResolvConfLookup,
   return HasFailure();
 }
 
+// Repeated lookup sources keep only their first position, and the obsolete
+// "domain" keyword keeps only its first entry.
+NameContentList duplookupdomain = {
+  { "/etc/resolv.conf", "nameserver 1.2.3.4\n"
+                        "lookup file bind files dns local resolv\n"
+                        "domain first.com second.com third.com\n" }
+};
+
+CONTAINED_TEST_F(LibraryTest, ContainerResolvConfDuplicateLookupDomain,
+                 "myhostname", "mydomainname.org", duplookupdomain)
+{
+  ares_channel_t *channel = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  EXPECT_EQ(std::string("fb"), std::string(channel->lookups));
+  EXPECT_EQ((size_t)1, channel->ndomains);
+  if (channel->ndomains >= 1) {
+    EXPECT_EQ(std::string("first.com"), std::string(channel->domains[0]));
+  }
+
+  ares_destroy(channel);
+  return HasFailure();
+}
+
 // Failures when expected config filenames are inaccessible.
 class MakeUnreadable {
  public:
