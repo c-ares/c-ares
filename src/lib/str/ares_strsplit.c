@@ -55,21 +55,31 @@ char **ares_strsplit_duplicate(char **elms, size_t num_elm)
   return out;
 }
 
-char **ares_strsplit(const char *in, const char *delms, size_t *num_elm)
+ares_status_t ares_strsplit_status(const char *in, const char *delms,
+                                   char ***elms, size_t *num_elm)
 {
   ares_status_t status;
   ares_buf_t   *buf = NULL;
-  char        **out = NULL;
 
-  if (in == NULL || delms == NULL || num_elm == NULL) {
-    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (elms != NULL) {
+    *elms = NULL;
+  }
+  if (num_elm != NULL) {
+    *num_elm = 0;
   }
 
-  *num_elm = 0;
+  if (delms == NULL || *delms == 0 || elms == NULL || num_elm == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* A zero-length buffer cannot be created, and NULL/empty holds no entries */
+  if (in == NULL || *in == 0) {
+    return ARES_SUCCESS;
+  }
 
   buf = ares_buf_create_const((const unsigned char *)in, ares_strlen(in));
   if (buf == NULL) {
-    return NULL;
+    return ARES_ENOMEM;
   }
 
   /* UTF8 is permitted since every current consumer splits search domain
@@ -79,15 +89,31 @@ char **ares_strsplit(const char *in, const char *delms, size_t *num_elm)
     ares_buf_split_str(buf, (const unsigned char *)delms, ares_strlen(delms),
                        ARES_BUF_SPLIT_NO_DUPLICATES |
                          ARES_BUF_SPLIT_CASE_INSENSITIVE | ARES_BUF_SPLIT_UTF8,
-                       0, &out, num_elm);
-  if (status != ARES_SUCCESS) {
-    goto done;
+                       0, elms, num_elm);
+  ares_buf_destroy(buf);
+
+  if (status == ARES_ENOMEM) {
+    return ARES_ENOMEM;
   }
 
-done:
-  ares_buf_destroy(buf);
+  /* Input with no usable entries (e.g. invalid UTF-8) yields zero elements
+   * without failing configuration loading. */
   if (status != ARES_SUCCESS) {
-    out = NULL;
+    *elms    = NULL;
+    *num_elm = 0;
+  }
+
+  return ARES_SUCCESS;
+}
+
+char **ares_strsplit(const char *in, const char *delms, size_t *num_elm)
+{
+  char        **out = NULL;
+  ares_status_t status;
+
+  status = ares_strsplit_status(in, delms, &out, num_elm);
+  if (status != ARES_SUCCESS) {
+    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   return out;

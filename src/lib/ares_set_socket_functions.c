@@ -78,7 +78,8 @@
 #  define TFO_SUPPORTED 0
 #endif
 
-#ifndef HAVE_WRITEV
+/* AmigaOS <sys/uio.h> provides struct iovec even without writev() */
+#if !defined(HAVE_WRITEV) && !defined(__amigaos__) && !defined(__amigaos4__)
 /* Structure for scatter/gather I/O. */
 struct iovec {
   void  *iov_base; /* Pointer to data. */
@@ -143,7 +144,13 @@ ares_status_t
 static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
                            int           nonblock /* TRUE or FALSE */)
 {
-#if defined(HAVE_FCNTL_O_NONBLOCK)
+#if defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
+
+  /* Amiga */
+  long flags = nonblock ? 1L : 0L;
+  return IoctlSocket(sockfd, FIONBIO, &flags);
+
+#elif defined(HAVE_FCNTL_O_NONBLOCK)
 
   /* most recent unix versions */
   int flags;
@@ -169,12 +176,6 @@ static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
   unsigned long flags = nonblock ? 1UL : 0UL;
 #  endif
   return ioctlsocket(sockfd, (long)FIONBIO, &flags);
-
-#elif defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
-
-  /* Amiga */
-  long flags = nonblock ? 1L : 0L;
-  return IoctlSocket(sockfd, FIONBIO, flags);
 
 #elif defined(HAVE_SETSOCKOPT_SO_NONBLOCK)
 
@@ -208,7 +209,14 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
   ares_socket_t s;
   (void)user_data;
 
+#if defined(SOCK_CLOEXEC) && !defined(MSDOS)
+  s = socket(domain, type | SOCK_CLOEXEC, protocol);
+  if (s == ARES_SOCKET_BAD && SOCKERRNO == EINVAL) {
+    s = socket(domain, type, protocol); /* LCOV_EXCL_LINE: FallbackCode */
+  }
+#else
   s = socket(domain, type, protocol);
+#endif
   if (s == ARES_SOCKET_BAD) {
     return s;
   }
@@ -217,7 +225,9 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
     goto fail; /* LCOV_EXCL_LINE */
   }
 
-#if defined(FD_CLOEXEC) && !defined(MSDOS)
+  /* bsdsocket.library sockets on AmigaOS are not C library descriptors */
+#if defined(FD_CLOEXEC) && !defined(MSDOS) && !defined(__amigaos__) && \
+  !defined(__amigaos4__)
   /* Configure the socket fd as close-on-exec. */
   if (fcntl(s, F_SETFD, FD_CLOEXEC) != 0) {
     goto fail; /* LCOV_EXCL_LINE */
@@ -249,6 +259,25 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
     }
 #endif
   }
+
+#if defined(__linux__) && defined(IP_RECVERR) && defined(IPV6_RECVERR)
+  /* Without IP_RECVERR, Linux passes only some ICMP errors, such as port
+   * unreachable, to a connected UDP socket, and drops network and host
+   * unreachable.  A query to a server behind an unreachable route then waits
+   * for its timeout.  With it, the next read or write on the socket fails as
+   * soon as the ICMP error arrives, and the query moves on to the next
+   * server.  It also makes a send fail with ENOBUFS when a queue below the
+   * socket drops the datagram, which Linux otherwise reports as sent;
+   * ares_conn_flush() treats that as a dropped datagram. */
+  if (type == SOCK_DGRAM) {
+    int on = 1;
+    if (domain == PF_INET6) {
+      (void)setsockopt(s, IPPROTO_IPV6, IPV6_RECVERR, (void *)&on, sizeof(on));
+    } else {
+      (void)setsockopt(s, IPPROTO_IP, IP_RECVERR, (void *)&on, sizeof(on));
+    }
+  }
+#endif
 
 #if defined(IPV6_V6ONLY) && defined(USE_WINSOCK)
   /* Support for IPv4-mapped IPv6 addresses.

@@ -229,6 +229,35 @@ static unsigned short lookup_service(const char *service, int flags)
   return 0;
 }
 
+/* Resolve service name into port number given in host byte order, looking in
+ * the services database of the protocol the hints ask for: "udp" for
+ * SOCK_DGRAM or IPPROTO_UDP, otherwise "tcp".  A datagram request still falls
+ * back to "tcp", so a name that resolved before keeps resolving.  Per POSIX
+ * getaddrinfo(), a socket type and protocol of zero accept any type, so then
+ * "udp" is tried after "tcp".
+ * If not resolved, return 0.
+ */
+static unsigned short
+  lookup_service_hints(const char                       *service,
+                       const struct ares_addrinfo_hints *hints)
+{
+  unsigned short port;
+
+  if (hints->ai_socktype == SOCK_DGRAM || hints->ai_protocol == IPPROTO_UDP) {
+    port = lookup_service(service, ARES_NI_UDP);
+    if (!port) {
+      port = lookup_service(service, 0);
+    }
+    return port;
+  }
+
+  port = lookup_service(service, 0);
+  if (!port && hints->ai_socktype == 0 && hints->ai_protocol == 0) {
+    port = lookup_service(service, ARES_NI_UDP);
+  }
+  return port;
+}
+
 /* If the name looks like an IP address or an error occurred,
  * fake up a host entry, end the query immediately, and return true.
  * Otherwise return false.
@@ -366,28 +395,13 @@ static void end_hquery(struct host_query *hquery, ares_status_t status)
 
 ares_bool_t ares_is_localhost(const char *name)
 {
-  /* RFC6761 6.3 says : The domain "localhost." and any names falling within
-   * ".localhost." */
-  size_t len;
-
-  if (name == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  if (ares_strcaseeq(name, "localhost")) {
+  /* RFC 6761 section 6.3: "localhost." and names within ".localhost." are
+   * localhost names.  Accept them with or without the trailing root dot. */
+  if (ares_strcaseeq(name, "localhost") || ares_strcaseeq(name, "localhost.") ||
+      ares_str_caseendswith(name, ".localhost") ||
+      ares_str_caseendswith(name, ".localhost.")) {
     return ARES_TRUE;
   }
-
-  len = ares_strlen(name);
-  if (len < 10 /* strlen(".localhost") */) {
-    return ARES_FALSE;
-  }
-
-  if (ares_strcaseeq(name + (len - 10 /* strlen(".localhost") */),
-                     ".localhost")) {
-    return ARES_TRUE;
-  }
-
   return ARES_FALSE;
 }
 
@@ -421,21 +435,13 @@ static ares_status_t file_lookup(struct host_query *hquery)
 
 
 done:
-  /* RFC6761 section 6.3 #3 states that "Name resolution APIs and libraries
-   * SHOULD recognize localhost names as special and SHOULD always return the
-   * IP loopback address for address queries".
-   * We will also ignore ALL errors when trying to resolve localhost, such
-   * as permissions errors reading /etc/hosts or a malformed /etc/hosts.
-   *
-   * Also, just because the query itself returned success from /etc/hosts
-   * lookup doesn't mean it returned everything it needed to for all requested
-   * address families. As long as we're not on a critical out of memory
-   * condition pass it through to fill in any other address classes. */
+  /* RFC6761 section 6.3 #3 requires loopback addresses for localhost names.
+   * Preserve valid hosts entries, discard non-loopback addresses and fill in
+   * missing families. Ignore hosts-file errors except allocation failures. */
   if (status != ARES_ENOMEM && ares_is_localhost(hquery->name)) {
     return ares_addrinfo_localhost(hquery->name, hquery->port, &hquery->hints,
                                    hquery->ai);
   }
-
   return status;
 }
 
@@ -670,18 +676,19 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   }
 
   if (service) {
-    if (hints->ai_flags & ARES_AI_NUMERICSERV) {
-      if (!ares_parse_port(service, &port, ARES_TRUE)) {
+    /* A port number is used as it is and never looked up in a services
+     * database, as glibc does: Windows getservbyname() matches a numeric
+     * string against the ports it lists, in network byte order, so "56070"
+     * would come back as 1755 (#1374). */
+    if (!ares_parse_port(service, &port, ARES_TRUE)) {
+      if ((hints->ai_flags & ARES_AI_NUMERICSERV) || ares_str_isnum(service)) {
         callback(arg, ARES_ESERVICE, 0, NULL);
         return;
       }
-    } else {
-      port = lookup_service(service, 0);
+      port = lookup_service_hints(service, hints);
       if (!port) {
-        if (!ares_parse_port(service, &port, ARES_TRUE)) {
-          callback(arg, ARES_ESERVICE, 0, NULL);
-          return;
-        }
+        callback(arg, ARES_ESERVICE, 0, NULL);
+        return;
       }
     }
   }
@@ -797,11 +804,14 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
       break;
     case AF_UNSPEC:
       hquery->remaining += 2;
-      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
-                        host_callback, hquery, &hquery->qid_a);
+      /* AAAA first, as RFC 8305 section 3 recommends.  It also matters here:
+       * an A answer from the query cache is delivered inline, and
+       * terminate_retries() can only stop an AAAA query that already exists */
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
                         ARES_REC_TYPE_AAAA, host_callback, hquery,
                         &hquery->qid_aaaa);
+      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                        host_callback, hquery, &hquery->qid_a);
       break;
     default:
       break;

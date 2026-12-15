@@ -260,9 +260,9 @@ ares_bool_t ares_timedout(const ares_timeval_t *now,
            : ARES_FALSE;
 }
 
-static ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
-                                             const ares_fd_events_t *events,
-                                             size_t nevents, unsigned int flags)
+ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
+                                      const ares_fd_events_t *events,
+                                      size_t nevents, unsigned int flags)
 {
   ares_timeval_t now;
   size_t         i;
@@ -435,6 +435,13 @@ void ares_process(ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
 
   for (i = 0; i < num_sockets; i++) {
     ares_bool_t had_read = ARES_FALSE;
+#ifndef USE_WINSOCK
+    /* Never set by ares_fds(), and FD_ISSET() would read past the end of
+     * the caller's fd_set. */
+    if (socketlist[i] >= (ares_socket_t)FD_SETSIZE) {
+      continue;
+    }
+#endif
     if (read_fds && FD_ISSET(socketlist[i], read_fds)) {
       nevents++;
       events[nevents - 1].fd      = socketlist[i];
@@ -506,23 +513,33 @@ void ares_process_pending_write(ares_channel_t *channel)
 
   node = ares_slist_node_first(channel->servers);
   while (node != NULL) {
-    ares_server_t *server     = ares_slist_node_val(node);
-    ares_conn_t   *conn       = server->tcp_conn;
-    size_t         generation = channel->servers_generation;
-    ares_status_t  status;
+    ares_server_t     *server     = ares_slist_node_val(node);
+    size_t             generation = channel->servers_generation;
+    ares_status_t      status     = ARES_SUCCESS;
+    ares_llist_node_t *cnode;
 
-    if (conn == NULL) {
-      node = ares_slist_node_next(node);
-      continue;
-    }
+    /* Every TCP connection, not only server->tcp_conn: one retired by
+     * ares_reinit_after_restore() can still hold buffered queries. */
+    for (cnode = ares_llist_node_first(server->connections); cnode != NULL;
+         cnode = ares_llist_node_next(cnode)) {
+      ares_conn_t *conn = ares_llist_node_val(cnode);
 
-    /* Enqueue any pending data if there is any.  The flush runs the
-     * application's send function, which may have reconfigured the servers
-     * and removed this one; its connection is then already closed, which
-     * handle_conn_error() ignores. */
-    status = ares_conn_flush(conn);
-    if (status != ARES_SUCCESS) {
-      handle_conn_error(conn, ARES_TRUE, status);
+      if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+        continue;
+      }
+
+      /* Enqueue any pending data if there is any.  The flush runs the
+       * application's send function, which may have reconfigured the servers
+       * and removed this one; its connection is then already closed, which
+       * handle_conn_error() ignores. */
+      status = ares_conn_flush(conn);
+      if (status != ARES_SUCCESS) {
+        handle_conn_error(conn, ARES_TRUE, status);
+      }
+
+      if (status != ARES_SUCCESS || channel->servers_generation != generation) {
+        break;
+      }
     }
 
     /* Tearing down a connection runs the callbacks of the queries it ends,
@@ -1380,6 +1397,10 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
   ares_timeval_t       now;
   ares_slist_node_t   *node;
   ares_server_t       *probe_server = NULL;
+
+  if (ares_dns_record_get_opcode(query->query) != ARES_OPCODE_QUERY) {
+    return;
+  }
 
   /* If no servers have failures, or we're not configured with a server retry
    * chance, then nothing to probe */

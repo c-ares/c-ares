@@ -220,6 +220,28 @@ TEST_F(LibraryTest, ParseAReplyTtlClamp) {
   EXPECT_EQ(INT_MAX, info[0].ttl);
 }
 
+TEST_F(LibraryTest, ParseAReplyCnameTtlClamp) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("query.example.com", T_A))
+    // TTL -1 is written to the wire as 0xFFFFFFFF (high bit set)
+    .add_answer(new DNSCnameRR("query.example.com", -1,
+                               "redirect.query.example.com"))
+    .add_answer(new DNSARR("redirect.query.example.com", 100,
+                           {129, 97, 123, 22}));
+  std::vector<byte> data = pkt.data();
+  struct hostent *host = nullptr;
+  struct ares_addrttl info[2];
+  int count = 2;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                             &host, info, &count));
+  ASSERT_NE(nullptr, host);
+  EXPECT_EQ(1, count);
+  EXPECT_EQ(100, info[0].ttl);
+  ares_free_hostent(host);
+}
+
 TEST_F(LibraryTest, ParseAReplyNoData) {
   DNSPacket pkt;
   pkt.set_qid(0x1234).set_response().set_aa()
@@ -341,6 +363,11 @@ TEST_F(LibraryTest, ParseAReplyVariantCnameChain) {
   EXPECT_EQ(1, count);
   EXPECT_EQ("8.8.8.8", AddressToString(&(info[0].ipaddr), 4));
   EXPECT_EQ(604800, info[0].ttl);
+  ASSERT_NE(nullptr, host);
+  std::stringstream ss;
+  ss << HostEnt(host);
+  EXPECT_EQ("{'c4.localhost' aliases=[c1.localhost, c2.localhost, "
+            "c3.localhost] addrs=[8.8.8.8]}", ss.str());
   ares_free_hostent(host);
 }
 

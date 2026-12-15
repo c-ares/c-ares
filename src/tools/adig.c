@@ -26,6 +26,16 @@
  */
 #include "ares_setup.h"
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  include <proto/exec.h>
+#  include <dos/dos.h>
+
+struct Library *SocketBase = NULL;
+#  ifdef __amigaos4__
+struct SocketIFace *ISocket = NULL;
+#  endif
+#endif
+
 #ifdef HAVE_NETINET_IN_H
 #  include <netinet/in.h>
 #endif
@@ -51,6 +61,10 @@
 #include "ares_str.h"
 
 #include "limits.h"
+
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
+#endif
 
 #ifndef PATH_MAX
 #  define PATH_MAX 1024
@@ -479,8 +493,11 @@ static void print_opts(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
     } else {
       printf("%s", name);
     }
+    /* A zero-length value is valid and carries no data to print, e.g. the
+     * no-default-alpn SvcParamKey of RFC 9460 section 7.1.  Move on to the
+     * next option rather than abandoning the rest of the list. */
     if (val_len == 0) {
-      return;
+      continue;
     }
 
     printf("=");
@@ -1150,7 +1167,7 @@ static const struct {
 };
 
 static ares_bool_t read_cmdline(int argc, const char * const *argv,
-                                int start_idx)
+                                int start_idx, ares_bool_t detect_no_rcfile)
 {
   int    arg;
   size_t opt;
@@ -1211,6 +1228,10 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
       if (dig_options[opt].type != OPT_TYPE_BOOL &&
           dig_options[opt].prefix != 0 && dig_options[opt].separator == 0) {
         if (arg == argc - 1) {
+          if (detect_no_rcfile) {
+            option_handled = ARES_TRUE;
+            break;
+          }
           snprintf(global_config.error, sizeof(global_config.error),
                    "insufficient arguments for %c%s", dig_options[opt].prefix,
                    dig_options[opt].name);
@@ -1218,6 +1239,17 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
         }
         arg++;
         value = argv[arg];
+      }
+
+      /* Use the same option matching and argument consumption when checking
+       * for -r, but leave all other validation and side effects to the full
+       * command-line pass. */
+      if (detect_no_rcfile) {
+        if (dig_options[opt].opt == &global_config.no_rcfile) {
+          global_config.no_rcfile = ARES_TRUE;
+        }
+        option_handled = ARES_TRUE;
+        break;
       }
 
       switch (dig_options[opt].type) {
@@ -1318,6 +1350,9 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
     }
 
     if (!option_handled) {
+      if (detect_no_rcfile) {
+        continue;
+      }
       snprintf(global_config.error, sizeof(global_config.error),
                "unrecognized option %s", argv[arg]);
       return ARES_FALSE;
@@ -1397,7 +1432,7 @@ static ares_bool_t read_rcfile(void)
                                   ARES_BUF_SPLIT_TRIM, 0, &rcargv, &rcargc);
 
     if (rcstatus == ARES_SUCCESS) {
-      read_cmdline((int)rcargc, (const char * const *)rcargv, 0);
+      read_cmdline((int)rcargc, (const char * const *)rcargv, 0, ARES_FALSE);
 
     } else {
       snprintf(global_config.error, sizeof(global_config.error),
@@ -1495,6 +1530,22 @@ static void config_opts(void)
   }
 }
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+static void amiga_cleanup(void)
+{
+#  ifdef __amigaos4__
+  if (ISocket) {
+    DropInterface(ISocket);
+    ISocket = NULL;
+  }
+#  endif
+  if (SocketBase) {
+    CloseLibrary(SocketBase);
+    SocketBase = NULL;
+  }
+}
+#endif
+
 int main(int argc, char **argv)
 {
   ares_channel_t *channel = NULL;
@@ -1506,6 +1557,23 @@ int main(int argc, char **argv)
   WSAStartup(wVersionRequested, &wsaData);
 #endif
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+  SocketBase = OpenLibrary("bsdsocket.library", 4);
+
+  if (!SocketBase) {
+    return RETURN_FAIL;
+  }
+
+  atexit(amiga_cleanup);
+
+#  ifdef __amigaos4__
+  ISocket = (struct SocketIFace *)GetInterface(SocketBase, "main", 1, NULL);
+  if (!ISocket) {
+    return RETURN_FAIL;
+  }
+#  endif
+#endif
+
   status = (ares_status_t)ares_library_init(ARES_LIB_INIT_ALL);
   if (status != ARES_SUCCESS) {
     fprintf(stderr, "ares_library_init: %s\n", ares_strerror((int)status));
@@ -1514,15 +1582,17 @@ int main(int argc, char **argv)
 
   config_defaults();
 
-  if (!read_cmdline(argc, (const char * const *)argv, 1)) {
+  (void)read_cmdline(argc, (const char * const *)argv, 1, ARES_TRUE);
+
+  if (!global_config.no_rcfile && !read_rcfile()) {
+    fprintf(stderr, "\n** ERROR: %s\n", global_config.error);
+  }
+
+  if (!read_cmdline(argc, (const char * const *)argv, 1, ARES_FALSE)) {
     printf("\n** ERROR: %s\n\n", global_config.error);
     print_help();
     final_rv = RV_MISUSE;
     goto done;
-  }
-
-  if (global_config.no_rcfile && !read_rcfile()) {
-    fprintf(stderr, "\n** ERROR: %s\n", global_config.error);
   }
 
   if (global_config.is_help) {

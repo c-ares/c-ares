@@ -23,7 +23,6 @@
 #define HAVE_SEND                1
 #define HAVE_SENDTO              1
 #define HAVE_STRDUP              1
-#define HAVE_STRICMP             1
 #define HAVE_STRUCT_IN6_ADDR     1
 #define HAVE_STRUCT_TIMEVAL      1
 #define HAVE_SYS_IOCTL_H         1
@@ -67,8 +66,6 @@
 #  undef _SSIZE_T
 #  include <sys/types.h> /* For 'ssize_t' */
 
-#  define HAVE_STRCASECMP          1
-#  define HAVE_STRNCASECMP         1
 #  define HAVE_SYS_TIME_H          1
 #  define HAVE_VARIADIC_MACROS_GCC 1
 
@@ -78,7 +75,6 @@
 #  endif
 
 #elif defined(__WATCOMC__)
-#  define HAVE_STRCASECMP 1
 
 #elif defined(__HIGHC__)
 #  define HAVE_SYS_TIME_H 1

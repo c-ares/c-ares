@@ -136,7 +136,7 @@ static ares_status_t ares_dns_write_header(const ares_dns_record_t *dnsrec,
 }
 
 static ares_status_t ares_dns_write_questions(const ares_dns_record_t *dnsrec,
-                                              ares_llist_t           **namelist,
+                                              ares_dns_write_ctx_t    *ctx,
                                               ares_buf_t              *buf)
 {
   size_t i;
@@ -153,7 +153,7 @@ static ares_status_t ares_dns_write_questions(const ares_dns_record_t *dnsrec,
     }
 
     /* Name */
-    status = ares_dns_name_write(buf, namelist, ARES_TRUE, name);
+    status = ares_dns_name_write(buf, ctx, ARES_TRUE, name);
     if (status != ARES_SUCCESS) {
       return status;
     }
@@ -174,9 +174,9 @@ static ares_status_t ares_dns_write_questions(const ares_dns_record_t *dnsrec,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_dns_write_rr_name(ares_buf_t          *buf,
-                                            const ares_dns_rr_t *rr,
-                                            ares_llist_t       **namelist,
+static ares_status_t ares_dns_write_rr_name(ares_buf_t           *buf,
+                                            const ares_dns_rr_t  *rr,
+                                            ares_dns_write_ctx_t *ctx,
                                             ares_bool_t       validate_hostname,
                                             ares_dns_rr_key_t key)
 {
@@ -187,7 +187,7 @@ static ares_status_t ares_dns_write_rr_name(ares_buf_t          *buf,
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  return ares_dns_name_write(buf, namelist, validate_hostname, name);
+  return ares_dns_name_write(buf, ctx, validate_hostname, name);
 }
 
 static ares_status_t ares_dns_write_rr_str(ares_buf_t          *buf,
@@ -226,15 +226,29 @@ static ares_status_t ares_dns_write_binstr(ares_buf_t          *buf,
                                            const unsigned char *bin,
                                            size_t               bin_len)
 {
-  const unsigned char *ptr;
-  size_t               ptr_len;
-  ares_status_t        status;
+  ares_buf_t   *src;
+  ares_status_t status;
+
+  /* Single-chunk fast path avoids allocating a const wrapper buffer */
+  if (bin_len <= 255) {
+    status = ares_buf_append_byte(buf, (unsigned char)(bin_len & 0xFF));
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (bin_len == 0) {
+      return ARES_SUCCESS;
+    }
+    return ares_buf_append(buf, bin, bin_len);
+  }
+
+  src = ares_buf_create_const(bin, bin_len);
+  if (src == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   /* split into possible multiple 255-byte or less length strings */
-  ptr     = bin;
-  ptr_len = bin_len;
-  do {
-    size_t len = ptr_len;
+  while (ares_buf_len(src) > 0) {
+    size_t len = ares_buf_len(src);
     if (len > 255) {
       len = 255;
     }
@@ -242,21 +256,19 @@ static ares_status_t ares_dns_write_binstr(ares_buf_t          *buf,
     /* Length */
     status = ares_buf_append_byte(buf, (unsigned char)(len & 0xFF));
     if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      ares_buf_destroy(src); /* LCOV_EXCL_LINE: OutOfMemory */
+      return status;         /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
     /* String */
-    if (len) {
-      status = ares_buf_append(buf, ptr, len);
-      if (status != ARES_SUCCESS) {
-        return status; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
+    status = ares_buf_fetch_bytes_into_buf(src, buf, len);
+    if (status != ARES_SUCCESS) {
+      ares_buf_destroy(src); /* LCOV_EXCL_LINE: OutOfMemory */
+      return status;         /* LCOV_EXCL_LINE: OutOfMemory */
     }
+  }
 
-    ptr     += len;
-    ptr_len -= len;
-  } while (ptr_len > 0);
-
+  ares_buf_destroy(src);
   return ARES_SUCCESS;
 }
 
@@ -317,12 +329,12 @@ static ares_status_t ares_dns_write_rr_u8(ares_buf_t          *buf,
   return ares_buf_append_byte(buf, ares_dns_rr_get_u8(rr, key));
 }
 
-static ares_status_t ares_dns_write_rr_a(ares_buf_t          *buf,
-                                         const ares_dns_rr_t *rr,
-                                         ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_a(ares_buf_t           *buf,
+                                         const ares_dns_rr_t  *rr,
+                                         ares_dns_write_ctx_t *ctx)
 {
   const struct in_addr *addr;
-  (void)namelist;
+  (void)ctx;
 
   addr = ares_dns_rr_get_addr(rr, ARES_RR_A_ADDR);
   if (addr == NULL) {
@@ -332,38 +344,34 @@ static ares_status_t ares_dns_write_rr_a(ares_buf_t          *buf,
   return ares_buf_append(buf, (const unsigned char *)addr, sizeof(*addr));
 }
 
-static ares_status_t ares_dns_write_rr_ns(ares_buf_t          *buf,
-                                          const ares_dns_rr_t *rr,
-                                          ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_ns(ares_buf_t           *buf,
+                                          const ares_dns_rr_t  *rr,
+                                          ares_dns_write_ctx_t *ctx)
 {
-  return ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE,
-                                ARES_RR_NS_NSDNAME);
+  return ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_NS_NSDNAME);
 }
 
-static ares_status_t ares_dns_write_rr_cname(ares_buf_t          *buf,
-                                             const ares_dns_rr_t *rr,
-                                             ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_cname(ares_buf_t           *buf,
+                                             const ares_dns_rr_t  *rr,
+                                             ares_dns_write_ctx_t *ctx)
 {
-  return ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE,
-                                ARES_RR_CNAME_CNAME);
+  return ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_CNAME_CNAME);
 }
 
-static ares_status_t ares_dns_write_rr_soa(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_soa(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
 
   /* MNAME */
-  status =
-    ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE, ARES_RR_SOA_MNAME);
+  status = ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_SOA_MNAME);
   if (status != ARES_SUCCESS) {
     return status;
   }
 
   /* RNAME */
-  status =
-    ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE, ARES_RR_SOA_RNAME);
+  status = ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_SOA_RNAME);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -396,21 +404,20 @@ static ares_status_t ares_dns_write_rr_soa(ares_buf_t          *buf,
   return ares_dns_write_rr_be32(buf, rr, ARES_RR_SOA_MINIMUM);
 }
 
-static ares_status_t ares_dns_write_rr_ptr(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_ptr(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
-  return ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE,
-                                ARES_RR_PTR_DNAME);
+  return ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_PTR_DNAME);
 }
 
-static ares_status_t ares_dns_write_rr_hinfo(ares_buf_t          *buf,
-                                             const ares_dns_rr_t *rr,
-                                             ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_hinfo(ares_buf_t           *buf,
+                                             const ares_dns_rr_t  *rr,
+                                             ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
 
-  (void)namelist;
+  (void)ctx;
 
   /* CPU */
   status = ares_dns_write_rr_str(buf, rr, ARES_RR_HINFO_CPU);
@@ -422,9 +429,9 @@ static ares_status_t ares_dns_write_rr_hinfo(ares_buf_t          *buf,
   return ares_dns_write_rr_str(buf, rr, ARES_RR_HINFO_OS);
 }
 
-static ares_status_t ares_dns_write_rr_mx(ares_buf_t          *buf,
-                                          const ares_dns_rr_t *rr,
-                                          ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_mx(ares_buf_t           *buf,
+                                          const ares_dns_rr_t  *rr,
+                                          ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
 
@@ -435,27 +442,26 @@ static ares_status_t ares_dns_write_rr_mx(ares_buf_t          *buf,
   }
 
   /* EXCHANGE */
-  return ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE,
-                                ARES_RR_MX_EXCHANGE);
+  return ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_MX_EXCHANGE);
 }
 
-static ares_status_t ares_dns_write_rr_txt(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_txt(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
-  (void)namelist;
+  (void)ctx;
   return ares_dns_write_rr_abin(buf, rr, ARES_RR_TXT_DATA);
 }
 
-static ares_status_t ares_dns_write_rr_sig(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_sig(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   /* TYPE COVERED */
   status = ares_dns_write_rr_be16(buf, rr, ARES_RR_SIG_TYPE_COVERED);
@@ -500,8 +506,8 @@ static ares_status_t ares_dns_write_rr_sig(ares_buf_t          *buf,
   }
 
   /* SIGNERS NAME */
-  status = ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE,
-                                  ARES_RR_SIG_SIGNERS_NAME);
+  status =
+    ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_SIG_SIGNERS_NAME);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -515,12 +521,12 @@ static ares_status_t ares_dns_write_rr_sig(ares_buf_t          *buf,
   return ares_buf_append(buf, data, len);
 }
 
-static ares_status_t ares_dns_write_rr_aaaa(ares_buf_t          *buf,
-                                            const ares_dns_rr_t *rr,
-                                            ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_aaaa(ares_buf_t           *buf,
+                                            const ares_dns_rr_t  *rr,
+                                            ares_dns_write_ctx_t *ctx)
 {
   const struct ares_in6_addr *addr;
-  (void)namelist;
+  (void)ctx;
 
   addr = ares_dns_rr_get_addr6(rr, ARES_RR_AAAA_ADDR);
   if (addr == NULL) {
@@ -530,9 +536,9 @@ static ares_status_t ares_dns_write_rr_aaaa(ares_buf_t          *buf,
   return ares_buf_append(buf, (const unsigned char *)addr, sizeof(*addr));
 }
 
-static ares_status_t ares_dns_write_rr_srv(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_srv(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
 
@@ -555,13 +561,12 @@ static ares_status_t ares_dns_write_rr_srv(ares_buf_t          *buf,
   }
 
   /* TARGET */
-  return ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE,
-                                ARES_RR_SRV_TARGET);
+  return ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_SRV_TARGET);
 }
 
-static ares_status_t ares_dns_write_rr_naptr(ares_buf_t          *buf,
-                                             const ares_dns_rr_t *rr,
-                                             ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_naptr(ares_buf_t           *buf,
+                                             const ares_dns_rr_t  *rr,
+                                             ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
 
@@ -596,13 +601,13 @@ static ares_status_t ares_dns_write_rr_naptr(ares_buf_t          *buf,
   }
 
   /* REPLACEMENT */
-  return ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE,
+  return ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE,
                                 ARES_RR_NAPTR_REPLACEMENT);
 }
 
-static ares_status_t ares_dns_write_rr_opt(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_opt(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
   size_t         len = ares_buf_len(buf);
   ares_status_t  status;
@@ -610,7 +615,7 @@ static ares_status_t ares_dns_write_rr_opt(ares_buf_t          *buf,
   size_t         i;
   unsigned short rcode = (unsigned short)((rr->parent->rcode >> 4) & 0xFF);
 
-  (void)namelist;
+  (void)ctx;
 
   /* Coverity reports on this even though its not possible when taken
    * into context */
@@ -681,15 +686,15 @@ static ares_status_t ares_dns_write_rr_opt(ares_buf_t          *buf,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_dns_write_rr_ds(ares_buf_t          *buf,
-                                          const ares_dns_rr_t *rr,
-                                          ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_ds(ares_buf_t           *buf,
+                                          const ares_dns_rr_t  *rr,
+                                          ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   status = ares_dns_write_rr_be16(buf, rr, ARES_RR_DS_KEY_TAG);
   if (status != ARES_SUCCESS) {
@@ -714,15 +719,15 @@ static ares_status_t ares_dns_write_rr_ds(ares_buf_t          *buf,
   return ares_buf_append(buf, data, len);
 }
 
-static ares_status_t ares_dns_write_rr_sshfp(ares_buf_t          *buf,
-                                             const ares_dns_rr_t *rr,
-                                             ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_sshfp(ares_buf_t           *buf,
+                                             const ares_dns_rr_t  *rr,
+                                             ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   status = ares_dns_write_rr_u8(buf, rr, ARES_RR_SSHFP_ALGORITHM);
   if (status != ARES_SUCCESS) {
@@ -742,15 +747,15 @@ static ares_status_t ares_dns_write_rr_sshfp(ares_buf_t          *buf,
   return ares_buf_append(buf, data, len);
 }
 
-static ares_status_t ares_dns_write_rr_rrsig(ares_buf_t          *buf,
-                                             const ares_dns_rr_t *rr,
-                                             ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_rrsig(ares_buf_t           *buf,
+                                             const ares_dns_rr_t  *rr,
+                                             ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   status = ares_dns_write_rr_be16(buf, rr, ARES_RR_RRSIG_TYPE_COVERED);
   if (status != ARES_SUCCESS) {
@@ -803,15 +808,15 @@ static ares_status_t ares_dns_write_rr_rrsig(ares_buf_t          *buf,
   return ares_buf_append(buf, data, len);
 }
 
-static ares_status_t ares_dns_write_rr_nsec(ares_buf_t          *buf,
-                                            const ares_dns_rr_t *rr,
-                                            ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_nsec(ares_buf_t           *buf,
+                                            const ares_dns_rr_t  *rr,
+                                            ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   /* RFC 4034 4.1.1: "A sender MUST NOT use DNS name compression on the
    *                  Next Domain Name field when transmitting an NSEC RR." */
@@ -829,15 +834,15 @@ static ares_status_t ares_dns_write_rr_nsec(ares_buf_t          *buf,
   return ares_buf_append(buf, data, len);
 }
 
-static ares_status_t ares_dns_write_rr_dnskey(ares_buf_t          *buf,
-                                              const ares_dns_rr_t *rr,
-                                              ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_dnskey(ares_buf_t           *buf,
+                                              const ares_dns_rr_t  *rr,
+                                              ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   status = ares_dns_write_rr_be16(buf, rr, ARES_RR_DNSKEY_FLAGS);
   if (status != ARES_SUCCESS) {
@@ -862,16 +867,16 @@ static ares_status_t ares_dns_write_rr_dnskey(ares_buf_t          *buf,
   return ares_buf_append(buf, data, len);
 }
 
-static ares_status_t ares_dns_write_rr_nsec3(ares_buf_t          *buf,
-                                             const ares_dns_rr_t *rr,
-                                             ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_nsec3(ares_buf_t           *buf,
+                                             const ares_dns_rr_t  *rr,
+                                             ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
   unsigned char        u8val;
 
-  (void)namelist;
+  (void)ctx;
 
   status = ares_dns_write_rr_u8(buf, rr, ARES_RR_NSEC3_HASH_ALGORITHM);
   if (status != ARES_SUCCESS) {
@@ -932,16 +937,16 @@ static ares_status_t ares_dns_write_rr_nsec3(ares_buf_t          *buf,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_dns_write_rr_nsec3param(ares_buf_t          *buf,
-                                                  const ares_dns_rr_t *rr,
-                                                  ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_nsec3param(ares_buf_t           *buf,
+                                                  const ares_dns_rr_t  *rr,
+                                                  ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
   unsigned char        u8val;
 
-  (void)namelist;
+  (void)ctx;
 
   status = ares_dns_write_rr_u8(buf, rr, ARES_RR_NSEC3PARAM_HASH_ALGORITHM);
   if (status != ARES_SUCCESS) {
@@ -978,15 +983,15 @@ static ares_status_t ares_dns_write_rr_nsec3param(ares_buf_t          *buf,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_dns_write_rr_tlsa(ares_buf_t          *buf,
-                                            const ares_dns_rr_t *rr,
-                                            ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_tlsa(ares_buf_t           *buf,
+                                            const ares_dns_rr_t  *rr,
+                                            ares_dns_write_ctx_t *ctx)
 {
   ares_status_t        status;
   const unsigned char *data;
   size_t               len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   /* CERT_USAGE */
   status = ares_dns_write_rr_u8(buf, rr, ARES_RR_TLSA_CERT_USAGE);
@@ -1015,9 +1020,9 @@ static ares_status_t ares_dns_write_rr_tlsa(ares_buf_t          *buf,
   return ares_buf_append(buf, data, len);
 }
 
-static ares_status_t ares_dns_write_rr_svcb(ares_buf_t          *buf,
-                                            const ares_dns_rr_t *rr,
-                                            ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_svcb(ares_buf_t           *buf,
+                                            const ares_dns_rr_t  *rr,
+                                            ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
   size_t        i;
@@ -1030,7 +1035,7 @@ static ares_status_t ares_dns_write_rr_svcb(ares_buf_t          *buf,
 
   /* TARGET */
   status =
-    ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE, ARES_RR_SVCB_TARGET);
+    ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_SVCB_TARGET);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -1066,9 +1071,9 @@ static ares_status_t ares_dns_write_rr_svcb(ares_buf_t          *buf,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_dns_write_rr_https(ares_buf_t          *buf,
-                                             const ares_dns_rr_t *rr,
-                                             ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_https(ares_buf_t           *buf,
+                                             const ares_dns_rr_t  *rr,
+                                             ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
   size_t        i;
@@ -1081,7 +1086,7 @@ static ares_status_t ares_dns_write_rr_https(ares_buf_t          *buf,
 
   /* TARGET */
   status =
-    ares_dns_write_rr_name(buf, rr, namelist, ARES_FALSE, ARES_RR_HTTPS_TARGET);
+    ares_dns_write_rr_name(buf, rr, ctx, ARES_FALSE, ARES_RR_HTTPS_TARGET);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -1117,14 +1122,14 @@ static ares_status_t ares_dns_write_rr_https(ares_buf_t          *buf,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_dns_write_rr_uri(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_uri(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
   const char   *target;
 
-  (void)namelist;
+  (void)ctx;
 
   /* PRIORITY */
   status = ares_dns_write_rr_be16(buf, rr, ARES_RR_URI_PRIORITY);
@@ -1149,15 +1154,15 @@ static ares_status_t ares_dns_write_rr_uri(ares_buf_t          *buf,
                          ares_strlen(target));
 }
 
-static ares_status_t ares_dns_write_rr_caa(ares_buf_t          *buf,
-                                           const ares_dns_rr_t *rr,
-                                           ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_caa(ares_buf_t           *buf,
+                                           const ares_dns_rr_t  *rr,
+                                           ares_dns_write_ctx_t *ctx)
 {
   const unsigned char *data     = NULL;
   size_t               data_len = 0;
   ares_status_t        status;
 
-  (void)namelist;
+  (void)ctx;
 
   /* CRITICAL */
   status = ares_dns_write_rr_u8(buf, rr, ARES_RR_CAA_CRITICAL);
@@ -1171,25 +1176,26 @@ static ares_status_t ares_dns_write_rr_caa(ares_buf_t          *buf,
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Value - binary! (remaining buffer */
+  /* Value - binary (remaining buffer).  RFC 8659 section 4.1 defines its
+   * length as whatever is left of the RDATA, which may be 0 octets. */
   data = ares_dns_rr_get_bin(rr, ARES_RR_CAA_VALUE, &data_len);
-  if (data == NULL || data_len == 0) {
+  if (data == NULL) {
     return ARES_EFORMERR;
   }
 
   return ares_buf_append(buf, data, data_len);
 }
 
-static ares_status_t ares_dns_write_rr_raw_rr(ares_buf_t          *buf,
-                                              const ares_dns_rr_t *rr,
-                                              ares_llist_t       **namelist)
+static ares_status_t ares_dns_write_rr_raw_rr(ares_buf_t           *buf,
+                                              const ares_dns_rr_t  *rr,
+                                              ares_dns_write_ctx_t *ctx)
 {
   size_t               len = ares_buf_len(buf);
   ares_status_t        status;
   const unsigned char *data     = NULL;
   size_t               data_len = 0;
 
-  (void)namelist;
+  (void)ctx;
 
   /* Coverity reports on this even though its not possible when taken
    * into context */
@@ -1218,9 +1224,12 @@ static ares_status_t ares_dns_write_rr_raw_rr(ares_buf_t          *buf,
     return status;
   }
 
-  /* Output raw data */
+  /* Output raw data.  RDLENGTH 0 is valid on the wire and the parser stores
+   * such an RDATA as a NULL buffer with a length of 0 rather than allocating
+   * a placeholder, so that is an empty RDATA, not a missing one.  Only a NULL
+   * buffer with a length that is not 0 is invalid. */
   data = ares_dns_rr_get_bin(rr, ARES_RR_RAW_RR_DATA, &data_len);
-  if (data == NULL) {
+  if (data == NULL && data_len != 0) {
     return ARES_EFORMERR;
   }
 
@@ -1232,7 +1241,7 @@ static ares_status_t ares_dns_write_rr_raw_rr(ares_buf_t          *buf,
 }
 
 static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
-                                       ares_llist_t           **namelist,
+                                       ares_dns_write_ctx_t    *ctx,
                                        ares_dns_section_t       section,
                                        ares_buf_t              *buf)
 {
@@ -1242,7 +1251,7 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
     const ares_dns_rr_t *rr;
     ares_dns_rec_type_t  type;
     ares_bool_t          allow_compress;
-    ares_llist_t       **namelistptr = NULL;
+    ares_dns_write_ctx_t *ctxptr = NULL;
     size_t               pos_len;
     ares_status_t        status;
     size_t               rdlength;
@@ -1257,12 +1266,15 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
     type           = ares_dns_rr_get_type(rr);
     allow_compress = ares_dns_rec_allow_name_comp(type);
     if (allow_compress) {
-      namelistptr = namelist;
+      ctxptr = ctx;
     }
 
-    /* Name */
+    /* Name.  Owner names aren't necessarily hostnames: any octets may form a
+     * label (RFC 2181 11), e.g. DNS Service Discovery instance names contain
+     * spaces (RFC 6763 4.1.1).  The parser accepts them, so the writer must
+     * too, or parsed answers can't be written back out. */
     status =
-      ares_dns_name_write(buf, namelist, ARES_TRUE, ares_dns_rr_get_name(rr));
+      ares_dns_name_write(buf, ctx, ARES_FALSE, ares_dns_rr_get_name(rr));
     if (status != ARES_SUCCESS) {
       return status;
     }
@@ -1302,85 +1314,85 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
     /* Data */
     switch (type) {
       case ARES_REC_TYPE_A:
-        status = ares_dns_write_rr_a(buf, rr, namelistptr);
+        status = ares_dns_write_rr_a(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_NS:
-        status = ares_dns_write_rr_ns(buf, rr, namelistptr);
+        status = ares_dns_write_rr_ns(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_CNAME:
-        status = ares_dns_write_rr_cname(buf, rr, namelistptr);
+        status = ares_dns_write_rr_cname(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_SOA:
-        status = ares_dns_write_rr_soa(buf, rr, namelistptr);
+        status = ares_dns_write_rr_soa(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_PTR:
-        status = ares_dns_write_rr_ptr(buf, rr, namelistptr);
+        status = ares_dns_write_rr_ptr(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_HINFO:
-        status = ares_dns_write_rr_hinfo(buf, rr, namelistptr);
+        status = ares_dns_write_rr_hinfo(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_MX:
-        status = ares_dns_write_rr_mx(buf, rr, namelistptr);
+        status = ares_dns_write_rr_mx(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_TXT:
-        status = ares_dns_write_rr_txt(buf, rr, namelistptr);
+        status = ares_dns_write_rr_txt(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_SIG:
-        status = ares_dns_write_rr_sig(buf, rr, namelistptr);
+        status = ares_dns_write_rr_sig(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_AAAA:
-        status = ares_dns_write_rr_aaaa(buf, rr, namelistptr);
+        status = ares_dns_write_rr_aaaa(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_SRV:
-        status = ares_dns_write_rr_srv(buf, rr, namelistptr);
+        status = ares_dns_write_rr_srv(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_NAPTR:
-        status = ares_dns_write_rr_naptr(buf, rr, namelistptr);
+        status = ares_dns_write_rr_naptr(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_ANY:
         status = ARES_EFORMERR;
         break;
       case ARES_REC_TYPE_OPT:
-        status = ares_dns_write_rr_opt(buf, rr, namelistptr);
+        status = ares_dns_write_rr_opt(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_DS:
-        status = ares_dns_write_rr_ds(buf, rr, namelistptr);
+        status = ares_dns_write_rr_ds(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_SSHFP:
-        status = ares_dns_write_rr_sshfp(buf, rr, namelistptr);
+        status = ares_dns_write_rr_sshfp(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_RRSIG:
-        status = ares_dns_write_rr_rrsig(buf, rr, namelistptr);
+        status = ares_dns_write_rr_rrsig(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_NSEC:
-        status = ares_dns_write_rr_nsec(buf, rr, namelistptr);
+        status = ares_dns_write_rr_nsec(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_DNSKEY:
-        status = ares_dns_write_rr_dnskey(buf, rr, namelistptr);
+        status = ares_dns_write_rr_dnskey(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_NSEC3:
-        status = ares_dns_write_rr_nsec3(buf, rr, namelistptr);
+        status = ares_dns_write_rr_nsec3(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_NSEC3PARAM:
-        status = ares_dns_write_rr_nsec3param(buf, rr, namelistptr);
+        status = ares_dns_write_rr_nsec3param(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_TLSA:
-        status = ares_dns_write_rr_tlsa(buf, rr, namelistptr);
+        status = ares_dns_write_rr_tlsa(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_SVCB:
-        status = ares_dns_write_rr_svcb(buf, rr, namelistptr);
+        status = ares_dns_write_rr_svcb(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_HTTPS:
-        status = ares_dns_write_rr_https(buf, rr, namelistptr);
+        status = ares_dns_write_rr_https(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_URI:
-        status = ares_dns_write_rr_uri(buf, rr, namelistptr);
+        status = ares_dns_write_rr_uri(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_CAA:
-        status = ares_dns_write_rr_caa(buf, rr, namelistptr);
+        status = ares_dns_write_rr_caa(buf, rr, ctxptr);
         break;
       case ARES_REC_TYPE_RAW_RR:
-        status = ares_dns_write_rr_raw_rr(buf, rr, namelistptr);
+        status = ares_dns_write_rr_raw_rr(buf, rr, ctxptr);
         break;
     }
 
@@ -1420,9 +1432,9 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
 ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
                                  ares_buf_t              *buf)
 {
-  ares_llist_t *namelist = NULL;
-  size_t        orig_len;
-  ares_status_t status;
+  ares_dns_write_ctx_t ctx;
+  size_t               orig_len;
+  ares_status_t        status;
 
   if (dnsrec == NULL || buf == NULL) {
     return ARES_EFORMERR;
@@ -1430,27 +1442,33 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
 
   orig_len = ares_buf_len(buf);
 
+  /* Name compression offsets are relative to the start of the DNS message
+   * (RFC 1035 4.1.4), not the start of the buffer, which may already hold
+   * data such as a TCP length prefix or previously queued messages. */
+  ctx.namelist  = NULL;
+  ctx.msg_start = orig_len;
+
   status = ares_dns_write_header(dnsrec, buf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  status = ares_dns_write_questions(dnsrec, &namelist, buf);
+  status = ares_dns_write_questions(dnsrec, &ctx, buf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  status = ares_dns_write_rr(dnsrec, &namelist, ARES_SECTION_ANSWER, buf);
+  status = ares_dns_write_rr(dnsrec, &ctx, ARES_SECTION_ANSWER, buf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  status = ares_dns_write_rr(dnsrec, &namelist, ARES_SECTION_AUTHORITY, buf);
+  status = ares_dns_write_rr(dnsrec, &ctx, ARES_SECTION_AUTHORITY, buf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  status = ares_dns_write_rr(dnsrec, &namelist, ARES_SECTION_ADDITIONAL, buf);
+  status = ares_dns_write_rr(dnsrec, &ctx, ARES_SECTION_ADDITIONAL, buf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
@@ -1463,7 +1481,7 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
   }
 
 done:
-  ares_llist_destroy(namelist);
+  ares_array_destroy(ctx.namelist);
   if (status != ARES_SUCCESS) {
     ares_buf_set_length(buf, orig_len);
   }

@@ -36,6 +36,9 @@ typedef struct {
   ares_dns_record_t *dnsrec;
   time_t             expire_ts;
   time_t             insert_ts;
+  /*! Node owning this entry in ares_qcache_t.expire, so a duplicate insert can
+   *  drop the entry it replaces instead of orphaning it. */
+  ares_slist_node_t *node;
 } ares_qcache_entry_t;
 
 char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
@@ -163,12 +166,9 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
           goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
         }
         if (val != NULL) {
-          size_t k;
-          for (k = 0; k < val_len; k++) {
-            status = ares_buf_append_num_hex(buf, val[k], 2);
-            if (status != ARES_SUCCESS) {
-              goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-            }
+          status = ares_buf_append_hexbytes(buf, val, val_len);
+          if (status != ARES_SUCCESS) {
+            goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
           }
         }
       }
@@ -234,7 +234,7 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
      * name lookup without performing a search.  Strip this since its not part
      * of a cached response. */
     name_len = ares_strlen(name);
-    if (name_len && name[name_len - 1] == '.') {
+    if (ares_str_caseendswith(name, ".")) {
       name_len--;
     }
 
@@ -433,6 +433,35 @@ static unsigned int ares_qcache_soa_minimum(ares_dns_record_t *dnsrec)
   return 0;
 }
 
+/* RFC 2308 Section 2.2: NODATA has no relevant answers, but may contain a
+ * CNAME chain in the answer section. */
+static ares_bool_t ares_qcache_is_nodata(const ares_dns_record_t *dnsrec)
+{
+  ares_dns_rec_type_t qtype;
+  size_t              i;
+
+  if (ares_dns_record_query_get(dnsrec, 0, NULL, &qtype, NULL) !=
+      ARES_SUCCESS) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER); i++) {
+    const ares_dns_rr_t *rr =
+      ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, i);
+    ares_dns_rec_type_t type = ares_dns_rr_get_type(rr);
+
+    if (type == ARES_REC_TYPE_RAW_RR) {
+      type = (ares_dns_rec_type_t)ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE);
+    }
+
+    if (qtype == ARES_REC_TYPE_ANY || type == qtype) {
+      return ARES_FALSE;
+    }
+  }
+
+  return ARES_TRUE;
+}
+
 /* On success, takes ownership of dnsrec */
 static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
                                             ares_dns_record_t    *qresp,
@@ -458,9 +487,23 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
     return ARES_ENOTIMP;
   }
 
-  /* Look at SOA for NXDOMAIN for minimum */
-  if (rcode == ARES_RCODE_NXDOMAIN) {
+  /* Determine the TTL to cache under.  For a negative answer -- NXDOMAIN, or a
+   * NOERROR/NODATA response that carries no records answering the question --
+   * RFC 2308 Section 5 says the negative-cache TTL is derived from the SOA
+   * record in the authority section, not from a default.
+   * ares_qcache_soa_minimum() returns 0 when no SOA is present, which (via the
+   * ttl == 0 check below) leaves the negative answer uncached so the next
+   * lookup re-queries the wire. */
+  if (rcode == ARES_RCODE_NXDOMAIN || ares_qcache_is_nodata(qresp)) {
+    unsigned int minttl = ares_qcache_calc_minttl(qresp);
+
     ttl = ares_qcache_soa_minimum(qresp);
+    /* Also bound it by the TTL of every other record in the response, so a
+     * CNAME chain leading to the negative answer does not outlive its own
+     * TTL. */
+    if (minttl < ttl) {
+      ttl = minttl;
+    }
   } else {
     ttl = ares_qcache_calc_minttl(qresp);
   }
@@ -492,11 +535,26 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  /* Concurrent identical queries are not merged, so the same key can be
+   * inserted more than once.  The hashtable has no value destructor -- the
+   * expire list owns the entries -- so drop the entry being replaced, or it
+   * would linger unreachable until its TTL ran out and then evict this one
+   * from the hashtable by key. */
+  {
+    ares_qcache_entry_t *old_entry =
+      ares_htable_strvp_get_direct(qcache->cache, entry->key);
+
+    if (old_entry != NULL) {
+      ares_slist_node_destroy(old_entry->node);
+    }
+  }
+
   if (!ares_htable_strvp_insert(qcache->cache, entry->key, entry)) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (ares_slist_insert(qcache->expire, entry) == NULL) {
+  entry->node = ares_slist_insert(qcache->expire, entry);
+  if (entry->node == NULL) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 

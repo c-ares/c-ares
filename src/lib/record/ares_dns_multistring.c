@@ -32,9 +32,9 @@ typedef struct {
 } multistring_data_t;
 
 struct ares_dns_multistring {
-  /*! whether or not cached concatenated string is valid */
-  ares_bool_t    cache_invalidated;
-  /*! combined/concatenated string cache */
+  /*! combined/concatenated string, rebuilt by every function that modifies
+   *  the strings and never by readers, as ares_dns_multistring_combined() may
+   *  be called concurrently via const accessors (Issue #1440) */
   unsigned char *cache_str;
   /*! length of combined/concatenated string */
   size_t         cache_str_len;
@@ -68,6 +68,45 @@ ares_dns_multistring_t *ares_dns_multistring_create(void)
   return strs;
 }
 
+/* Build the combined string from all strings except the one at skip_idx
+ * (SIZE_MAX keeps all of them) and swap it in on success.  On failure the
+ * object is unchanged. */
+static ares_status_t ares_dns_multistring_combine(ares_dns_multistring_t *strs,
+                                                  size_t skip_idx)
+{
+  ares_buf_t    *buf = ares_buf_create();
+  unsigned char *str;
+  size_t         len;
+  size_t         i;
+
+  if (buf == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  for (i = 0; i < ares_array_len(strs->strs); i++) {
+    const multistring_data_t *data = ares_array_at_const(strs->strs, i);
+    if (i == skip_idx) {
+      continue;
+    }
+    if (data == NULL ||
+        ares_buf_append(buf, data->data, data->len) != ARES_SUCCESS) {
+      ares_buf_destroy(buf);
+      return ARES_ENOMEM;
+    }
+  }
+
+  str = (unsigned char *)ares_buf_finish_str(buf, &len);
+  if (str == NULL) {
+    ares_buf_destroy(buf);
+    return ARES_ENOMEM;
+  }
+
+  ares_free(strs->cache_str);
+  strs->cache_str     = str;
+  strs->cache_str_len = len;
+  return ARES_SUCCESS;
+}
+
 void ares_dns_multistring_clear(ares_dns_multistring_t *strs)
 {
   if (strs == NULL) {
@@ -77,6 +116,10 @@ void ares_dns_multistring_clear(ares_dns_multistring_t *strs)
   while (ares_array_len(strs->strs)) {
     ares_array_remove_last(strs->strs);
   }
+
+  ares_free(strs->cache_str);
+  strs->cache_str     = NULL;
+  strs->cache_str_len = 0;
 }
 
 void ares_dns_multistring_destroy(ares_dns_multistring_t *strs)
@@ -86,46 +129,28 @@ void ares_dns_multistring_destroy(ares_dns_multistring_t *strs)
   }
   ares_dns_multistring_clear(strs);
   ares_array_destroy(strs->strs);
-  ares_free(strs->cache_str);
   ares_free(strs);
-}
-
-ares_status_t ares_dns_multistring_swap_own(ares_dns_multistring_t *strs,
-                                            size_t idx, unsigned char *str,
-                                            size_t len)
-{
-  multistring_data_t *data;
-
-  if (strs == NULL || str == NULL || len == 0) {
-    return ARES_EFORMERR;
-  }
-
-  strs->cache_invalidated = ARES_TRUE;
-
-  data = ares_array_at(strs->strs, idx);
-  if (data == NULL) {
-    return ARES_EFORMERR;
-  }
-
-  ares_free(data->data);
-  data->data = str;
-  data->len  = len;
-  return ARES_SUCCESS;
 }
 
 ares_status_t ares_dns_multistring_del(ares_dns_multistring_t *strs, size_t idx)
 {
-  if (strs == NULL) {
+  ares_status_t status;
+
+  if (strs == NULL || idx >= ares_array_len(strs->strs)) {
     return ARES_EFORMERR;
   }
 
-  strs->cache_invalidated = ARES_TRUE;
+  status = ares_dns_multistring_combine(strs, idx);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
 
   return ares_array_remove_at(strs->strs, idx);
 }
 
-ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
-                                           unsigned char *str, size_t len)
+/* Add a string without updating the combined string */
+static ares_status_t ares_dns_multistring_append(ares_dns_multistring_t *strs,
+                                                 unsigned char *str, size_t len)
 {
   multistring_data_t *data;
   ares_status_t       status;
@@ -133,8 +158,6 @@ ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
   if (strs == NULL) {
     return ARES_EFORMERR;
   }
-
-  strs->cache_invalidated = ARES_TRUE;
 
   /* NOTE: its ok to have an empty string added */
   if (str == NULL && len != 0) {
@@ -164,6 +187,26 @@ ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
   return ARES_SUCCESS;
 }
 
+ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
+                                           unsigned char *str, size_t len)
+{
+  ares_status_t status = ares_dns_multistring_append(strs, str, len);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  status = ares_dns_multistring_combine(strs, SIZE_MAX);
+  if (status != ARES_SUCCESS) {
+    /* The caller still owns str on failure */
+    multistring_data_t *data = ares_array_last(strs->strs);
+    if (data != NULL && str != NULL) {
+      data->data = NULL;
+    }
+    ares_array_remove_last(strs->strs);
+  }
+  return status;
+}
+
 size_t ares_dns_multistring_cnt(const ares_dns_multistring_t *strs)
 {
   if (strs == NULL) {
@@ -191,47 +234,13 @@ const unsigned char *
   return data->data;
 }
 
-const unsigned char *ares_dns_multistring_combined(ares_dns_multistring_t *strs,
-                                                   size_t                 *len)
+const unsigned char *
+  ares_dns_multistring_combined(const ares_dns_multistring_t *strs, size_t *len)
 {
-  ares_buf_t *buf = NULL;
-  size_t      i;
-
   if (strs == NULL || len == NULL) {
     return NULL;
   }
 
-  *len = 0;
-
-  /* Return cache if possible */
-  if (!strs->cache_invalidated) {
-    *len = strs->cache_str_len;
-    return strs->cache_str;
-  }
-
-  /* Clear cache */
-  ares_free(strs->cache_str);
-  strs->cache_str     = NULL;
-  strs->cache_str_len = 0;
-
-  buf = ares_buf_create();
-
-  for (i = 0; i < ares_array_len(strs->strs); i++) {
-    const multistring_data_t *data = ares_array_at_const(strs->strs, i);
-    if (data == NULL ||
-        ares_buf_append(buf, data->data, data->len) != ARES_SUCCESS) {
-      ares_buf_destroy(buf);
-      return NULL;
-    }
-  }
-
-  strs->cache_str =
-    (unsigned char *)ares_buf_finish_str(buf, &strs->cache_str_len);
-  if (strs->cache_str == NULL) {
-    ares_buf_destroy(buf);
-  } else {
-    strs->cache_invalidated = ARES_FALSE;
-  }
   *len = strs->cache_str_len;
   return strs->cache_str;
 }
@@ -286,7 +295,7 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
           break;
         }
       }
-      status = ares_dns_multistring_add_own(*strs, data, len);
+      status = ares_dns_multistring_append(*strs, data, len);
       if (status != ARES_SUCCESS) {
         ares_free(data);
         break;
@@ -297,6 +306,11 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
         break;
       }
     }
+  }
+
+  /* Build the combined string once, not once per string */
+  if (status == ARES_SUCCESS && strs != NULL) {
+    status = ares_dns_multistring_combine(*strs, SIZE_MAX);
   }
 
   if (status != ARES_SUCCESS && strs != NULL) {

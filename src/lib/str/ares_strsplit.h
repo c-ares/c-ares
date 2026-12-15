@@ -26,6 +26,25 @@
 #ifndef HEADER_CARES_STRSPLIT_H
 #define HEADER_CARES_STRSPLIT_H
 
+/*! Split a string on delms skipping empty or duplicate elements.
+ *
+ *  Tokens may contain validated UTF-8 in addition to printable ASCII (every
+ *  current consumer splits search domain lists, which may be IDN); input
+ *  containing no usable entries (NULL, empty, delimiters only, or invalid
+ *  UTF-8) succeeds with zero elements so callers can distinguish an empty or
+ *  unusable value from an allocation failure.
+ *
+ *  \param[in]  in      String to split. May be NULL or empty.
+ *  \param[in]  delms   String of characters to treat as a delimiter.
+ *  \param[out] elms    Allocated array of allocated string elements, or NULL
+ *                      when num_elm is zero. Free with ares_strsplit_free().
+ *  \param[out] num_elm Number of elements in elms.
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          on invalid arguments.
+ */
+ares_status_t ares_strsplit_status(const char *in, const char *delms,
+                                   char ***elms, size_t *num_elm);
+
 /* Split a string on delms skipping empty or duplicate elements.
  *
  * Tokens may contain validated UTF-8 in addition to printable ASCII (every

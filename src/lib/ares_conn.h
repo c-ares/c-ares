@@ -135,17 +135,17 @@ typedef enum {
 typedef struct {
   /*! starts at INITIAL, transitions as needed. */
   ares_cookie_state_t state;
-  /*! randomly-generate client cookie */
-  unsigned char       client[8];
+  /*! Cookie as sent: the 8-byte randomly generated client cookie followed by
+   *  the server cookie last received, if any (RFC 7873 section 4) */
+  unsigned char       value[40];
+  /*! 0 before a client cookie exists, otherwise 8 plus the server cookie
+   *  length */
+  size_t              value_len;
   /*! timestamp client cookie was generated, used for rotation purposes */
   ares_timeval_t      client_ts;
   /*! IP address last used for client to connect to server.  If this changes
    *  The client cookie gets invalidated */
   struct ares_addr    client_ip;
-  /*! Server Cookie last received, 8-32 bytes in length */
-  unsigned char       server[32];
-  /*! Length of server cookie on file. */
-  size_t              server_len;
   /*! Timestamp of last attempt to use cookies, but it was determined that the
    *  server didn't support them */
   ares_timeval_t      unsupported_ts;

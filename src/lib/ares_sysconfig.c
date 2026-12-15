@@ -51,6 +51,13 @@
 #  define MAX_DNS_PROPERTIES   8
 #endif
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  include <proto/exec.h>
+#  include <exec/lists.h>
+#  include <exec/nodes.h>
+#  include <bsdsocket/socketbasetags.h>
+#endif
+
 #if defined(CARES_USE_LIBRESOLV)
 #  include <resolv.h>
 #endif
@@ -133,12 +140,12 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
 static ares_status_t ares_init_sysconfig_riscos(const ares_channel_t *channel,
                                                 ares_sysconfig_t     *sysconfig)
 {
-  char         *line;
+  const char   *line;
   ares_status_t status = ARES_SUCCESS;
 
   /* Under RISC OS, name servers are listed in the
      system variable Inet$Resolvers, space separated. */
-  line = getenv("Inet$Resolvers");
+  line = ares_getenv("Inet$Resolvers");
   if (line) {
     char *resolvers = ares_strdup(line);
     char *pos;
@@ -165,6 +172,62 @@ static ares_status_t ares_init_sysconfig_riscos(const ares_channel_t *channel,
     ares_free(resolvers);
   }
 
+  return status;
+}
+#endif
+
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  ifndef __amigaos4__
+static struct Node *GetHead(struct List *list)
+{
+  struct Node *res = NULL;
+
+  if ((NULL != list) && (NULL != list->lh_Head->ln_Succ)) {
+    res = list->lh_Head;
+  }
+  return res;
+}
+
+static struct Node *GetSucc(struct Node *node)
+{
+  if (node->ln_Succ->ln_Succ == NULL) {
+    return NULL;
+  }
+  return node->ln_Succ;
+}
+#  endif
+
+static ares_status_t ares_init_sysconfig_amiga(const ares_channel_t *channel,
+                                               ares_sysconfig_t     *sysconfig)
+{
+  ares_status_t                status  = ARES_SUCCESS;
+  ULONG                        dnsapi  = 0;
+  struct List                 *dnslist = NULL;
+  struct DomainNameServerNode *node;
+
+  SocketBaseTags(SBTM_GETREF(SBTC_HAVE_DNS_API), (ULONG)&dnsapi, TAG_DONE);
+
+  /* Only some TCP/IP stacks, such as Roadshow, provide the DNS API in
+   * bsdsocket.library */
+  if (!dnsapi) {
+    return ARES_SUCCESS;
+  }
+
+  dnslist = ObtainDomainNameServerList();
+  if (dnslist == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (node = (struct DomainNameServerNode *)GetHead(dnslist); node != NULL;
+       node = (struct DomainNameServerNode *)GetSucc((struct Node *)node)) {
+    status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig,
+                                         node->dnsn_Address, ARES_TRUE);
+    if (status != ARES_SUCCESS) {
+      break;
+    }
+  }
+
+  ReleaseDomainNameServerList(dnslist);
   return status;
 }
 #endif
@@ -205,6 +268,7 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
   char         *domains;
   size_t        num_servers;
   ares_status_t status = ARES_EFILE;
+  ares_status_t dom_status;
 
   /* Use the Android connectivity manager to get a list
    * of DNS servers. As of Android 8 (Oreo) net.dns#
@@ -230,9 +294,13 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
     }
   }
 
-  domains            = ares_get_android_search_domains_list();
-  sysconfig->domains = ares_strsplit(domains, ", ", &sysconfig->ndomains);
+  domains    = ares_get_android_search_domains_list();
+  dom_status = ares_strsplit_status(domains, ", ", &sysconfig->domains,
+                                    &sysconfig->ndomains);
   ares_free(domains);
+  if (dom_status != ARES_SUCCESS) {
+    return dom_status;
+  }
 
 #  ifdef HAVE___SYSTEM_PROPERTY_GET
   /* Old way using the system property still in place as
@@ -335,9 +403,11 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
     domain_len = confstr(_CS_DOMAIN, domain, sizeof(domain));
     if (domain_len != 0) {
       ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
-      sysconfig->domains = ares_strsplit(domain, ", ", &sysconfig->ndomains);
-      if (sysconfig->domains == NULL) {
-        status = ARES_ENOMEM;
+      sysconfig->domains  = NULL;
+      sysconfig->ndomains = 0;
+      status = ares_strsplit_status(domain, ", ", &sysconfig->domains,
+                                    &sysconfig->ndomains);
+      if (status != ARES_SUCCESS) {
         goto done;
       }
     }
@@ -579,15 +649,19 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
   if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
     /* Make sure we duplicate first then replace so even if there is
      * ARES_ENOMEM, the channel stays in a good state */
-    char **temp =
-      ares_strsplit_duplicate(sysconfig->domains, sysconfig->ndomains);
+    size_t ndomains = sysconfig->ndomains;
+    char **temp;
+    if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
+      ndomains = ARES_MAX_SEARCH_DOMAINS;
+    }
+    temp = ares_strsplit_duplicate(sysconfig->domains, ndomains);
     if (temp == NULL) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
     ares_strsplit_free(channel->domains, channel->ndomains);
     channel->domains  = temp;
-    channel->ndomains = sysconfig->ndomains;
+    channel->ndomains = ndomains;
   }
 
   if (sysconfig->lookups && !(channel->optmask & ARES_OPT_LOOKUPS)) {
@@ -651,6 +725,8 @@ ares_status_t ares_init_by_sysconfig(ares_channel_t *channel)
   status = ares_init_sysconfig_mvs(channel, &sysconfig);
 #elif defined(__riscos__)
   status = ares_init_sysconfig_riscos(channel, &sysconfig);
+#elif defined(__amigaos__) || defined(__amigaos4__)
+  status = ares_init_sysconfig_amiga(channel, &sysconfig);
 #elif defined(WATT32)
   status = ares_init_sysconfig_watt32(channel, &sysconfig);
 #elif defined(ANDROID) || defined(__ANDROID__)
@@ -671,10 +747,13 @@ ares_status_t ares_init_by_sysconfig(ares_channel_t *channel)
     goto done;
   }
 
-  /* Environment is supposed to override sysconfig */
-  status = ares_init_by_environment(&sysconfig);
-  if (status != ARES_SUCCESS) {
-    goto done;
+  /* Environment is supposed to override sysconfig, unless the application
+   * asked for the environment to be ignored */
+  if (!(channel->flags & ARES_FLAG_NOENV)) {
+    status = ares_init_by_environment(&sysconfig);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
   }
 
   /* Search domains from any configuration source (registry, resolv.conf,

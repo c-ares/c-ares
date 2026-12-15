@@ -183,6 +183,32 @@ TEST_F(LibraryTest, DefaultQueryCacheNotSaved) {
   ares_destroy(channel);
 }
 
+// Search domains beyond the cap are ignored rather than failing init.
+TEST_F(LibraryTest, OptionsChannelCapsSearchDomains)
+{
+  struct ares_options      opts;
+  struct ares_options      saved;
+  int                      saved_optmask = 0;
+  ares_channel_t          *channel       = nullptr;
+  std::vector<std::string> names;
+  std::vector<char *>      domains;
+
+  names.reserve(100); /* domains points into names */
+  for (int i = 0; i < 100; i++) {
+    names.push_back("d" + std::to_string(i) + ".example");
+    domains.push_back(&names.back()[0]);
+  }
+  memset(&opts, 0, sizeof(opts));
+  opts.ndomains = (int)domains.size();
+  opts.domains  = domains.data();
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_DOMAINS));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_EQ(64, saved.ndomains);
+  EXPECT_EQ(std::string("d63.example"), saved.domains[63]);
+  ares_destroy_options(&saved);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, ChannelAllocFail) {
   ares_channel_t *channel;
   for (int ii = 1; ii <= 25; ii++) {
@@ -391,6 +417,53 @@ TEST_F(LibraryTest, EnvInit) {
   ares_destroy(channel);
 }
 
+static bool ChannelHasDomain(const ares_channel_t *channel, const char *domain)
+{
+  for (size_t i = 0; i < channel->ndomains; i++) {
+    if (strcmp(channel->domains[i], domain) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+TEST_F(LibraryTest, EnvInitNoEnv)
+{
+  ares_channel_t *channel = nullptr;
+  EnvValue        v1("LOCALDOMAIN", "this.is.local");
+  EnvValue        v2("RES_OPTIONS", "options ndots:7");
+
+  /* The environment is honored by default */
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  EXPECT_EQ(7, (int)channel->ndots);
+  EXPECT_TRUE(ChannelHasDomain(channel, "this.is.local"));
+  ares_destroy(channel);
+  channel = nullptr;
+
+  /* ... but not with ARES_FLAG_NOENV */
+  struct ares_options opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_NOENV;
+  EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_FLAGS));
+  EXPECT_NE(7, (int)channel->ndots);
+  EXPECT_FALSE(ChannelHasDomain(channel, "this.is.local"));
+
+#  ifndef CARES_SYMBOL_HIDING
+  /* and it stays ignored across a reinit */
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  /* The reinit runs on its own thread when threading is available, wait for
+   * it before looking at the result */
+  if (channel->reinit_thread != NULL) {
+    void *rv;
+    EXPECT_EQ(ARES_SUCCESS, ares_thread_join(channel->reinit_thread, &rv));
+    channel->reinit_thread = NULL;
+  }
+  EXPECT_NE(7, (int)channel->ndots);
+  EXPECT_FALSE(ChannelHasDomain(channel, "this.is.local"));
+#  endif
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, EnvInitBogusAttempts)
 {
   ares_channel_t *channel = nullptr;
@@ -427,6 +500,67 @@ TEST_F(LibraryTest, EnvInitModernOptions) {
   EXPECT_EQ(4, opts.tries);
 
   ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, EnvInitLocalDomainSearchList)
+{
+  /* resolv.conf(5): LOCALDOMAIN is a list of search domains, all of which must
+   * be used, not just the first.  glibc splits it on space or tab; LOCALDOMAIN
+   * doesn't go through the resolv.conf line handling that converts tabs. */
+  static const char *values[] = { "first.example.com second.example.com",
+                                  "first.example.com\tsecond.example.com" };
+  size_t             i;
+
+  for (i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(values[i]);
+    ares_channel_t *channel = nullptr;
+    EnvValue        v1("LOCALDOMAIN", values[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+    channel->optmask |= ARES_OPT_DOMAINS;
+
+    struct ares_options opts;
+    memset(&opts, 0, sizeof(opts));
+    int optmask = 0;
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+    EXPECT_EQ(2, opts.ndomains);
+    if (opts.ndomains == 2) {
+      EXPECT_EQ(std::string("first.example.com"), std::string(opts.domains[0]));
+      EXPECT_EQ(std::string("second.example.com"),
+                std::string(opts.domains[1]));
+    }
+    ares_destroy_options(&opts);
+    ares_destroy(channel);
+  }
+}
+
+// A LOCALDOMAIN with no usable entry carries no search domain.  It used to be
+// taken for an allocation failure, which makes ares_init_by_sysconfig() drop
+// the whole system resolver configuration: RES_OPTIONS, read right after it,
+// and the system servers were silently lost and the channel fell back to
+// 127.0.0.1 (or ARES_ENOSERVER with ARES_FLAG_NO_DFLT_SVR).
+TEST_F(LibraryTest, EnvInitEmptyLocalDomain)
+{
+  static const char *values[] = {
+    "",         /* empty */
+    " ",        /* whitespace only */
+    "\t",       /* a tab, which also separates entries */
+    ",",        /* delimiters only */
+    " ,\t ",    /* delimiters and whitespace */
+    "\xff\xfe", /* not UTF8 */
+    "a\x01b",   /* control byte */
+  };
+
+  for (size_t i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(i);
+    ares_channel_t *channel = nullptr;
+    EnvValue        v1("LOCALDOMAIN", values[i]);
+    EnvValue        v2("RES_OPTIONS", "options ndots:7");
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+    /* The rest of the environment was still applied */
+    EXPECT_EQ(7, (int)channel->ndots);
+    ares_destroy(channel);
+  }
 }
 
 TEST_F(LibraryTest, EnvInitAllocFail) {
@@ -476,6 +610,30 @@ TEST_F(DefaultChannelTest, SetSortlistVariants) {
   EXPECT_EQ(ARES_SUCCESS, ares_set_sortlist(channel_, "225.1.1.1"));
 }
 
+TEST_F(DefaultChannelTest, SetSortlistEmptyReplaces) {
+  // ares_set_sortlist(3) replaces the configured sortlist with the one given,
+  // so a string with no entries leaves the channel with no sortlist.  An
+  // empty string is not an allocation failure.
+  const char *empty[] = { "", " ", " ; " };
+
+  for (const char *sortstr : empty) {
+    struct ares_options opts;
+    int                 optmask = 0;
+
+    SCOPED_TRACE(std::string("sortstr \"") + sortstr + "\"");
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_sortlist(channel_, "1.2.3.0/24 1234::5678"));
+    EXPECT_EQ(ARES_SUCCESS, ares_set_sortlist(channel_, sortstr));
+
+    memset(&opts, 0, sizeof(opts));
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel_, &opts, &optmask));
+    EXPECT_NE(0, optmask & ARES_OPT_SORTLIST);
+    EXPECT_EQ(0, opts.nsort);
+    EXPECT_EQ(nullptr, opts.sortlist);
+    ares_destroy_options(&opts);
+  }
+}
+
 TEST_F(DefaultChannelTest, SetSortlistAllocFail) {
   for (int ii = 1; ii <= 3; ii++) {
     ClearFails();
@@ -507,7 +665,7 @@ TEST(Init, NoLibraryInit) {
 // The first source from the following list is used:
 //  - init_by_options(): explicitly specified values in struct ares_options
 //  - init_by_environment(): values from the environment:
-//     - LOCALDOMAIN -> search (single value)
+//     - LOCALDOMAIN -> search (space-separated list)
 //     - RES_OPTIONS -> options
 //  - init_by_resolv_conf(): values from various config files:
 //     - /etc/resolv.conf -> search, lookup, servers, sortlist, options
@@ -580,6 +738,32 @@ CONTAINED_TEST_F(LibraryTest, ContainerFullResolvInit,
 
   EXPECT_EQ(std::string("b"), std::string(channel->lookups));
   EXPECT_EQ(5, channel->ndots);
+
+  ares_destroy(channel);
+  return HasFailure();
+}
+
+// A "search" or "domain" line with no domain in it is not an allocation
+// failure.  It used to make the rest of resolv.conf be dropped, leaving the
+// channel with the loopback fallback server only.
+NameContentList emptysearch = {
+  { "/etc/resolv.conf", "nameserver 1.2.3.4\n"
+                        "search first.com\n"
+                        "search ,\n"
+                        "options ndots:5\n" }
+};
+
+CONTAINED_TEST_F(LibraryTest, ContainerEmptySearchInit, "myhostname",
+                 "mydomainname.org", emptysearch)
+{
+  ares_channel_t *channel = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  std::string actual   = GetNameServers(channel);
+  std::string expected = "1.2.3.4:53";
+  EXPECT_EQ(expected, actual);
+  EXPECT_EQ(5, channel->ndots);
+  EXPECT_EQ(0, channel->ndomains);
 
   ares_destroy(channel);
   return HasFailure();

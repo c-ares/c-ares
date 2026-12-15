@@ -49,8 +49,11 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
 {
   ares_status_t status = ARES_SUCCESS;
   const char   *name   = NULL;
-  char          dns0x20name[256];
-  unsigned char randdata[256 / 8];
+  /* A name is at most 255 octets on the wire, but its presentation form
+   * escapes each non-printable/reserved octet as "\DDD" (4 chars), so a valid
+   * name can require up to ~4 bytes per octet here. */
+  char          dns0x20name[ARES_MAX_NAME_ESCAPED_LEN + 1];
+  unsigned char randdata[(ARES_MAX_NAME_ESCAPED_LEN + 8) / 8];
   size_t        len;
   size_t        remaining_bits;
   size_t        total_bits;
@@ -150,8 +153,13 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
    * cache is actually on.  The send path may mutate query->query afterwards
    * -- the EDNS fallback strips its OPT record -- and a key derived from it
    * later would not match.  ares_init_options() always creates the cache
-   * object, so a zero maximum TTL is what "off" means. */
-  if (channel->qcache_max_ttl > 0) {
+   * object, so a zero maximum TTL is what "off" means.
+   *
+   * Only QUERY responses are cached.  The other opcodes are not identified by
+   * the question alone: an UPDATE (RFC 2136) also carries its prerequisites
+   * and changes in the update section. */
+  if (channel->qcache_max_ttl > 0 &&
+      ares_dns_record_get_opcode(dnsrec) == ARES_OPCODE_QUERY) {
     qcache_key = ares_qcache_calc_key(dnsrec);
     if (qcache_key == NULL) {
       callback(arg, ARES_ENOMEM, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
@@ -166,6 +174,14 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
       /* ARES_SUCCESS means we retrieved the cache, anything else is a critical
        * failure, all result in termination */
       ares_free(qcache_key);
+      /* The cached record carries the ID of the original response; report
+       * this request's unique ID instead, as the network path does. */
+      if (dnsrec_resp != NULL) {
+        ares_dns_record_set_id(dnsrec_resp, id);
+        if (qid) {
+          *qid = id;
+        }
+      }
       callback(arg, status, 0, dnsrec_resp);
       ares_dns_record_destroy(dnsrec_resp);
       return status;

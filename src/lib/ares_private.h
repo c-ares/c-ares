@@ -66,10 +66,7 @@
 #include "ares_punycode.h"
 #include "util/ares_uri.h"
 
-#ifndef HAVE_GETENV
-#  include "ares_getenv.h"
-#  define getenv(ptr) ares_getenv(ptr)
-#endif
+#include "ares_getenv.h"
 
 #define DEFAULT_TIMEOUT 2000 /* milliseconds */
 #define DEFAULT_TRIES   3
@@ -138,6 +135,12 @@ W32_FUNC const char *_w32_GetHostsFile(void);
  * long a server that failed for an extended period sorts behind other failed
  * servers once it comes back online. */
 #define SERVER_CONSEC_FAILURES_CAP 16
+
+/* Maximum number of search domains kept from any configuration source; the
+ * rest are ignored.  A lookup whose names are all answered from the query
+ * cache recurses once per search domain, so this bounds the stack depth.
+ * glibc historically allowed only 6 (MAXDNSRCH). */
+#define ARES_MAX_SEARCH_DOMAINS 64
 
 struct ares_query;
 typedef struct ares_query ares_query_t;
@@ -378,8 +381,8 @@ size_t ares_name_label_cnt(const char *name);
  *  \param[in]  channel   initialized ares channel
  *  \param[in]  name      initial name being searched
  *  \param[out] names     array of names to attempt, use ares_strsplit_free()
- *                        when no longer needed.
- *  \param[out] names_len number of names in array
+ *                        when no longer needed. NULL on failure.
+ *  \param[out] names_len number of names in array, zero on failure
  *  \return ARES_SUCCESS on success, otherwise one of the other error codes.
  */
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
@@ -501,7 +504,14 @@ ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,
 ares_bool_t ares_parse_port(const char *str, unsigned short *port,
                             ares_bool_t allow_zero);
 
-ares_status_t ares_cat_domain(const char *name, const char *domain, char **s);
+/*! Append a name and a search suffix.
+ *  \param[in] buf    Destination buffer.
+ *  \param[in] name   Name to qualify.
+ *  \param[in] domain Search suffix, or "." for the root.
+ *  \return ARES_SUCCESS or a c-ares error code.
+ */
+ares_status_t ares_cat_domain(ares_buf_t *buf, const char *name,
+                              const char *domain);
 ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
                                 struct ares_addrinfo_node *list_sentinel);
 
@@ -604,6 +614,19 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_callback_dnsrec callback, void *arg,
                                unsigned short *qid);
 
+/*! Same as ares_process_fds() except does not take a channel lock.  Use this
+ *  if a channel lock is already held.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ *  \param[in] events   Array of file descriptor events.
+ *  \param[in] nevents  Number of elements in \p events.
+ *  \param[in] flags    Flags from ares_process_flag_t.
+ *  \return ARES_SUCCESS, or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
+                                      const ares_fd_events_t *events,
+                                      size_t nevents, unsigned int flags);
+
 /* Same as ares_gethostbyaddr() except does not take a channel lock.  Use this
  * if a channel lock is already held */
 void ares_gethostbyaddr_nolock(ares_channel_t *channel, const void *addr,
@@ -638,18 +661,19 @@ ares_status_t ares_dns_name_parse(ares_buf_t *buf, char **name,
  *  flag is set, it will strictly validate the character set.
  *
  *  \param[in,out]  buf   Initialized buffer object to write name to
- *  \param[in,out]  list  Pointer passed by reference to maintain a list of
- *                        domain name to indexes used for name compression.
- *                        Pass NULL (not by reference) if name compression isn't
- *                        desired.  Otherwise the list will be automatically
- *                        created upon first entry.
+ *  \param[in,out]  ctx   Message write context holding the list of domain
+ *                        names to message offsets used for name compression,
+ *                        and the buffer offset at which the message starts.
+ *                        Pass NULL if name compression isn't desired.
+ *                        Otherwise the list will be automatically created upon
+ *                        first entry.
  *  \param[in]      validate_hostname Validate the hostname character set.
  *  \param[in]      name              Name to write out, it may have escape
  *                                    sequences.
  *  \return ARES_SUCCESS on success, most likely ARES_EBADNAME if the name is
  *          bad.
  */
-ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_llist_t **list,
+ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
 
@@ -730,6 +754,25 @@ void ares_server_state_dispatch(ares_channel_t *channel);
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
 
+/*! Return the number of leading bits two addresses of the same family have
+ *  in common.
+ *
+ *  \param[in] a  First address
+ *  \param[in] b  Second address, of the same family as a
+ *  \return Common prefix length in bits (0 to 32 for IPv4, 0 to 128 for IPv6).
+ *          0 if either address is NULL, the families differ, or the family is
+ *          neither AF_INET nor AF_INET6.
+ */
+size_t ares_addr_common_prefix_len(const struct ares_addr *a,
+                                   const struct ares_addr *b);
+
+/*! Check whether an address is inside a subnet.
+ *
+ *  \param[in] addr     Address to test
+ *  \param[in] subnet   Subnet base address, of the same family as addr
+ *  \param[in] netmask  Prefix length of the subnet in bits
+ *  \return ARES_TRUE if the first netmask bits of addr and subnet are equal
+ */
 ares_bool_t ares_subnet_match(const struct ares_addr *addr,
                               const struct ares_addr *subnet,
                               unsigned char           netmask);
@@ -789,6 +832,13 @@ size_t ares_metrics_server_timeout(const ares_server_t  *server,
 
 ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
                                 const ares_timeval_t *now);
+/*! Give a server a new client DNS cookie and drop the server cookie paired
+ *  with the old one, as the rotation timer does, keeping the cookie state.
+ *  Does nothing for a server that has no client cookie.
+ *
+ *  \param[in] server  Server whose cookie to reset
+ */
+void ares_cookie_reset_client(ares_server_t *server);
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
                                    ares_conn_t *conn, const ares_timeval_t *now,

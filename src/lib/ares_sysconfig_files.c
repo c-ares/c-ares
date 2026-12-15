@@ -233,6 +233,12 @@ ares_status_t ares_parse_sortlist(struct apattern **sortlist, size_t *nsort,
   *sortlist = NULL;
   *nsort    = 0;
 
+  /* An empty string is an empty sortlist.  ares_buf_create_const() rejects a
+   * zero length, which must not be reported as an allocation failure. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
   buf = ares_buf_create_const((const unsigned char *)str, ares_strlen(str));
   if (buf == NULL) {
     status = ARES_ENOMEM;
@@ -294,6 +300,8 @@ done:
 static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
                                    size_t max_domains)
 {
+  ares_status_t status;
+
   if (sysconfig->domains && sysconfig->ndomains > 0) {
     /* if we already have some domains present, free them first */
     ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
@@ -301,9 +309,12 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
     sysconfig->ndomains = 0;
   }
 
-  sysconfig->domains = ares_strsplit(str, ", ", &sysconfig->ndomains);
-  if (sysconfig->domains == NULL) {
-    return ARES_ENOMEM;
+  /* Tabs separate entries too: LOCALDOMAIN doesn't go through the resolv.conf
+   * line handling that converts tabs, and glibc splits it on space or tab. */
+  status = ares_strsplit_status(str, ", \t", &sysconfig->domains,
+                                &sysconfig->ndomains);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   /* Truncate if necessary */
@@ -329,6 +340,42 @@ static ares_status_t buf_fetch_string(ares_buf_t *buf, char *str,
   ares_buf_consume(buf, ares_buf_len(buf));
 
   status = ares_buf_tag_fetch_string(buf, str, str_len, ARES_BUF_CHARSET_UTF8);
+  return status;
+}
+
+/* Fetch the value of a resolv.conf line, which is the rest of the line up to
+ * an inline comment.  resolv.conf(5) separates values with spaces or tabs.  A
+ * tab is not printable so it fails validation, and not every option parser
+ * splits on it, so tabs are converted to spaces first. */
+static ares_status_t resolv_fetch_value(ares_buf_t *line, char *value,
+                                        size_t value_len)
+{
+  ares_status_t status;
+  ares_buf_t   *buf;
+
+  ares_buf_tag(line);
+  if (ares_buf_consume_until_charset(line, (const unsigned char *)"#;", 2,
+                                     ARES_FALSE) == 0) {
+    return ARES_ENOTFOUND;
+  }
+
+  buf = ares_buf_create();
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_tag_fetch_into_buf(line, buf);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  ares_buf_replace(buf, (const unsigned char *)"\t", 1,
+                   (const unsigned char *)" ", 1);
+
+  status = buf_fetch_string(buf, value, value_len);
+
+done:
+  ares_buf_destroy(buf);
   return status;
 }
 
@@ -428,6 +475,10 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
   }
 
   if (ares_streq(key, "ndots")) {
+    if (num != 2) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
     sysconfig->ndots = valint;
   } else if (ares_streq(key, "retrans") || ares_streq(key, "timeout")) {
     if (valint == 0) {
@@ -500,20 +551,23 @@ ares_status_t ares_init_by_environment(ares_sysconfig_t *sysconfig)
   const char   *res_options;
   ares_status_t status;
 
-  localdomain = getenv("LOCALDOMAIN");
+  localdomain = ares_getenv("LOCALDOMAIN");
   if (localdomain) {
     char *temp = ares_strdup(localdomain);
     if (temp == NULL) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    status = config_search(sysconfig, temp, 1);
+    /* resolv.conf(5): LOCALDOMAIN is a space-separated list of search domains
+     * that overrides the search keyword, so keep every entry (as glibc does)
+     * rather than only the first. */
+    status = config_search(sysconfig, temp, 0);
     ares_free(temp);
     if (status != ARES_SUCCESS) {
       return status;
     }
   }
 
-  res_options = getenv("RES_OPTIONS");
+  res_options = ares_getenv("RES_OPTIONS");
   if (res_options) {
     status = ares_sysconfig_set_options(sysconfig, res_options);
     if (status != ARES_SUCCESS) {
@@ -610,13 +664,9 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
 
   ares_buf_consume_whitespace(line, ARES_TRUE);
 
-  ares_buf_tag(line);
-  ares_buf_consume_until_charset(line, (const unsigned char *)"#;", 2,
-                                 ARES_FALSE);
-  status = ares_buf_tag_fetch_string(line, value, sizeof(value),
-                                     ARES_BUF_CHARSET_UTF8);
+  status = resolv_fetch_value(line, value, sizeof(value));
   if (status != ARES_SUCCESS) {
-    return ARES_SUCCESS;
+    return (status == ARES_ENOMEM) ? ARES_ENOMEM : ARES_SUCCESS;
   }
 
   ares_str_trim(value);
@@ -627,10 +677,10 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
   /* At this point we have a string option and a string value, both trimmed
    * of leading and trailing whitespace.  Lets try to evaluate them */
   if (ares_streq(option, "domain")) {
-    /* Domain is legacy, don't overwrite an existing config set by search */
-    if (sysconfig->domains == NULL) {
-      status = config_search(sysconfig, value, 1);
-    }
+    /* resolv.conf(5): domain is an obsolete name for search that takes a
+     * single entry.  The keywords are mutually exclusive and the last
+     * instance of either one wins, as with glibc, musl and the BSDs. */
+    status = config_search(sysconfig, value, 1);
   } else if (ares_streq(option, "lookup") ||
              ares_streq(option, "hostresorder")) {
     ares_buf_t *value_buf =

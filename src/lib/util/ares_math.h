@@ -45,8 +45,6 @@ typedef unsigned long long ares_uint64_t;
 ares_bool_t ares_is_64bit(void);
 size_t ares_round_up_pow2(size_t n);
 size_t ares_log2(size_t n);
-size_t ares_pow(size_t x, size_t y);
-size_t ares_count_digits(size_t n);
 size_t ares_count_hexdigits(size_t n);
 unsigned char ares_count_bits_u8(unsigned char x);
 
@@ -66,5 +64,16 @@ int ares_dns_ttl_as_int(unsigned int ttl);
  *  product to *res and returns ARES_FALSE.  On overflow returns ARES_TRUE and
  *  leaves *res untouched. */
 ares_bool_t ares_size_t_mul_overflow(size_t a, size_t b, size_t *res);
+
+/*! Add two size_t values, checking for overflow.  On success writes the sum
+ *  to *res and returns ARES_FALSE.  On overflow returns ARES_TRUE and leaves
+ *  *res untouched.
+ *
+ *  \param[in]  a    First addend
+ *  \param[in]  b    Second addend
+ *  \param[out] res  Receives a + b on success.  Untouched on overflow.
+ *  \return ARES_TRUE on overflow, ARES_FALSE on success
+ */
+ares_bool_t ares_size_t_add_overflow(size_t a, size_t b, size_t *res);
 
 #endif

@@ -132,6 +132,10 @@
 #  include <sys/socket.h>
 #endif
 
+#ifdef HAVE_PROTO_BSDSOCKET_H
+#  include <proto/bsdsocket.h>
+#endif
+
 /*
  * Arg 2 type for gethostname in case it hasn't been defined in config file.
  */
