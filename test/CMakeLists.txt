@@ -115,6 +115,7 @@ set_target_properties(ares_queryloop PROPERTIES COMPILE_PDB_NAME ares_queryloop.
 # register tests
 
 add_test(NAME arestest COMMAND $<TARGET_FILE:arestest>)
+add_test(NAME arestest_Setter COMMAND $<TARGET_FILE:arestest> --gtest_filter=Setter.*)
 
 file(GLOB_RECURSE FUZZINPUT_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/fuzzinput" "fuzzinput/*")
 add_test(
