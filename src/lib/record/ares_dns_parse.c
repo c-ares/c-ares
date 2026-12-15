@@ -532,7 +532,9 @@ static ares_status_t ares_dns_parse_rr_opt(ares_buf_t *buf, ares_dns_rr_t *rr,
       }
     }
 
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_OPT_OPTIONS, opt, val, len);
+    /* Append rather than set: an option code may repeat, e.g. several
+     * Extended DNS Errors (RFC 8914 section 3), and each must be kept */
+    status = ares_dns_rr_add_opt_own(rr, ARES_RR_OPT_OPTIONS, opt, val, len);
     if (status != ARES_SUCCESS) {
       ares_free(val);
       return status;

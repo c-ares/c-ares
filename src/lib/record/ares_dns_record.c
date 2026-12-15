@@ -1244,9 +1244,11 @@ ares_bool_t ares_dns_rr_get_opt_byid(const ares_dns_rr_t *dns_rr,
     return ARES_FALSE;
   }
 
+  /* An EDNS option code may appear more than once (RFC 8914 section 3), a
+   * lookup by id returns the last occurrence */
   cnt = ares_array_len(*opts);
-  for (i = 0; i < cnt; i++) {
-    optptr = ares_array_at(*opts, i);
+  for (i = cnt; i > 0; i--) {
+    optptr = ares_array_at(*opts, i - 1);
     if (optptr == NULL) {
       return ARES_FALSE;
     }
@@ -1255,7 +1257,7 @@ ares_bool_t ares_dns_rr_get_opt_byid(const ares_dns_rr_t *dns_rr,
     }
   }
 
-  if (i >= cnt || optptr == NULL) {
+  if (i == 0 || optptr == NULL) {
     return ARES_FALSE;
   }
 
@@ -1586,10 +1588,73 @@ done:
   return ARES_SUCCESS;
 }
 
+ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t    *dns_rr,
+                                      ares_dns_rr_key_t key, unsigned short opt,
+                                      unsigned char *val, size_t val_len)
+{
+  ares_array_t     **options;
+  ares_dns_optval_t *optptr = NULL;
+  ares_status_t      status;
+
+  /* Only EDNS options may repeat, SvcParamKeys must be unique (RFC 9460
+   * section 2.2) */
+  if (key != ARES_RR_OPT_OPTIONS) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+  if (options == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  if (*options == NULL) {
+    *options =
+      ares_array_create(sizeof(ares_dns_optval_t), ares_dns_opt_free_cb);
+    if (*options == NULL) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  status = ares_array_insert_last((void **)&optptr, *options);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  optptr->opt     = opt;
+  optptr->val     = val;
+  optptr->val_len = val_len;
+  return ARES_SUCCESS;
+}
+
+/* Remove every occurrence of option opt, or every one but the first if
+ * keep_first is set.  Returns the number of occurrences found. */
+static size_t ares_dns_opts_remove(ares_array_t *options, unsigned short opt,
+                                   ares_bool_t keep_first)
+{
+  size_t idx   = 0;
+  size_t found = 0;
+
+  while (idx < ares_array_len(options)) {
+    const ares_dns_optval_t *optptr = ares_array_at_const(options, idx);
+
+    if (optptr != NULL && optptr->opt == opt) {
+      found++;
+      if ((!keep_first || found > 1) &&
+          ares_array_remove_at(options, idx) == ARES_SUCCESS) {
+        continue;
+      }
+    }
+    idx++;
+  }
+
+  return found;
+}
+
 ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
                                   unsigned short opt, const unsigned char *val,
                                   size_t val_len)
 {
+  ares_array_t **options;
   unsigned char *temp = NULL;
   ares_status_t  status;
 
@@ -1614,19 +1679,24 @@ ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
   status = ares_dns_rr_set_opt_own(dns_rr, key, opt, temp, val_len);
   if (status != ARES_SUCCESS) {
     ares_free(temp);
+    return status;
   }
 
-  return status;
+  /* A parsed message may repeat an EDNS option code (RFC 8914 section 3).
+   * The first occurrence now holds the new value, so drop the others. */
+  options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+  if (options != NULL && *options != NULL) {
+    ares_dns_opts_remove(*options, opt, ARES_TRUE);
+  }
+
+  return ARES_SUCCESS;
 }
 
 ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
                                        ares_dns_rr_key_t key,
                                        unsigned short    opt)
 {
-  ares_array_t           **options;
-  const ares_dns_optval_t *optptr;
-  size_t                   idx;
-  size_t                   cnt;
+  ares_array_t **options;
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_OPT) {
     return ARES_EFORMERR;
@@ -1642,18 +1712,13 @@ ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
     return ARES_SUCCESS;
   }
 
-  cnt = ares_array_len(*options);
-  for (idx = 0; idx < cnt; idx++) {
-    optptr = ares_array_at_const(*options, idx);
-    if (optptr == NULL) {
-      return ARES_ENOTFOUND;
-    }
-    if (optptr->opt == opt) {
-      return ares_array_remove_at(*options, idx);
-    }
+  /* Remove every occurrence, an EDNS option code may repeat (RFC 8914
+   * section 3) */
+  if (ares_dns_opts_remove(*options, opt, ARES_FALSE) == 0) {
+    return ARES_ENOTFOUND;
   }
 
-  return ARES_ENOTFOUND;
+  return ARES_SUCCESS;
 }
 
 char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
