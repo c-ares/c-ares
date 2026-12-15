@@ -1156,6 +1156,7 @@ ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,
   ares_status_t               status  = ARES_ENOTFOUND;
   struct ares_addrinfo_cname *cnames  = NULL;
   struct ares_addrinfo_node  *ainodes = NULL;
+  struct ares_addrinfo_node  *aitail  = NULL;
   ares_llist_node_t          *node;
 
   switch (family) {
@@ -1191,7 +1192,7 @@ ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,
       continue;
     }
 
-    status = ares_append_ai_node(addr.family, port, 0, ptr, &ainodes);
+    status = ares_append_ai_node(addr.family, port, 0, ptr, &ainodes, &aitail);
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
     }

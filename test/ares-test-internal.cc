@@ -94,6 +94,43 @@ TEST_F(LibraryTest, StringLength) {
   }
 }
 
+TEST_F(LibraryTest, AppendAddrinfoNodeTail)
+{
+  struct ares_addrinfo_node *head = NULL;
+  struct ares_addrinfo_node *tail = NULL;
+  struct ares_addrinfo_node *node;
+  int                        count;
+  int                        i;
+
+  for (i = 0; i < 5; i++) {
+    node = ares_append_addrinfo_node_tail(&head, &tail);
+    ASSERT_NE(nullptr, node);
+    EXPECT_EQ(node, tail);
+    node->ai_family = AF_INET;
+  }
+
+  count = 0;
+  for (node = head; node != NULL; node = node->ai_next) {
+    count++;
+  }
+  EXPECT_EQ(5, count);
+  EXPECT_NE(nullptr, tail);
+  EXPECT_EQ(nullptr, tail->ai_next);
+
+  ares_freeaddrinfo_nodes(head);
+
+  /* Without a tail pointer the append still links onto the end. */
+  head = NULL;
+  ASSERT_NE(nullptr, ares_append_addrinfo_node(&head));
+  ASSERT_NE(nullptr, ares_append_addrinfo_node(&head));
+  count = 0;
+  for (node = head; node != NULL; node = node->ai_next) {
+    count++;
+  }
+  EXPECT_EQ(2, count);
+  ares_freeaddrinfo_nodes(head);
+}
+
 TEST_F(LibraryTest, StringLengthNullPointer) {
   EXPECT_EQ(ares_strlen(NULL), 0);
   EXPECT_EQ(ares_strnlen(NULL, 0), 0);
