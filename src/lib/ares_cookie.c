@@ -150,11 +150,20 @@
  *    `ares_dns_record_t` so no need to manually do this). Send request to
  *    server.
  * 9. Evaluate response:
- *     1. If invalid EDNS OPT cookie (10) length sent back in response (valid
- *        length is 16-40), or bad client cookie value (validate first 8 bytes
- *        against `query.client_cookie` not `cookie.client`), **drop response**
- *        as if it hadn't been received.  This is likely a spoofing attack.
- *        Wait for valid response up to normal response timeout.
+ *     1. If invalid EDNS OPT cookie (10) length sent back in response (less
+ *        than 8 or more than 40), or bad client cookie value (validate first 8
+ *        bytes against `query.client_cookie` not `cookie.client`), **drop
+ *        response** as if it hadn't been received.  This is likely a spoofing
+ *        attack.  Wait for valid response up to normal response timeout.
+ *        - RFC 7873 section 5.2.2 defines the valid lengths as 8 (client
+ *          cookie only, no server cookie) or 16 to 40 (client cookie plus an
+ *          8 to 32 byte server cookie).  An 8 byte option is legal and is
+ *          handled as if no server cookie was returned (step 4 below).
+ *        - We are deliberately lenient and also accept 9 to 15 bytes once the
+ *          client cookie matches, treating the rest as the server cookie.
+ *          Rejecting them would stop no attacker: the client cookie check
+ *          (RFC 7873 section 5.3) is what defeats spoofing, since an off-path
+ *          attacker can't know our client cookie.
  *     2. If a EDNS OPT cookie (10) server cookie is returned:
  *         - set `cookie.unsupported_ts` to zero and `cookie.state = SUPPORTED`.
  *           We can confirm this server supports cookies based on the existence
@@ -175,7 +184,8 @@
  *             `try_count` as a `BAD_COOKIE` reply isn't a normal try failure.
  *             This should end up going all the way back to step 1 on the next
  *             attempt.
- *     4. If EDNS OPT cookie (10) is **NOT** returned in the response:
+ *     4. If EDNS OPT cookie (10) is **NOT** returned in the response, or it
+ *        only contains the client cookie (8 bytes, no server cookie):
  *         - If `cookie.state == SUPPORTED`
  *           - if `cookie.unsupported_ts` is zero, set to the current timestamp.
  *           - Drop the response, wait for a valid response to be returned
