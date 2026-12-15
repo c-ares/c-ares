@@ -227,15 +227,17 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
      */
 #ifdef HAVE_GETHOSTNAME
     if (niquery->flags & ARES_NI_NOFQDN) {
-      char        buf[255] = "";
-      const char *domain;
+      char                 buf[255] = "";
+      const unsigned char *domain;
       if (gethostname(buf, (GETHOSTNAME_TYPE_ARG2)sizeof(buf)) != 0) {
         buf[0] = '\0';
       }
       buf[sizeof(buf) - 1] = '\0';
-      if ((domain = strchr(buf, '.')) != NULL &&
-          ares_str_caseendswith(host->h_name, domain)) {
-        host->h_name[ares_strlen(host->h_name) - ares_strlen(domain)] = 0;
+      /* Our domain is everything from the first dot of our own name on */
+      domain = ares_memmem((const unsigned char *)buf, ares_strlen(buf),
+                           (const unsigned char *)".", 1);
+      if (domain != NULL) {
+        ares_str_casestrip_suffix(host->h_name, (const char *)domain);
       }
     }
 #endif
@@ -358,35 +360,29 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
   int is_ll;
   int is_mcll;
 #  endif
-  char   tmpbuf[IF_NAMESIZE + 2];
-  size_t bufl;
-
-  tmpbuf[0] = '%';
+  char tmpbuf[IF_NAMESIZE + 2] = "%";
+  char scope[IF_NAMESIZE + 1];
 
 #  ifdef HAVE_IF_INDEXTONAME
   is_ll   = IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr);
   is_mcll = IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr);
   if ((flags & ARES_NI_NUMERICSCOPE) || (!is_ll && !is_mcll)) {
-    snprintf(&tmpbuf[1], sizeof(tmpbuf) - 1, "%lu",
-             (unsigned long)addr6->sin6_scope_id);
+    snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   } else {
-    if (if_indextoname(addr6->sin6_scope_id, &tmpbuf[1]) == NULL) {
-      snprintf(&tmpbuf[1], sizeof(tmpbuf) - 1, "%lu",
+    if (if_indextoname(addr6->sin6_scope_id, scope) == NULL) {
+      snprintf(scope, sizeof(scope), "%lu",
                (unsigned long)addr6->sin6_scope_id);
     }
   }
 #  else
-  snprintf(&tmpbuf[1], sizeof(tmpbuf) - 1, "%lu",
-           (unsigned long)addr6->sin6_scope_id);
+  snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   (void)flags;
 #  endif
-  tmpbuf[IF_NAMESIZE + 1] = '\0';
-  bufl                    = ares_strlen(buf);
+  scope[IF_NAMESIZE] = '\0';
 
-  if (bufl + ares_strlen(tmpbuf) < buflen) {
-    /* only append the scopeid string if it fits in the target buffer */
-    ares_strcpy(&buf[bufl], tmpbuf, buflen - bufl);
-  }
+  ares_str_append(tmpbuf, scope, sizeof(tmpbuf));
+  /* Only append the scope id if all of it fits in the target buffer */
+  ares_str_append(buf, tmpbuf, buflen);
 }
 #endif
 

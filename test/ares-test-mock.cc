@@ -3106,6 +3106,210 @@ TEST_P(MockChannelTest, GetHostByAddrIPv6)
   EXPECT_EQ("host.example", result.host_.name_);
 }
 
+TEST_P(MockChannelTest, GetNameInfoNumericAndService)
+{
+  struct sockaddr_in  sa4;
+  struct sockaddr_in6 sa6;
+
+  memset(&sa4, 0, sizeof(sa4));
+  sa4.sin_family = AF_INET;
+  sa4.sin_port   = htons(53);
+  ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+  memset(&sa6, 0, sizeof(sa6));
+  sa6.sin6_family = AF_INET6;
+  sa6.sin6_port   = htons(8080);
+  ASSERT_EQ(1, ares_inet_pton(AF_INET6, "2001:db8::1", &sa6.sin6_addr));
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+  sa6.sin6_scope_id = 42;
+#endif
+
+  /* Numeric IPv4 + numeric service */
+  {
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICHOST | ARES_NI_NUMERICSERV,
+                     NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("192.0.2.1", result.node_);
+    EXPECT_EQ("53", result.service_);
+  }
+
+  /* Numeric IPv6 + numeric scope + numeric service */
+  {
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa6, sizeof(sa6),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICHOST | ARES_NI_NUMERICSERV |
+                       ARES_NI_NUMERICSCOPE,
+                     NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+    EXPECT_EQ("2001:db8::1%42", result.node_);
+#else
+    EXPECT_EQ("2001:db8::1", result.node_);
+#endif
+    EXPECT_EQ("8080", result.service_);
+  }
+
+  /* Service-only lookup (port 53 and port 0) */
+  {
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICSERV,
+                     NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("", result.node_);
+    EXPECT_EQ("53", result.service_);
+  }
+  {
+    struct sockaddr_in sa4_noport = sa4;
+    NameInfoResult     result;
+    sa4_noport.sin_port = 0;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4_noport,
+                     sizeof(sa4_noport),
+                     ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICSERV,
+                     NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("", result.node_);
+    EXPECT_EQ("", result.service_);
+  }
+
+  /* Invalid flags and invalid sockaddr length */
+  {
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_NUMERICHOST |
+                       ARES_NI_NAMEREQD,
+                     NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_EBADFLAGS, result.status_);
+  }
+  {
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, 1,
+                     ARES_NI_LOOKUPHOST | ARES_NI_NUMERICHOST,
+                     NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_ENOTIMP, result.status_);
+  }
+
+  /* Numeric formatting must not allocate, so it still succeeds when the
+   * first allocation would fail. */
+  {
+    NameInfoResult result;
+    SetAllocFail(1);
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa6, sizeof(sa6),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICHOST | ARES_NI_NUMERICSERV |
+                       ARES_NI_NUMERICSCOPE,
+                     NameInfoCallback, &result);
+    ClearFails();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("8080", result.service_);
+  }
+  {
+    NameInfoResult result;
+    SetAllocFail(1);
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICSERV,
+                     NameInfoCallback, &result);
+    ClearFails();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("53", result.service_);
+  }
+}
+
+TEST_P(MockChannelTest, GetNameInfoMockPTRAndFallback)
+{
+  /* PTR success with ARES_NI_NOFQDN + numeric service */
+  {
+    const char *ptr_name = "1.2.0.192.in-addr.arpa";
+    std::string fqdn     = "host.example";
+    std::string expected = "host.example";
+#ifdef HAVE_GETHOSTNAME
+    char hbuf[255];
+    memset(hbuf, 0, sizeof(hbuf));
+    if (gethostname(hbuf, (GETHOSTNAME_TYPE_ARG2)(sizeof(hbuf) - 1)) == 0) {
+      const char *dot = strchr(hbuf, '.');
+      if (dot != nullptr && dot[1] != '\0' && dot[strlen(dot) - 1] != '.') {
+        fqdn     = std::string("myhost") + dot;
+        expected = "myhost";
+      }
+    }
+#endif
+    DNSPacket reply;
+    reply.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(ptr_name, T_PTR))
+      .add_answer(new DNSPtrRR(ptr_name, 60, fqdn));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV | ARES_NI_NOFQDN,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(expected, result.node_);
+    EXPECT_EQ("53", result.service_);
+  }
+
+  /* PTR NXDOMAIN falls back to numeric IPv6 + scope ID + service */
+  {
+    const char *ptr_name =
+      "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0."
+      "0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
+    DNSPacket reply;
+    reply.set_response()
+      .set_aa()
+      .set_rcode(NXDOMAIN)
+      .add_question(new DNSQuestion(ptr_name, T_PTR));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in6 sa6;
+    memset(&sa6, 0, sizeof(sa6));
+    sa6.sin6_family = AF_INET6;
+    sa6.sin6_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET6, "2001:db8::1", &sa6.sin6_addr));
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+    sa6.sin6_scope_id = 7;
+#endif
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa6, sizeof(sa6),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV | ARES_NI_NUMERICSCOPE,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+    EXPECT_EQ("2001:db8::1%7", result.node_);
+#else
+    EXPECT_EQ("2001:db8::1", result.node_);
+#endif
+    EXPECT_EQ("53", result.service_);
+  }
+}
+
 TEST_P(MockChannelTest, CancelImmediateGetHostByAddr) {
   HostResult result;
   struct in_addr addr;

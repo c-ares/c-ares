@@ -189,6 +189,45 @@ TEST_F(LibraryTest, StrCaseEndsWith)
   EXPECT_FALSE(ares_str_caseendswith("foo", "foobar"));
 }
 
+TEST_F(LibraryTest, StrCaseStripSuffix)
+{
+  char name[32];
+
+  ares_strcpy(name, "host.Example.COM", sizeof(name));
+  EXPECT_TRUE(ares_str_casestrip_suffix(name, ".example.com"));
+  EXPECT_STREQ("host", name);
+
+  ares_strcpy(name, "host.example.org", sizeof(name));
+  EXPECT_FALSE(ares_str_casestrip_suffix(name, ".example.com"));
+  EXPECT_STREQ("host.example.org", name);
+
+  ares_strcpy(name, ".example.com", sizeof(name));
+  EXPECT_TRUE(ares_str_casestrip_suffix(name, ".example.com"));
+  EXPECT_STREQ("", name);
+
+  ares_strcpy(name, "com", sizeof(name));
+  EXPECT_FALSE(ares_str_casestrip_suffix(name, ".example.com"));
+  EXPECT_FALSE(ares_str_casestrip_suffix(name, ""));
+  EXPECT_FALSE(ares_str_casestrip_suffix(name, NULL));
+  EXPECT_FALSE(ares_str_casestrip_suffix(NULL, ".com"));
+  EXPECT_STREQ("com", name);
+}
+
+TEST_F(LibraryTest, StrAppend)
+{
+  char buf[8] = "fe80";
+
+  EXPECT_TRUE(ares_str_append(buf, "%12", sizeof(buf)));
+  EXPECT_STREQ("fe80%12", buf);
+  /* Exactly full: one more byte does not fit, and buf is left alone */
+  EXPECT_FALSE(ares_str_append(buf, "x", sizeof(buf)));
+  EXPECT_STREQ("fe80%12", buf);
+  EXPECT_TRUE(ares_str_append(buf, "", sizeof(buf)));
+  EXPECT_TRUE(ares_str_append(buf, NULL, sizeof(buf)));
+  EXPECT_FALSE(ares_str_append(NULL, "x", sizeof(buf)));
+  EXPECT_FALSE(ares_str_append(buf, "x", 0));
+}
+
 // The process locale must not change how names compare (RFC 4343, section 3).
 // glibc's Turkish and Azeri locales do not fold 'I' to 'i', and macOS folds
 // the Latin-1 letters 0xC0-0xDE in every UTF-8 locale, so libc strcasecmp()
