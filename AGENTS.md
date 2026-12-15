@@ -35,6 +35,13 @@ ninja -C build
 ```
 
 - Always filter tests (full suite is slow; `-*Live*` skips network).
+- For warnings as errors, add `-DCARES_WERROR=ON`.  Never put `-Werror`
+  in `CMAKE_C_FLAGS`: CMake's feature checks then fail and the build
+  detects the wrong platform features.
+- Tests do not fail on leaks by themselves.  When a change allocates,
+  frees, or hands over memory, run the affected tests under a leak
+  checker: ASAN or valgrind on Linux.  On macOS, ASAN usually does not
+  detect leaks; prefix the test command with `leaks --atExit --`.
 - Both CMake and autotools must keep working; add new files to
   `src/lib/Makefile.inc`.
 - CI is wide: -Werror on modern toolchains, ASAN/UBSAN/valgrind/
