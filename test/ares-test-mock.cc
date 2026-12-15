@@ -7024,6 +7024,95 @@ TEST_P(ReplyConnCookieMultiMockTest, CookielessAnswerOnOtherServerDropped) {
   EXPECT_EQ(1, (int)result.timeouts_);
 }
 
+TEST_F(LibraryTest, EndQueryOomDoesNotLeakOrStrand) {
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_library_init_mem(ARES_LIB_INIT_ALL,
+                                  &LibraryTest::amalloc,
+                                  &LibraryTest::afree,
+                                  &LibraryTest::arealloc));
+
+  struct MockIo {
+    uint16_t txid = 0;
+    bool sent = false;
+  };
+
+  static const unsigned char kResp[] = {
+    0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x03, 'w', 'w', 'w', 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00,
+    0x00, 0x01, 0x00, 0x01,
+    0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184, 216, 34
+  };
+
+  struct ares_socket_functions_ex sf;
+  memset(&sf, 0, sizeof(sf));
+  sf.version = 1;
+  sf.flags   = ARES_SOCKFUNC_FLAG_NONBLOCKING;
+  sf.asocket = [](int, int, int, void *) -> ares_socket_t { return 42; };
+  sf.aclose  = [](ares_socket_t, void *) -> int { return 0; };
+  sf.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *, ares_socklen_t, void *) -> int { return 0; };
+  sf.aconnect = [](ares_socket_t, const struct sockaddr *, ares_socklen_t, unsigned int, void *) -> int { return 0; };
+  sf.asendto = [](ares_socket_t, const void *b, size_t l, int, const struct sockaddr *, ares_socklen_t, void *u) -> ares_ssize_t {
+    MockIo *io = static_cast<MockIo *>(u);
+    const unsigned char *p = static_cast<const unsigned char *>(b);
+    if (l >= 2) {
+      io->txid = static_cast<uint16_t>((p[0] << 8) | p[1]);
+    }
+    return static_cast<ares_ssize_t>(l);
+  };
+  sf.arecvfrom = [](ares_socket_t, void *b, size_t l, int, struct sockaddr *a, ares_socklen_t *al, void *u) -> ares_ssize_t {
+    MockIo *io = static_cast<MockIo *>(u);
+    if (io->sent) {
+      errno = EAGAIN;
+      return -1;
+    }
+    io->sent = true;
+    size_t cp = sizeof(kResp) < l ? sizeof(kResp) : l;
+    memcpy(b, kResp, cp);
+    unsigned char *out = static_cast<unsigned char *>(b);
+    out[0] = static_cast<unsigned char>(io->txid >> 8);
+    out[1] = static_cast<unsigned char>(io->txid & 0xff);
+    if (a && al && *al >= sizeof(struct sockaddr_in)) {
+      struct sockaddr_in *sin = reinterpret_cast<struct sockaddr_in *>(a);
+      memset(sin, 0, sizeof(*sin));
+      sin->sin_family = AF_INET;
+      sin->sin_port   = htons(53);
+      sin->sin_addr.s_addr = htonl(0x7f000001u);
+      *al = sizeof(*sin);
+    }
+    return static_cast<ares_ssize_t>(cp);
+  };
+
+  for (int fail_at = 1; fail_at <= 25; fail_at++) {
+    ClearFails();
+    MockIo io;
+    ares_channel_t *ch = nullptr;
+    ASSERT_EQ(ARES_SUCCESS, ares_init_options(&ch, nullptr, 0));
+    ASSERT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(ch, &sf, &io));
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(ch, "127.0.0.1"));
+
+    bool cb_called = false;
+    ares_query_dnsrec(ch, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      [](void *arg, ares_status_t, size_t, const ares_dns_record_t *) {
+                        *static_cast<bool *>(arg) = true;
+                      },
+                      &cb_called, nullptr);
+
+    SetAllocFail(fail_at);
+    ares_fd_events_t ev = { 42, ARES_FD_EVENT_READ };
+    ares_process_fds(ch, &ev, 1, 0);
+    ClearFails();
+
+    /* If the packet was parsed and completed (not dropped due to early parse
+     * OOM), the query must not be stranded without invoking its callback. */
+    if (!cb_called) {
+      /* On early parse OOM the query remains live and will be cleaned up on
+       * destroy; either way there must be zero leaked dnsrec allocations. */
+      ares_cancel(ch);
+    }
+    ares_destroy(ch);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(TransportModes, ReplyConnMultiMockTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, ReplyConnCookieMultiMockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);

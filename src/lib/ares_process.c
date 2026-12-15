@@ -679,6 +679,7 @@ static ares_status_t
                           ares_status_t status, ares_dns_record_t *dnsrec)
 {
   ares_requeue_t entry;
+  ares_status_t  rc;
 
   if (*requeue == NULL) {
     *requeue = ares_array_create(sizeof(ares_requeue_t), NULL);
@@ -687,15 +688,19 @@ static ares_status_t
     }
   }
 
-  ares_query_remove_from_conn(query);
-
   entry.type   = type;
   entry.qid    = query->qid;
   entry.serial = query->serial;
   entry.server = server;
   entry.status = status;
   entry.dnsrec = dnsrec;
-  return ares_array_insertdata_last(*requeue, &entry);
+  rc           = ares_array_insertdata_last(*requeue, &entry);
+  if (rc != ARES_SUCCESS) {
+    return rc;
+  }
+
+  ares_query_remove_from_conn(query);
+  return ARES_SUCCESS;
 }
 
 static ares_status_t ares_append_requeue(ares_array_t **requeue,
@@ -1910,8 +1915,8 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
   ares_metrics_record(query, server, status, dnsrec);
 
   /* Delay calling the query callback */
-  if (requeue != NULL) {
-    ares_append_endqueue(requeue, query, status, dnsrec);
+  if (requeue != NULL &&
+      ares_append_endqueue(requeue, query, status, dnsrec) == ARES_SUCCESS) {
     return;
   }
 
@@ -1928,6 +1933,9 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
   /* Invoke the callback. */
   query->callback(query->arg, status, query->timeouts, dnsrec);
   ares_free_query(query);
+  if (requeue != NULL) {
+    ares_dns_record_destroy(dnsrec);
+  }
 
   /* Check and notify if no other queries are enqueued on the channel.  This
    * must come after the callback and freeing the query for 2 reasons.
