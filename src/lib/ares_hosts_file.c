@@ -891,11 +891,23 @@ static ares_bool_t ares_hosts_expired(const char              *filename,
    * size, inode, or device (builds that normalize file times, or a symlink
    * retargeted to a different filesystem).  Compare the identity only when
    * it could be read. */
-  if (ident.valid &&
-      (!hf->ident.valid || ident.mtime != hf->ident.mtime ||
-       ident.size != hf->ident.size || ident.ino != hf->ident.ino ||
-       ident.dev != hf->ident.dev)) {
+  if (ident.valid && !hf->ident.valid) {
     return ARES_TRUE;
+  }
+
+  if (ident.valid && hf->ident.valid) {
+    /* Both identities are known, so any change in them means the file was
+     * replaced.  With the identity unchanged, the only edit it can miss is
+     * one made in the same second as the parse that kept the size and
+     * inode, so re-read only then.  Testing for equality rather than "mtime
+     * is not older than the parse" keeps a file dated in the future (clock
+     * skew, a device booted before its clock was set, preserved timestamps)
+     * from being re-read on every lookup. */
+    if (ident.mtime != hf->ident.mtime || ident.size != hf->ident.size ||
+        ident.ino != hf->ident.ino || ident.dev != hf->ident.dev) {
+      return ARES_TRUE;
+    }
+    return (hf->ts == ident.mtime) ? ARES_TRUE : ARES_FALSE;
   }
 
   /* Expire every 60s if we can't get a time */
