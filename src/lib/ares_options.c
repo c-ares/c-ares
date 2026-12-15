@@ -334,7 +334,9 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
     /* Apparently some integrations were passing -1 to tell c-ares to use
      * the default instead of just omitting the optmask */
     if (options->timeout > 0) {
-      /* Convert to milliseconds */
+      /* Convert to milliseconds.  No overflow guard on purpose: wrapping needs
+       * a timeout over ~49 days, which only the caller can set, and each try is
+       * capped at 5s unless maxtimeout is set. */
       optmask          |= ARES_OPT_TIMEOUTMS;
       channel->timeout  = (unsigned int)options->timeout * 1000;
     }

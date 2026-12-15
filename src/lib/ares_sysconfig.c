@@ -560,6 +560,9 @@ static ares_status_t
  * that is extremely high (5s) */
 #  ifndef __APPLE__
     if (res.retrans > 0) {
+      /* No overflow guard on purpose: wrapping needs a timeout over ~49 days,
+       * which only local configuration can set, and each try is capped at 5s
+       * unless maxtimeout is set. */
       sysconfig->timeout_ms = (unsigned int)res.retrans * 1000;
     }
 #  endif
