@@ -397,23 +397,19 @@ static void print_opt_u32_list(const unsigned char *val, size_t val_len)
   }
 }
 
-static ares_bool_t adig_isprint(int ch)
-{
-  if (ch >= 0x20 && ch <= 0x7E) {
-    return ARES_TRUE;
-  }
-  return ARES_FALSE;
-}
-
-/* Write a byte range, rendering anything that isn't printable ASCII as a
- * decimal escape, the same presentation RFC 1035 section 5.1 uses for names.
- * No quoting is emitted so this can be used inside a larger quoted value. */
+/* Write a byte range in the escaped presentation format of RFC 1035 section
+ * 5.1: a non-printable octet becomes a decimal \DDD escape, and a double
+ * quote or backslash gets a backslash in front so it cannot end the
+ * surrounding quoted value early or be mistaken for an escape.  No quoting is
+ * emitted so this can be used inside a larger quoted value. */
 static void print_opt_bin_escaped(const unsigned char *val, size_t val_len)
 {
   size_t i;
 
   for (i = 0; i < val_len; i++) {
-    if (adig_isprint(val[i])) {
+    if (val[i] == '"' || val[i] == '\\') {
+      printf("\\%c", val[i]);
+    } else if (ares_isprint(val[i])) {
       printf("%c", val[i]);
     } else {
       printf("\\%03d", val[i]);
@@ -423,35 +419,36 @@ static void print_opt_bin_escaped(const unsigned char *val, size_t val_len)
 
 static void print_opt_str_list(const unsigned char *val, size_t val_len)
 {
-  size_t cnt = 0;
+  ares_buf_t *buf = ares_buf_create_const(val, val_len);
+  size_t      cnt = 0;
+
+  if (buf == NULL) {
+    return; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   printf("\"");
-  while (val_len) {
-    long           read_len = 0;
-    unsigned char *str      = NULL;
-    ares_status_t  status;
+  while (ares_buf_len(buf)) {
+    unsigned char *str     = NULL;
+    size_t         str_len = 0;
 
     if (cnt) {
       printf(",");
     }
 
-    status = (ares_status_t)ares_expand_string(val, val, (int)val_len, &str,
-                                               &read_len);
-    if (status != ARES_SUCCESS) {
+    /* A character-string holds arbitrary octets, so this is not a printable
+     * string and cannot be handed to printf("%s"): that would both stop at an
+     * embedded NUL and pass control bytes through to the terminal. */
+    if (ares_buf_parse_dns_binstr(buf, ares_buf_len(buf), &str, &str_len) !=
+        ARES_SUCCESS) {
       printf("INVALID");
       break;
     }
-    /* A character-string holds arbitrary octets, so this is not a printable
-     * string and cannot be handed to printf("%s"): that would both stop at an
-     * embedded NUL and pass control bytes through to the terminal.  The value
-     * is read_len less the length octet ares_expand_string() consumed. */
-    print_opt_bin_escaped(str, (size_t)(read_len - 1));
+    print_opt_bin_escaped(str, str_len);
     ares_free_string(str);
-    val_len -= (size_t)read_len;
-    val     += read_len;
     cnt++;
   }
   printf("\"");
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_name(const unsigned char *val, size_t val_len)
