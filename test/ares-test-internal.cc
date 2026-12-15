@@ -950,6 +950,161 @@ TEST_F(LibraryTest, URIScopeIdCharset)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URISafeBuffersAndBounds)
+{
+  ares_uri_t *uri = ares_uri_create();
+  char       *out = nullptr;
+  int         i;
+
+  ASSERT_NE(nullptr, uri);
+
+  /* Scheme maximum length is 15 characters (sizeof(uri->scheme) - 1) */
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "abcdefghijklmno"));
+  EXPECT_STREQ("abcdefghijklmno", ares_uri_get_scheme(uri));
+  EXPECT_EQ(ARES_EBADSTR, ares_uri_set_scheme(uri, "abcdefghijklmnop"));
+  EXPECT_STREQ("abcdefghijklmno", ares_uri_get_scheme(uri));
+  EXPECT_EQ(ARES_EBADSTR, ares_uri_set_scheme(uri, ""));
+  EXPECT_EQ(ARES_EBADSTR, ares_uri_set_scheme(uri, "1abc"));
+  EXPECT_EQ(ARES_EBADSTR, ares_uri_set_scheme(uri, "ab_c"));
+
+  {
+    ares_uri_t *parsed = nullptr;
+    EXPECT_EQ(ARES_EBADSTR,
+              ares_uri_parse(&parsed, "abcdefghijklmnop://www.example.com"));
+    EXPECT_EQ(nullptr, parsed);
+  }
+
+  /* Normalized IPv6 + '%' + scope must not silently truncate in uri->host.
+   * "::ffff:6464:6464" (16 chars) normalizes to "::ffff:100.100.100.100"
+   * (22 chars), so a 238-char scope fits in the 255-char input limit but
+   * expands to 261 chars (>= sizeof(uri->host)). */
+  {
+    std::string too_long = "::ffff:6464:6464%" + std::string(238, 'a');
+    std::string max_fit  = "::ffff:6464:6464%" + std::string(232, 'a');
+    std::string expected = "::ffff:100.100.100.100%" + std::string(232, 'a');
+
+    EXPECT_EQ((size_t)255, too_long.size());
+    EXPECT_EQ(ARES_EFORMERR, ares_uri_set_host(uri, too_long.c_str()));
+
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, max_fit.c_str()));
+    EXPECT_STREQ(expected.c_str(), ares_uri_get_host(uri));
+  }
+
+  /* Invalid host inputs containing '%' */
+  EXPECT_EQ(ARES_EBADNAME, ares_uri_set_host(uri, "%en0"));
+  EXPECT_EQ(ARES_EBADNAME, ares_uri_set_host(uri, "\xff%en0"));
+
+  /* Empty password allowed; empty username rejected */
+  {
+    ares_uri_t *parsed = nullptr;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_uri_parse(&parsed, "https://user:@www.example.com"));
+    ASSERT_NE(nullptr, parsed);
+    EXPECT_STREQ("user", ares_uri_get_username(parsed));
+    EXPECT_STREQ("", ares_uri_get_password(parsed));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, parsed));
+    EXPECT_STREQ("https://user@www.example.com", out);
+    ares_free(out);
+    out = nullptr;
+    ares_uri_destroy(parsed);
+    parsed = nullptr;
+
+    EXPECT_EQ(ARES_EBADSTR,
+              ares_uri_parse(&parsed, "https://@www.example.com"));
+    EXPECT_EQ(nullptr, parsed);
+    EXPECT_EQ(ARES_EBADSTR,
+              ares_uri_parse(&parsed, "https://:pass@www.example.com"));
+    EXPECT_EQ(nullptr, parsed);
+  }
+
+  /* Percent-decoding error handling across URI components */
+  {
+    static const char *bad_uris[] = {
+      "https://user%2@www.example.com",       /* truncated user hex */
+      "https://user:pass%00@www.example.com", /* NUL in password */
+      "https://www.example.com/path%",        /* trailing % in path */
+      "https://www.example.com/path%1",       /* truncated path hex */
+      "https://www.example.com/path%ZZ",      /* invalid path hex */
+      "https://www.example.com/path%1f",      /* non-printable path */
+      "https://www.example.com/path%7f",      /* DEL in path */
+      "https://www.example.com?k%2=v",        /* truncated query key */
+      "https://www.example.com?k=v%",         /* trailing % in query */
+      "https://www.example.com#frag%2",       /* truncated fragment */
+      "https://www.example.com#frag%00",      /* NUL in fragment */
+    };
+    size_t idx;
+    for (idx = 0; idx < sizeof(bad_uris) / sizeof(*bad_uris); idx++) {
+      ares_uri_t *parsed = nullptr;
+      SCOPED_TRACE(bad_uris[idx]);
+      EXPECT_EQ(ARES_EBADSTR, ares_uri_parse(&parsed, bad_uris[idx]));
+      EXPECT_EQ(nullptr, parsed);
+    }
+  }
+
+  /* Empty query value encoding and multi-key query write */
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "https"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "www.example.com"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_query_key(uri, "empty", ""));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("https://www.example.com?empty=", out);
+  ares_free(out);
+  out = nullptr;
+
+  /* Allocation failure handling on set_scheme, set_host, parse, write */
+  ClearFails();
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_uri_set_scheme(uri, "https"));
+  ClearFails();
+
+  for (i = 1; i <= 16; i++) {
+    ares_status_t status;
+    SCOPED_TRACE(i);
+    SetAllocFail(i);
+    status = ares_uri_set_host(uri, "fe80::1%en0");
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, status);
+  }
+  EXPECT_STREQ("fe80::1%en0", ares_uri_get_host(uri));
+
+  for (i = 1; i <= 64; i++) {
+    ares_uri_t   *parsed = nullptr;
+    ares_status_t status;
+    SCOPED_TRACE(i);
+    SetAllocFail(i);
+    status = ares_uri_parse(&parsed,
+                            "https://u%201:p%202@[fe80::1%en0]:8443"
+                            "/a%20b/c/..?k+1=v%201&k2=v2#f%201");
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      ASSERT_NE(nullptr, parsed);
+      for (int j = 1; j <= 64; j++) {
+        char         *written = nullptr;
+        ares_status_t wstatus;
+        SCOPED_TRACE(j);
+        SetAllocFail(j);
+        wstatus = ares_uri_write(&written, parsed);
+        ClearFails();
+        if (wstatus == ARES_SUCCESS) {
+          EXPECT_NE(nullptr, written);
+          ares_free(written);
+          break;
+        }
+        EXPECT_EQ(ARES_ENOMEM, wstatus);
+        EXPECT_EQ(nullptr, written);
+      }
+      ares_uri_destroy(parsed);
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, status);
+    EXPECT_EQ(nullptr, parsed);
+  }
+
+  ares_uri_destroy(uri);
+}
+
 TEST_F(LibraryTest, PUNYCODE) {
   struct {
     const char *input;
@@ -6199,6 +6354,55 @@ TEST_F(LibraryTest, HtableDict) {
   ares_free_array(keys, nkeys, ares_free);
 
   EXPECT_EQ(0, ares_htable_dict_num_keys(h));
+
+  ares_htable_dict_destroy(h);
+}
+
+TEST_F(LibraryTest, HtableDictKeysArray)
+{
+  ares_htable_dict_t *h    = nullptr;
+  ares_array_t       *keys = nullptr;
+  size_t              nkeys;
+  size_t              i;
+
+  EXPECT_EQ(nullptr, ares_htable_dict_keys_array(nullptr));
+
+  h = ares_htable_dict_create();
+  ASSERT_NE(nullptr, h);
+
+  EXPECT_EQ(nullptr, ares_htable_dict_keys_array(h));
+  nkeys = 99;
+  EXPECT_EQ(nullptr, ares_htable_dict_keys(h, &nkeys));
+  EXPECT_EQ((size_t)0, nkeys);
+
+  EXPECT_TRUE(ares_htable_dict_insert(h, "Alpha", "1"));
+  EXPECT_TRUE(ares_htable_dict_insert(h, "Beta", "2"));
+  EXPECT_TRUE(ares_htable_dict_insert(h, "Gamma", "3"));
+
+  keys = ares_htable_dict_keys_array(h);
+  ASSERT_NE(nullptr, keys);
+  EXPECT_EQ((size_t)3, ares_array_len(keys));
+
+  for (i = 0; i < ares_array_len(keys); i++) {
+    const char **keyptr = static_cast<const char **>(ares_array_at(keys, i));
+    ASSERT_NE(nullptr, keyptr);
+    EXPECT_TRUE(ares_htable_dict_get(h, *keyptr, nullptr));
+  }
+  ares_array_destroy(keys);
+  keys = nullptr;
+
+  /* Allocation failure handling */
+  for (int fail = 1; fail <= 16; fail++) {
+    SCOPED_TRACE(fail);
+    SetAllocFail(fail);
+    keys = ares_htable_dict_keys_array(h);
+    ClearFails();
+    if (keys != nullptr) {
+      EXPECT_EQ((size_t)3, ares_array_len(keys));
+      ares_array_destroy(keys);
+      break;
+    }
+  }
 
   ares_htable_dict_destroy(h);
 }

@@ -26,6 +26,8 @@
 #ifndef __ARES__HTABLE_DICT_H
 #define __ARES__HTABLE_DICT_H
 
+#include "ares_array.h"
+
 /*! \addtogroup ares_htable_dict HashTable with case-insensitive string Key and
  *  string value
  *
@@ -116,6 +118,15 @@ CARES_EXTERN size_t ares_htable_dict_num_keys(const ares_htable_dict_t *htable);
  */
 CARES_EXTERN char **ares_htable_dict_keys(const ares_htable_dict_t *htable,
                                           size_t                   *num);
+
+/*! Retrieve an ares_array_t of duplicated string keys from the hashtable.
+ *
+ *  \param[in] htable  Initialized hashtable
+ *  \return Array of char * keys in the hashtable, or NULL if empty or on
+ *          error. Must be destroyed with ares_array_destroy().
+ */
+CARES_EXTERN ares_array_t *
+  ares_htable_dict_keys_array(const ares_htable_dict_t *htable);
 
 
 /*! @} */
