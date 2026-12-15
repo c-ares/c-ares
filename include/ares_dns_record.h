@@ -356,7 +356,7 @@ typedef enum {
   ARES_RR_URI_PRIORITY = (ARES_REC_TYPE_URI * 100) + 1,
   /*! URI Record. Weight. Datatype: U16 */
   ARES_RR_URI_WEIGHT = (ARES_REC_TYPE_URI * 100) + 2,
-  /*! URI Record. Target domain. Datatype: NAME */
+  /*! URI Record. Target URI. Datatype: STR */
   ARES_RR_URI_TARGET = (ARES_REC_TYPE_URI * 100) + 3,
   /*! CAA Record. Critical flag. Datatype: U8 */
   ARES_RR_CAA_CRITICAL = (ARES_REC_TYPE_CAA * 100) + 1,

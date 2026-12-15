@@ -1003,6 +1003,18 @@ TEST_F(LibraryTest, DNSMapping) {
   }
 }
 
+TEST_F(LibraryTest, DNSMappingURITargetIsString)
+{
+  // RFC 7553 sections 4.4 and 4.5: the target of a URI record is a URI such
+  // as "ftp://ftp1.example.com/public", not a domain name, so a consumer
+  // printing it must not treat it as one (e.g. append the root ".").
+  EXPECT_EQ(ARES_DATATYPE_STR, ares_dns_rr_key_datatype(ARES_RR_URI_TARGET));
+  // The other target fields are domain names.
+  EXPECT_EQ(ARES_DATATYPE_NAME, ares_dns_rr_key_datatype(ARES_RR_SRV_TARGET));
+  EXPECT_EQ(ARES_DATATYPE_NAME,
+            ares_dns_rr_key_datatype(ARES_RR_NAPTR_REPLACEMENT));
+}
+
 TEST_F(LibraryTest, StrError) {
   ares_status_t status[] = {
     ARES_SUCCESS, ARES_ENODATA, ARES_EFORMERR, ARES_ESERVFAIL, ARES_ENOTFOUND,
