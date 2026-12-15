@@ -910,6 +910,9 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     ares_buf_tag_clear(conn->in_buf);
   }
 
+  /* No complete answer remains buffered; that is not an error. */
+  status = ARES_SUCCESS;
+
 cleanup:
   /* Flush requeue - re-dispatch retries and invoke deferred callbacks
    * iteratively and safely */

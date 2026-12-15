@@ -1815,6 +1815,59 @@ TEST_P(MockTCPChannelTest, ReadFullFrameThenDisconnect) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+TEST_P(MockTCPChannelTest, ReadErrorAfterBufferedAnswer)
+{
+  DNSPacket rsp1;
+  rsp1.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }));
+  DNSPacket rsp2;
+  rsp2.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+
+  // Some platforms discard unread data when a reset arrives, which makes the
+  // first query retry too.
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillRepeatedly(SetReply(&server_, &rsp1));
+  // Answer the second query with only the length prefix and two octets of its
+  // message, then reset the connection.  The retry gets a full answer.
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillOnce(
+      DoAll(SetReply(&server_, &rsp2), ResetAfterPartialReply(&server_, 4)))
+    .WillOnce(SetReply(&server_, &rsp2));
+
+  int rc = ARES_SUCCESS;
+  ares_set_socket_callback(channel_, SocketConnectCallback, &rc);
+  sock_cb_count = 0;
+
+  HostResult result1;
+  HostResult result2;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                     &result1);
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &result2);
+  Process();
+
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  std::stringstream ss1;
+  ss1 << result1.host_;
+  EXPECT_EQ("{'www.google.com' aliases=[] addrs=[2.3.4.5]}", ss1.str());
+
+  // The read error closes the connection, so the second query retries on a
+  // new connection without waiting for its timeout.
+  EXPECT_EQ(2, sock_cb_count);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+  std::stringstream ss2;
+  ss2 << result2.host_;
+  EXPECT_EQ("{'www.example.com' aliases=[] addrs=[1.2.3.4]}", ss2.str());
+}
+
 TEST_P(MockTCPChannelTest, MalformedResponse) {
   std::vector<byte> one = {0x00};
   ON_CALL(server_, OnRequest("www.google.com", T_A))

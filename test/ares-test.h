@@ -292,6 +292,7 @@ public:
     reply_ = nullptr;
     exact_reply_.clear();
     disconnect_after_reply_ = false;
+    reset_after_len_        = 0;
     for (ares_socket_t fd : connfds_) {
       sclose(fd);
     }
@@ -304,6 +305,13 @@ public:
   void DisconnectAfterReply()
   {
     disconnect_after_reply_ = true;
+  }
+
+  // Send only the first len octets of the next TCP reply frame (including its
+  // 2-octet length prefix), then reset the connection.
+  void ResetAfterPartialReply(size_t len)
+  {
+    reset_after_len_ = len;
   }
 
   // Send reply, with the given query ID, to the client of the most recent
@@ -349,6 +357,7 @@ private:
   std::string             expected_request_;
   int                     qid_;
   bool                    disconnect_after_reply_;
+  size_t                  reset_after_len_;
   unsigned char          *tcp_data_;
   size_t                  tcp_data_len_;
   // Where the most recent request came from, for SendUnsolicited().
@@ -528,6 +537,11 @@ ACTION_P(Disconnect, mockserver)
 ACTION_P(DisconnectAfterReply, mockserver)
 {
   mockserver->DisconnectAfterReply();
+}
+
+ACTION_P2(ResetAfterPartialReply, mockserver, len)
+{
+  mockserver->ResetAfterPartialReply(len);
 }
 
 // C++ wrapper for struct hostent.

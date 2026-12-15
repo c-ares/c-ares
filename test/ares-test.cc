@@ -454,6 +454,7 @@ void DefaultChannelModeTest::Process(unsigned int cancel_ms) {
 MockServer::MockServer(int family, unsigned short port)
   : udpport_(port), tcpport_(port), qid_(-1), disconnect_after_reply_(false) {
   reply_ = nullptr;
+  reset_after_len_ = 0;
   // Create a TCP socket to receive data on.
   tcp_data_ = NULL;
   tcp_data_len_ = 0;
@@ -759,6 +760,9 @@ void MockServer::SendData(ares_socket_t fd, struct sockaddr_storage *addr,
     // Also, don't bother with the destination address.
     addr = nullptr;
     addrlen = 0;
+    if (reset_after_len_ > 0 && reset_after_len_ < reply.size()) {
+      reply.resize(reset_after_len_);
+    }
   }
 
 #ifdef MSG_NOSIGNAL
@@ -827,15 +831,23 @@ void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,
 
   SendData(fd, addr, addrlen, qid, exact_reply_);
 
-  if (disconnect_after_reply_ && fd != udpfd_) {
+  if ((disconnect_after_reply_ || reset_after_len_ > 0) && fd != udpfd_) {
+    if (reset_after_len_ > 0) {
+      // A zero linger timeout makes close() send a RST instead of a FIN.
+      struct linger lingeropt;
+      lingeropt.l_onoff  = 1;
+      lingeropt.l_linger = 0;
+      setsockopt(fd, SOL_SOCKET, SO_LINGER, BYTE_CAST(&lingeropt),
+                 sizeof(lingeropt));
+    }
     disconnect_after_reply_ = false;
+    reset_after_len_        = 0;
     connfds_.erase(fd);
     sclose(fd);
     free(tcp_data_);
     tcp_data_     = NULL;
     tcp_data_len_ = 0;
   }
-
 }
 
 // static
