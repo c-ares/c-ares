@@ -514,6 +514,13 @@ ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,
   size_t        i;
   ares_status_t status;
 
+  /* An empty value (e.g. RES_OPTIONS set to "") holds no options.  A
+   * zero-length buffer cannot be created, so don't let that be taken for an
+   * allocation failure, which would discard the whole system configuration. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
   buf = ares_buf_create_const((const unsigned char *)str, ares_strlen(str));
   if (buf == NULL) {
     return ARES_ENOMEM;

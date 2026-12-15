@@ -563,6 +563,53 @@ TEST_F(LibraryTest, EnvInitEmptyLocalDomain)
   }
 }
 
+// The same for an empty RES_OPTIONS: it holds no option, but used to be taken
+// for an allocation failure, dropping LOCALDOMAIN and the system servers.
+TEST_F(LibraryTest, EnvInitEmptyResOptions)
+{
+  static const char *values[] = { "", " ", "\t" };
+  ares_channel_t    *channel  = nullptr;
+  char              *servers;
+  std::string        expected_servers;
+
+  {
+    EnvValue v1("LOCALDOMAIN", "example.com");
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+    servers = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, servers);
+    expected_servers = servers;
+    ares_free_string(servers);
+    ares_destroy(channel);
+  }
+
+  for (size_t i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(i);
+    channel = nullptr;
+    EnvValue v1("LOCALDOMAIN", "example.com");
+    EnvValue v2("RES_OPTIONS", values[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+    channel->optmask |= ARES_OPT_DOMAINS;
+
+    struct ares_options opts;
+    memset(&opts, 0, sizeof(opts));
+    int optmask = 0;
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+    EXPECT_EQ(1, opts.ndomains);
+    if (opts.ndomains == 1) {
+      EXPECT_EQ(std::string("example.com"), std::string(opts.domains[0]));
+    }
+    ares_destroy_options(&opts);
+
+    /* The system servers were kept */
+    servers = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, servers);
+    EXPECT_EQ(expected_servers, std::string(servers));
+    ares_free_string(servers);
+    ares_destroy(channel);
+  }
+}
+
 TEST_F(LibraryTest, EnvInitAllocFail) {
   ares_channel_t *channel;
   EnvValue v1("LOCALDOMAIN", "this.is.local");
