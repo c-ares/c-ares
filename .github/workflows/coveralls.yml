@@ -16,10 +16,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: lcov libgmock-dev ninja-build
-          version: 1.0
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lcov libgmock-dev ninja-build
       - name: Build
         run: |
           mkdir build

@@ -25,10 +25,10 @@ jobs:
           fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
       - name: "SonarCloud: Install Build-Wrapper"
         uses: SonarSource/sonarqube-scan-action/install-build-wrapper@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
-      - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: libgmock-dev
-          version: 1.0
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgmock-dev
       - name: Run build-wrapper
         run: |
           mkdir build
