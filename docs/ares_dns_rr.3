@@ -787,7 +787,10 @@ with length provided in
 For \fIARES_REC_TYPE_SVCB\fP and \fIARES_REC_TYPE_HTTPS\fP records the
 parameters are kept sorted by key, as RFC 9460 section 2.2 requires the
 SvcParamKeys to be emitted in increasing numeric order; other option types
-retain insertion order.
+retain insertion order.  An \fIARES_REC_TYPE_OPT\fP record parsed from a
+message may hold an option code more than once (RFC 8914 section 3 allows
+several Extended DNS Errors); setting that option replaces the first occurrence
+and removes the others.
 
 The \fIares_dns_rr_del_opt_byid(3)\fP function is used to delete option/parameter
 keys and values for the resource record when the datatype is
@@ -798,7 +801,8 @@ parameter.  They key/parameter is provided in the
 parameter.  The option/parameter value specific to the resource record is provided
 in the
 .IR opt
-parameter.  This function returns \fIARES_SUCCESS\fP if the record is successfully
+parameter.  Every occurrence of the option is removed.  This function returns
+\fIARES_SUCCESS\fP if the record is successfully
 removed, or \fIARES_ENOTFOUND\fP if the record could not be found.
 
 The \fIares_dns_rr_get_addr(3)\fP function is used to retrieve the IPv4 address
@@ -905,6 +909,9 @@ and length is stored into the variable pointed to by
 .IR val_len.
 For \fIARES_REC_TYPE_SVCB\fP and \fIARES_REC_TYPE_HTTPS\fP records the index
 order follows the sorted SvcParamKey, not the order the parameters were added.
+For \fIARES_REC_TYPE_OPT\fP records parsed from a message, an option code that
+appears more than once, such as several Extended DNS Errors (RFC 8914
+section 3), is returned once per occurrence, in message order.
 
 The \fIares_dns_rr_get_opt_byid(3)\fP function is used to retrieve binary option data
 from the resource record when the datatype is \fIARES_DATATYPE_OPT\fP for the
@@ -919,6 +926,8 @@ parameter.  The value is stored into the variable pointed to by
 .IR val
 and length is stored into the variable pointed to by
 .IR val_len.
+If the option appears more than once, the first occurrence is returned; use
+\fIares_dns_rr_get_opt(3)\fP to retrieve each of them.
 
 
 .SH RETURN VALUES
