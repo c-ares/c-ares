@@ -540,6 +540,17 @@ TEST(Math, SizeTAddOverflow)
   EXPECT_EQ(SIZE_MAX - 1, res);
 }
 
+TEST(Math, DnsTtlAsInt)
+{
+  EXPECT_EQ(0, ares_dns_ttl_as_int(0));
+  EXPECT_EQ(1, ares_dns_ttl_as_int(1));
+  EXPECT_EQ(300, ares_dns_ttl_as_int(300));
+  EXPECT_EQ(INT_MAX, ares_dns_ttl_as_int(INT_MAX));
+  EXPECT_EQ(0, ares_dns_ttl_as_int(0x80000000U));
+  EXPECT_EQ(0, ares_dns_ttl_as_int(0x80000001U));
+  EXPECT_EQ(0, ares_dns_ttl_as_int(UINT_MAX));
+}
+
 TEST_F(LibraryTest, CatDomain)
 {
   const struct {

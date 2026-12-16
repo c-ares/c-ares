@@ -145,5 +145,5 @@ ares_bool_t ares_size_t_add_overflow(size_t a, size_t b, size_t *res)
 
 int ares_dns_ttl_as_int(unsigned int ttl)
 {
-  return (ttl > INT_MAX) ? INT_MAX : (int)ttl;
+  return (ttl > (unsigned int)INT_MAX) ? 0 : (int)ttl;
 }

@@ -215,9 +215,8 @@ TEST_F(LibraryTest, ParseAReplyTtlClamp) {
   EXPECT_NE(nullptr, host);
   ares_free_hostent(host);
   EXPECT_EQ(1, count);
-  // A server-controlled TTL with the high bit set must not surface as a
-  // negative TTL through the public API.
-  EXPECT_EQ(INT_MAX, info[0].ttl);
+  // Per RFC 2181 section 8, a TTL with the high bit set must be treated as 0.
+  EXPECT_EQ(0, info[0].ttl);
 }
 
 TEST_F(LibraryTest, ParseAReplyCnameTtlClamp) {
@@ -238,7 +237,7 @@ TEST_F(LibraryTest, ParseAReplyCnameTtlClamp) {
                                              &host, info, &count));
   ASSERT_NE(nullptr, host);
   EXPECT_EQ(1, count);
-  EXPECT_EQ(100, info[0].ttl);
+  EXPECT_EQ(0, info[0].ttl);
   ares_free_hostent(host);
 }
 

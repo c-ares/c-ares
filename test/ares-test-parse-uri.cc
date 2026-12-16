@@ -326,7 +326,7 @@ TEST_F(LibraryTest, ParseUriReplyTtlClamp) {
   EXPECT_EQ(ARES_SUCCESS,
             ares_parse_uri_reply(data.data(), (int)data.size(), &uri));
   ASSERT_NE(nullptr, uri);
-  EXPECT_EQ(INT_MAX, uri->ttl);
+  EXPECT_EQ(0, uri->ttl);
   EXPECT_EQ(nullptr, uri->next);
   ares_free_data(uri);
 }

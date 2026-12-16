@@ -49,14 +49,14 @@ size_t ares_count_hexdigits(size_t n);
 unsigned char ares_count_bits_u8(unsigned char x);
 
 /*! Convert a DNS record TTL to the signed int used by the public API
- *  structures, saturating at INT_MAX instead of wrapping negative.
+ *  structures.
  *
- *  RFC 8767 section 4 (which updates RFC 2181 section 8) defines the TTL as
- *  an unsigned 32-bit number, so a value with the high bit set is a large
- *  positive TTL, not a negative one.
+ *  Per RFC 2181 section 8, TTL values received with the most significant bit
+ *  set (i.e. greater than INT_MAX) must be treated as 0 rather than wrapping
+ *  negative or saturating.
  *
  *  \param[in] ttl  TTL as received on the wire
- *  \return TTL clamped to the range 0 to INT_MAX
+ *  \return TTL in the range 0 to INT_MAX, or 0 if ttl > INT_MAX
  */
 int ares_dns_ttl_as_int(unsigned int ttl);
 
