@@ -30,6 +30,7 @@
 struct ares_htable_asvp {
   ares_htable_asvp_val_free_t free_val;
   ares_htable_t              *hash;
+  ares_array_t               *buckets;
 };
 
 typedef struct {
@@ -44,6 +45,7 @@ void ares_htable_asvp_destroy(ares_htable_asvp_t *htable)
     return;
   }
 
+  ares_array_destroy(htable->buckets);
   ares_htable_destroy(htable->hash);
   ares_free(htable);
 }
@@ -86,7 +88,7 @@ static ares_bool_t key_eq(const void *key1, const void *key2)
 ares_htable_asvp_t *
   ares_htable_asvp_create(ares_htable_asvp_val_free_t val_free)
 {
-  ares_htable_asvp_t *htable = ares_malloc(sizeof(*htable));
+  ares_htable_asvp_t *htable = ares_malloc_zero(sizeof(*htable));
   if (htable == NULL) {
     goto fail;
   }
@@ -101,45 +103,71 @@ ares_htable_asvp_t *
   return htable;
 
 fail:
-  if (htable) {
-    ares_htable_destroy(htable->hash);
-    ares_free(htable);
-  }
+  ares_htable_asvp_destroy(htable);
   return NULL;
 }
 
-ares_socket_t *ares_htable_asvp_keys(const ares_htable_asvp_t *htable,
-                                     size_t                   *num)
+ares_status_t ares_htable_asvp_keys(ares_htable_asvp_t *htable,
+                                    ares_array_t       *out)
 {
-  const void   **buckets = NULL;
-  size_t         cnt     = 0;
-  ares_socket_t *out     = NULL;
-  size_t         i;
+  ares_status_t status;
+  size_t        cnt;
+  size_t        i;
 
-  if (htable == NULL || num == NULL) {
-    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (htable == NULL || out == NULL) {
+    return ARES_EFORMERR;
   }
 
-  *num = 0;
+  ares_array_clear(out);
 
-  buckets = ares_htable_all_buckets(htable->hash, &cnt);
-  if (buckets == NULL || cnt == 0) {
-    return NULL;
+  if (ares_htable_num_keys(htable->hash) == 0) {
+    return ARES_SUCCESS;
   }
 
-  out = ares_malloc_zero(sizeof(*out) * cnt);
-  if (out == NULL) {
-    ares_free(buckets); /* LCOV_EXCL_LINE: OutOfMemory */
-    return NULL;        /* LCOV_EXCL_LINE: OutOfMemory */
+  if (htable->buckets == NULL) {
+    htable->buckets = ares_array_create(sizeof(const void *), NULL);
+    if (htable->buckets == NULL) {
+      return ARES_ENOMEM;
+    }
+  }
+
+  status = ares_htable_all_buckets_into(htable->hash, htable->buckets);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  cnt = ares_array_len(htable->buckets);
+  if (cnt == 0) {
+    return ARES_SUCCESS; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  status = ares_array_set_size(out, cnt);
+  if (status != ARES_SUCCESS) {
+    ares_array_clear(htable->buckets);
+    return status;
   }
 
   for (i = 0; i < cnt; i++) {
-    out[i] = ((const ares_htable_asvp_bucket_t *)buckets[i])->key;
+    const void * const *bptr = ares_array_at_const(htable->buckets, i);
+    const ares_htable_asvp_bucket_t *bucket;
+
+    if (bptr == NULL) {
+      ares_array_clear(htable->buckets); /* LCOV_EXCL_LINE: DefensiveCoding */
+      ares_array_clear(out);             /* LCOV_EXCL_LINE: DefensiveCoding */
+      return ARES_EFORMERR;              /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    bucket = *bptr;
+    status = ares_array_insertdata_last(out, &bucket->key);
+    if (status != ARES_SUCCESS) {
+      ares_array_clear(htable->buckets); /* LCOV_EXCL_LINE: DefensiveCoding */
+      ares_array_clear(out);             /* LCOV_EXCL_LINE: DefensiveCoding */
+      return status;                     /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
   }
 
-  ares_free(buckets);
-  *num = cnt;
-  return out;
+  ares_array_clear(htable->buckets);
+  return ARES_SUCCESS;
 }
 
 ares_bool_t ares_htable_asvp_insert(ares_htable_asvp_t *htable,
