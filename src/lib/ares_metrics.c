@@ -97,6 +97,10 @@
 
 #include "ares_private.h"
 
+#ifdef HAVE_LIMITS_H
+#  include <limits.h>
+#endif
+
 /*! Minimum timeout value. Chosen due to it being approximately RTT half-way
  *  around the world */
 #define MIN_TIMEOUT_MS 250
@@ -110,29 +114,22 @@
 /*! Minimum queries required to form an average */
 #define MIN_COUNT_FOR_AVERAGE 3
 
-static time_t ares_metric_timestamp(ares_server_bucket_t  bucket,
+/*! Time-window intervals in seconds for each latency bucket (0 = inception) */
+#define METRIC_INTERVAL_1MINUTE   60
+#define METRIC_INTERVAL_15MINUTES (15 * 60)
+#define METRIC_INTERVAL_1HOUR     (60 * 60)
+#define METRIC_INTERVAL_1DAY      (24 * 60 * 60)
+#define METRIC_INTERVAL_INCEPTION 0
+
+/*! Maximum representable value of ares_uint64_t (C89-portable) */
+#define ARES_UINT64_MAX (~(ares_uint64_t)0)
+
+static time_t ares_metric_timestamp(ares_int64_t          divisor,
                                     const ares_timeval_t *now,
                                     ares_bool_t           is_previous)
 {
-  time_t divisor = 1; /* Silence bogus MSVC warning by setting default value */
-
-  switch (bucket) {
-    case ARES_METRIC_1MINUTE:
-      divisor = 60;
-      break;
-    case ARES_METRIC_15MINUTES:
-      divisor = 15 * 60;
-      break;
-    case ARES_METRIC_1HOUR:
-      divisor = 60 * 60;
-      break;
-    case ARES_METRIC_1DAY:
-      divisor = 24 * 60 * 60;
-      break;
-    case ARES_METRIC_INCEPTION:
-      return is_previous ? 0 : 1;
-    case ARES_METRIC_COUNT:
-      return 0; /* Invalid! */
+  if (divisor <= 0) {
+    return is_previous ? 0 : 1;
   }
 
   if (is_previous) {
@@ -145,99 +142,185 @@ static time_t ares_metric_timestamp(ares_server_bucket_t  bucket,
   return (time_t)(now->sec / divisor);
 }
 
-void ares_metrics_record(const ares_query_t *query, ares_server_t *server,
-                         ares_status_t status, const ares_dns_record_t *dnsrec)
+static unsigned int ares_metrics_elapsed_ms(const ares_timeval_t *start,
+                                            const ares_timeval_t *stop)
 {
-  ares_timeval_t       now;
-  ares_timeval_t       tvdiff;
-  unsigned int         query_ms;
-  ares_dns_rcode_t     rcode;
-  ares_server_bucket_t i;
+  ares_timeval_t tvdiff;
+  ares_uint64_t  diff_sec;
+  unsigned int   sec_ms;
+  unsigned int   usec_ms;
 
-  if (status != ARES_SUCCESS) {
-    return;
+  /* Guard against non-increasing timestamps (e.g. backward clock jump on
+   * non-monotonic gettimeofday) so elapsed time never wraps unsigned. */
+  if (stop->sec < start->sec ||
+      (stop->sec == start->sec && stop->usec <= start->usec)) {
+    return 1;
   }
 
-  if (server == NULL) {
-    return;
+  /* Prevent signed subtraction overflow in ares_timeval_diff() and
+   * multiplication overflow when converting seconds to milliseconds. */
+  diff_sec = (ares_uint64_t)stop->sec - (ares_uint64_t)start->sec;
+  if (diff_sec > (ares_uint64_t)(UINT_MAX / 1000U) + 1) {
+    return UINT_MAX;
   }
 
-  ares_tvnow(&now);
+  ares_timeval_diff(&tvdiff, start, stop);
+  if ((ares_uint64_t)tvdiff.sec > (ares_uint64_t)(UINT_MAX / 1000U)) {
+    return UINT_MAX;
+  }
+
+  sec_ms  = (unsigned int)tvdiff.sec * 1000U;
+  usec_ms = tvdiff.usec / 1000U;
+  if (usec_ms > UINT_MAX - sec_ms) {
+    return UINT_MAX;
+  }
+
+  sec_ms += usec_ms;
+  if (sec_ms == 0) {
+    return 1;
+  }
+
+  return sec_ms;
+}
+
+static void ares_metrics_record_bucket(ares_server_metrics_t *bucket,
+                                       ares_int64_t           divisor,
+                                       const ares_timeval_t  *now,
+                                       unsigned int           query_ms)
+{
+  time_t ts = ares_metric_timestamp(divisor, now, ARES_FALSE);
+
+  /* Copy metrics to prev and clear */
+  if (ts != bucket->ts) {
+    bucket->prev_ts          = bucket->ts;
+    bucket->prev_total_ms    = bucket->total_ms;
+    bucket->prev_total_count = bucket->total_count;
+    bucket->ts               = ts;
+    bucket->latency_min_ms   = 0;
+    bucket->latency_max_ms   = 0;
+    bucket->total_ms         = 0;
+    bucket->total_count      = 0;
+  }
+
+  if (bucket->latency_min_ms == 0 || bucket->latency_min_ms > query_ms) {
+    bucket->latency_min_ms = query_ms;
+  }
+
+  if (query_ms > bucket->latency_max_ms) {
+    bucket->latency_max_ms = query_ms;
+  }
+
+  /* Avoid wraparound on extremely long-lived buckets */
+  if (bucket->total_count < ARES_UINT64_MAX &&
+      bucket->total_ms <= ARES_UINT64_MAX - (ares_uint64_t)query_ms) {
+    bucket->total_count++;
+    bucket->total_ms += (ares_uint64_t)query_ms;
+  }
+}
+
+void ares_metrics_record_at(const ares_query_t *query, ares_server_t *server,
+                            ares_status_t            status,
+                            const ares_dns_record_t *dnsrec,
+                            const ares_timeval_t    *now)
+{
+  unsigned int     query_ms;
+  ares_dns_rcode_t rcode;
+
+  if (status != ARES_SUCCESS || query == NULL || server == NULL ||
+      dnsrec == NULL || now == NULL) {
+    return;
+  }
 
   rcode = ares_dns_record_get_rcode(dnsrec);
   if (rcode != ARES_RCODE_NOERROR && rcode != ARES_RCODE_NXDOMAIN) {
     return;
   }
 
-  ares_timeval_diff(&tvdiff, &query->ts, &now);
-  query_ms = (unsigned int)((tvdiff.sec * 1000) + (tvdiff.usec / 1000));
-  if (query_ms == 0) {
-    query_ms = 1;
-  }
+  query_ms = ares_metrics_elapsed_ms(&query->ts, now);
 
   /* Place in each bucket */
-  for (i = 0; i < ARES_METRIC_COUNT; i++) {
-    time_t ts = ares_metric_timestamp(i, &now, ARES_FALSE);
+  ares_metrics_record_bucket(&server->metrics.one_minute,
+                             METRIC_INTERVAL_1MINUTE, now, query_ms);
+  ares_metrics_record_bucket(&server->metrics.fifteen_minutes,
+                             METRIC_INTERVAL_15MINUTES, now, query_ms);
+  ares_metrics_record_bucket(&server->metrics.one_hour, METRIC_INTERVAL_1HOUR,
+                             now, query_ms);
+  ares_metrics_record_bucket(&server->metrics.one_day, METRIC_INTERVAL_1DAY,
+                             now, query_ms);
+  ares_metrics_record_bucket(&server->metrics.inception,
+                             METRIC_INTERVAL_INCEPTION, now, query_ms);
+}
 
-    /* Copy metrics to prev and clear */
-    if (ts != server->metrics[i].ts) {
-      server->metrics[i].prev_ts          = server->metrics[i].ts;
-      server->metrics[i].prev_total_ms    = server->metrics[i].total_ms;
-      server->metrics[i].prev_total_count = server->metrics[i].total_count;
-      server->metrics[i].ts               = ts;
-      server->metrics[i].latency_min_ms   = 0;
-      server->metrics[i].latency_max_ms   = 0;
-      server->metrics[i].total_ms         = 0;
-      server->metrics[i].total_count      = 0;
-    }
+void ares_metrics_record(const ares_query_t *query, ares_server_t *server,
+                         ares_status_t status, const ares_dns_record_t *dnsrec)
+{
+  ares_timeval_t now;
 
-    if (server->metrics[i].latency_min_ms == 0 ||
-        server->metrics[i].latency_min_ms > query_ms) {
-      server->metrics[i].latency_min_ms = query_ms;
-    }
-
-    if (query_ms > server->metrics[i].latency_max_ms) {
-      server->metrics[i].latency_max_ms = query_ms;
-    }
-
-    server->metrics[i].total_count++;
-    server->metrics[i].total_ms += (ares_uint64_t)query_ms;
+  if (status != ARES_SUCCESS || query == NULL || server == NULL ||
+      dnsrec == NULL) {
+    return;
   }
+
+  ares_tvnow(&now);
+  ares_metrics_record_at(query, server, status, dnsrec, &now);
+}
+
+static ares_bool_t
+  ares_metrics_bucket_avg_ms(const ares_server_metrics_t *bucket,
+                             ares_int64_t divisor, const ares_timeval_t *now,
+                             ares_uint64_t *avg_ms)
+{
+  time_t ts = ares_metric_timestamp(divisor, now, ARES_FALSE);
+
+  /* This ts has been invalidated, see if we should use the previous
+   * time period */
+  if (ts != bucket->ts || bucket->total_count < MIN_COUNT_FOR_AVERAGE) {
+    time_t prev_ts = ares_metric_timestamp(divisor, now, ARES_TRUE);
+    if (prev_ts != bucket->prev_ts ||
+        bucket->prev_total_count < MIN_COUNT_FOR_AVERAGE) {
+      return ARES_FALSE;
+    }
+    /* Calculate average time for previous bucket */
+    *avg_ms = bucket->prev_total_ms / bucket->prev_total_count;
+    return ARES_TRUE;
+  }
+
+  /* Calculate average time for current bucket */
+  *avg_ms = bucket->total_ms / bucket->total_count;
+  return ARES_TRUE;
 }
 
 size_t ares_metrics_server_timeout(const ares_server_t  *server,
                                    const ares_timeval_t *now)
 {
-  const ares_channel_t *channel = server->channel;
-  ares_server_bucket_t  i;
+  const ares_channel_t *channel;
+  ares_uint64_t         avg_ms     = 0;
   size_t                timeout_ms = 0;
   size_t                max_timeout_ms;
 
-  for (i = 0; i < ARES_METRIC_COUNT; i++) {
-    time_t ts = ares_metric_timestamp(i, now, ARES_FALSE);
+  if (server == NULL || server->channel == NULL || now == NULL) {
+    return 0;
+  }
 
-    /* This ts has been invalidated, see if we should use the previous
-     * time period */
-    if (ts != server->metrics[i].ts ||
-        server->metrics[i].total_count < MIN_COUNT_FOR_AVERAGE) {
-      time_t prev_ts = ares_metric_timestamp(i, now, ARES_TRUE);
-      if (prev_ts != server->metrics[i].prev_ts ||
-          server->metrics[i].prev_total_count < MIN_COUNT_FOR_AVERAGE) {
-        /* Move onto next bucket */
-        continue;
-      }
-      /* Calculate average time for previous bucket */
-      timeout_ms = (size_t)(server->metrics[i].prev_total_ms /
-                            server->metrics[i].prev_total_count);
+  channel = server->channel;
+
+  if (ares_metrics_bucket_avg_ms(&server->metrics.one_minute,
+                                 METRIC_INTERVAL_1MINUTE, now, &avg_ms) ||
+      ares_metrics_bucket_avg_ms(&server->metrics.fifteen_minutes,
+                                 METRIC_INTERVAL_15MINUTES, now, &avg_ms) ||
+      ares_metrics_bucket_avg_ms(&server->metrics.one_hour,
+                                 METRIC_INTERVAL_1HOUR, now, &avg_ms) ||
+      ares_metrics_bucket_avg_ms(&server->metrics.one_day, METRIC_INTERVAL_1DAY,
+                                 now, &avg_ms) ||
+      ares_metrics_bucket_avg_ms(&server->metrics.inception,
+                                 METRIC_INTERVAL_INCEPTION, now, &avg_ms)) {
+    /* Multiply average by constant to get timeout value, saturating on
+     * overflow before bounding to max_timeout_ms below. */
+    if (avg_ms > (ares_uint64_t)(SIZE_MAX / AVG_TIMEOUT_MULTIPLIER)) {
+      timeout_ms = SIZE_MAX;
     } else {
-      /* Calculate average time for current bucket*/
-      timeout_ms =
-        (size_t)(server->metrics[i].total_ms / server->metrics[i].total_count);
+      timeout_ms = (size_t)avg_ms * AVG_TIMEOUT_MULTIPLIER;
     }
-
-    /* Multiply average by constant to get timeout value */
-    timeout_ms *= AVG_TIMEOUT_MULTIPLIER;
-    break;
   }
 
   /* If we're here, that means its the first query for the server, so we just

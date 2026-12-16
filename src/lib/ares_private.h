@@ -825,8 +825,38 @@ ares_status_t ares_qcache_fetch(ares_channel_t       *channel,
                                 const ares_timeval_t *now, const char *key,
                                 ares_dns_record_t **dnsrec_resp);
 
+/*! Record query latency metrics into a server's time-window buckets using
+ *  the provided monotonic timestamp.
+ *
+ *  \param[in]     query   Completed query (used for its start timestamp).
+ *  \param[in,out] server  Server that answered the query.
+ *  \param[in]     status  Completion status; non-ARES_SUCCESS is ignored.
+ *  \param[in]     dnsrec  DNS reply; only NOERROR and NXDOMAIN are recorded.
+ *  \param[in]     now     Current monotonic timestamp.
+ */
+void ares_metrics_record_at(const ares_query_t *query, ares_server_t *server,
+                            ares_status_t            status,
+                            const ares_dns_record_t *dnsrec,
+                            const ares_timeval_t    *now);
+
+/*! Record query latency metrics into a server's time-window buckets using
+ *  the current time from ares_tvnow().
+ *
+ *  \param[in]     query   Completed query (used for its start timestamp).
+ *  \param[in,out] server  Server that answered the query.
+ *  \param[in]     status  Completion status; non-ARES_SUCCESS is ignored.
+ *  \param[in]     dnsrec  DNS reply; only NOERROR and NXDOMAIN are recorded.
+ */
 void ares_metrics_record(const ares_query_t *query, ares_server_t *server,
                          ares_status_t status, const ares_dns_record_t *dnsrec);
+
+/*! Calculate the initial timeout in milliseconds to use for a server based on
+ *  its recorded latency buckets, bounded by the channel configuration.
+ *
+ *  \param[in] server  Server whose latency history to consult.
+ *  \param[in] now     Current monotonic timestamp.
+ *  \return Initial timeout in milliseconds, or 0 on invalid arguments.
+ */
 size_t ares_metrics_server_timeout(const ares_server_t  *server,
                                    const ares_timeval_t *now);
 

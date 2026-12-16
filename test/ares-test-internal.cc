@@ -7265,6 +7265,593 @@ TEST_F(LibraryTest, SubnetMatch)
     }
   }
 }
+
+static void TestMetricsRecordSample(ares_server_t           *server,
+                                    const ares_dns_record_t *dnsrec,
+                                    ares_int64_t now_sec, unsigned int now_usec,
+                                    unsigned int  latency_ms,
+                                    ares_status_t status = ARES_SUCCESS)
+{
+  ares_query_t   query;
+  ares_timeval_t now;
+  ares_int64_t   lat_sec  = (ares_int64_t)(latency_ms / 1000U);
+  unsigned int   lat_usec = (latency_ms % 1000U) * 1000U;
+
+  memset(&query, 0, sizeof(query));
+  now.sec  = now_sec;
+  now.usec = now_usec;
+
+  query.ts.sec = now.sec - lat_sec;
+  if (now.usec >= lat_usec) {
+    query.ts.usec = now.usec - lat_usec;
+  } else {
+    query.ts.sec  -= 1;
+    query.ts.usec  = now.usec + 1000000U - lat_usec;
+  }
+
+  ares_metrics_record_at(&query, server, status, dnsrec, &now);
+}
+
+TEST_F(LibraryTest, MetricsInvalidAndIgnoredInputs)
+{
+  ares_channel_t     channel;
+  ares_server_t      server;
+  ares_query_t       query;
+  ares_timeval_t     now;
+  ares_dns_record_t *dnsrec_ok       = NULL;
+  ares_dns_record_t *dnsrec_nxdomain = NULL;
+  ares_dns_record_t *dnsrec_servfail = NULL;
+  ares_dns_record_t *dnsrec_refused  = NULL;
+
+  memset(&channel, 0, sizeof(channel));
+  memset(&server, 0, sizeof(server));
+  memset(&query, 0, sizeof(query));
+  channel.timeout = 2000;
+  now.sec         = 3600;
+  now.usec        = 0;
+  query.ts.sec    = 3599;
+  query.ts.usec   = 900000;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec_ok, 1, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec_nxdomain, 2, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NXDOMAIN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec_servfail, 3, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_SERVFAIL));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec_refused, 4, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_REFUSED));
+
+  /* NULL / incomplete arguments to ares_metrics_server_timeout() return 0 */
+  EXPECT_EQ((size_t)0, ares_metrics_server_timeout(NULL, &now));
+  EXPECT_EQ((size_t)0, ares_metrics_server_timeout(&server, &now));
+  server.channel = &channel;
+  EXPECT_EQ((size_t)0, ares_metrics_server_timeout(&server, NULL));
+
+  /* NULL or error arguments to ares_metrics_record() and
+   * ares_metrics_record_at() must be ignored safely without recording */
+  ares_metrics_record(NULL, &server, ARES_SUCCESS, dnsrec_ok);
+  ares_metrics_record(&query, NULL, ARES_SUCCESS, dnsrec_ok);
+  ares_metrics_record(&query, &server, ARES_SUCCESS, NULL);
+  ares_metrics_record(&query, &server, ARES_ETIMEOUT, dnsrec_ok);
+
+  ares_metrics_record_at(NULL, &server, ARES_SUCCESS, dnsrec_ok, &now);
+  ares_metrics_record_at(&query, NULL, ARES_SUCCESS, dnsrec_ok, &now);
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, NULL, &now);
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec_ok, NULL);
+  ares_metrics_record_at(&query, &server, ARES_ECANCELLED, dnsrec_ok, &now);
+
+  /* Server error rcodes are ignored */
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec_servfail, &now);
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec_refused, &now);
+
+  EXPECT_EQ((ares_uint64_t)0, server.metrics.one_minute.total_count);
+  EXPECT_EQ((ares_uint64_t)0, server.metrics.fifteen_minutes.total_count);
+  EXPECT_EQ((ares_uint64_t)0, server.metrics.one_hour.total_count);
+  EXPECT_EQ((ares_uint64_t)0, server.metrics.one_day.total_count);
+  EXPECT_EQ((ares_uint64_t)0, server.metrics.inception.total_count);
+
+  /* NOERROR and NXDOMAIN replies are both recorded */
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec_ok, &now);
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec_nxdomain, &now);
+  EXPECT_EQ((ares_uint64_t)2, server.metrics.one_minute.total_count);
+  EXPECT_EQ((ares_uint64_t)200, server.metrics.one_minute.total_ms);
+  EXPECT_EQ((ares_uint64_t)2, server.metrics.inception.total_count);
+
+  /* Live ares_metrics_record() wrapper also records with current time */
+  ares_tvnow(&query.ts);
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec_ok);
+  EXPECT_EQ((ares_uint64_t)3, server.metrics.inception.total_count);
+
+  ares_dns_record_destroy(dnsrec_ok);
+  ares_dns_record_destroy(dnsrec_nxdomain);
+  ares_dns_record_destroy(dnsrec_servfail);
+  ares_dns_record_destroy(dnsrec_refused);
+}
+
+TEST_F(LibraryTest, MetricsBucketPrecedenceAndRollover)
+{
+  ares_channel_t     channel;
+  ares_server_t      server;
+  ares_timeval_t     now;
+  ares_dns_record_t *dnsrec = NULL;
+
+  memset(&channel, 0, sizeof(channel));
+  memset(&server, 0, sizeof(server));
+  server.channel  = &channel;
+  channel.timeout = 2000;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 1, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+
+  /* Empty server uses initial channel timeout, clamped to [250, max] */
+  now.sec  = 100000;
+  now.usec = 0;
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+
+  channel.timeout = 100;
+  EXPECT_EQ((size_t)250, ares_metrics_server_timeout(&server, &now));
+
+  channel.timeout = 10000;
+  EXPECT_EQ((size_t)5000, ares_metrics_server_timeout(&server, &now));
+
+  channel.maxtimeout = 1500;
+  EXPECT_EQ((size_t)1500, ares_metrics_server_timeout(&server, &now));
+
+  channel.maxtimeout = 100;
+  EXPECT_EQ((size_t)100, ares_metrics_server_timeout(&server, &now));
+
+  channel.timeout    = 2000;
+  channel.maxtimeout = 0;
+
+  /* Small timestamp boundary: now->sec < divisor (is_previous returns 0) */
+  now.sec = 30;
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+  now.sec = 60;
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+
+  /* Fewer than MIN_COUNT_FOR_AVERAGE (3) falls back to channel->timeout */
+  TestMetricsRecordSample(&server, dnsrec, 864000, 0, 100);
+  TestMetricsRecordSample(&server, dnsrec, 864001, 0, 200);
+  now.sec = 864002;
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+
+  /* 3rd sample activates 1-minute bucket: avg(100, 200, 300) = 200 -> 1000ms */
+  TestMetricsRecordSample(&server, dnsrec, 864002, 0, 300);
+  EXPECT_EQ(100U, server.metrics.one_minute.latency_min_ms);
+  EXPECT_EQ(300U, server.metrics.one_minute.latency_max_ms);
+  EXPECT_EQ((size_t)1000, ares_metrics_server_timeout(&server, &now));
+
+  /* Roll over 1-minute bucket (864000/60 = 14400 -> 864060/60 = 14401):
+   * 1 sample in new window (<3) uses prev 1-minute window (avg 200 -> 1000ms)
+   */
+  TestMetricsRecordSample(&server, dnsrec, 864060, 0, 400);
+  now.sec = 864065;
+  EXPECT_EQ((ares_uint64_t)1, server.metrics.one_minute.total_count);
+  EXPECT_EQ((ares_uint64_t)3, server.metrics.one_minute.prev_total_count);
+  EXPECT_EQ((size_t)1000, ares_metrics_server_timeout(&server, &now));
+
+  /* Two more 400ms samples fill current 1-minute bucket: avg 400 -> 2000ms */
+  TestMetricsRecordSample(&server, dnsrec, 864066, 0, 400);
+  TestMetricsRecordSample(&server, dnsrec, 864067, 0, 400);
+  now.sec = 864070;
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+
+  /* Advance 2 minutes (1m current & prev stale; still inside same 15m window):
+   * 15m bucket has 6 samples: 100+200+300+400+400+400 = 1800 -> avg 300 ->
+   * 1500ms */
+  now.sec = 864190;
+  EXPECT_EQ((size_t)1500, ares_metrics_server_timeout(&server, &now));
+
+  /* Record 3 samples of 500ms in next 15m window (864000+900 = 864900) so
+   * 15m current has avg 500 (2500ms), 1h has (1800+1500)/9 = 366 (1830ms) */
+  TestMetricsRecordSample(&server, dnsrec, 864900, 0, 500);
+  TestMetricsRecordSample(&server, dnsrec, 864901, 0, 500);
+  TestMetricsRecordSample(&server, dnsrec, 864902, 0, 500);
+  now.sec = 864905;
+  EXPECT_EQ((size_t)2500, ares_metrics_server_timeout(&server, &now));
+
+  /* Advance 30 minutes (864900+1800 = 866700): 1m & 15m stale, still in same 1h
+   * window (864000..867599): falls back to 1h bucket -> 366 * 5 = 1830ms */
+  now.sec = 866700;
+  EXPECT_EQ((size_t)1830, ares_metrics_server_timeout(&server, &now));
+
+  /* Record 3 samples of 800ms in next 1h window (864000+3600 = 867600) so
+   * 1d has (3300+2400)/12 = 475 -> 2375ms */
+  TestMetricsRecordSample(&server, dnsrec, 867600, 0, 800);
+  TestMetricsRecordSample(&server, dnsrec, 867601, 0, 800);
+  TestMetricsRecordSample(&server, dnsrec, 867602, 0, 800);
+
+  /* Advance 2 hours (867600+7200 = 874800): 1m, 15m, 1h stale, still in same
+   * 1d window (864000..950399): falls back to 1d bucket -> 475 * 5 = 2375ms */
+  now.sec = 874800;
+  EXPECT_EQ((size_t)2375, ares_metrics_server_timeout(&server, &now));
+
+  /* Record 3 samples of 100ms in next 1d window (864000+86400 = 950400) so
+   * inception has (5700+300)/15 = 400 -> 2000ms */
+  TestMetricsRecordSample(&server, dnsrec, 950400, 0, 100);
+  TestMetricsRecordSample(&server, dnsrec, 950401, 0, 100);
+  TestMetricsRecordSample(&server, dnsrec, 950402, 0, 100);
+
+  /* Advance 2 days: 1m, 15m, 1h, 1d all stale -> falls back to inception
+   * (400 * 5 = 2000ms; use distinct channel.timeout=3500 to prove inception
+   * won) */
+  channel.timeout = 3500;
+  now.sec         = 950400 + 2 * 86400;
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+
+  /* Fast samples clamp to MIN_TIMEOUT_MS (250); slow clamp to MAX_TIMEOUT_MS */
+  TestMetricsRecordSample(&server, dnsrec, now.sec, 0, 10);
+  TestMetricsRecordSample(&server, dnsrec, now.sec, 1000, 10);
+  TestMetricsRecordSample(&server, dnsrec, now.sec, 2000, 10);
+  EXPECT_EQ((size_t)250, ares_metrics_server_timeout(&server, &now));
+
+  now.sec += 600;
+  TestMetricsRecordSample(&server, dnsrec, now.sec, 0, 2000);
+  TestMetricsRecordSample(&server, dnsrec, now.sec, 1000, 2000);
+  TestMetricsRecordSample(&server, dnsrec, now.sec, 2000, 2000);
+  EXPECT_EQ((size_t)5000, ares_metrics_server_timeout(&server, &now));
+
+  channel.maxtimeout = 8000;
+  EXPECT_EQ((size_t)8000, ares_metrics_server_timeout(&server, &now));
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, MetricsElapsedAndOverflowSafety)
+{
+  ares_channel_t     channel;
+  ares_server_t      server;
+  ares_query_t       query;
+  ares_timeval_t     now;
+  ares_dns_record_t *dnsrec = NULL;
+
+  memset(&channel, 0, sizeof(channel));
+  memset(&server, 0, sizeof(server));
+  memset(&query, 0, sizeof(query));
+  server.channel  = &channel;
+  channel.timeout = 2000;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 1, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+
+  /* Sub-millisecond elapsed floors to 1ms */
+  query.ts.sec  = 1000;
+  query.ts.usec = 100;
+  now.sec       = 1000;
+  now.usec      = 500;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ(1U, server.metrics.one_minute.latency_min_ms);
+  EXPECT_EQ(1U, server.metrics.one_minute.latency_max_ms);
+  EXPECT_EQ((ares_uint64_t)1, server.metrics.one_minute.total_ms);
+
+  /* Equal timestamps floor to 1ms */
+  query.ts = now;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ((ares_uint64_t)2, server.metrics.one_minute.total_ms);
+
+  /* Backward clock jumps (both across seconds and within same second) floor
+   * to 1ms instead of wrapping unsigned to ~49.7 days */
+  query.ts.sec  = 1001;
+  query.ts.usec = 500000;
+  now.sec       = 1000;
+  now.usec      = 500000;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ(1U, server.metrics.one_minute.latency_max_ms);
+  EXPECT_EQ((ares_uint64_t)3, server.metrics.one_minute.total_ms);
+
+  query.ts.sec  = 1000;
+  query.ts.usec = 600000;
+  now.sec       = 1000;
+  now.usec      = 500000;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ(1U, server.metrics.one_minute.latency_max_ms);
+  EXPECT_EQ((ares_uint64_t)4, server.metrics.one_minute.total_ms);
+
+  /* Exact UINT_MAX boundary and saturation cases */
+  memset(&server.metrics, 0, sizeof(server.metrics));
+  query.ts.sec  = 100;
+  query.ts.usec = 0;
+  now.sec       = 100 + (ares_int64_t)(UINT_MAX / 1000U);
+  now.usec      = (UINT_MAX % 1000U) * 1000U;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ(UINT_MAX, server.metrics.one_minute.latency_max_ms);
+
+  /* Exceeding UINT_MAX via usec_ms saturates to UINT_MAX */
+  memset(&server.metrics, 0, sizeof(server.metrics));
+  query.ts.sec  = 100;
+  query.ts.usec = 0;
+  now.sec       = 100 + (ares_int64_t)(UINT_MAX / 1000U);
+  now.usec      = ((UINT_MAX % 1000U) + 1U) * 1000U;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ(UINT_MAX, server.metrics.one_minute.latency_max_ms);
+
+  /* diff_sec == UINT_MAX/1000 + 1 with usec borrow stays exact (below UINT_MAX)
+   */
+  memset(&server.metrics, 0, sizeof(server.metrics));
+  query.ts.sec  = 100;
+  query.ts.usec = 900000;
+  now.sec       = 100 + (ares_int64_t)(UINT_MAX / 1000U) + 1;
+  now.usec      = 0;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ((UINT_MAX / 1000U) * 1000U + 100U,
+            server.metrics.one_minute.latency_max_ms);
+
+  /* diff_sec == UINT_MAX/1000 + 1 without borrow saturates via tvdiff.sec check
+   */
+  memset(&server.metrics, 0, sizeof(server.metrics));
+  query.ts.sec  = 100;
+  query.ts.usec = 0;
+  now.sec       = 100 + (ares_int64_t)(UINT_MAX / 1000U) + 1;
+  now.usec      = 0;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ(UINT_MAX, server.metrics.one_minute.latency_max_ms);
+
+  /* Extreme int64 span saturates without signed overflow UB */
+  memset(&server.metrics, 0, sizeof(server.metrics));
+  query.ts.sec  = INT64_MIN + 10;
+  query.ts.usec = 0;
+  now.sec       = INT64_MAX - 10;
+  now.usec      = 0;
+  ares_metrics_record_at(&query, &server, ARES_SUCCESS, dnsrec, &now);
+  EXPECT_EQ(UINT_MAX, server.metrics.one_minute.latency_max_ms);
+
+  /* Accumulator overflow guard on total_ms and total_count */
+  memset(&server.metrics, 0, sizeof(server.metrics));
+  now.sec                              = 1200;
+  now.usec                             = 0;
+  server.metrics.inception.ts          = 1;
+  server.metrics.inception.total_ms    = (~(ares_uint64_t)0) - 5;
+  server.metrics.inception.total_count = 10;
+  TestMetricsRecordSample(&server, dnsrec, now.sec, now.usec, 10);
+  EXPECT_EQ((~(ares_uint64_t)0) - 5, server.metrics.inception.total_ms);
+  EXPECT_EQ((ares_uint64_t)10, server.metrics.inception.total_count);
+
+  server.metrics.inception.total_ms    = 1000;
+  server.metrics.inception.total_count = ~(ares_uint64_t)0;
+  TestMetricsRecordSample(&server, dnsrec, now.sec, now.usec, 10);
+  EXPECT_EQ((ares_uint64_t)1000, server.metrics.inception.total_ms);
+  EXPECT_EQ(~(ares_uint64_t)0, server.metrics.inception.total_count);
+
+  /* Multiplier overflow guard: avg_ms * AVG_TIMEOUT_MULTIPLIER saturates to
+   * max_timeout_ms instead of wrapping to a tiny timeout */
+  memset(&server.metrics, 0, sizeof(server.metrics));
+  now.sec                               = 1200;
+  now.usec                              = 0;
+  server.metrics.one_minute.ts          = (time_t)(now.sec / 60);
+  server.metrics.one_minute.total_count = 3;
+  server.metrics.one_minute.total_ms    = ~(ares_uint64_t)0;
+  EXPECT_EQ((size_t)5000, ares_metrics_server_timeout(&server, &now));
+  channel.maxtimeout = 12345;
+  EXPECT_EQ((size_t)12345, ares_metrics_server_timeout(&server, &now));
+
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, MetricsZeroAllocUnderOom)
+{
+  ares_channel_t     channel;
+  ares_server_t      server;
+  ares_query_t       query;
+  ares_timeval_t     now;
+  ares_dns_record_t *dnsrec = NULL;
+
+  memset(&channel, 0, sizeof(channel));
+  memset(&server, 0, sizeof(server));
+  memset(&query, 0, sizeof(query));
+  server.channel  = &channel;
+  channel.timeout = 2000;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 1, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+
+  /* Metrics recording and timeout lookup must not allocate, so they still
+   * succeed cleanly even when the very first allocation fails. */
+  SetAllocFail(1);
+
+  TestMetricsRecordSample(&server, dnsrec, 600, 0, 120);
+  TestMetricsRecordSample(&server, dnsrec, 601, 0, 140);
+  TestMetricsRecordSample(&server, dnsrec, 602, 0, 160);
+  now.sec  = 605;
+  now.usec = 0;
+  EXPECT_EQ((size_t)700, ares_metrics_server_timeout(&server, &now));
+
+  /* Trigger bucket rollover and fallback while allocations remain blocked */
+  TestMetricsRecordSample(&server, dnsrec, 660, 0, 300);
+  now.sec = 665;
+  EXPECT_EQ((size_t)700, ares_metrics_server_timeout(&server, &now));
+
+  /* Exercise live ares_metrics_record() under OOM as well */
+  ares_tvnow(&query.ts);
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+
+  ClearFails();
+
+  EXPECT_EQ((ares_uint64_t)5, server.metrics.inception.total_count);
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, MetricsDifferentialEquivalence)
+{
+  /* Reference model of the original array-based algorithm for monotonic,
+   * non-overflowing inputs across all 5 latency buckets. */
+  struct RefBucket {
+    time_t        ts;
+    unsigned int  latency_min_ms;
+    unsigned int  latency_max_ms;
+    ares_uint64_t total_ms;
+    ares_uint64_t total_count;
+    time_t        prev_ts;
+    ares_uint64_t prev_total_ms;
+    ares_uint64_t prev_total_count;
+  };
+
+  static const ares_int64_t kDivisors[5] = { 60, 900, 3600, 86400, 0 };
+
+  auto ref_ts = [&](int idx, ares_int64_t sec, bool is_prev) -> time_t {
+    if (idx == 4) {
+      return is_prev ? 0 : 1;
+    }
+    ares_int64_t d = kDivisors[idx];
+    if (is_prev) {
+      if (d >= sec) {
+        return 0;
+      }
+      return (time_t)((sec - d) / d);
+    }
+    return (time_t)(sec / d);
+  };
+
+  RefBucket          ref[5];
+  ares_channel_t     channel;
+  ares_server_t      server;
+  ares_dns_record_t *dnsrecs[4] = { NULL, NULL, NULL, NULL };
+  ares_dns_rcode_t   rcodes[4]  = { ARES_RCODE_NOERROR, ARES_RCODE_NXDOMAIN,
+                                    ARES_RCODE_SERVFAIL, ARES_RCODE_REFUSED };
+
+  memset(ref, 0, sizeof(ref));
+  memset(&channel, 0, sizeof(channel));
+  memset(&server, 0, sizeof(server));
+  server.channel = &channel;
+
+  for (int r = 0; r < 4; r++) {
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create(
+                              &dnsrecs[r], (unsigned short)(r + 1),
+                              ARES_FLAG_QR, ARES_OPCODE_QUERY, rcodes[r]));
+  }
+
+  uint64_t state    = 0x9e3779b97f4a7c15ULL;
+  auto     next_u64 = [&]() -> uint64_t {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+  };
+
+  static const ares_int64_t kSteps[] = {
+    0, 1, 15, 59, 60, 300, 900, 3600, 86400
+  };
+  ares_int64_t cur_sec = 10;
+
+  for (int iter = 0; iter < 5000; iter++) {
+    uint64_t r1 = next_u64();
+    uint64_t r2 = next_u64();
+
+    cur_sec             += kSteps[r1 % (sizeof(kSteps) / sizeof(kSteps[0]))];
+    unsigned int usec    = (unsigned int)((r1 >> 8) % 1000000U);
+    unsigned int lat_ms  = (unsigned int)((r2 % 6000U));
+    int          rc_idx  = (int)((r2 >> 16) % 4U);
+    bool         do_rec  = ((r2 >> 20) & 3U) != 0;
+
+    channel.timeout = (size_t)(100U + ((r1 >> 28) % 7000U));
+    channel.maxtimeout =
+      ((r1 >> 40) & 1U) ? (size_t)(200U + ((r1 >> 42) % 9000U)) : 0;
+
+    if (do_rec) {
+      ares_timeval_t now_tv;
+      ares_query_t   q;
+      memset(&q, 0, sizeof(q));
+      now_tv.sec  = cur_sec;
+      now_tv.usec = usec;
+      if (lat_ms == 0) {
+        /* Also cover sub-ms rounding to 1ms */
+        q.ts.sec  = cur_sec;
+        q.ts.usec = (usec >= 400U) ? (usec - 400U) : usec;
+      } else {
+        ares_int64_t ls = (ares_int64_t)(lat_ms / 1000U);
+        unsigned int lu = (lat_ms % 1000U) * 1000U;
+        if (cur_sec > ls || (cur_sec == ls && usec >= lu)) {
+          q.ts.sec = cur_sec - ls;
+          if (usec >= lu) {
+            q.ts.usec = usec - lu;
+          } else {
+            q.ts.sec  -= 1;
+            q.ts.usec  = usec + 1000000U - lu;
+          }
+        } else {
+          q.ts = now_tv;
+        }
+      }
+
+      ares_metrics_record_at(&q, &server, ARES_SUCCESS, dnsrecs[rc_idx],
+                             &now_tv);
+
+      if (rcodes[rc_idx] == ARES_RCODE_NOERROR ||
+          rcodes[rc_idx] == ARES_RCODE_NXDOMAIN) {
+        ares_timeval_t td;
+        ares_timeval_diff(&td, &q.ts, &now_tv);
+        unsigned int qms = (unsigned int)((td.sec * 1000) + (td.usec / 1000));
+        if (qms == 0) {
+          qms = 1;
+        }
+        for (int b = 0; b < 5; b++) {
+          time_t ts = ref_ts(b, cur_sec, false);
+          if (ts != ref[b].ts) {
+            ref[b].prev_ts          = ref[b].ts;
+            ref[b].prev_total_ms    = ref[b].total_ms;
+            ref[b].prev_total_count = ref[b].total_count;
+            ref[b].ts               = ts;
+            ref[b].latency_min_ms   = 0;
+            ref[b].latency_max_ms   = 0;
+            ref[b].total_ms         = 0;
+            ref[b].total_count      = 0;
+          }
+          if (ref[b].latency_min_ms == 0 || ref[b].latency_min_ms > qms) {
+            ref[b].latency_min_ms = qms;
+          }
+          if (qms > ref[b].latency_max_ms) {
+            ref[b].latency_max_ms = qms;
+          }
+          ref[b].total_count++;
+          ref[b].total_ms += (ares_uint64_t)qms;
+        }
+      }
+    }
+
+    ares_timeval_t qnow;
+    qnow.sec  = cur_sec;
+    qnow.usec = usec;
+
+    size_t expected = 0;
+    for (int b = 0; b < 5; b++) {
+      time_t ts = ref_ts(b, cur_sec, false);
+      if (ts != ref[b].ts || ref[b].total_count < 3) {
+        time_t pts = ref_ts(b, cur_sec, true);
+        if (pts != ref[b].prev_ts || ref[b].prev_total_count < 3) {
+          continue;
+        }
+        expected = (size_t)(ref[b].prev_total_ms / ref[b].prev_total_count);
+      } else {
+        expected = (size_t)(ref[b].total_ms / ref[b].total_count);
+      }
+      expected *= 5;
+      break;
+    }
+    if (expected == 0) {
+      expected = channel.timeout;
+    }
+    if (expected < 250) {
+      expected = 250;
+    }
+    size_t max_t = channel.maxtimeout ? channel.maxtimeout : 5000;
+    if (expected > max_t) {
+      expected = max_t;
+    }
+
+    ASSERT_EQ(expected, ares_metrics_server_timeout(&server, &qnow))
+      << "iter=" << iter << " sec=" << cur_sec;
+  }
+
+  for (int r = 0; r < 4; r++) {
+    ares_dns_record_destroy(dnsrecs[r]);
+  }
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 }  // namespace test

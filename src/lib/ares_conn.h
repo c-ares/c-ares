@@ -97,16 +97,6 @@ struct ares_conn {
   ares_conn_t            *next_pending;
 };
 
-/*! Various buckets for grouping history */
-typedef enum {
-  ARES_METRIC_1MINUTE = 0, /*!< Bucket for tracking over the last minute */
-  ARES_METRIC_15MINUTES,   /*!< Bucket for tracking over the last 15 minutes */
-  ARES_METRIC_1HOUR,       /*!< Bucket for tracking over the last hour */
-  ARES_METRIC_1DAY,        /*!< Bucket for tracking over the last day */
-  ARES_METRIC_INCEPTION,   /*!< Bucket for tracking since inception */
-  ARES_METRIC_COUNT        /*!< Count of buckets, not a real bucket */
-} ares_server_bucket_t;
-
 /*! Data metrics collected for each bucket */
 typedef struct {
   time_t        ts;             /*!< Timestamp divided by bucket divisor */
@@ -120,6 +110,16 @@ typedef struct {
     prev_total_ms; /*!< Previous period bucket cumulative query time */
   ares_uint64_t prev_total_count; /*!< Previous period bucket query count */
 } ares_server_metrics_t;
+
+/*! Collection of latency metric buckets across each tracked time window */
+typedef struct {
+  ares_server_metrics_t one_minute; /*!< Tracking over the last minute */
+  ares_server_metrics_t
+    fifteen_minutes;                /*!< Tracking over the last 15 minutes */
+  ares_server_metrics_t one_hour;   /*!< Tracking over the last hour */
+  ares_server_metrics_t one_day;    /*!< Tracking over the last day */
+  ares_server_metrics_t inception;  /*!< Tracking since inception */
+} ares_server_metrics_buckets_t;
 
 typedef enum {
   ARES_COOKIE_INITIAL     = 0,
@@ -172,7 +172,7 @@ struct ares_server {
   ares_timeval_t        next_retry_time;
 
   /*! Buckets for collecting metrics about the server */
-  ares_server_metrics_t metrics[ARES_METRIC_COUNT];
+  ares_server_metrics_buckets_t metrics;
 
   /*! RFC 7873/9018 DNS Cookies */
   ares_cookie_t         cookie;
