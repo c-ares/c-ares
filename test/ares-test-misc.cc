@@ -1003,6 +1003,34 @@ TEST_F(LibraryTest, DNSMapping) {
   }
 }
 
+TEST_F(LibraryTest, DNSMappingClassRoundTrip)
+{
+  // Every class with a mnemonic parses back from that mnemonic, so the list
+  // behind ares_dns_class_fromstr() and ares_dns_class_tostr() agree.
+  ares_dns_class_t classes[] = { ARES_CLASS_IN, ARES_CLASS_CHAOS,
+                                 ARES_CLASS_HESIOD, ARES_CLASS_NONE,
+                                 ARES_CLASS_ANY };
+  for (size_t i = 0; i < sizeof(classes) / sizeof(*classes); i++) {
+    ares_dns_class_t qclass;
+    const char      *name = ares_dns_class_tostr(classes[i]);
+    EXPECT_NE("UNKNOWN", std::string(name));
+    EXPECT_TRUE(ares_dns_class_fromstr(&qclass, name));
+    EXPECT_EQ(classes[i], qclass);
+  }
+
+  // A name that is not a class, or the placeholder ares_dns_class_tostr()
+  // returns for a value without a mnemonic, does not parse and leaves the
+  // caller's value alone.
+  ares_dns_class_t qclass = ARES_CLASS_IN;
+  EXPECT_FALSE(ares_dns_class_fromstr(&qclass, "NOTACLASS"));
+  EXPECT_EQ(ARES_CLASS_IN, qclass);
+  EXPECT_FALSE(
+    ares_dns_class_fromstr(&qclass, ares_dns_class_tostr((ares_dns_class_t)2)));
+  EXPECT_EQ(ARES_CLASS_IN, qclass);
+  EXPECT_FALSE(ares_dns_class_fromstr(NULL, "IN"));
+  EXPECT_FALSE(ares_dns_class_fromstr(&qclass, NULL));
+}
+
 TEST_F(LibraryTest, DNSMappingURITargetIsString)
 {
   // RFC 7553 sections 4.4 and 4.5: the target of a URI record is a URI such

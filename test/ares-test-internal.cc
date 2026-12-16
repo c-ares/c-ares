@@ -734,7 +734,45 @@ TEST_F(LibraryTest, IfaceIPs) {
 
   ares_iface_ips_destroy(ips);
 }
-#endif
+
+TEST_F(LibraryTest, IfaceIPsAllocFail)
+{
+  /* Enumerating the interfaces allocates the result object, its array, and an
+   * entry and a copy of the interface name for each address.  Failing each of
+   * those in turn must end in ARES_ENOMEM with a NULL out pointer, or in a
+   * complete result once the failing allocation number is past the end. */
+  ares_status_t     status;
+  ares_iface_ips_t *ips      = NULL;
+  ares_iface_ips_t *complete = NULL;
+  size_t            i;
+
+  status = ares_iface_ips(&complete, ARES_IFACE_IP_DEFAULT, NULL);
+  EXPECT_TRUE(status == ARES_SUCCESS || status == ARES_ENOTIMP);
+
+  /* Not implemented, can't run tests */
+  if (status == ARES_ENOTIMP) {
+    return;
+  }
+
+  EXPECT_NE(nullptr, complete);
+  ares_iface_ips_destroy(complete);
+
+  for (i = 1; i <= 64; i++) {
+    SCOPED_TRACE(i);
+    ips = NULL;
+    SetAllocFail((int)i);
+    status = ares_iface_ips(&ips, ARES_IFACE_IP_DEFAULT, NULL);
+    ClearFails();
+    EXPECT_TRUE(status == ARES_SUCCESS || status == ARES_ENOMEM);
+    if (status == ARES_SUCCESS) {
+      EXPECT_NE(nullptr, ips);
+      ares_iface_ips_destroy(ips);
+    } else {
+      EXPECT_EQ(nullptr, ips);
+    }
+  }
+}
+#  endif
 
 TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ(NULL, ares_htable_create(NULL, NULL, NULL, NULL));
