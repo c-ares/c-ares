@@ -316,7 +316,8 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     result =
       ares_inet_pton(AF_INET6, name, &addr6) < 1 ? ARES_FALSE : ARES_TRUE;
     if (result) {
-      status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
+      status =
+        ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
       if (status != ARES_SUCCESS) {
         ares_freeaddrinfo(ai);
         callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
