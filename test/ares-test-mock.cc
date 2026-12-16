@@ -3799,6 +3799,283 @@ TEST_F(LibraryTest, NewQueryInDestroyCallbackIsRefusedAndNotified) {
   EXPECT_EQ(ARES_EDESTRUCTION, data.replacement_status);
 }
 
+// A request made from within the ARES_EDESTRUCTION notification of a refused
+// request is refused without a further notification, and hands nothing back.
+// Whatever the library allocated for that request before the refusal must not
+// be leaked.  Each entry point below allocates a different wrapper before it
+// reaches ares_send_nolock(); ARES_ENOSERVER, ARES_ENOMEM and the like are not
+// involved.  SendDnsrec allocates no wrapper and is the control.
+enum DestroyRetryKind {
+  kRetryQueryDnsrec,
+  kRetryQueryLegacy,
+  kRetrySendDnsrec,
+  kRetrySendLegacy,
+  kRetrySearchDnsrec,
+  kRetrySearchLegacy,
+  kRetryGetAddrInfoInet,
+  kRetryGetAddrInfoInet6,
+  kRetryGetAddrInfoUnspec,
+  kRetryGetHostByName,
+  kRetryGetHostByAddr,
+  kRetryGetNameInfo
+};
+
+static const char *DestroyRetryKindName(DestroyRetryKind kind) {
+  switch (kind) {
+    case kRetryQueryDnsrec:
+      return "QueryDnsrec";
+    case kRetryQueryLegacy:
+      return "QueryLegacy";
+    case kRetrySendDnsrec:
+      return "SendDnsrecControl";
+    case kRetrySendLegacy:
+      return "SendLegacy";
+    case kRetrySearchDnsrec:
+      return "SearchDnsrec";
+    case kRetrySearchLegacy:
+      return "SearchLegacy";
+    case kRetryGetAddrInfoInet:
+      return "GetAddrInfoInet";
+    case kRetryGetAddrInfoInet6:
+      return "GetAddrInfoInet6";
+    case kRetryGetAddrInfoUnspec:
+      return "GetAddrInfoUnspec";
+    case kRetryGetHostByName:
+      return "GetHostByName";
+    case kRetryGetHostByAddr:
+      return "GetHostByAddr";
+    case kRetryGetNameInfo:
+      return "GetNameInfo";
+  }
+  return "Unknown";
+}
+
+struct DestroyRetryData {
+  ares_channel_t   *channel;
+  DestroyRetryKind  kind;
+  size_t            outer_cbs;
+  size_t            retries_started;
+  size_t            retry_cbs;
+  ares_status_t     retry_status;
+};
+
+// A retry callback retries only this many times in all, so a regression that
+// notifies the silent refusal fails a count instead of overflowing the stack.
+static const size_t kDestroyRetryLimit = 4;
+
+static void DestroyRetryStart(DestroyRetryData *data);
+
+static ares_dns_record_t *DestroyRetryRecord(const char *name) {
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_create(&dnsrec, 0, ARES_FLAG_RD,
+                                                 ARES_OPCODE_QUERY,
+                                                 ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, name, ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  return dnsrec;
+}
+
+// Records the notification, then retries on failure as an application commonly
+// does.  The retry made from the refusal notification is refused silently.
+static void DestroyRetryNotified(DestroyRetryData *data, int status) {
+  data->retry_cbs++;
+  data->retry_status = static_cast<ares_status_t>(status);
+  if (data->retries_started < kDestroyRetryLimit) {
+    DestroyRetryStart(data);
+  }
+}
+
+static void DestroyRetryDnsrecCallback(void *arg, ares_status_t status,
+                                       size_t                   timeouts,
+                                       const ares_dns_record_t *dnsrec) {
+  (void)timeouts;
+  (void)dnsrec;
+  DestroyRetryNotified(static_cast<DestroyRetryData *>(arg), status);
+}
+
+static void DestroyRetryLegacyCallback(void *arg, int status, int timeouts,
+                                       unsigned char *abuf, int alen) {
+  (void)timeouts;
+  (void)abuf;
+  (void)alen;
+  DestroyRetryNotified(static_cast<DestroyRetryData *>(arg), status);
+}
+
+static void DestroyRetryAddrInfoCallback(void *arg, int status, int timeouts,
+                                         struct ares_addrinfo *result) {
+  (void)timeouts;
+  (void)result;
+  DestroyRetryNotified(static_cast<DestroyRetryData *>(arg), status);
+}
+
+static void DestroyRetryHostCallback(void *arg, int status, int timeouts,
+                                     struct hostent *host) {
+  (void)timeouts;
+  (void)host;
+  DestroyRetryNotified(static_cast<DestroyRetryData *>(arg), status);
+}
+
+static void DestroyRetryNameInfoCallback(void *arg, int status, int timeouts,
+                                         char *node, char *service) {
+  (void)timeouts;
+  (void)node;
+  (void)service;
+  DestroyRetryNotified(static_cast<DestroyRetryData *>(arg), status);
+}
+
+static void DestroyRetryAddrInfo(DestroyRetryData *data, int family) {
+  struct ares_addrinfo_hints hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = family;
+  ares_getaddrinfo(data->channel, "www.example.com", NULL, &hints,
+                   DestroyRetryAddrInfoCallback, data);
+}
+
+static void DestroyRetryStart(DestroyRetryData *data) {
+  const char *name = "www.example.com";
+
+  data->retries_started++;
+  switch (data->kind) {
+    case kRetryQueryDnsrec:
+      ares_query_dnsrec(data->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                        DestroyRetryDnsrecCallback, data, NULL);
+      break;
+    case kRetryQueryLegacy:
+      ares_query(data->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                 DestroyRetryLegacyCallback, data);
+      break;
+    case kRetrySendDnsrec:
+    case kRetrySendLegacy: {
+      ares_dns_record_t *dnsrec = DestroyRetryRecord(name);
+      unsigned char     *qbuf   = NULL;
+      size_t             qlen   = 0;
+      if (data->kind == kRetrySendDnsrec) {
+        ares_send_dnsrec(data->channel, dnsrec, DestroyRetryDnsrecCallback,
+                         data, NULL);
+      } else {
+        EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &qbuf, &qlen));
+        ares_send(data->channel, qbuf, static_cast<int>(qlen),
+                  DestroyRetryLegacyCallback, data);
+        ares_free_string(qbuf);
+      }
+      ares_dns_record_destroy(dnsrec);
+      break;
+    }
+    case kRetrySearchDnsrec: {
+      ares_dns_record_t *dnsrec = DestroyRetryRecord(name);
+      ares_search_dnsrec(data->channel, dnsrec, DestroyRetryDnsrecCallback,
+                         data);
+      ares_dns_record_destroy(dnsrec);
+      break;
+    }
+    case kRetrySearchLegacy:
+      ares_search(data->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                  DestroyRetryLegacyCallback, data);
+      break;
+    case kRetryGetAddrInfoInet:
+      DestroyRetryAddrInfo(data, AF_INET);
+      break;
+    case kRetryGetAddrInfoInet6:
+      DestroyRetryAddrInfo(data, AF_INET6);
+      break;
+    case kRetryGetAddrInfoUnspec:
+      // Starts an A and an AAAA query, both refused.
+      DestroyRetryAddrInfo(data, AF_UNSPEC);
+      break;
+    case kRetryGetHostByName:
+      ares_gethostbyname(data->channel, name, AF_INET,
+                         DestroyRetryHostCallback, data);
+      break;
+    case kRetryGetHostByAddr: {
+      struct in_addr addr;
+      memset(&addr, 0, sizeof(addr));
+      addr.s_addr = htonl(0xC0000201); // 192.0.2.1
+      ares_gethostbyaddr(data->channel, &addr, sizeof(addr), AF_INET,
+                         DestroyRetryHostCallback, data);
+      break;
+    }
+    case kRetryGetNameInfo: {
+      struct sockaddr_in sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family      = AF_INET;
+      sa.sin_addr.s_addr = htonl(0xC0000201); // 192.0.2.1
+      ares_getnameinfo(data->channel, reinterpret_cast<struct sockaddr *>(&sa),
+                       sizeof(sa), ARES_NI_LOOKUPHOST,
+                       DestroyRetryNameInfoCallback, data);
+      break;
+    }
+  }
+}
+
+static void DestroyRetryOuterCallback(void *arg, ares_status_t status,
+                                      size_t                   timeouts,
+                                      const ares_dns_record_t *dnsrec) {
+  DestroyRetryData *data = static_cast<DestroyRetryData *>(arg);
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+  data->outer_cbs++;
+  DestroyRetryStart(data);
+}
+
+class DestroyRetryTest
+  : public LibraryTest,
+    public ::testing::WithParamInterface<DestroyRetryKind> {};
+
+TEST_P(DestroyRetryTest, RetryFromRefusalNotificationIsRefusedSilently) {
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+  int                 optmask = 0;
+  // DNS only, so no hosts file entry can answer a lookup and call back inline.
+  char                lookups[] = "b";
+
+  memset(&opts, 0, sizeof(opts));
+  opts.tries   = 1;
+  optmask     |= ARES_OPT_TRIES;
+  opts.flags   = ARES_FLAG_NOSEARCH;
+  optmask     |= ARES_OPT_FLAGS;
+  opts.lookups = lookups;
+  optmask     |= ARES_OPT_LOOKUPS;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  // Nothing listens here; no traffic is needed.
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:53055"));
+
+  DestroyRetryData data;
+  data.channel         = channel;
+  data.kind            = GetParam();
+  data.outer_cbs       = 0;
+  data.retries_started = 0;
+  data.retry_cbs       = 0;
+  data.retry_status    = ARES_SUCCESS;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DestroyRetryOuterCallback, &data,
+                              NULL));
+
+  ares_destroy(channel);
+
+  EXPECT_EQ((size_t)1, data.outer_cbs);
+  // The first retry is refused and notified; the retry made from that
+  // notification is refused silently, so its callback never runs.
+  EXPECT_EQ((size_t)2, data.retries_started);
+  EXPECT_EQ((size_t)1, data.retry_cbs);
+  EXPECT_EQ(ARES_EDESTRUCTION, data.retry_status);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  EntryPoints, DestroyRetryTest,
+  ::testing::Values(kRetryQueryDnsrec, kRetryQueryLegacy, kRetrySendDnsrec,
+                    kRetrySendLegacy, kRetrySearchDnsrec, kRetrySearchLegacy,
+                    kRetryGetAddrInfoInet, kRetryGetAddrInfoInet6,
+                    kRetryGetAddrInfoUnspec, kRetryGetHostByName,
+                    kRetryGetHostByAddr, kRetryGetNameInfo),
+  [](const ::testing::TestParamInfo<DestroyRetryKind> &info) {
+    return std::string(DestroyRetryKindName(info.param));
+  });
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPSingleTryTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);
