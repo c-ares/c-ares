@@ -364,6 +364,10 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   ares_status_t        status       = ARES_SUCCESS;
   ares_bool_t          skip_cleanup = ARES_FALSE;
 
+  if (ares_channel_refuses_silently(channel)) {
+    return ARES_EDESTRUCTION;
+  }
+
   /* Extract the name for the search. Note that searches are only supported for
    * DNS records containing a single query.
    */
@@ -481,7 +485,15 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
   size_t             max_udp_size;
   ares_dns_flags_t   rd_flag;
   void              *carg = NULL;
+  ares_bool_t        refused;
   if (channel == NULL || name == NULL) {
+    return;
+  }
+
+  ares_channel_lock(channel);
+  refused = ares_channel_refuses_silently(channel);
+  ares_channel_unlock(channel);
+  if (refused) {
     return;
   }
 

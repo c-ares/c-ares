@@ -3105,6 +3105,58 @@ TEST_F(FileChannelTest, GetAddrInfoHostsReplacedWithSameMtime)
   EXPECT_EQ("{addr=[10.11.12.14]}", ss3.str());
 }
 
+TEST_F(FileChannelTest, GetAddrInfoHostsFutureMtimeHitsCache)
+{
+  TempFile                   hostsfile("1.2.3.4 example.com");
+  EnvValue                   with_env("CARES_HOSTS", hostsfile.filename());
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_INET;
+  hints.ai_flags                   = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+
+  /* Give the file an mtime a day in the future, as a clock that was set
+   * after the file was written or a preserved timestamp does.  The file is
+   * not modified after that, so every lookup should hit the cache. */
+  struct timeval future[2];
+  gettimeofday(&future[0], NULL);
+  future[0].tv_sec += 24 * 60 * 60;
+  future[1]         = future[0];
+  ASSERT_EQ(0, utimes(hostsfile.filename(), future));
+
+  AddrInfoResult result1 = {};
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result1);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  {
+    std::stringstream ss;
+    ss << result1.ai_;
+    EXPECT_EQ("{addr=[1.2.3.4]}", ss.str());
+  }
+
+  /* Rewrite the file in place with contents of the same length and put the
+   * same future mtime back: same inode, size and mtime, in the same second
+   * as the parse.  The identity is unchanged, so the cache must answer with
+   * the contents it parsed first instead of re-reading the file.  Before
+   * the fix the future mtime compared as "modified after parse" on every
+   * lookup and the file was re-read, returning 5.6.7.8 here. */
+  {
+    FILE *fp = fopen(hostsfile.filename(), "w");
+    ASSERT_NE(nullptr, fp);
+    fprintf(fp, "5.6.7.8 example.com");
+    fclose(fp);
+    ASSERT_EQ(0, utimes(hostsfile.filename(), future));
+  }
+
+  AddrInfoResult result2 = {};
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result2);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  std::stringstream ss;
+  ss << result2.ai_;
+  EXPECT_EQ("{addr=[1.2.3.4]}", ss.str());
+}
+
 TEST_F(FileChannelTest, GetAddrInfoHostsEmptiedInPlace)
 {
   TempFile                   hostsfile("1.2.3.4 example.com");

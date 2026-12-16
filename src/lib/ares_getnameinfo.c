@@ -94,6 +94,10 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
   unsigned short             port  = 0;
   unsigned int               flags = (unsigned int)flags_int;
 
+  if (ares_channel_refuses_silently(channel)) {
+    return;
+  }
+
   /* Validate socket address family and length */
   if (sa && sa->sa_family == AF_INET &&
       salen >= (ares_socklen_t)sizeof(struct sockaddr_in)) {

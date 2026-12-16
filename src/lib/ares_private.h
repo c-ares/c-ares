@@ -680,6 +680,20 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_callback_dnsrec callback, void *arg,
                                unsigned short *qid);
 
+/*! Whether a new request on this channel must be refused without a
+ *  notification: the channel is being destroyed and the caller is already
+ *  inside the ARES_EDESTRUCTION notification of a refused request.  See
+ *  ares_destroy(3).
+ *
+ *  Check this before allocating anything for the request: ares_send_nolock()
+ *  refuses such a request without invoking its callback, so nothing would
+ *  release what the request allocated.
+ *
+ *  \param[in] channel  Initialized ares channel, lock held.
+ *  \return ARES_TRUE if the request must be refused silently.
+ */
+ares_bool_t ares_channel_refuses_silently(const ares_channel_t *channel);
+
 /*! Same as ares_process_fds() except does not take a channel lock.  Use this
  *  if a channel lock is already held.
  *
