@@ -2531,6 +2531,129 @@ TEST_F(LibraryTest, RandFallbackOnGetrandomEperm)
 #  endif
 #endif
 
+TEST_F(LibraryTest, RandMisuse)
+{
+  ares_rand_state *state = ares_init_rand_state();
+  unsigned char    buf[16];
+  unsigned char    sentinel[16];
+
+  ASSERT_NE(nullptr, state);
+
+  memset(buf, 0xA5, sizeof(buf));
+  memset(sentinel, 0xA5, sizeof(sentinel));
+
+  ares_destroy_rand_state(NULL);
+  ares_rand_state_reinit(NULL);
+  ares_rand_bytes(NULL, buf, sizeof(buf));
+  EXPECT_EQ(0, memcmp(buf, sentinel, sizeof(buf)));
+
+  ares_rand_bytes(state, NULL, 16);
+  ares_rand_bytes(state, buf, 0);
+  EXPECT_EQ(0, memcmp(buf, sentinel, sizeof(buf)));
+
+  ares_destroy_rand_state(state);
+}
+
+TEST_F(LibraryTest, RandCacheBoundariesAndZeroAlloc)
+{
+  ares_rand_state *state = ares_init_rand_state();
+  unsigned char    buf1[256];
+  unsigned char    buf2[256];
+  unsigned char    zeros[256];
+  unsigned char    part[200];
+
+  ASSERT_NE(nullptr, state);
+  memset(zeros, 0, sizeof(zeros));
+
+  /* Steady-state draws up to cache size (including partial-cache refills and
+   * exact 256-byte boundary) must perform zero heap allocations. */
+  SetAllocFail(1);
+
+  memset(buf1, 0, sizeof(buf1));
+  ares_rand_bytes(state, buf1, 1);
+  ares_rand_bytes(state, buf1, 17);
+  EXPECT_NE(0, memcmp(buf1, zeros, 17));
+
+  /* Draw 200 bytes then 100 bytes to force a refill with unread bytes still in
+   * the cache (reclaim + partial fetch). */
+  memset(part, 0, sizeof(part));
+  ares_rand_bytes(state, part, sizeof(part));
+  EXPECT_NE(0, memcmp(part, zeros, sizeof(part)));
+
+  memset(buf2, 0, sizeof(buf2));
+  ares_rand_bytes(state, buf2, 100);
+  EXPECT_NE(0, memcmp(buf2, zeros, 100));
+
+  /* Exact cache-size draws must also succeed without allocating and differ. */
+  memset(buf1, 0, sizeof(buf1));
+  memset(buf2, 0, sizeof(buf2));
+  ares_rand_bytes(state, buf1, sizeof(buf1));
+  ares_rand_bytes(state, buf2, sizeof(buf2));
+  EXPECT_NE(0, memcmp(buf1, zeros, sizeof(buf1)));
+  EXPECT_NE(0, memcmp(buf1 + 224, zeros, 32));
+  EXPECT_NE(0, memcmp(buf2, zeros, sizeof(buf2)));
+  EXPECT_NE(0, memcmp(buf2 + 224, zeros, 32));
+  EXPECT_NE(0, memcmp(buf1, buf2, sizeof(buf1)));
+
+  /* Reinit discards cached bytes and retains pre-allocated capacity. */
+  ares_rand_state_reinit(state);
+  memset(buf1, 0, sizeof(buf1));
+  ares_rand_bytes(state, buf1, 32);
+  EXPECT_NE(0, memcmp(buf1, zeros, 32));
+
+  (void)ares_generate_new_id(state);
+  ClearFails();
+
+  ares_destroy_rand_state(state);
+}
+
+TEST_F(LibraryTest, RandLargeRequestsAndOOM)
+{
+  ares_rand_state *state = nullptr;
+  unsigned char    big1[512];
+  unsigned char    big2[512];
+  unsigned char    zeros[512];
+
+  memset(zeros, 0, sizeof(zeros));
+
+  /* Allocation failure sweep during ares_init_rand_state() must return NULL
+   * without leaking until enough allocations succeed. */
+  for (int fail = 1; fail <= 8; fail++) {
+    SCOPED_TRACE(fail);
+    SetAllocFail(fail);
+    state = ares_init_rand_state();
+    ClearFails();
+    if (state != nullptr) {
+      break;
+    }
+  }
+  ASSERT_NE(nullptr, state);
+
+  /* Requests larger than the 256-byte cache bypass cache and return distinct
+   * random buffers. */
+  memset(big1, 0, sizeof(big1));
+  memset(big2, 0, sizeof(big2));
+  ares_rand_bytes(state, big1, sizeof(big1));
+  ares_rand_bytes(state, big2, sizeof(big2));
+  EXPECT_NE(0, memcmp(big1, zeros, sizeof(big1)));
+  EXPECT_NE(0, memcmp(big2, zeros, sizeof(big2)));
+  EXPECT_NE(0, memcmp(big1, big2, sizeof(big1)));
+
+  /* Boundary just above cache size (257 bytes). */
+  memset(big1, 0, sizeof(big1));
+  ares_rand_bytes(state, big1, 257);
+  EXPECT_NE(0, memcmp(big1, zeros, 257));
+
+  /* Allocation failure during large (> 256) request must not crash or leak. */
+  for (int fail = 1; fail <= 4; fail++) {
+    SetAllocFail(fail);
+    ares_rand_bytes(state, big1, sizeof(big1));
+    ClearFails();
+  }
+
+  ares_destroy_rand_state(state);
+}
+
 TEST_F(LibraryTest, TimevalDiffEqualUsec)
 {
   ares_timeval_t start;

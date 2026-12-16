@@ -44,14 +44,17 @@ typedef enum {
   ARES_RAND_RC4  = 1 << 2  /* Internal RC4 based PRNG */
 } ares_rand_backend;
 
-#define ARES_RC4_KEY_LEN 32 /* 256 bits */
+#define ARES_RC4_KEY_LEN     32 /* 256 bits */
+#define ARES_RC4_STATE_LEN   256
+#define ARES_RAND_CACHE_SIZE 256
 
 typedef struct ares_rand_rc4 {
-  unsigned char S[256];
+  ares_array_t *S;
   size_t        i;
   size_t        j;
 } ares_rand_rc4;
 
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
 static unsigned int ares_u32_from_ptr(void *addr)
 {
   /* LCOV_EXCL_START: FallbackCode */
@@ -62,49 +65,59 @@ static unsigned int ares_u32_from_ptr(void *addr)
   return (unsigned int)((size_t)addr & 0xFFFFFFFF);
   /* LCOV_EXCL_STOP */
 }
+#endif
 
-/* initialize an rc4 key as the last possible fallback. */
-static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
-                                  size_t key_len)
+/* Initialize an rc4 key into keybuf as the last possible fallback. */
+static ares_bool_t ares_rc4_generate_key(ares_rand_rc4 *rc4_state,
+                                         ares_buf_t    *keybuf)
 {
   /* LCOV_EXCL_START: FallbackCode */
-  size_t         i;
-  size_t         len = 0;
-  unsigned int   data;
-  ares_timeval_t tv;
-
-  if (key_len != ARES_RC4_KEY_LEN) {
-    return;
-  }
+  size_t i;
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
   /* For fuzzing, random should be deterministic */
+  (void)rc4_state;
   srand(0);
 #else
-  /* Randomness is hard to come by.  Maybe the system randomizes heap and stack
-   * addresses. Maybe the current timestamp give us some randomness. Use
-   * rc4_state (heap), &i (stack), and ares_tvnow()
-   */
-  data = ares_u32_from_ptr(rc4_state);
-  memcpy(key + len, &data, sizeof(data));
-  len += sizeof(data);
+  {
+    unsigned int   data;
+    ares_timeval_t tv;
 
-  data = ares_u32_from_ptr(&i);
-  memcpy(key + len, &data, sizeof(data));
-  len += sizeof(data);
+    /* Randomness is hard to come by.  Maybe the system randomizes heap and
+     * stack addresses. Maybe the current timestamp gives us some randomness.
+     * Use rc4_state (heap), &i (stack), and ares_tvnow(). */
+    data = ares_u32_from_ptr(rc4_state);
+    if (ares_buf_append(keybuf, (const unsigned char *)&data, sizeof(data)) !=
+        ARES_SUCCESS) {
+      return ARES_FALSE;
+    }
 
-  ares_tvnow(&tv);
-  data = (unsigned int)((tv.sec ^ tv.usec) & 0xFFFFFFFF);
-  memcpy(key + len, &data, sizeof(data));
-  len += sizeof(data);
+    data = ares_u32_from_ptr(&i);
+    if (ares_buf_append(keybuf, (const unsigned char *)&data, sizeof(data)) !=
+        ARES_SUCCESS) {
+      return ARES_FALSE;
+    }
 
-  srand(ares_u32_from_ptr(rc4_state) ^ ares_u32_from_ptr(&i) ^
-        (unsigned int)((tv.sec ^ tv.usec) & 0xFFFFFFFF));
+    ares_tvnow(&tv);
+    data = (unsigned int)((tv.sec ^ tv.usec) & 0xFFFFFFFF);
+    if (ares_buf_append(keybuf, (const unsigned char *)&data, sizeof(data)) !=
+        ARES_SUCCESS) {
+      return ARES_FALSE;
+    }
+
+    srand(ares_u32_from_ptr(rc4_state) ^ ares_u32_from_ptr(&i) ^
+          (unsigned int)((tv.sec ^ tv.usec) & 0xFFFFFFFF));
+  }
 #endif
 
-  for (i = len; i < key_len; i++) {
-    key[i] = (unsigned char)(rand() % 256); /* LCOV_EXCL_LINE */
+  for (i = ares_buf_len(keybuf); i < ARES_RC4_KEY_LEN; i++) {
+    if (ares_buf_append_byte(keybuf, (unsigned char)(rand() % 256)) !=
+        ARES_SUCCESS) {
+      return ARES_FALSE;
+    }
   }
+
+  return ARES_TRUE;
   /* LCOV_EXCL_STOP */
 }
 
@@ -115,50 +128,183 @@ static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
     *(b)                   = swapByte; \
   } while (0)
 
-static void ares_rc4_init(ares_rand_rc4 *rc4_state)
+static void ares_rc4_destroy(ares_rand_rc4 *rc4_state)
 {
   /* LCOV_EXCL_START: FallbackCode */
-  unsigned char key[ARES_RC4_KEY_LEN];
-  size_t        i;
-  size_t        j;
-
-  ares_rc4_generate_key(rc4_state, key, sizeof(key));
-
-  for (i = 0; i < sizeof(rc4_state->S); i++) {
-    rc4_state->S[i] = i & 0xFF;
+  if (rc4_state == NULL) {
+    return;
   }
-
-  for (i = 0, j = 0; i < 256; i++) {
-    j = (j + rc4_state->S[i] + key[i % sizeof(key)]) % 256;
-    ARES_SWAP_BYTE(&rc4_state->S[i], &rc4_state->S[j]);
-  }
-
+  ares_array_destroy(rc4_state->S);
+  rc4_state->S = NULL;
   rc4_state->i = 0;
   rc4_state->j = 0;
   /* LCOV_EXCL_STOP */
 }
 
-/* Just outputs the key schedule, no need to XOR with any data since we have
- * none */
-static void ares_rc4_prng(ares_rand_rc4 *rc4_state, unsigned char *buf,
-                          size_t len)
+static ares_bool_t ares_rc4_init(ares_rand_rc4 *rc4_state, ares_buf_t *scratch)
 {
   /* LCOV_EXCL_START: FallbackCode */
-  unsigned char *S = rc4_state->S;
-  size_t         i = rc4_state->i;
-  size_t         j = rc4_state->j;
-  size_t         cnt;
+  ares_buf_t *keybuf     = scratch;
+  ares_bool_t own_keybuf = ARES_FALSE;
+  ares_bool_t reuse_s    = ARES_FALSE;
+  size_t      i;
+  size_t      j;
+
+  if (keybuf == NULL) {
+    keybuf = ares_buf_create();
+    if (keybuf == NULL) {
+      return ARES_FALSE;
+    }
+    own_keybuf = ARES_TRUE;
+  } else {
+    ares_buf_consume(keybuf, ares_buf_len(keybuf));
+    ares_buf_reclaim(keybuf);
+  }
+
+  if (rc4_state->S != NULL &&
+      ares_array_len(rc4_state->S) == ARES_RC4_STATE_LEN) {
+    reuse_s = ARES_TRUE;
+  } else {
+    ares_rc4_destroy(rc4_state);
+    rc4_state->S = ares_array_create(sizeof(unsigned char), NULL);
+    if (rc4_state->S == NULL ||
+        ares_array_set_size(rc4_state->S, ARES_RC4_STATE_LEN) != ARES_SUCCESS) {
+      goto fail;
+    }
+  }
+
+  if (!ares_rc4_generate_key(rc4_state, keybuf) ||
+      ares_buf_len(keybuf) != ARES_RC4_KEY_LEN) {
+    goto fail;
+  }
+
+  for (i = 0; i < ARES_RC4_STATE_LEN; i++) {
+    unsigned char b = (unsigned char)(i & 0xFF);
+    if (reuse_s) {
+      unsigned char *si = ares_array_at(rc4_state->S, i);
+      if (si == NULL) {
+        goto fail;
+      }
+      *si = b;
+    } else {
+      if (ares_array_insertdata_last(rc4_state->S, &b) != ARES_SUCCESS) {
+        goto fail;
+      }
+    }
+  }
+
+  for (i = 0, j = 0; i < ARES_RC4_STATE_LEN; i++) {
+    unsigned char  kbyte = 0;
+    unsigned char *si;
+    unsigned char *sj;
+
+    if (ares_buf_len(keybuf) == 0 &&
+        ares_buf_set_position(keybuf, 0) != ARES_SUCCESS) {
+      goto fail;
+    }
+    if (ares_buf_fetch_bytes(keybuf, &kbyte, 1) != ARES_SUCCESS) {
+      goto fail;
+    }
+
+    si = ares_array_at(rc4_state->S, i);
+    if (si == NULL) {
+      goto fail;
+    }
+
+    j  = (j + *si + kbyte) % ARES_RC4_STATE_LEN;
+    sj = ares_array_at(rc4_state->S, j);
+    if (sj == NULL) {
+      goto fail;
+    }
+
+    ARES_SWAP_BYTE(si, sj);
+  }
+
+  if (own_keybuf) {
+    ares_buf_destroy(keybuf);
+  } else {
+    ares_buf_consume(keybuf, ares_buf_len(keybuf));
+    ares_buf_reclaim(keybuf);
+  }
+  rc4_state->i = 0;
+  rc4_state->j = 0;
+  return ARES_TRUE;
+
+fail:
+  if (own_keybuf) {
+    ares_buf_destroy(keybuf);
+  } else {
+    ares_buf_consume(keybuf, ares_buf_len(keybuf));
+    ares_buf_reclaim(keybuf);
+  }
+  if (!reuse_s) {
+    ares_rc4_destroy(rc4_state);
+  }
+  return ARES_FALSE;
+  /* LCOV_EXCL_STOP */
+}
+
+/* Just outputs the key schedule, no need to XOR with any data since we have
+ * none */
+static ares_bool_t ares_rc4_prng(ares_rand_rc4 *rc4_state, ares_buf_t *dest,
+                                 size_t len)
+{
+  /* LCOV_EXCL_START: FallbackCode */
+  size_t i = rc4_state->i;
+  size_t j = rc4_state->j;
+  size_t req;
+  size_t cnt;
+
+  if (rc4_state->S == NULL ||
+      ares_array_len(rc4_state->S) != ARES_RC4_STATE_LEN) {
+    return ARES_FALSE;
+  }
+
+  if (len == 0) {
+    return ARES_TRUE;
+  }
+
+  /* Pre-reserve destination space upfront so the byte loop cannot fail
+   * partway after mutating S without updating rc4_state->i/j. */
+  req = len;
+  if (ares_buf_append_start(dest, &req) == NULL) {
+    return ARES_FALSE;
+  }
+  ares_buf_append_finish(dest, 0);
 
   for (cnt = 0; cnt < len; cnt++) {
-    i = (i + 1) % 256;
-    j = (j + S[i]) % 256;
+    unsigned char *si;
+    unsigned char *sj;
+    unsigned char *sk;
 
-    ARES_SWAP_BYTE(&S[i], &S[j]);
-    buf[cnt] = S[(S[i] + S[j]) % 256];
+    i  = (i + 1) % ARES_RC4_STATE_LEN;
+    si = ares_array_at(rc4_state->S, i);
+    if (si == NULL) {
+      return ARES_FALSE;
+    }
+
+    j  = (j + *si) % ARES_RC4_STATE_LEN;
+    sj = ares_array_at(rc4_state->S, j);
+    if (sj == NULL) {
+      return ARES_FALSE;
+    }
+
+    ARES_SWAP_BYTE(si, sj);
+
+    sk = ares_array_at(rc4_state->S,
+                       ((size_t)*si + (size_t)*sj) % ARES_RC4_STATE_LEN);
+    if (sk == NULL) {
+      return ARES_FALSE;
+    }
+
+    if (ares_buf_append_byte(dest, *sk) != ARES_SUCCESS) {
+      return ARES_FALSE;
+    }
   }
 
   rc4_state->i = i;
   rc4_state->j = j;
+  return ARES_TRUE;
   /* LCOV_EXCL_STOP */
 }
 
@@ -166,18 +312,15 @@ struct ares_rand_state {
   ares_rand_backend type;
   ares_rand_backend bad_backends;
 
-  union {
-    FILE         *rand_file;
-    ares_rand_rc4 rc4;
-  } state;
+  FILE             *rand_file;
+  ares_rand_rc4     rc4;
 
   /* Since except for RC4, random data will likely result in a syscall, lets
    * pre-pull 256 bytes at a time.  Every query will pull 2 bytes off this so
    * that means we should only need a syscall every 128 queries. 256bytes
    * appears to be a sweet spot that may be able to be served without
    * interruption */
-  unsigned char cache[256];
-  size_t        cache_remaining;
+  ares_buf_t       *cache;
 };
 
 /* Define RtlGenRandom = SystemFunction036.  This is in advapi32.dll.  There is
@@ -195,7 +338,10 @@ BOOLEAN WINAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength);
 
 static ares_bool_t ares_init_rand_engine(ares_rand_state *state)
 {
-  state->cache_remaining = 0;
+  if (state->cache != NULL) {
+    ares_buf_consume(state->cache, ares_buf_len(state->cache));
+    ares_buf_reclaim(state->cache);
+  }
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
   /* For fuzzing, random should be deterministic */
@@ -212,10 +358,10 @@ static ares_bool_t ares_init_rand_engine(ares_rand_state *state)
 #if defined(CARES_RANDOM_FILE)
   /* LCOV_EXCL_START: FallbackCode */
   if (!(state->bad_backends & ARES_RAND_FILE)) {
-    state->type            = ARES_RAND_FILE;
-    state->state.rand_file = fopen(CARES_RANDOM_FILE, "rb");
-    if (state->state.rand_file) {
-      setvbuf(state->state.rand_file, NULL, _IONBF, 0);
+    state->type      = ARES_RAND_FILE;
+    state->rand_file = fopen(CARES_RANDOM_FILE, "rb");
+    if (state->rand_file) {
+      setvbuf(state->rand_file, NULL, _IONBF, 0);
       return ARES_TRUE;
     }
   }
@@ -226,25 +372,38 @@ static ares_bool_t ares_init_rand_engine(ares_rand_state *state)
 
   /* LCOV_EXCL_START: FallbackCode */
   state->type = ARES_RAND_RC4;
-  ares_rc4_init(&state->state.rc4);
+  return ares_rc4_init(&state->rc4, state->cache);
   /* LCOV_EXCL_STOP */
-
-  /* Currently cannot fail */
-  return ARES_TRUE; /* LCOV_EXCL_LINE: UntestablePath */
 }
 
 ares_rand_state *ares_init_rand_state(void)
 {
-  ares_rand_state *state = NULL;
+  ares_rand_state *state   = NULL;
+  size_t           reserve = ARES_RAND_CACHE_SIZE;
 
   state = ares_malloc_zero(sizeof(*state));
   if (!state) {
     return NULL;
   }
 
+  state->cache = ares_buf_create();
+  if (state->cache == NULL) {
+    ares_free(state); /* LCOV_EXCL_LINE: OutOfMemory */
+    return NULL;      /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Pre-reserve cache capacity so steady-state ares_rand_bytes() calls of up
+   * to ARES_RAND_CACHE_SIZE bytes perform zero heap allocations. */
+  if (ares_buf_append_start(state->cache, &reserve) == NULL) {
+    ares_buf_destroy(state->cache); /* LCOV_EXCL_LINE: OutOfMemory */
+    ares_free(state);               /* LCOV_EXCL_LINE: OutOfMemory */
+    return NULL;                    /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  ares_buf_append_finish(state->cache, 0);
+
   if (!ares_init_rand_engine(state)) {
-    ares_free(state); /* LCOV_EXCL_LINE: UntestablePath */
-    return NULL;      /* LCOV_EXCL_LINE: UntestablePath */
+    ares_destroy_rand_state(state); /* LCOV_EXCL_LINE: UntestablePath */
+    return NULL;                    /* LCOV_EXCL_LINE: UntestablePath */
   }
 
   return state;
@@ -261,9 +420,16 @@ static void ares_clear_rand_state(ares_rand_state *state)
       break;
     /* LCOV_EXCL_START: FallbackCode */
     case ARES_RAND_FILE:
-      fclose(state->state.rand_file);
+      if (state->rand_file != NULL) {
+        fclose(state->rand_file);
+        state->rand_file = NULL;
+      }
       break;
     case ARES_RAND_RC4:
+      /* Keep rc4.S allocated so ares_rand_state_reinit() can reseed in-place
+       * with zero heap allocations and cannot fail on transient OOM. */
+      state->rc4.i = 0;
+      state->rc4.j = 0;
       break;
       /* LCOV_EXCL_STOP */
   }
@@ -271,6 +437,9 @@ static void ares_clear_rand_state(ares_rand_state *state)
 
 void ares_rand_state_reinit(ares_rand_state *state)
 {
+  if (state == NULL) {
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
   ares_clear_rand_state(state);
   ares_init_rand_engine(state);
 }
@@ -282,37 +451,71 @@ void ares_destroy_rand_state(ares_rand_state *state)
   }
 
   ares_clear_rand_state(state);
+  ares_rc4_destroy(&state->rc4);
+  ares_buf_destroy(state->cache);
   ares_free(state);
 }
 
-static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
-                                  size_t len)
+static ares_bool_t ares_rand_bytes_fetch_buf(ares_rand_state *state,
+                                             ares_buf_t *dest, size_t len)
 {
-  while (1) {
-    size_t bytes_read = 0;
+  size_t remaining = len;
+
+  while (remaining > 0) {
+    size_t         req;
+    unsigned char *ptr;
 
     switch (state->type) {
       case ARES_RAND_OS:
 #ifdef _WIN32
-        if (RtlGenRandom(buf, (ULONG)len)) {
-          return;
+        while (remaining > 0) {
+          size_t chunk = remaining > 0x7FFFFFFFU ? 0x7FFFFFFFU : remaining;
+
+          req = chunk;
+          ptr = ares_buf_append_start(dest, &req);
+          if (ptr == NULL) {
+            return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+          }
+          if (!RtlGenRandom(ptr, (ULONG)chunk)) {
+            ares_buf_append_finish(dest, 0);
+            state->bad_backends |= ARES_RAND_OS;
+            break;
+          }
+          ares_buf_append_finish(dest, chunk);
+          remaining -= chunk;
         }
-        state->bad_backends |= ARES_RAND_OS;
+        if (remaining == 0) {
+          return ARES_TRUE;
+        }
         break;
 #elif defined(HAVE_ARC4RANDOM_BUF)
-        arc4random_buf(buf, len);
-        return;
+        req = remaining;
+        ptr = ares_buf_append_start(dest, &req);
+        if (ptr == NULL) {
+          return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+        }
+        arc4random_buf(ptr, remaining);
+        ares_buf_append_finish(dest, remaining);
+        return ARES_TRUE;
 #elif defined(HAVE_GETRANDOM)
-        while (1) {
-          size_t  n = len - bytes_read;
+        while (remaining > 0) {
+          size_t  chunk = remaining > 256 ? 256 : remaining;
+          ssize_t rv;
+
+          req = chunk;
+          ptr = ares_buf_append_start(dest, &req);
+          if (ptr == NULL) {
+            return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+          }
           /* Once the entropy pool is initialized, getrandom() requests of <=
            * 256 bytes are not interrupted by signals, but it can block (and so
            * return EINTR) before then, so retry on EINTR.  Any other error,
            * such as EPERM from a seccomp filter or ENOSYS, means getrandom() is
            * unusable here, so fall back to the next backend.
            */
-          ssize_t rv = getrandom(buf + bytes_read, n > 256 ? 256 : n, 0);
+          rv = getrandom(ptr, chunk, 0);
           if (rv <= 0) {
+            ares_buf_append_finish(dest, 0);
             if (rv < 0 && errno == EINTR) {
               continue; /* Retry on signal interruption */
             }
@@ -321,67 +524,109 @@ static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
             break;
           }
 
-          bytes_read += (size_t)rv;
-          if (bytes_read == len) {
-            return;
-          }
+          ares_buf_append_finish(dest, (size_t)rv);
+          remaining -= (size_t)rv;
+        }
+        if (remaining == 0) {
+          return ARES_TRUE;
         }
         break;
 #else
         /* Shouldn't be possible to be here */
+        state->bad_backends |= ARES_RAND_OS;
         break;
 #endif
 
         /* LCOV_EXCL_START: FallbackCode */
 
       case ARES_RAND_FILE:
-        while (1) {
-          size_t rv = fread(buf + bytes_read, 1, len - bytes_read,
-                            state->state.rand_file);
+        while (remaining > 0) {
+          size_t rv;
+
+          req = remaining;
+          ptr = ares_buf_append_start(dest, &req);
+          if (ptr == NULL) {
+            return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+          }
+          rv = fread(ptr, 1, remaining, state->rand_file);
           if (rv == 0) {
+            ares_buf_append_finish(dest, 0);
             break; /* critical error, will reinit rand state */
           }
 
-          bytes_read += rv;
-          if (bytes_read == len) {
-            return;
-          }
+          ares_buf_append_finish(dest, rv);
+          remaining -= rv;
+        }
+        if (remaining == 0) {
+          return ARES_TRUE;
         }
         break;
 
       case ARES_RAND_RC4:
-        ares_rc4_prng(&state->state.rc4, buf, len);
-        return;
+        /* If an earlier fallback to RC4 hit transient OOM before S was
+         * allocated, retry lazily here so the RNG recovers once memory is
+         * available again. */
+        if (state->rc4.S == NULL) {
+          ares_buf_t *scratch =
+            (ares_buf_len(state->cache) == 0) ? state->cache : NULL;
+          if (!ares_rc4_init(&state->rc4, scratch)) {
+            return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+          }
+        }
+        if (!ares_rc4_prng(&state->rc4, dest, remaining)) {
+          return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+        }
+        return ARES_TRUE;
 
         /* LCOV_EXCL_STOP */
     }
 
     /* If we didn't return before we got here, that means we had a critical rand
-     * failure and need to reinitialized */
+     * failure and need to reinitialize */
     ares_rand_state_reinit(state); /* LCOV_EXCL_LINE: UntestablePath */
   }
+
+  return ARES_TRUE;
 }
 
 void ares_rand_bytes(ares_rand_state *state, unsigned char *buf, size_t len)
 {
-  /* See if we need to refill the cache to serve the request, but if len is
-   * excessive, we're not going to update our cache or serve from cache */
-  if (len > state->cache_remaining && len < sizeof(state->cache)) {
-    size_t fetch_size = sizeof(state->cache) - state->cache_remaining;
-    ares_rand_bytes_fetch(state, state->cache, fetch_size);
-    state->cache_remaining = sizeof(state->cache);
+  ares_buf_t *tmp;
+
+  if (state == NULL || buf == NULL || len == 0) {
+    return;
   }
 
-  /* Serve from cache */
-  if (len <= state->cache_remaining) {
-    size_t offset = sizeof(state->cache) - state->cache_remaining;
-    memcpy(buf, state->cache + offset, len);
-    state->cache_remaining -= len;
+  /* See if we need to refill the cache to serve the request, but if len is
+   * excessive, we're not going to update our cache or serve from cache */
+  if (len <= ARES_RAND_CACHE_SIZE) {
+    if (len > ares_buf_len(state->cache)) {
+      while (ares_buf_len(state->cache) < ARES_RAND_CACHE_SIZE) {
+        size_t fetch_size = ARES_RAND_CACHE_SIZE - ares_buf_len(state->cache);
+
+        ares_buf_reclaim(state->cache);
+        if (!ares_rand_bytes_fetch_buf(state, state->cache, fetch_size)) {
+          break; /* LCOV_EXCL_LINE: OutOfMemory */
+        }
+      }
+    }
+
+    if (len <= ares_buf_len(state->cache)) {
+      ares_buf_fetch_bytes(state->cache, buf, len);
+    }
     return;
   }
 
   /* Serve direct due to excess size of request */
-  ares_rand_bytes_fetch(state, buf, len);
+  tmp = ares_buf_create();
+  if (tmp == NULL) {
+    return; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (ares_rand_bytes_fetch_buf(state, tmp, len)) {
+    ares_buf_fetch_bytes(tmp, buf, len);
+  }
+  ares_buf_destroy(tmp);
 }
 
 unsigned short ares_generate_new_id(ares_rand_state *state)
