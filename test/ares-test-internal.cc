@@ -370,6 +370,16 @@ TEST_F(LibraryTest, StrsplitArray)
   }
 }
 
+TEST_F(LibraryTest, CountBitsU32)
+{
+  EXPECT_EQ(0, (int)ares_count_bits_u32(0));
+  EXPECT_EQ(32, (int)ares_count_bits_u32(0xFFFFFFFFU));
+  EXPECT_EQ(2, (int)ares_count_bits_u32(0x80000001U));
+  EXPECT_EQ(20, (int)ares_count_bits_u32(0xFFFFF000U));
+  EXPECT_EQ(1, (int)ares_count_bits_u32(0x00010000U));
+  EXPECT_EQ(16, (int)ares_count_bits_u32(0xAAAA5555U));
+}
+
 TEST_F(LibraryTest, ParseSortlistMasks)
 {
   struct apattern *sortlist = nullptr;
@@ -1735,6 +1745,43 @@ TEST_F(LibraryTest, SysConfigResolvInlineComments)
   EXPECT_STREQ("second.com", sysconfig.domains[1]);
   EXPECT_STREQ("b", sysconfig.lookups);
   EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+  ares_llist_destroy(sysconfig.sconfig);
+  ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  ares_free(sysconfig.sortlist);
+  ares_free(sysconfig.lookups);
+  ares_buf_destroy(buf);
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, SysConfigResolvDuplicateLookupDomain)
+{
+  /* Repeated lookup sources keep only their first position, and the
+   * obsolete "domain" keyword keeps only its first entry. */
+  const char       resolvconf[] = "nameserver 1.2.3.4\n"
+                                  "lookup file bind files dns local resolv\n"
+                                  "domain first.com second.com third.com\n";
+  ares_sysconfig_t sysconfig;
+  ares_channel_t  *channel = nullptr;
+  ares_buf_t      *buf;
+
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  buf = ares_buf_create_const((const unsigned char *)resolvconf,
+                              sizeof(resolvconf) - 1);
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_process_buf(channel, &sysconfig, buf,
+                                       ares_sysconfig_parse_resolv_line));
+  EXPECT_EQ((size_t)1, ares_llist_len(sysconfig.sconfig));
+  EXPECT_STREQ("fb", sysconfig.lookups);
+  ASSERT_EQ((size_t)1, sysconfig.ndomains);
+  EXPECT_STREQ("first.com", sysconfig.domains[0]);
+
+  /* The same through the shared helper used by the other domain tests */
+  EXPECT_EQ("first.com",
+            ResolvConfDomains(channel, "domain first.com second.com\n"));
 
   ares_llist_destroy(sysconfig.sconfig);
   ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);

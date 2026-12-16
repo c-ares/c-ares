@@ -167,8 +167,6 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
     } else {
       /* Ipv4 subnet style mask */
       struct ares_addr maskaddr;
-      unsigned long    maskval;
-      unsigned int     shift;
 
       memset(&maskaddr, 0, sizeof(maskaddr));
       maskaddr.family = AF_INET;
@@ -176,14 +174,8 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
         return ARES_EBADSTR;
       }
 
-      /* The number of set bits doesn't depend on byte order, so count them
-       * on the 32-bit value as stored */
-      maskval   = (unsigned long)maskaddr.addr.addr4.s_addr;
-      pat->mask = 0;
-      for (shift = 0; shift < 32; shift += 8) {
-        unsigned char octet = (unsigned char)((maskval >> shift) & 0xFF);
-        pat->mask = (unsigned char)(pat->mask + ares_count_bits_u8(octet));
-      }
+      /* The number of set bits doesn't depend on byte order */
+      pat->mask = ares_count_bits_u32((unsigned int)maskaddr.addr.addr4.s_addr);
     }
   } else {
     pat->mask = ip_natural_mask(&pat->addr);
