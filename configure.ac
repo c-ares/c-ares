@@ -819,6 +819,8 @@ if test "${CARES_THREADS}" = "yes" ; then
   AC_DEFINE([CARES_THREADS], [ 1 ], [Threading enabled])
 fi
 
+dnl The gmock checks also need pkg-config when the D-Bus check is skipped.
+PKG_PROG_PKG_CONFIG
 AC_ARG_ENABLE([dns-routes],
   AS_HELP_STRING([--disable-dns-routes], [disable system DNS routing providers]),
   [], [enable_dns_routes=auto])

@@ -57,6 +57,11 @@ ares_status_t ares_nrpt_add_rule(ares_llist_t **routes, ares_llist_t **root,
 #  include <wbemidl.h>
 #  include <oleauto.h>
 
+/* Windows SDK headers hide this flag when WINVER targets pre-Vista. */
+#  ifndef WC_ERR_INVALID_CHARS
+#    define WC_ERR_INVALID_CHARS 0x00000080
+#  endif
+
 /* Use PS_DnsClientNrptPolicy.Get(Effective=TRUE), the provider behind
  * Get-DnsClientNrptPolicy -Effective. Reading the local registry alone
  * would miss precedence and exclusions from Group Policy. */

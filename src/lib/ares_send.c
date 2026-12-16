@@ -170,12 +170,13 @@ static ares_status_t query_route(const ares_channel_t    *channel,
   *route = 0;
   for (i = 0; i < ares_dns_record_query_cnt(dnsrec); i++) {
     const char   *name;
-    size_t        current;
+    size_t        current = 0;
     ares_status_t status =
       ares_dns_record_query_get(dnsrec, i, &name, NULL, NULL);
-    if (status == ARES_SUCCESS) {
-      status = ares_route_name(channel, name, &current);
+    if (status != ARES_SUCCESS) {
+      return status;
     }
+    status = ares_route_name(channel, name, &current);
     if (status != ARES_SUCCESS) {
       return status;
     }
