@@ -960,23 +960,11 @@ static ares_status_t process_read(ares_channel_t       *channel,
   }
 
   if (conn_error) {
-    ares_conn_t *cur = ares_conn_from_fd(channel, read_fd);
-
-    /* read_answers() flushes deferred callbacks, and application code run
-     * from those callbacks may reconfigure the channel: the connection
-     * that reported the deferred error can be torn down and its fd number
-     * recycled by a brand-new connection before we get here.  Only apply
-     * the deferred error if the connection currently registered for the
-     * fd is still the very same connection object that reported it (and
-     * it has not been torn down in the meantime); applying it to any
-     * other connection would kill a healthy connection with a stale
-     * error and bump the wrong server's failure counter.  The captured
-     * pointer cannot have been freed and reused for a different
-     * connection while we are inside the deferred-callback bracket of
-     * ares_process_fds_nolock(), so pointer identity is a sound check. */
-    if (cur != NULL && cur == conn && !(conn->flags & ARES_CONN_FLAG_DEAD)) {
-      handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
-    }
+    /* Apply the deferred error to the connection that reported it, never
+     * re-resolved by descriptor: read_answers() may have run callbacks
+     * that reconfigured the channel and recycled the descriptor number
+     * for a new connection, which must not be failed for this error. */
+    handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
   }
 
   return ARES_SUCCESS;
