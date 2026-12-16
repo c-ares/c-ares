@@ -292,10 +292,8 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_destroy(channel);
 }
 
-/* A TLS parameter on a dns:// server asks for a protection that plaintext DNS
- * can't provide, so it is an error on every build, and the servers that were
- * set before are kept */
-TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
+/* Reject unsupported parameters without changing the configured servers. */
+TEST_F(LibraryTest, PlainDNSRejectsUnsupportedParameters)
 {
   ares_channel_t *channel = nullptr;
   ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
@@ -312,10 +310,18 @@ TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
     "dns://1.2.3.4?verify=strict&verify=",
     "dns://1.2.3.4?tcpport=5353&verify=strict",
     "dns://[2001:db8::1]:853?hostname=one.example",
-    "9.9.9.9,dns://1.2.3.4?verify=strict"
+    "9.9.9.9,dns://1.2.3.4?verify=strict",
+    "dns://1.2.3.4?domain=example",
+    "dns://1.2.3.4?domain",
+    "dns://1.2.3.4?domain=",
+    "dns://1.2.3.4?DOMAIN=example",
+    "dns://1.2.3.4?%64omain=example",
+    "dns://1.2.3.4?domain=example&domain",
+    "9.9.9.9,dns://[2001:db8::1]?tcpport=54&domain=example"
   };
   for (const char *csv : bad) {
     EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv)) << csv;
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_ports_csv(channel, csv)) << csv;
     char *out = ares_get_servers_csv(channel);
     ASSERT_NE(nullptr, out);
     EXPECT_STREQ("dns://5.6.7.8:53?tcpport=5353", out) << csv;
@@ -323,8 +329,6 @@ TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
   }
 
   /* Other parameters of dns:// are not affected */
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_set_servers_csv(channel, "dns://1.2.3.4?domain=example"));
   EXPECT_EQ(ARES_SUCCESS,
             ares_set_servers_csv(channel, "dns://1.2.3.4?tcpport"));
 
