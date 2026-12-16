@@ -85,8 +85,8 @@ struct host_query {
   /* Whether the callback has run for the A and the AAAA query of the name
    * being tried.  Once one has, its query id has been released and may have
    * been reissued, so terminate_retries() must not look it up any more. */
-  ares_bool_t a_done;
-  ares_bool_t aaaa_done;
+  ares_bool_t           a_done;
+  ares_bool_t           aaaa_done;
 
   /* Track nodata responses to possibly override final result */
   size_t                nodata_cnt;
@@ -486,8 +486,8 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
 static void terminate_retries(const struct host_query *hquery,
                               unsigned short           qid)
 {
-  unsigned short term_qid;
-  ares_bool_t sibling_done;
+  unsigned short        term_qid;
+  ares_bool_t           sibling_done;
   const ares_channel_t *channel = hquery->channel;
   ares_query_t         *query   = NULL;
 
@@ -497,10 +497,10 @@ static void terminate_retries(const struct host_query *hquery,
   }
 
   if (qid == hquery->qid_a) {
-    term_qid = hquery->qid_aaaa;
+    term_qid     = hquery->qid_aaaa;
     sibling_done = hquery->aaaa_done;
   } else {
-    term_qid = hquery->qid_a;
+    term_qid     = hquery->qid_a;
     sibling_done = hquery->a_done;
   }
 
@@ -805,16 +805,18 @@ void ares_getaddrinfo(ares_channel_t *channel, const char *name,
  * own entry point so the lookup can tell which one has finished.  The packet
  * cannot be used for that: the error paths deliver none. */
 static void host_callback_a(void *arg, ares_status_t status, size_t timeouts,
-                            const ares_dns_record_t *dnsrec) {
+                            const ares_dns_record_t *dnsrec)
+{
   struct host_query *hquery = arg;
-  hquery->a_done = ARES_TRUE;
+  hquery->a_done            = ARES_TRUE;
   host_callback(arg, status, timeouts, dnsrec);
 }
 
 static void host_callback_aaaa(void *arg, ares_status_t status, size_t timeouts,
-                               const ares_dns_record_t *dnsrec) {
+                               const ares_dns_record_t *dnsrec)
+{
   struct host_query *hquery = arg;
-  hquery->aaaa_done = ARES_TRUE;
+  hquery->aaaa_done         = ARES_TRUE;
   host_callback(arg, status, timeouts, dnsrec);
 }
 
@@ -834,7 +836,7 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
     case AF_INET:
       hquery->remaining += 1;
       /* No AAAA query belongs to this lookup, so nothing to terminate. */
-      hquery->a_done = ARES_FALSE;
+      hquery->a_done    = ARES_FALSE;
       hquery->aaaa_done = ARES_TRUE;
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
                         host_callback_a, hquery, &hquery->qid_a);
@@ -842,7 +844,7 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
     case AF_INET6:
       hquery->remaining += 1;
       /* No A query belongs to this lookup, so nothing to terminate. */
-      hquery->a_done = ARES_TRUE;
+      hquery->a_done    = ARES_TRUE;
       hquery->aaaa_done = ARES_FALSE;
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
                         ARES_REC_TYPE_AAAA, host_callback_aaaa, hquery,
@@ -850,8 +852,8 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
       break;
     case AF_UNSPEC:
       hquery->remaining += 2;
-      hquery->a_done = ARES_FALSE;
-      hquery->aaaa_done = ARES_FALSE;
+      hquery->a_done     = ARES_FALSE;
+      hquery->aaaa_done  = ARES_FALSE;
       /* AAAA first, as RFC 8305 section 3 recommends.  It also matters here:
        * an A answer from the query cache is delivered inline, and
        * terminate_retries() can only stop an AAAA query that already exists */
