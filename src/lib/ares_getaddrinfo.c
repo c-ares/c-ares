@@ -82,6 +82,12 @@ struct host_query {
 
   size_t                remaining; /* number of DNS answers waiting for */
 
+  /* Whether the callback has run for the A and the AAAA query of the name
+   * being tried.  Once one has, its query id has been released and may have
+   * been reissued, so terminate_retries() must not look it up any more. */
+  ares_bool_t a_done;
+  ares_bool_t aaaa_done;
+
   /* Track nodata responses to possibly override final result */
   size_t                nodata_cnt;
 };
@@ -480,13 +486,30 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
 static void terminate_retries(const struct host_query *hquery,
                               unsigned short           qid)
 {
-  unsigned short term_qid =
-    (qid == hquery->qid_a) ? hquery->qid_aaaa : hquery->qid_a;
+  unsigned short term_qid;
+  ares_bool_t sibling_done;
   const ares_channel_t *channel = hquery->channel;
   ares_query_t         *query   = NULL;
 
   /* No other outstanding queries, nothing to do */
   if (!hquery->remaining) {
+    return;
+  }
+
+  if (qid == hquery->qid_a) {
+    term_qid = hquery->qid_aaaa;
+    sibling_done = hquery->aaaa_done;
+  } else {
+    term_qid = hquery->qid_a;
+    sibling_done = hquery->a_done;
+  }
+
+  /* Once the sibling's callback has run, its query id has been released and a
+   * 16-bit id is reissued as soon as it is free, so looking it up now could
+   * find an unrelated lookup on this channel and stop that one from retrying.
+   * There is nothing left to terminate for this lookup anyway.  Same stale id
+   * class the deferred requeue drain guards against with query serials. */
+  if (sibling_done) {
     return;
   }
 
@@ -778,6 +801,23 @@ void ares_getaddrinfo(ares_channel_t *channel, const char *name,
   ares_channel_unlock(channel);
 }
 
+/* The A and AAAA queries of a fan out share host_callback(), each through its
+ * own entry point so the lookup can tell which one has finished.  The packet
+ * cannot be used for that: the error paths deliver none. */
+static void host_callback_a(void *arg, ares_status_t status, size_t timeouts,
+                            const ares_dns_record_t *dnsrec) {
+  struct host_query *hquery = arg;
+  hquery->a_done = ARES_TRUE;
+  host_callback(arg, status, timeouts, dnsrec);
+}
+
+static void host_callback_aaaa(void *arg, ares_status_t status, size_t timeouts,
+                               const ares_dns_record_t *dnsrec) {
+  struct host_query *hquery = arg;
+  hquery->aaaa_done = ARES_TRUE;
+  host_callback(arg, status, timeouts, dnsrec);
+}
+
 static ares_bool_t next_dns_lookup(struct host_query *hquery)
 {
   const char *name = NULL;
@@ -793,25 +833,33 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
   switch (hquery->hints.ai_family) {
     case AF_INET:
       hquery->remaining += 1;
+      /* No AAAA query belongs to this lookup, so nothing to terminate. */
+      hquery->a_done = ARES_FALSE;
+      hquery->aaaa_done = ARES_TRUE;
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
-                        host_callback, hquery, &hquery->qid_a);
+                        host_callback_a, hquery, &hquery->qid_a);
       break;
     case AF_INET6:
       hquery->remaining += 1;
+      /* No A query belongs to this lookup, so nothing to terminate. */
+      hquery->a_done = ARES_TRUE;
+      hquery->aaaa_done = ARES_FALSE;
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
-                        ARES_REC_TYPE_AAAA, host_callback, hquery,
+                        ARES_REC_TYPE_AAAA, host_callback_aaaa, hquery,
                         &hquery->qid_aaaa);
       break;
     case AF_UNSPEC:
       hquery->remaining += 2;
+      hquery->a_done = ARES_FALSE;
+      hquery->aaaa_done = ARES_FALSE;
       /* AAAA first, as RFC 8305 section 3 recommends.  It also matters here:
        * an A answer from the query cache is delivered inline, and
        * terminate_retries() can only stop an AAAA query that already exists */
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
-                        ARES_REC_TYPE_AAAA, host_callback, hquery,
+                        ARES_REC_TYPE_AAAA, host_callback_aaaa, hquery,
                         &hquery->qid_aaaa);
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
-                        host_callback, hquery, &hquery->qid_a);
+                        host_callback_a, hquery, &hquery->qid_a);
       break;
     default:
       break;
