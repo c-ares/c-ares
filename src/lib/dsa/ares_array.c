@@ -96,7 +96,7 @@ ares_status_t ares_array_sort(ares_array_t *arr, ares_array_cmp_t cmp)
   return ARES_SUCCESS;
 }
 
-void ares_array_destroy(ares_array_t *arr)
+void ares_array_clear(ares_array_t *arr)
 {
   size_t i;
 
@@ -110,6 +110,17 @@ void ares_array_destroy(ares_array_t *arr)
     }
   }
 
+  arr->cnt    = 0;
+  arr->offset = 0;
+}
+
+void ares_array_destroy(ares_array_t *arr)
+{
+  if (arr == NULL) {
+    return;
+  }
+
+  ares_array_clear(arr);
   ares_free(arr->arr);
   ares_free(arr);
 }

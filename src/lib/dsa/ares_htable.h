@@ -26,6 +26,8 @@
 #ifndef __ARES__HTABLE_H
 #define __ARES__HTABLE_H
 
+#include "ares_array.h"
+
 
 /*! \addtogroup ares_htable Base HashTable Data Structure
  *
@@ -109,17 +111,26 @@ ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
  */
 size_t ares_htable_num_keys(const ares_htable_t *htable);
 
-/*! Retrieve an array of buckets from the hashtable.  This is mainly used as
- *  a helper for retrieving an array of keys.
+/*! Copy pointers to all buckets stored in the hashtable into a caller-owned
+ *  array.
  *
- *  \param[in]  htable   Initialized hashtable
- *  \param[out] num      Count of returned buckets
- *  \return Array of pointers to the buckets.  These are internal pointers
- *          to data within the hashtable, so if the key is removed, there
- *          will be a dangling pointer.  It is expected wrappers will make
- *          such values safe by duplicating them.
+ *  The output array must have been created with element size
+ *  sizeof(const void *).  It is cleared on entry (retaining its allocated
+ *  capacity) before appending each bucket pointer, so repeated calls do not
+ *  allocate once the array has grown to fit the table.  On error, the output
+ *  array is left empty.
+ *
+ *  The copied pointers refer to internal buckets stored in the hashtable;
+ *  removing a key invalidates its pointer, so wrappers are expected to copy
+ *  out any values they need before mutating the table.
+ *
+ *  \param[in]     htable  Initialized hashtable
+ *  \param[in,out] out     Caller-owned array of const void * to populate
+ *  \return ARES_SUCCESS on success (including an empty hashtable),
+ *          ARES_EFORMERR on invalid parameters, ARES_ENOMEM on out of memory.
  */
-const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num);
+ares_status_t ares_htable_all_buckets_into(const ares_htable_t *htable,
+                                           ares_array_t        *out);
 
 /*! Insert bucket into hashtable
  *
