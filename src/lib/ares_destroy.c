@@ -180,6 +180,7 @@ void ares_server_reap(ares_server_t *server)
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
+  ares_free(server->domain);
   ares_llist_destroy(server->connections);
   ares_free(server);
 }

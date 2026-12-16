@@ -108,7 +108,7 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr,
                                  htons(addr_in->sin_port),
-                                 htons(addr_in->sin_port), NULL);
+                                 htons(addr_in->sin_port), NULL, NULL);
 
     if (status != ARES_SUCCESS) {
       return status;
@@ -125,7 +125,7 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr,
                                  htons(addr_in->sin_port),
-                                 htons(addr_in->sin_port), NULL);
+                                 htons(addr_in->sin_port), NULL, NULL);
 
     if (status != ARES_SUCCESS) {
       return status;
@@ -247,8 +247,8 @@ static ares_status_t ares_init_sysconfig_watt32(const ares_channel_t *channel,
     addr.family            = AF_INET;
     addr.addr.addr4.s_addr = htonl(def_nameservers[i]);
 
-    status =
-      ares_sconfig_append(channel, &sysconfig->sconfig, &addr, 0, 0, NULL);
+    status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr, 0, 0,
+                                 NULL, NULL);
 
     if (status != ARES_SUCCESS) {
       return status;
@@ -715,6 +715,7 @@ ares_status_t ares_init_by_sysconfig(ares_channel_t *channel)
 {
   ares_status_t    status;
   ares_sysconfig_t sysconfig;
+  ares_bool_t      use_routes;
 
   memset(&sysconfig, 0, sizeof(sysconfig));
   sysconfig.ndots = 1; /* Default value if not otherwise set */
@@ -745,6 +746,33 @@ ares_status_t ares_init_by_sysconfig(ares_channel_t *channel)
 
   if (status != ARES_SUCCESS) {
     goto done;
+  }
+
+  /* Explicit servers and custom resolv.conf files take priority. Do not
+   * hold the channel lock during IPC. ares_sysconfig_apply checks the server
+   * override again under lock before installing the result. */
+  ares_channel_lock(channel);
+  use_routes =
+    (channel->flags & ARES_FLAG_DNS_ROUTES) &&
+        !(channel->optmask & (ARES_OPT_SERVERS | ARES_OPT_RESOLVCONF))
+      ? ARES_TRUE
+      : ARES_FALSE;
+  ares_channel_unlock(channel);
+  if (use_routes) {
+#if defined(CARES_USE_NRPT)
+    status = ares_sysconfig_nrpt(channel, &sysconfig);
+#elif defined(CARES_USE_RESOLVED)
+    status = ares_sysconfig_resolved(channel, &sysconfig);
+#elif !defined(__APPLE__)
+    status = ARES_ENOTIMP;
+#endif
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    if (ares_llist_len(sysconfig.sconfig) == 0) {
+      status = ARES_ENOSERVER;
+      goto done;
+    }
   }
 
   /* Environment is supposed to override sysconfig, unless the application

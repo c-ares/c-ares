@@ -184,6 +184,149 @@ TEST_F(DefaultChannelTest, SetServersCSV) {
   EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel_, "2.3.4.5,1.2.3.4:Z,3.4.5.6"));
 }
 
+TEST_F(LibraryTest, DomainServersExplicitOverride)
+{
+  struct ares_options opts = {};
+  struct in_addr      server;
+  server.s_addr           = htonl(0xc0000201U);
+  opts.flags              = ARES_FLAG_DNS_ROUTES;
+  opts.servers            = &server;
+  opts.nservers           = 1;
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts,
+                                            ARES_OPT_FLAGS | ARES_OPT_SERVERS));
+  EXPECT_EQ("192.0.2.1:53", GetNameServers(channel));
+  for (const char *uri : { "dns://192.0.2.2?match=exact",
+                           "dns://192.0.2.2?domain=test&match=bogus",
+                           "dns://192.0.2.2?domain=test&match" }) {
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, uri));
+    EXPECT_EQ("192.0.2.1:53", GetNameServers(channel));
+  }
+  ares_destroy(channel);
+}
+
+TEST_F(DefaultChannelTest, DomainServersRoundTrip)
+{
+  const char *csv = "192.0.2.1,dns://192.0.2.1?domain=example.org.,"
+                    "dns://192.0.2.1?domain=EXAMPLE.ORG,"
+                    "dns://192.0.2.1?domain=example.net,"
+                    "dns://[2001:db8::1]:54?tcpport=55&domain=example.org";
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, csv));
+  std::string saved = GetNameServers(channel_);
+  EXPECT_NE(std::string::npos, saved.find("domain=example.org"));
+  EXPECT_NE(std::string::npos, saved.find("domain=example.net"));
+  EXPECT_EQ(std::string::npos, saved.find("domain=EXAMPLE.ORG"));
+  EXPECT_NE(std::string::npos, saved.find("tcpport=55"));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, saved.c_str()));
+  EXPECT_EQ(saved, GetNameServers(channel_));
+
+  ares_channel_t *copy = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  EXPECT_EQ(saved, GetNameServers(copy));
+  ares_destroy(copy);
+
+  // The older APIs cannot express a scope.
+  ares_addr_node *addresses = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_get_servers(channel_, &addresses));
+  ASSERT_NE(nullptr, addresses);
+  EXPECT_EQ(nullptr, addresses->next);
+  ares_free_data(addresses);
+  ares_addr_port_node *ports = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_get_servers_ports(channel_, &ports));
+  ASSERT_NE(nullptr, ports);
+  EXPECT_EQ(nullptr, ports->next);
+  ares_free_data(ports);
+  struct ares_options opts = {};
+  int                 mask = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_save_options(channel_, &opts, &mask));
+  EXPECT_EQ(1, opts.nservers);
+  ares_destroy_options(&opts);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel_, "dns://192.0.2.1?domain=example.org"));
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  EXPECT_EQ(GetNameServers(channel_), GetNameServers(copy));
+  ares_destroy(copy);
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "192.0.2.2"));
+  EXPECT_EQ("192.0.2.2:53", GetNameServers(channel_));
+}
+
+TEST_F(DefaultChannelTest, DomainServersInvalidConfiguration)
+{
+  const char *csv = "192.0.2.1,dns://192.0.2.2?domain=vpn.test";
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv));
+  std::string              before  = GetNameServers(channel_);
+  std::vector<std::string> invalid = { "",
+                                       "=",
+                                       "=.",
+                                       "=..",
+                                       "=.example",
+                                       "=host..test",
+                                       "=vpn..",
+                                       "=*.example",
+                                       "=example%2Ftest",
+                                       "=vpn%20name",
+                                       "=vpn.test&DOMAIN=other.test",
+                                       "=" + std::string(64, 'a') + ".test",
+                                       "=" + std::string(255, 'x') };
+  for (const auto &value : invalid) {
+    SCOPED_TRACE(value);
+    std::string bad = "192.0.2.3,dns://192.0.2.4?domain" + value;
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel_, bad.c_str()));
+    EXPECT_EQ(before, GetNameServers(channel_));
+  }
+  for (const char *uri : { "dns://[fe80::1]?domain=vpn.test",
+                           "dns://[fec0::1]?domain=vpn.test" }) {
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel_, uri));
+    EXPECT_EQ(before, GetNameServers(channel_));
+  }
+  std::string label(63, 'a');
+  std::string longest =
+    label + "." + label + "." + label + "." + std::string(61, 'b');
+  std::string uri = "dns://192.0.2.1?domain=" + longest + ".";
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, uri.c_str()));
+  EXPECT_NE(std::string::npos, GetNameServers(channel_).find(longest));
+}
+
+TEST_F(DefaultChannelTest, DomainServersAllocFailures)
+{
+  const char *old         = "192.0.2.1,dns://192.0.2.2?domain=private.test";
+  const char *replacement = "192.0.2.3,dns://192.0.2.4?domain=new.test";
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, old));
+  std::string before = GetNameServers(channel_);
+  for (int i = 1; i <= 64; i++) {
+    SCOPED_TRACE(i);
+    SetAllocFail(i);
+    int rc = ares_set_servers_csv(channel_, replacement);
+    ClearFails();
+    if (rc == ARES_SUCCESS) {
+      EXPECT_NE(std::string::npos,
+                GetNameServers(channel_).find("domain=new.test"));
+      ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, old));
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, rc);
+      EXPECT_EQ(before, GetNameServers(channel_));
+    }
+  }
+}
+
+TEST_F(LibraryTest, DomainServersPrimary)
+{
+  struct ares_options opts = {};
+  opts.flags               = ARES_FLAG_PRIMARY;
+  ares_channel_t *channel  = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_FLAGS));
+  const char *csv = "dns://192.0.2.1?domain=example.org,192.0.2.2,"
+                    "dns://192.0.2.3?domain=example.org,192.0.2.4";
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
+  std::string saved = GetNameServers(channel);
+  EXPECT_NE(std::string::npos, saved.find("192.0.2.1"));
+  EXPECT_NE(std::string::npos, saved.find("192.0.2.2"));
+  EXPECT_EQ(std::string::npos, saved.find("192.0.2.3"));
+  EXPECT_EQ(std::string::npos, saved.find("192.0.2.4"));
+  ares_destroy(channel);
+}
+
 TEST_F(DefaultChannelTest, TimeoutValue) {
   struct timeval tinfo;
   tinfo.tv_sec = 0;

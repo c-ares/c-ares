@@ -819,6 +819,30 @@ if test "${CARES_THREADS}" = "yes" ; then
   AC_DEFINE([CARES_THREADS], [ 1 ], [Threading enabled])
 fi
 
+AC_ARG_ENABLE([dns-routes],
+  AS_HELP_STRING([--disable-dns-routes], [disable system DNS routing providers]),
+  [], [enable_dns_routes=auto])
+if test "x$enable_dns_routes" != "xno"; then
+  case "$host_os" in
+    mingw*)
+      AC_CHECK_HEADERS([wbemidl.h], [
+        AC_DEFINE([CARES_USE_NRPT], [1], [Enable Windows NRPT via WMI])
+        LIBS="$LIBS -lole32 -loleaut32 -lwbemuuid"
+      ], [], [[#include <windows.h>]])
+      ;;
+    linux*)
+      PKG_CHECK_MODULES([DBUS], [dbus-1 >= 1.6], [
+        AC_DEFINE([CARES_USE_RESOLVED], [1], [Enable systemd-resolved via D-Bus])
+        CPPFLAGS="$CPPFLAGS $DBUS_CFLAGS"
+        LIBS="$LIBS $DBUS_LIBS"
+      ], [
+        AS_IF([test "x$enable_dns_routes" = "xyes"],
+              [AC_MSG_ERROR([dbus-1 development files required])])
+      ])
+      ;;
+  esac
+fi
+
 CARES_PRIVATE_LIBS="$LIBS"
 AC_SUBST(CARES_PRIVATE_LIBS)
 

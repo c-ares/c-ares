@@ -169,25 +169,23 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
   unsigned short port   = 0;
   ares_status_t  status = ARES_SUCCESS;
 
-#  if MAC_OS_X_VERSION_MIN_REQUIRED >= 1080 /* MacOS 10.8 */
-  /* XXX: resolver->domain is for domain-specific servers.  When we implement
-   *      this support, we'll want to use this.  But for now, we're going to
-   *      skip any servers which set this since we can't properly route.
-   *      MacOS used to use this setting for a different purpose in the
-   *      past however, so on versions of MacOS < 10.8 just ignore this
-   *      completely. */
-  if (resolver->domain != NULL) {
-    return ARES_SUCCESS;
-  }
-#  endif
+  const char    *domain = NULL;
 
 #  if MAC_OS_X_VERSION_MIN_REQUIRED >= 1080 /* MacOS 10.8 */
+  /* Earlier versions used this field for a different purpose.  A resolver
+   * for the root applies to all names.  Keep supplemental resolvers scoped
+   * even when the VPN is temporarily unreachable. */
+  if (ares_strlen(resolver->domain) != 0 &&
+      !ares_streq(resolver->domain, ".")) {
+    domain = resolver->domain;
+  }
+
   /* Check to see if DNS server should be used, base this on if the server is
    * reachable or can be reachable automatically if we send traffic that
    * direction. */
-  if (!(resolver->reach_flags &
-        (kSCNetworkFlagsReachable |
-         kSCNetworkReachabilityFlagsConnectionOnTraffic))) {
+  if (domain == NULL && !(resolver->reach_flags &
+                          (kSCNetworkFlagsReachable |
+                           kSCNetworkReachabilityFlagsConnectionOnTraffic))) {
     return ARES_SUCCESS;
   }
 #  endif
@@ -203,7 +201,7 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
   port = resolver->port;
 
   /* Append search list */
-  if (resolver->n_search > 0) {
+  if (domain == NULL && resolver->n_search > 0) {
     char **new_domains =
       ares_realloc_zero_array(sysconfig->domains, sysconfig->ndomains,
                               sysconfig->ndomains + (size_t)resolver->n_search,
@@ -243,7 +241,7 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
   }
 #  endif
 
-  if (resolver->options != NULL) {
+  if (domain == NULL && resolver->options != NULL) {
     status = ares_sysconfig_set_options(sysconfig, resolver->options);
     if (status != ARES_SUCCESS) {
       return status;
@@ -290,7 +288,7 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
     }
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr, addrport,
-                                 addrport, if_name);
+                                 addrport, if_name, domain);
     if (status != ARES_SUCCESS) {
       return status;
     }

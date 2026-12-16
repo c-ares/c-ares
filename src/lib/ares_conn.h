@@ -151,8 +151,19 @@ typedef struct {
   ares_timeval_t      unsupported_ts;
 } ares_cookie_t;
 
+/* An unescaped domain suffix and its length-prefixed DNS labels, including
+ * the root octet (RFC 1035 section 2.3.4). Only scoped servers need this. */
+typedef struct {
+  ares_bool_t   exact; /* A single host, not its descendants. */
+  char          name[254];
+  unsigned char wire[255];
+  size_t        len;
+} ares_server_domain_t;
+
 struct ares_server {
   /* Configuration */
+  size_t                route;    /* Zero for unscoped servers */
+  ares_server_domain_t *domain;
   size_t                idx;      /* index for server in system configuration */
   struct ares_addr      addr;
   unsigned short        udp_port; /* host byte order */

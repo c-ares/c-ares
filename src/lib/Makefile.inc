@@ -36,6 +36,8 @@ CSOURCES = ares_addrinfo2hostent.c	\
   ares_sysconfig.c			\
   ares_sysconfig_files.c		\
   ares_sysconfig_mac.c			\
+  ares_sysconfig_nrpt.c			\
+  ares_sysconfig_resolved.c			\
   ares_sysconfig_pase.c			\
   ares_sysconfig_win.c			\
   ares_timeout.c			\

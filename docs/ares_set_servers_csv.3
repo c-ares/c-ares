@@ -96,9 +96,14 @@ use a non-secure server to perform a DNS reverse lookup to retrieve this
 information. It is always recommended to have both the ip address and fully
 qualified domain name specified.
 
-\fIdomain\fP - If specified, this server is a domain-specific server. Any
-queries for this domain will be routed to this server. Multiple servers may be
-tagged with the same domain.
+\fIdomain\fP - Restrict this server to a DNS domain and its subdomains.
+Specify one domain per URI, using ASCII labels (A-labels for internationalized
+names). A final dot is optional. To serve multiple domains from the same
+address, repeat the URI with a different domain. Multiple servers can serve
+the same domain.
+
+\fImatch=exact\fP - With \fIdomain\fP, match a single fully qualified
+host name. This takes priority over a suffix rule for the same name.
 .RE
 
 \fIURI\fP format Examples:
@@ -110,15 +115,44 @@ dns://[fe80::b542:84df:1719:65e3%en0]
 dns://192.168.1.1:55
 dns://192.168.1.1?tcpport=1153
 dns://10.0.1.1?domain=myvpn.com
+dns://10.0.1.2?domain=login.myvpn.com&match=exact
 dns+tls://8.8.8.8?hostname=dns.google
 dns+tls://one.one.one.one?ipaddr=1.1.1.1
 
 .fi
 
-\fBNOTE\fP: While we are defining the scheme for things like domain-specific
-servers, DNS over TLS and DNS over HTTPS, the underlying implementations for
-those features do not yet exist and therefore will result in errors if they are
-attempted to be used.
+\fBNOTE\fP: DNS over TLS and DNS over HTTPS are not yet implemented.
+
+.SH DOMAIN-SPECIFIC SERVERS
+For example, configure a VPN resolver and a default resolver together:
+.PP
+.nf
+dns://10.0.1.1?domain=myvpn.com,192.0.2.1
+.fi
+.PP
+Queries for \fImyvpn.com\fP and \fIhost.myvpn.com\fP use 10.0.1.1.
+Queries for \fInotmyvpn.com\fP use 192.0.2.1. Matching is case-insensitive
+and compares whole DNS labels. The longest matching suffix wins. A name that
+already matches a configured domain is looked up as-is, without appending
+search suffixes. For other names, each search candidate is routed separately.
+.PP
+Rotation, retries, TCP fallback and recovery probes stay within the selected
+group. If that group fails, the query fails. Servers for a parent domain or
+the default group are never used as backups. \fBARES_FLAG_PRIMARY\fP retains
+only the first server in each group. A name with no matching domain and no
+default server fails with \fBARES_ENOSERVER\fP. A packet with questions for
+different groups fails with \fBARES_EBADQUERY\fP.
+.PP
+Changing a server list that uses domain routing clears the query cache and
+ends outstanding queries with \fBARES_ENOSERVER\fP. Applying the same list
+again preserves pending queries and cached results. Use
+\fBares_get_servers_csv(3)\fP to retrieve the full configuration. The older
+address-only interfaces omit domain-specific servers.
+.PP
+For discovery from system policy, see \fIARES_FLAG_DNS_ROUTES\fP in
+\fBares_init_options(3)\fP. This option selects a DNS server. The operating system controls the network
+interface and route used to reach that server.
+.SH NOTES
 
 .PP
 As of c-ares 1.24.0, \fBares_set_servers_csv\fP and \fBares_set_servers_ports_csv\fP

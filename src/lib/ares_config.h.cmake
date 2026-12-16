@@ -11,6 +11,8 @@
 #cmakedefine CARES_SYMBOL_HIDING
 
 /* Use resolver library to configure cares */
+#cmakedefine CARES_USE_NRPT 1
+#cmakedefine CARES_USE_RESOLVED 1
 #cmakedefine CARES_USE_LIBRESOLV
 
 /* if a /etc/inet dir is being used */

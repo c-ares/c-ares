@@ -62,6 +62,8 @@ typedef struct {
   unsigned short   tcp_port;
   unsigned short   udp_port;
 
+  ares_bool_t      exact;
+  char             domain[255]; /* Up to 253 octets plus an optional dot. */
   char             ll_iface[IF_NAMESIZE];
   unsigned int     ll_scope;
 } ares_sconfig_t;
@@ -288,6 +290,25 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     goto done;
   }
 
+  if (ares_uri_has_query_key(uri, "domain")) {
+    const char *domain = ares_uri_get_query_key(uri, "domain");
+    if (ares_uri_has_repeated_keys(uri) || ares_strlen(domain) == 0 ||
+        ares_strlen(domain) >= sizeof(sconfig->domain)) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+    ares_strcpy(sconfig->domain, domain, sizeof(sconfig->domain));
+  }
+
+  if (ares_uri_has_query_key(uri, "match")) {
+    if (!sconfig->domain[0] ||
+        !ares_strcaseeq(ares_uri_get_query_key(uri, "match"), "exact")) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+    sconfig->exact = ARES_TRUE;
+  }
+
   sconfig->udp_port = ares_uri_get_port(uri);
   sconfig->tcp_port = sconfig->udp_port;
   port              = ares_uri_get_query_key(uri, "tcpport");
@@ -311,8 +332,6 @@ done:
  *   [ipaddr]:port
  *
  * Modifiers: %iface
- *
- * TODO: #domain modifier
  *
  * If a port is not specified, will set port to 0.
  *
@@ -499,11 +518,94 @@ static ares_status_t ares_sconfig_linklocal(const ares_channel_t *channel,
   return ARES_SUCCESS;
 }
 
+static ares_status_t sconfig_domain(ares_sconfig_t *s, const char *domain)
+{
+  if (domain != NULL) {
+    /* A malformed route must never silently become a default server. */
+    if (ares_strlen(domain) >= sizeof(s->domain) || !ares_is_hostname(domain) ||
+        strchr(domain, '*') != NULL || strchr(domain, '/') != NULL) {
+      return ARES_EBADSTR;
+    }
+    ares_strcpy(s->domain, domain, sizeof(s->domain));
+    ares_str_casestrip_suffix(s->domain, ".");
+    if (s->domain[0] == 0 || ares_str_caseendswith(s->domain, ".") ||
+        ares_strlen(s->domain) > 253) {
+      return ARES_EBADSTR;
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_sconfig_copy_route(ares_llist_t **dest, ares_llist_t *source,
+                                      const char *domain, ares_bool_t exact)
+{
+  ares_llist_node_t *node;
+  char              *ascii  = NULL;
+  ares_status_t      status = ARES_SUCCESS;
+
+  if (ares_llist_len(source) == 0) {
+    return ARES_ENOSERVER;
+  }
+  if (domain != NULL) {
+    ares_buf_t *wire;
+    status = ares_idna_encode_domain(domain, &ascii);
+    if (status != ARES_SUCCESS) {
+      return status;
+    }
+    /* Reject invalid labels before the provider replaces its staged list. */
+    wire = ares_buf_create();
+    if (wire == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
+    }
+    status = ares_dns_name_write(wire, NULL, ARES_TRUE, ascii);
+    ares_buf_destroy(wire);
+    if (status != ARES_SUCCESS) {
+      if (status != ARES_ENOMEM) {
+        status = ARES_EBADSTR;
+      }
+      goto done;
+    }
+  }
+  if (*dest == NULL) {
+    *dest = ares_llist_create(ares_free);
+    if (*dest == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
+    }
+  }
+  for (node = ares_llist_node_first(source); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_sconfig_t *server = ares_llist_node_val(node);
+    ares_sconfig_t       *copy   = ares_malloc(sizeof(*copy));
+    if (copy == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
+    }
+    *copy       = *server;
+    copy->exact = exact;
+    status      = sconfig_domain(copy, ascii);
+    if (status != ARES_SUCCESS || ares_llist_insert_last(*dest, copy) == NULL) {
+      ares_free(copy);
+      if (status == ARES_SUCCESS) {
+        status = ARES_ENOMEM;
+      }
+      goto done;
+    }
+  }
+
+done:
+  ares_free(ascii);
+  return status;
+}
+
 ares_status_t ares_sconfig_append(const ares_channel_t   *channel,
                                   ares_llist_t          **sconfig,
                                   const struct ares_addr *addr,
                                   unsigned short          udp_port,
-                                  unsigned short tcp_port, const char *ll_iface)
+                                  unsigned short tcp_port, const char *ll_iface,
+                                  const char *domain)
 {
   ares_sconfig_t *s;
   ares_status_t   status;
@@ -514,7 +616,7 @@ ares_status_t ares_sconfig_append(const ares_channel_t   *channel,
 
   /* Silently skip blacklisted IPv6 servers. */
   if (ares_server_blacklisted(addr)) {
-    return ARES_SUCCESS;
+    return domain ? ARES_EBADSTR : ARES_SUCCESS;
   }
 
   s = ares_malloc_zero(sizeof(*s));
@@ -530,6 +632,11 @@ ares_status_t ares_sconfig_append(const ares_channel_t   *channel,
     }
   }
 
+  status = sconfig_domain(s, domain);
+  if (status != ARES_SUCCESS) {
+    goto fail;
+  }
+
   memcpy(&s->addr, addr, sizeof(s->addr));
   s->udp_port = udp_port;
   s->tcp_port = tcp_port;
@@ -539,13 +646,13 @@ ares_status_t ares_sconfig_append(const ares_channel_t   *channel,
   if (ares_addr_is_linklocal(&s->addr)) {
     if (ares_strlen(ll_iface) == 0) {
       /* Silently ignore this entry, we require an interface */
-      status = ARES_SUCCESS;
+      status = domain ? ARES_EBADSTR : ARES_SUCCESS;
       goto fail;
     }
     status = ares_sconfig_linklocal(channel, s, ll_iface);
     /* Silently ignore this entry, we can't validate the interface */
     if (status != ARES_SUCCESS) {
-      status = ARES_SUCCESS;
+      status = domain ? ARES_EBADSTR : ARES_SUCCESS;
       goto fail;
     }
   }
@@ -612,6 +719,9 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
     ares_sconfig_t s;
 
     status = parse_nameserver_uri(entry, &s);
+    if (status == ARES_ENOMEM) {
+      goto done;
+    }
     if (status != ARES_SUCCESS) {
       status = parse_nameserver(entry, &s);
     }
@@ -624,10 +734,16 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
       }
     }
 
-    status = ares_sconfig_append(channel, sconfig, &s.addr, s.udp_port,
-                                 s.tcp_port, s.ll_iface);
+    status =
+      ares_sconfig_append(channel, sconfig, &s.addr, s.udp_port, s.tcp_port,
+                          s.ll_iface, s.domain[0] == 0 ? NULL : s.domain);
     if (status != ARES_SUCCESS) {
-      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;
+    }
+    if (s.exact) {
+      ares_sconfig_t *last =
+        ares_llist_node_val(ares_llist_node_last(*sconfig));
+      last->exact = ARES_TRUE;
     }
   }
 
@@ -665,7 +781,10 @@ static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
-    if (!ares_addr_match(&server->addr, &s->addr)) {
+    if ((server->domain != NULL && server->domain->exact != s->exact) ||
+        !ares_strcaseeq(server->domain == NULL ? "" : server->domain->name,
+                        s->domain) ||
+        !ares_addr_match(&server->addr, &s->addr)) {
       continue;
     }
 
@@ -713,9 +832,48 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
   return ARES_FALSE;
 }
 
+/* Serialize the suffix once, using the same label validation as a query. */
+static ares_status_t server_set_domain(ares_server_t *server, const char *name)
+{
+  ares_buf_t   *wire = ares_buf_create();
+  ares_status_t status;
+
+  if (wire == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_name_write(wire, NULL, ARES_TRUE, name);
+  if (status != ARES_SUCCESS) {
+    if (status != ARES_ENOMEM) {
+      status = ARES_EBADSTR;
+    }
+    goto done;
+  }
+
+  server->domain = ares_malloc_zero(sizeof(*server->domain));
+  if (server->domain == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  ares_strcpy(server->domain->name, name, sizeof(server->domain->name));
+  server->domain->len = ares_buf_len(wire);
+  if (server->domain->len > sizeof(server->domain->wire)) {
+    status = ARES_EBADSTR; /* LCOV_EXCL_LINE: DefensiveCoding */
+    goto done;             /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  status =
+    ares_buf_fetch_bytes(wire, server->domain->wire, server->domain->len);
+
+done:
+  ares_buf_destroy(wire);
+  return status;
+}
+
 static ares_status_t ares_server_create(ares_channel_t       *channel,
+                                        ares_slist_t         *servers,
                                         const ares_sconfig_t *sconfig,
-                                        size_t                idx)
+                                        size_t idx, size_t route)
 {
   ares_status_t  status;
   ares_server_t *server = ares_malloc_zero(sizeof(*server));
@@ -724,6 +882,7 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  server->route       = route;
   server->idx         = idx;
   server->channel     = channel;
   server->udp_port    = ares_sconfig_get_port(channel, sconfig, ARES_FALSE);
@@ -746,13 +905,23 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
     server->ll_scope = sconfig->ll_scope;
   }
 
+  if (route != 0) {
+    status = server_set_domain(server, sconfig->domain);
+    if (status == ARES_SUCCESS) {
+      server->domain->exact = sconfig->exact;
+    }
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
   server->connections = ares_llist_create(NULL);
   if (server->connections == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (ares_slist_insert(channel->servers, server) == NULL) {
+  if (ares_slist_insert(servers, server) == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -761,7 +930,7 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
 
 done:
   if (status != ARES_SUCCESS) {
-    ares_destroy_server(server); /* LCOV_EXCL_LINE: OutOfMemory */
+    ares_destroy_server(server);
   }
 
   return status;
@@ -836,9 +1005,104 @@ static ares_bool_t ares_servers_remove_stale(ares_channel_t *channel,
 
 static void ares_servers_trim_single(ares_channel_t *channel)
 {
-  while (ares_slist_len(channel->servers) > 1) {
+  while (!channel->has_routes && ares_slist_len(channel->servers) > 1) {
     ares_slist_node_destroy(ares_slist_node_last(channel->servers));
   }
+}
+
+static ares_bool_t has_domain_servers(ares_llist_t *list)
+{
+  ares_llist_node_t *node;
+
+  for (node = ares_llist_node_first(list); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_sconfig_t *s = ares_llist_node_val(node);
+    if (s->domain[0] != 0) {
+      return ARES_TRUE;
+    }
+  }
+  return ARES_FALSE;
+}
+
+/* Build the whole list before publishing a routing change.  Installing only
+ * part of it (e.g. on allocation failure) could send a private name to the
+ * default resolver.  Route IDs are local to one configuration. */
+static ares_status_t replace_routed_servers(ares_channel_t *channel,
+                                            ares_llist_t   *list,
+                                            ares_bool_t     has_routes,
+                                            ares_bool_t     user_specified)
+{
+  ares_slist_t      *next = ares_server_list_create(channel);
+  ares_slist_t      *old  = channel->servers;
+  ares_llist_node_t *node;
+  size_t             idx     = 0;
+  ares_bool_t        changed = ARES_FALSE;
+
+  if (next == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (node = ares_llist_node_first(list); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_sconfig_t *s     = ares_llist_node_val(node);
+    size_t                route = s->domain[0] == 0 ? 0 : idx + 1;
+    ares_slist_node_t    *sn;
+    ares_status_t         status;
+
+    for (sn = ares_slist_node_first(next); sn != NULL;
+         sn = ares_slist_node_next(sn)) {
+      const ares_server_t *other = ares_slist_node_val(sn);
+      if ((other->domain != NULL && s->exact != other->domain->exact) ||
+          !ares_strcaseeq(s->domain,
+                          other->domain ? other->domain->name : "")) {
+        continue;
+      }
+      route = other->route;
+      /* PRIMARY keeps one server per domain, including the default. */
+      if ((channel->flags & ARES_FLAG_PRIMARY) ||
+          (ares_addr_match(&other->addr, &s->addr) &&
+           other->tcp_port == ares_sconfig_get_port(channel, s, ARES_TRUE) &&
+           other->udp_port == ares_sconfig_get_port(channel, s, ARES_FALSE) &&
+           other->ll_scope == s->ll_scope)) {
+        break;
+      }
+    }
+    if (sn != NULL) {
+      continue;
+    }
+
+    if (!changed) {
+      const ares_server_t *prev =
+        ares_slist_node_val(ares_server_find(channel, s));
+      if (prev == NULL || prev->idx != idx || prev->ll_scope != s->ll_scope ||
+          !ares_streq(prev->ll_iface, s->ll_iface)) {
+        changed = ARES_TRUE;
+      }
+    }
+    status = ares_server_create(channel, next, s, idx, route);
+    if (status != ARES_SUCCESS) {
+      ares_slist_destroy(next);
+      return status;
+    }
+    idx++;
+  }
+
+  if (user_specified) {
+    channel->optmask |= ARES_OPT_SERVERS;
+  }
+  if (!changed && idx == ares_slist_len(old)) {
+    ares_slist_destroy(next);
+    return ARES_SUCCESS;
+  }
+
+  /* Closing old connections can trigger callbacks and reconfiguration. */
+  channel->servers    = next;
+  channel->has_routes = has_routes;
+  channel->servers_generation++;
+  channel->route_generation++;
+  ares_qcache_flush(channel->qcache);
+  ares_slist_destroy(old);
+  return ARES_SUCCESS;
 }
 
 ares_status_t ares_servers_update(ares_channel_t *channel,
@@ -849,6 +1113,7 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
   size_t             idx = 0;
   ares_status_t      status;
   ares_bool_t        list_changed = ARES_FALSE;
+  ares_bool_t        has_routes;
 
   if (channel == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -857,6 +1122,14 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
   /* Removing servers closes their connections, which notifies.  Deliver
    * once this call is done rather than from inside the teardown. */
   ares_deferred_cb_enter(channel);
+
+  has_routes = has_domain_servers(server_list);
+  if (channel->has_routes || has_routes ||
+      (channel->flags & ARES_FLAG_DNS_ROUTES)) {
+    status =
+      replace_routed_servers(channel, server_list, has_routes, user_specified);
+    goto done;
+  }
 
   /* Bumped before anything below can reach an application callback, so a
    * nested reconfiguration is distinguishable from our own work. */
@@ -896,7 +1169,7 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
         ares_slist_node_reinsert(snode);
       }
     } else {
-      status = ares_server_create(channel, sconfig, idx);
+      status = ares_server_create(channel, channel->servers, sconfig, idx, 0);
       if (status != ARES_SUCCESS) {
         goto done;
       }
@@ -1085,9 +1358,7 @@ fail:
 
 static ares_bool_t ares_server_use_uri(const ares_server_t *server)
 {
-  /* Currently only reason to use new format is if the ports for udp and tcp
-   * are different */
-  if (server->tcp_port != server->udp_port) {
+  if (server->domain != NULL || server->tcp_port != server->udp_port) {
     return ARES_TRUE;
   }
   return ARES_FALSE;
@@ -1136,6 +1407,16 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
     status = ares_uri_set_query_key(uri, "tcpport", port);
     if (status != ARES_SUCCESS) {
       goto done;
+    }
+  }
+
+  if (server->domain != NULL) {
+    status = ares_uri_set_query_key(uri, "domain", server->domain->name);
+    if (status == ARES_SUCCESS && server->domain->exact) {
+      status = ares_uri_set_query_key(uri, "match", "exact");
+    }
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
@@ -1227,6 +1508,11 @@ int ares_get_servers(const ares_channel_t   *channel,
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
+    /* The legacy address lists cannot express a restricted route. */
+    if (server->domain != NULL) {
+      continue;
+    }
+
     /* Allocate storage for this server node appending it to the list */
     srvr_curr = ares_malloc_data(ARES_DATATYPE_ADDR_NODE);
     if (!srvr_curr) {
@@ -1281,6 +1567,11 @@ int ares_get_servers_ports(const ares_channel_t        *channel,
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
+
+    /* The address-only API cannot represent scoped servers. */
+    if (server->domain != NULL) {
+      continue;
+    }
 
     /* Allocate storage for this server node appending it to the list */
     srvr_curr = ares_malloc_data(ARES_DATATYPE_ADDR_PORT_NODE);

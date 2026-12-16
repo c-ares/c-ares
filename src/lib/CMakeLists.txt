@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: MIT
 
 # Transform Makefile.inc
+IF (CARES_USE_RESOLVED)
+  INCLUDE_DIRECTORIES (SYSTEM ${DBUS_INCLUDE_DIRS})
+  LINK_DIRECTORIES (${DBUS_LIBRARY_DIRS})
+ENDIF ()
+
 transform_makefile_inc("Makefile.inc" "${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake")
 include(${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake)
 

@@ -108,6 +108,85 @@ done:
   return status;
 }
 
+/* Compare DNS labels, not presentation strings.  In particular, an escaped
+ * dot is data, and an escaped octet can spell part of a routed suffix.
+ * Start with the entire name so the longest matching suffix wins. */
+ares_status_t ares_route_name(const ares_channel_t *channel, const char *name,
+                              size_t *route)
+{
+  ares_buf_t   *wire  = ares_buf_create();
+  ares_bool_t   whole = ARES_TRUE;
+  ares_status_t status;
+
+  if (wire == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  *route = 0;
+  status = ares_dns_name_write(wire, NULL, ARES_FALSE, name);
+  while (status == ARES_SUCCESS && ares_buf_len(wire) > 1) {
+    ares_slist_node_t *node;
+    unsigned char      label_len;
+
+    for (node = ares_slist_node_first(channel->servers); node != NULL;
+         node = ares_slist_node_next(node)) {
+      const ares_server_t *server = ares_slist_node_val(node);
+      if (server->domain != NULL && server->domain->len == ares_buf_len(wire) &&
+          ares_buf_begins_with_ci(wire, server->domain->wire,
+                                  server->domain->len)) {
+        /* An exact NRPT rule takes precedence over a suffix of the same
+         * length, regardless of the current order of server health. */
+        if (server->domain->exact) {
+          if (whole) {
+            *route = server->route;
+            goto done;
+          }
+          continue;
+        }
+        *route = server->route;
+      }
+    }
+    if (*route != 0) {
+      break;
+    }
+    whole  = ARES_FALSE;
+    status = ares_buf_fetch_bytes(wire, &label_len, 1);
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_consume(wire, label_len);
+    }
+  }
+
+done:
+  ares_buf_destroy(wire);
+  return status;
+}
+
+/* A packet cannot span multiple routing policies. */
+static ares_status_t query_route(const ares_channel_t    *channel,
+                                 const ares_dns_record_t *dnsrec, size_t *route)
+{
+  size_t i;
+
+  *route = 0;
+  for (i = 0; i < ares_dns_record_query_cnt(dnsrec); i++) {
+    const char   *name;
+    size_t        current;
+    ares_status_t status =
+      ares_dns_record_query_get(dnsrec, i, &name, NULL, NULL);
+    if (status == ARES_SUCCESS) {
+      status = ares_route_name(channel, name, &current);
+    }
+    if (status != ARES_SUCCESS) {
+      return status;
+    }
+    if (i != 0 && *route != current) {
+      return ARES_EBADQUERY;
+    }
+    *route = current;
+  }
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_send_flags_t        flags,
                                const ares_dns_record_t *dnsrec,
@@ -120,6 +199,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   unsigned short     id          = generate_unique_qid(channel);
   ares_dns_record_t *dnsrec_resp = NULL;
   char              *qcache_key  = NULL;
+  size_t             route       = 0;
 
   /* A channel being destroyed accepts no new queries.  ares_destroy(3)
    * documents that a callback must not add new requests to a channel being
@@ -147,6 +227,14 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   if (ares_slist_len(channel->servers) == 0) {
     callback(arg, ARES_ENOSERVER, 0, NULL);
     return ARES_ENOSERVER;
+  }
+
+  if (channel->has_routes) {
+    status = query_route(channel, dnsrec, &route);
+    if (status != ARES_SUCCESS) {
+      callback(arg, status, 0, NULL);
+      return status;
+    }
   }
 
   /* Derive the cache key once, from the caller's request, and only when the
@@ -200,6 +288,8 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   memset(query, 0, sizeof(*query));
 
   query->channel      = channel;
+  query->route            = route;
+  query->route_generation = channel->route_generation;
   query->qid          = id;
   query->serial       = ++channel->query_serial;
   query->timeout.sec  = 0;

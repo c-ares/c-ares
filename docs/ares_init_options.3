@@ -149,6 +149,34 @@ flag, these environment variables are always ignored when the system
 reports the process as privileged via \fIsecure_getenv(3)\fP or
 \fIissetugid(2)\fP: setuid and setgid programs, and on some systems also
 programs with file capabilities or that changed user or group IDs.
+.TP 23
+.B ARES_FLAG_DNS_ROUTES
+Read domain-specific DNS servers from the operating system at initialization
+and on \fBares_reinit(3)\fP. Explicit servers and a custom resolv.conf
+take precedence. This flag requests synchronous policy discovery, which
+can involve local IPC. Without the flag, Windows and Linux perform their
+usual resolver discovery without WMI or D-Bus calls.
+.PP
+On Windows, c-ares reads the effective Name Resolution Policy Table via
+WMI. Supported rules include suffixes, individual hosts, exclusions using
+the adapter servers and a catch-all namespace. Prefix and address-range
+rules, DirectAccess, and policies requiring DNSSEC validation or IPsec
+are not supported.
+.PP
+On Linux, c-ares reads systemd-resolved's DNS servers and domains over
+the system bus. Routing uses the interface index, including the scope of
+link-local servers. Search domains also participate in routing. Route-only
+domains do not extend the search list. A route for the root takes precedence
+over default-route links and global servers. The library selects addresses
+for unicast DNS, leaving IP routing to the operating system. It does not
+implement the entire system resolver. In particular, it refuses to replace
+DNS over TLS or DNSSEC validation with plain DNS.
+.PP
+On macOS 10.8 and later, the system configuration reader also imports
+domain-specific resolvers without this flag. On platforms without a
+provider, the flag returns \fIARES_ENOTIMP\fP. An error reading a requested
+policy fails initialization. A failed refresh keeps the previous routing
+configuration. See \fBares_set_servers_csv(3)\fP for matching rules.
 .RE
 .TP 18
 .B ARES_OPT_TIMEOUT

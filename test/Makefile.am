@@ -21,7 +21,7 @@ include Makefile.inc
 TESTS = arestest fuzzcheck.sh
 
 noinst_PROGRAMS = arestest aresfuzz aresfuzzname aresfuzzresponse aresfuzzbuild aresfuzzconfig dnsdump ares_queryloop
-EXTRA_DIST = fuzzcheck.sh CMakeLists.txt Makefile.m32 Makefile.msvc README.md $(srcdir)/fuzzinput/* $(srcdir)/fuzznames/* $(srcdir)/fuzzresponse/* $(srcdir)/fuzzbuild/* $(srcdir)/fuzzconfig/*
+EXTRA_DIST = ares-test-resolved.py fuzzcheck.sh CMakeLists.txt Makefile.m32 Makefile.msvc README.md $(srcdir)/fuzzinput/* $(srcdir)/fuzznames/* $(srcdir)/fuzzresponse/* $(srcdir)/fuzzbuild/* $(srcdir)/fuzzconfig/*
 arestest_SOURCES = $(TESTSOURCES) $(TESTHEADERS)
 
 # Not interested in coverage of test code, but linking the test binary needs the coverage option

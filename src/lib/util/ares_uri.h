@@ -175,13 +175,25 @@ ares_status_t ares_uri_set_query_key(ares_uri_t *uri, const char *key,
  */
 ares_status_t ares_uri_del_query_key(ares_uri_t *uri, const char *key);
 
+/*! Check for ambiguous parameters in a parsed URI.
+ *  \param[in] uri Initialized URI object.
+ *  \return ARES_TRUE if any key appeared more than once during parsing.
+ */
+ares_bool_t ares_uri_has_repeated_keys(const ares_uri_t *uri);
+
+/*! Determine whether a key is present, including keys with no value.
+ *  \param[in] uri Initialized URI object.
+ *  \param[in] key Key to look up.
+ *  \return ARES_TRUE if present, otherwise ARES_FALSE.
+ */
+ares_bool_t ares_uri_has_query_key(const ares_uri_t *uri, const char *key);
+
 /*! Retrieve the value associated with a query key. Keys are case-insensitive.
  *
  *  \param[in] uri Initialized URI object
  *  \param[in] key Key to retrieve.
  *  \return string representing value, may be NULL if either not found or
- *          NULL value set.  There is currently no way to indicate the
- *          difference.
+ *          NULL value set.  Use ares_uri_has_query_key() to distinguish them.
  */
 const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key);
 

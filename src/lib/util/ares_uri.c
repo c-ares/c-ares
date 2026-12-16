@@ -40,6 +40,7 @@ struct ares_uri {
   char               *path;
   ares_htable_dict_t *query;
   char               *fragment;
+  ares_bool_t         repeated_keys;
 };
 
 /* RFC3986 character set notes:
@@ -728,6 +729,19 @@ ares_status_t ares_uri_del_query_key(ares_uri_t *uri, const char *key)
   }
 
   return ARES_SUCCESS;
+}
+
+ares_bool_t ares_uri_has_repeated_keys(const ares_uri_t *uri)
+{
+  return uri->repeated_keys;
+}
+
+ares_bool_t ares_uri_has_query_key(const ares_uri_t *uri, const char *key)
+{
+  if (uri == NULL || key == NULL || *key == 0) {
+    return ARES_FALSE;
+  }
+  return ares_htable_dict_get(uri->query, key, NULL);
 }
 
 const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key)
@@ -1597,6 +1611,9 @@ static ares_status_t ares_uri_parse_query_buf(ares_uri_t *uri, ares_buf_t *buf)
       ares_buf_consume(buf, 1);
     }
 
+    if (ares_uri_has_query_key(uri, key)) {
+      uri->repeated_keys = ARES_TRUE;
+    }
     status = ares_uri_set_query_key(uri, key, val);
     if (status != ARES_SUCCESS) {
       goto done;

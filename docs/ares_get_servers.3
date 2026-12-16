@@ -43,6 +43,10 @@ This function is capable of handling IPv4 and IPv6 name server
 addresses simultaneously, rendering \fBares_save_options(3)\fP with
 optmask \fBARES_OPT_SERVERS\fP functionally obsolete except for
 IPv4-only name server usage.
+.PP
+Domain-specific servers are omitted because these interfaces do not
+represent routing domains. Use \fBares_get_servers_csv(3)\fP to retrieve
+the full configuration.
 
 .SH RETURN VALUES
 This function may return any of the following values:

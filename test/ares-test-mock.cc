@@ -6455,12 +6455,61 @@ TEST_P(MockChannelTest, HostAliasUnreadable) {
 }
 #endif
 
+static std::string ServerURI(const MockServer &server, int family,
+                             const std::string &domain = "")
+{
+  std::ostringstream uri;
+  uri << (family == AF_INET ? "dns://127.0.0.1:" : "dns://[::1]:")
+      << server.udpport() << "?tcpport=" << server.tcpport();
+  if (!domain.empty()) {
+    uri << "&domain=" << domain;
+  }
+  return uri.str();
+}
+
 class MockMultiServerChannelTest
   : public MockChannelOptsTest,
     public ::testing::WithParamInterface< std::pair<int, bool> > {
  public:
-  MockMultiServerChannelTest(ares_options *opts, int optmask)
-    : MockChannelOptsTest(3, GetParam().first, GetParam().second, false, opts, optmask) {}
+   MockMultiServerChannelTest(ares_options *opts, int optmask)
+     : MockChannelOptsTest(3, GetParam().first, GetParam().second, false, opts,
+                           optmask)
+   {
+   }
+
+   std::string Resolver(size_t idx, const std::string &domain = "")
+   {
+     return ServerURI(*servers_[idx], GetParam().first, domain);
+   }
+
+   void CheckRoute(const char *name, const char *question, size_t target)
+   {
+     SCOPED_TRACE(name);
+     DNSPacket rsp;
+     rsp.set_response()
+       .set_aa()
+       .add_question(new DNSQuestion(question, T_A))
+       .add_answer(new DNSARR(question, 100, { 2, 3, 4, 5 }));
+     for (size_t i = 0; i < servers_.size(); i++) {
+       if (i == target) {
+         EXPECT_CALL(*servers_[i], OnRequest(question, T_A))
+           .WillOnce(SetReply(servers_[i].get(), &rsp));
+       } else {
+         EXPECT_CALL(*servers_[i], OnRequest(testing::_, testing::_)).Times(0);
+       }
+     }
+     QueryResult result;
+     EXPECT_EQ(ARES_SUCCESS,
+               ares_query_dnsrec(channel_, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                 QueryCallback, &result, nullptr));
+     Process();
+     EXPECT_TRUE(result.done_);
+     EXPECT_EQ(ARES_SUCCESS, result.status_);
+     for (const auto &server : servers_) {
+       testing::Mock::VerifyAndClearExpectations(server.get());
+     }
+   }
+
   void CheckExample() {
     HostResult result;
     ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback, &result);
@@ -6477,6 +6526,260 @@ class NoRotateMultiMockTest : public MockMultiServerChannelTest {
   NoRotateMultiMockTest() : MockMultiServerChannelTest(nullptr, ARES_OPT_NOROTATE) {}
 };
 
+TEST_P(NoRotateMultiMockTest, DomainServersLongestSuffix)
+{
+  auto csv = Resolver(1, "Example.COM.") + "," + Resolver(0) + "," +
+             Resolver(2, "vpn.example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  CheckRoute("EXAMPLE.com.", "example.com", 1);
+  CheckRoute("host.Example.com", "host.example.com", 1);
+  CheckRoute("a.b.VPN.example.COM.", "a.b.vpn.example.com", 2);
+  CheckRoute("notvpn.example.com", "notvpn.example.com", 1);
+  CheckRoute("notexample.com", "notexample.com", 0);
+  CheckRoute("example.com.org", "example.com.org", 0);
+  CheckRoute("host.\\101xample.com", "host.example.com", 1);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersExactHost)
+{
+  const auto suffix = Resolver(1, "vpn.test");
+  const auto host   = Resolver(2, "vpn.test") + "&match=exact";
+  for (const auto &csv : { suffix + "," + host, host + "," + suffix }) {
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+    CheckRoute("VPN.test.", "vpn.test", 2);
+    CheckRoute("abc.vpn.test", "abc.vpn.test", 1);
+    const auto saved = GetNameServers(channel_);
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, saved.c_str()));
+    CheckRoute("vpn.test", "vpn.test", 2);
+  }
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersConcurrentLookups)
+{
+  auto csv = Resolver(1, "example.com") + "," + Resolver(0) + "," +
+             Resolver(2, "in-addr.arpa");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket normal, scoped, reverse;
+  normal.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("other.test", T_A))
+    .add_answer(new DNSARR("other.test", 100, { 2, 3, 4, 5 }));
+  scoped.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("vpn.example.com", T_AAAA))
+    .add_answer(
+      new DNSAaaaRR("vpn.example.com", 100,
+                    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }));
+  reverse.set_response().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("1.2.0.192.in-addr.arpa", T_PTR));
+  EXPECT_CALL(*servers_[0], OnRequest("other.test", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &normal));
+  EXPECT_CALL(*servers_[1], OnRequest("vpn.example.com", T_AAAA))
+    .WillOnce(SetReply(servers_[1].get(), &scoped));
+  EXPECT_CALL(*servers_[2], OnRequest("1.2.0.192.in-addr.arpa", T_PTR))
+    .WillOnce(SetReply(servers_[2].get(), &reverse));
+  QueryResult a, aaaa, ptr;
+  ares_query_dnsrec(channel_, "other.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &a, nullptr);
+  ares_query_dnsrec(channel_, "vpn.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_AAAA, QueryCallback, &aaaa, nullptr);
+  ares_query_dnsrec(channel_, "1.2.0.192.in-addr.arpa", ARES_CLASS_IN,
+                    ARES_REC_TYPE_PTR, QueryCallback, &ptr, nullptr);
+  Process();
+  EXPECT_TRUE(a.done_ && aaaa.done_ && ptr.done_);
+  EXPECT_EQ(ARES_SUCCESS, a.status_);
+  EXPECT_EQ(ARES_SUCCESS, aaaa.status_);
+  EXPECT_EQ(ARES_ENOTFOUND, ptr.status_);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersFailover)
+{
+  auto csv = Resolver(0) + "," + Resolver(1, "example.com") + "," +
+             Resolver(2, "EXAMPLE.com.");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket failure, ok;
+  failure.set_response().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  ok.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &failure));
+  EXPECT_CALL(*servers_[2], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[2].get(), &ok));
+  CheckExample();
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersNoFallback)
+{
+  auto csv =
+    Resolver(0) + "," + Resolver(1, "com") + "," + Resolver(2, "example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket failure;
+  failure.set_response().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*servers_[1], OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*servers_[2], OnRequest("www.example.com", T_A))
+    .Times(3)
+    .WillRepeatedly(SetReply(servers_[2].get(), &failure));
+  QueryResult result;
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, nullptr);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ESERVFAIL, result.status_);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersNoDefault)
+{
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, Resolver(0, "vpn.test").c_str()));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  QueryResult result;
+  ares_query_dnsrec(channel_, "other.test", ARES_CLASS_IN, ARES_REC_TYPE_AAAA,
+                    QueryCallback, &result, nullptr);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOSERVER, result.status_);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersReconfigurePending)
+{
+  auto csv = Resolver(0) + "," + Resolver(1, "example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*servers_[2], OnRequest(testing::_, testing::_)).Times(0);
+  QueryResult pending;
+  ASSERT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, "www.example.com",
+                                            ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                            QueryCallback, &pending, nullptr));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  EXPECT_FALSE(pending.done_);
+  csv = Resolver(0) + "," + Resolver(2, "other.test");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  Process();
+  EXPECT_TRUE(pending.done_);
+  EXPECT_EQ(ARES_ENOSERVER, pending.status_);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersMixedQuestions)
+{
+  auto csv = Resolver(0) + "," + Resolver(1, "vpn.test");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  ares_dns_record_t *req = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&req, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(req, "public.test", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(req, "private.vpn.test", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  QueryResult result;
+  EXPECT_EQ(ARES_EBADQUERY,
+            ares_send_dnsrec(channel_, req, QueryCallback, &result, nullptr));
+  ares_dns_record_destroy(req);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADQUERY, result.status_);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersSearch)
+{
+  auto csv = Resolver(0) + "," + Resolver(1, "first.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket missing, ok;
+  missing.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("missing.first.com", T_A));
+  ok.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("host.first.com", T_A))
+    .add_answer(new DNSARR("host.first.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*servers_[1], OnRequest("host.first.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &ok));
+  EXPECT_CALL(*servers_[1], OnRequest("missing.first.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &missing));
+
+  HostResult found, absent;
+  ares_gethostbyname(channel_, "host", AF_INET, HostCallback, &found);
+  Process();
+  EXPECT_TRUE(found.done_);
+  EXPECT_EQ(ARES_SUCCESS, found.status_);
+  // Never append another search suffix to the already routed name.
+  ares_gethostbyname(channel_, "missing.first.com", AF_INET, HostCallback,
+                     &absent);
+  Process();
+  EXPECT_TRUE(absent.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, absent.status_);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersTimeout)
+{
+  auto csv = Resolver(0) + "," + Resolver(1, "example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A)).Times(3);
+  QueryResult result;
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, nullptr);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+}
+
+TEST_P(NoRotateMultiMockTest, DomainServersTruncation)
+{
+  auto csv = Resolver(0) + "," + Resolver(1, "example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket truncated, ok;
+  truncated.set_response().set_tc().add_question(
+    new DNSQuestion("www.example.com", T_A));
+  ok.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  if (GetParam().second) {
+    EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+      .WillOnce(SetReply(servers_[1].get(), &ok));
+  } else {
+    EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+      .WillOnce(SetReply(servers_[1].get(), &truncated))
+      .WillOnce(SetReply(servers_[1].get(), &ok));
+  }
+  CheckExample();
+}
+
+class RoutedRotateTest : public MockMultiServerChannelTest {
+public:
+  RoutedRotateTest() : MockMultiServerChannelTest(nullptr, ARES_OPT_ROTATE)
+  {
+  }
+};
+
+TEST_P(RoutedRotateTest, DomainServersRotate)
+{
+  auto csv = Resolver(1, "example.com") + "," + Resolver(0) + "," +
+             Resolver(2, "example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket ok;
+  ok.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(*servers_[0], OnRequest(testing::_, testing::_)).Times(0);
+  for (size_t i = 1; i < 3; i++) {
+    EXPECT_CALL(*servers_[i], OnRequest("www.example.com", T_A))
+      .WillRepeatedly(SetReply(servers_[i].get(), &ok));
+  }
+  for (int i = 0; i < 12; i++) {
+    CheckExample();
+  }
+}
 
 TEST_P(NoRotateMultiMockTest, ThirdServer) {
   struct ares_options opts;
@@ -6867,6 +7170,64 @@ class ServerRecoveryMultiMockTest
   struct ares_options opts_;
 };
 
+TEST_P(ServerRecoveryMultiMockTest, DomainServersProbe)
+{
+  auto csv = ServerURI(*servers_[0], GetParam().first) + "," +
+             ServerURI(*servers_[1], GetParam().first, "example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket failure, ok;
+  failure.set_response().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("other.test", T_A));
+  ok.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(*servers_[0], OnRequest("other.test", T_A))
+    .Times(3)
+    .WillRepeatedly(SetReply(servers_[0].get(), &failure));
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A)).Times(0);
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &ok));
+  QueryResult first, second;
+  ares_query_dnsrec(channel_, "other.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &first, nullptr);
+  Process();
+  EXPECT_EQ(ARES_ESERVFAIL, first.status_);
+  ares_sleep_time(SERVER_FAILOVER_RETRY_DELAY + 20);
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &second, nullptr);
+  Process();
+  EXPECT_EQ(ARES_SUCCESS, second.status_);
+}
+
+TEST_P(CacheQueriesTest, DomainServersFlushCache)
+{
+  auto csv = ServerURI(server_, GetParam(), "example.com");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  DNSPacket ok;
+  ok.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReply(&server_, &ok));
+  for (int i = 0; i < 3; i++) {
+    // Reinstalling the same route preserves the cached answer, changing
+    // the policy on the same endpoint discards it.
+    if (i == 2) {
+      csv = ServerURI(server_, GetParam());
+    }
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+    QueryResult result;
+    ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &result, nullptr);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+  }
+}
+
 // Test that when every server has failures, a query sent to a failed server
 // still spawns a probe of another failed server.  Without this, a server
 // that recovers from an extended outage while another (better-sorted) server
@@ -7131,6 +7492,10 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockExtraOptsTest, ::testing::ValuesIn
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockNoCheckRespChannelTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEDNSChannelTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
+
+INSTANTIATE_TEST_SUITE_P(TransportModes, RoutedRotateTest,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(TransportModes, NoRotateMultiMockTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 

@@ -213,6 +213,7 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
   ares_buf_t   *buf      = NULL;
   char         *entry    = NULL;
   size_t        ndots    = 0;
+  size_t        route    = 0;
   size_t        i;
 
   *names     = NULL;
@@ -238,8 +239,16 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
     goto done;
   }
 
-  /* See if searching is eligible at all, if not, look up as-is only */
-  if (!ares_search_eligible(channel, name)) {
+  /* A name which already selects a private resolver must not be sent to
+   * another resolver by appending a search suffix, even after NXDOMAIN. */
+  if (channel->has_routes) {
+    status = ares_route_name(channel, name, &route);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
+  if (route != 0 || !ares_search_eligible(channel, name)) {
     entry = ares_strdup(name);
     if (entry == NULL) {
       status = ARES_ENOMEM;

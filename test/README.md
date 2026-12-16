@@ -12,6 +12,15 @@ ninja -C build
 ./build/bin/arestest -4 --gtest_filter='<Pattern>'
 ```
 
+To exercise the Linux resolver reader on an isolated D-Bus daemon, install
+the dbus-1 development files before configuring, plus dbus-run-session,
+python3-dbus and python3-gi. Build the tests with internal symbols visible.
+Run the following command from the repository root.
+
+```sh
+python3 test/ares-test-resolved.py build/bin/arestest
+```
+
 Autotools works too: `./configure --enable-tests && make`.
 
  - Always filter; the full suite is slow and includes live-network

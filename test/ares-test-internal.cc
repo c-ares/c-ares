@@ -86,6 +86,138 @@ namespace ares {
 namespace test {
 
 #ifndef CARES_SYMBOL_HIDING
+#  ifdef CARES_USE_RESOLVED
+// Invoked by ares-test-resolved.py on its own private D-Bus daemon.
+// Never depend on the workstation's live resolver or modify system policy.
+TEST_F(DefaultChannelTest, DISABLED_DomainServersResolvedBus)
+{
+  const char *address  = getenv("CARES_TEST_RESOLVED_BUS");
+  const char *expected = getenv("CARES_TEST_RESOLVED_CSV");
+  const char *search   = getenv("CARES_TEST_RESOLVED_SEARCH");
+  if (!address || !expected || !search) {
+    GTEST_SKIP() << "Run with ares-test-resolved.py";
+  }
+  ares_sysconfig_t config = {};
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_sconfig_append_fromstr(channel_, &config.sconfig,
+                                        "192.0.2.200", ARES_FALSE));
+  const auto status = ares_sysconfig_resolved_at(channel_, &config, address);
+  if (*expected) {
+    EXPECT_EQ(ARES_SUCCESS, status);
+  } else {
+    EXPECT_NE(ARES_SUCCESS, status);
+  }
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_servers_update(channel_, config.sconfig, ARES_FALSE));
+  EXPECT_EQ(std::string(*expected ? expected : "192.0.2.200:53"),
+            GetNameServers(channel_));
+  EXPECT_EQ(*search ? 1u : 0u, config.ndomains);
+  if (config.ndomains) {
+    EXPECT_STREQ(search, config.domains[0]);
+  }
+  ares_llist_destroy(config.sconfig);
+  ares_strsplit_free(config.domains, config.ndomains);
+}
+#  endif
+
+TEST_F(DefaultChannelTest, DomainServersNrptPolicy)
+{
+  ares_llist_t *defaults = nullptr, *vpn = nullptr, *root = nullptr;
+  ares_llist_t *routes = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_sconfig_append_fromstr(channel_, &defaults,
+                                                      "192.0.2.1", ARES_FALSE));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_sconfig_append_fromstr(channel_, &vpn,
+                                        "192.0.2.2,[2001:db8::1]", ARES_FALSE));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_nrpt_add_rule(&routes, &root, defaults, vpn, ".corp.test"));
+  EXPECT_EQ(ARES_SUCCESS, ares_nrpt_add_rule(&routes, &root, defaults, nullptr,
+                                             "login.corp.test"));
+  EXPECT_EQ(ARES_SUCCESS, ares_nrpt_add_rule(&routes, &root, defaults, nullptr,
+                                             ".public.corp.test"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_nrpt_add_rule(&routes, &root, defaults, vpn, "."));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_nrpt_add_rule(&routes, &root, defaults, vpn, "."));
+  EXPECT_EQ(ARES_ENOTIMP,
+            ares_nrpt_add_rule(&routes, &root, defaults, vpn, "prefix"));
+  EXPECT_EQ(ARES_ENOTIMP,
+            ares_nrpt_add_rule(&routes, &root, defaults, vpn, "192.0.2.0/24"));
+  EXPECT_EQ(ARES_ENOSERVER,
+            ares_nrpt_add_rule(&routes, &root, nullptr, nullptr, "host.test"));
+  EXPECT_EQ(ARES_EBADSTR, ares_nrpt_add_rule(&routes, &root, defaults, vpn,
+                                             ".invalid..test"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sconfig_copy_route(&routes, root, nullptr, ARES_FALSE));
+  EXPECT_EQ(ARES_SUCCESS, ares_servers_update(channel_, routes, ARES_FALSE));
+  ares_llist_destroy(routes);
+  ares_llist_destroy(defaults);
+  ares_llist_destroy(vpn);
+  ares_llist_destroy(root);
+  size_t suffix = 0, exact = 0, found = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_route_name(channel_, "corp.test", &suffix));
+  EXPECT_NE(0u, suffix);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_route_name(channel_, "LOGIN.corp.test.", &exact));
+  EXPECT_NE(0u, exact);
+  EXPECT_NE(suffix, exact);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_route_name(channel_, "a.login.corp.test", &found));
+  EXPECT_EQ(suffix, found);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_route_name(channel_, "a.public.corp.test", &found));
+  EXPECT_NE(suffix, found);
+  EXPECT_NE(0u, found);
+  EXPECT_EQ(ARES_SUCCESS, ares_route_name(channel_, "unrelated.test", &found));
+  EXPECT_EQ(0u, found);
+  EXPECT_NE(std::string::npos, GetNameServers(channel_).find("match=exact"));
+}
+
+TEST_F(DefaultChannelTest, DomainServersNrptAllocFailures)
+{
+  ares_llist_t *servers = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_sconfig_append_fromstr(channel_, &servers,
+                                        "192.0.2.1,192.0.2.2", ARES_FALSE));
+  for (int i = 1; i <= 48; i++) {
+    ares_llist_t *routes = nullptr;
+    SetAllocFail(i);
+    auto status =
+      ares_sconfig_copy_route(&routes, servers, "vpn.test", ARES_FALSE);
+    ClearFails();
+    EXPECT_TRUE(status == ARES_SUCCESS || status == ARES_ENOMEM);
+    if (status == ARES_SUCCESS) {
+      EXPECT_EQ(2u, ares_llist_len(routes));
+    }
+    ares_llist_destroy(routes);
+  }
+  ares_llist_destroy(servers);
+}
+
+TEST_F(DefaultChannelTest, DomainServersWireLabels)
+{
+  const char *csv = "192.0.2.1,dns://192.0.2.2?domain=vpn.test";
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv));
+  size_t route = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_route_name(channel_, "vpn.test", &route));
+  ASSERT_NE(0u, route);
+  size_t found = 0;
+  for (const char *name :
+       { "host.VpN.test.", "host.\\118pn.test", "label\\.with\\.dots.vpn.test",
+         "_x._tcp.vpn.test", "a\\000b.vpn.test" }) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(ARES_SUCCESS, ares_route_name(channel_, name, &found));
+    EXPECT_EQ(route, found);
+  }
+  for (const char *name : { ".", "", "host\\.vpn.test", "host\\046vpn.test",
+                            "notvpn.test", "vpn.test.org" }) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(ARES_SUCCESS, ares_route_name(channel_, name, &found));
+    EXPECT_EQ(0u, found);
+  }
+  EXPECT_EQ(ARES_EBADNAME, ares_route_name(channel_, "bad..vpn.test", &found));
+}
+
 TEST_F(LibraryTest, StringLength) {
   const char data[] = "test\0test";
   size_t n = sizeof data;

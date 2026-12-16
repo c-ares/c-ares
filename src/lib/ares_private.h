@@ -158,6 +158,9 @@ struct ares_query {
   /*! Query cache key, derived from the caller's request before the send path
    *  can mutate query->query.  NULL when the cache is disabled. */
   char                *qcache_key;
+  /* Pin the route for retries, including TCP fallback and deferred sends. */
+  size_t               route;
+  size_t               route_generation;
 
   /*
    * Node object for each list entry the query belongs to in order to
@@ -238,6 +241,8 @@ struct ares_channeldata {
   /*! Bumped by each ares_servers_update().  Lets the stale-server removal loop
    *  tell that a nested reconfiguration reconciled the list underneath it. */
   size_t               servers_generation;
+  size_t               route_generation;
+  ares_bool_t          has_routes;
 
   /* random state to use when generating new ids and generating retry penalties
    */
@@ -441,6 +446,51 @@ typedef struct {
   ares_bool_t      usevc;
 } ares_sysconfig_t;
 
+/*! Copy an unscoped list into one DNS routing group.
+ *  \param[in,out] dest Destination configuration.
+ *  \param[in] source Resolver addresses, including ports and IPv6 scopes.
+ *  \param[in] domain DNS suffix, or NULL for default servers.
+ *  \param[in] exact Match a single host only.
+ *  \return Status of copying the entire group. Discard dest on failure. */
+ares_status_t ares_sconfig_copy_route(ares_llist_t **dest, ares_llist_t *source,
+                                      const char *domain, ares_bool_t exact);
+
+/*! Translate one effective NRPT namespace without changing the active list.
+ *  \param[in,out] routes Scoped servers.
+ *  \param[in,out] root Catch-all rule, if any.
+ *  \param[in] defaults Adapter servers used for exclusions.
+ *  \param[in] ips Rule servers, NULL for an exclusion.
+ *  \param[in] name Effective namespace.
+ *  \return Status of translating the rule. */
+ares_status_t ares_nrpt_add_rule(ares_llist_t **routes, ares_llist_t **root,
+                                 ares_llist_t *defaults, ares_llist_t *ips,
+                                 const char *name);
+
+#ifdef CARES_USE_NRPT
+/*! Import the effective Windows NRPT into an uncommitted configuration.
+ *  \param[in] channel Resolver channel.
+ *  \param[in,out] config System configuration.
+ *  \return Status of the policy import. */
+ares_status_t ares_sysconfig_nrpt(const ares_channel_t *channel,
+                                  ares_sysconfig_t     *config);
+#endif
+#ifdef CARES_USE_RESOLVED
+/*! Read resolved over a private connection to a designated bus.
+ *  \param[in] channel Resolver channel.
+ *  \param[in,out] config Staged system configuration.
+ *  \param[in] address System bus or a test bus address.
+ *  \return ARES_SUCCESS on a complete import, or an error. */
+ares_status_t ares_sysconfig_resolved_at(const ares_channel_t *channel,
+                                         ares_sysconfig_t     *config,
+                                         const char           *address);
+/*! Import systemd-resolved routing groups via the system bus.
+ *  \param[in] channel Resolver channel.
+ *  \param[in,out] config System configuration.
+ *  \return Status of the policy import. */
+ares_status_t ares_sysconfig_resolved(const ares_channel_t *channel,
+                                      ares_sysconfig_t     *config);
+#endif
+
 ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,
                                          const char       *str);
 
@@ -556,13 +606,29 @@ ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
                                       const struct ares_addrinfo_hints *hints,
                                       struct ares_addrinfo             *ai);
 
+/*! Look up the most specific server group for a DNS name.
+ *  \param[in] channel Channel with domain-specific servers.
+ *  \param[in] name DNS presentation name.
+ *  \param[out] route Group ID, or zero for the default servers.
+ *  \return ARES_SUCCESS, or an error encoding the name.
+ */
+ares_status_t ares_route_name(const ares_channel_t *channel, const char *name,
+                              size_t *route);
+
 ares_status_t ares_servers_update(ares_channel_t *channel,
                                   ares_llist_t   *server_list,
                                   ares_bool_t     user_specified);
-ares_status_t
-  ares_sconfig_append(const ares_channel_t *channel, ares_llist_t **sconfig,
-                      const struct ares_addr *addr, unsigned short udp_port,
-                      unsigned short tcp_port, const char *ll_iface);
+ares_status_t ares_sconfig_append(const ares_channel_t   *channel,
+                                  ares_llist_t          **sconfig,
+                                  const struct ares_addr *addr,
+                                  unsigned short          udp_port,
+                                  unsigned short tcp_port, const char *ll_iface,
+                                  const char *domain);
+
+/*! Create an empty list ordered by server health and configuration index.
+ *  \param[in] channel Resolver channel.
+ *  \return A new server list, or NULL if allocation failed. */
+ares_slist_t *ares_server_list_create(ares_channel_t *channel);
 ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
                                           ares_llist_t        **sconfig,
                                           const char           *str,

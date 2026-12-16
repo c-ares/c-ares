@@ -133,6 +133,12 @@ static void server_destroy_cb(void *data)
   ares_destroy_server(data);
 }
 
+ares_slist_t *ares_server_list_create(ares_channel_t *channel)
+{
+  return ares_slist_create(channel->rand_state, server_sort_cb,
+                           server_destroy_cb);
+}
+
 static ares_status_t init_by_defaults(ares_channel_t *channel)
 {
   char         *hostname = NULL;
@@ -163,7 +169,7 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
     /* Add a default local named server to the channel unless configured not
      * to (in which case return an error).
      */
-    if (channel->flags & ARES_FLAG_NO_DFLT_SVR) {
+    if (channel->flags & (ARES_FLAG_NO_DFLT_SVR | ARES_FLAG_DNS_ROUTES)) {
       rc = ARES_ENOSERVER;
       goto error;
     }
@@ -171,7 +177,7 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
     addr.family            = AF_INET;
     addr.addr.addr4.s_addr = htonl(INADDR_LOOPBACK);
 
-    rc = ares_sconfig_append(channel, &sconfig, &addr, 0, 0, NULL);
+    rc = ares_sconfig_append(channel, &sconfig, &addr, 0, 0, NULL, NULL);
     if (rc != ARES_SUCCESS) {
       goto error; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -292,8 +298,7 @@ int ares_init_options(ares_channel_t           **channelptr,
   ares_set_socket_functions_def(channel);
 
   /* Initialize Server List */
-  channel->servers =
-    ares_slist_create(channel->rand_state, server_sort_cb, server_destroy_cb);
+  channel->servers = ares_server_list_create(channel);
   if (channel->servers == NULL) {
     status = ARES_ENOMEM;
     goto done;
@@ -356,6 +361,10 @@ int ares_init_options(ares_channel_t           **channelptr,
   if (status == ARES_SUCCESS) {
     status = ares_init_by_sysconfig(channel);
     if (status != ARES_SUCCESS) {
+      /* Never replace a requested routing policy with localhost on error. */
+      if (channel->flags & ARES_FLAG_DNS_ROUTES) {
+        goto done;
+      }
       DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
                      ares_strerror(status)));
     }

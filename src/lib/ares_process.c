@@ -1117,7 +1117,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    */
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(rdnsrec));
-  if (!query) {
+  if (!query || query->route_generation != channel->route_generation) {
     /* We may have stopped listening for this query, that's ok */
     status = ARES_SUCCESS;
     goto cleanup;
@@ -1273,6 +1273,26 @@ static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
   ares_close_connection(conn, failure_status);
 }
 
+/* Retry budgets and timeout backoff are local to the selected route. */
+static size_t query_server_count(const ares_query_t *query)
+{
+  const ares_channel_t *channel = query->channel;
+  ares_slist_node_t    *node;
+  size_t                count = 0;
+
+  if (!channel->has_routes) {
+    return ares_slist_len(channel->servers);
+  }
+  for (node = ares_slist_node_first(channel->servers); node != NULL;
+       node = ares_slist_node_next(node)) {
+    const ares_server_t *server = ares_slist_node_val(node);
+    if (server->route == query->route) {
+      count++;
+    }
+  }
+  return count;
+}
+
 /* Requeue query will normally call ares_send_query() but in some circumstances
  * this needs to be delayed, so if requeue is not NULL, it will add the query
  * to the queue instead */
@@ -1283,7 +1303,7 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_array_t     **requeue)
 {
   ares_channel_t *channel   = query->channel;
-  size_t          max_tries = ares_slist_len(channel->servers) * channel->tries;
+  size_t          max_tries = query_server_count(query) * channel->tries;
   ares_server_t  *server    = NULL;
 
   if (query->conn != NULL) {
@@ -1298,6 +1318,11 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 
   if (inc_try_count) {
     query->try_count++;
+  }
+
+  if (query->route_generation != channel->route_generation) {
+    end_query(channel, server, query, ARES_ENOSERVER, dnsrec, requeue);
+    return ARES_ENOSERVER;
   }
 
   if (query->try_count < max_tries && !query->no_retries) {
@@ -1317,64 +1342,54 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
   return ARES_ETIMEOUT;
 }
 
-/*! Count the number of servers that share the same highest priority (lowest
- *  consecutive failures).  Since they are sorted in priority order, we just
- *  stop when the consecutive failure count changes. Used for random selection
- *  of good servers. */
-static size_t count_highest_prio_servers(const ares_channel_t *channel)
+/* The list is ordered by failures and then by configuration index.  Only
+ * rotate among the best servers for this route. */
+static ares_server_t *select_server(ares_channel_t *channel, size_t route)
 {
   ares_slist_node_t *node;
-  size_t             cnt                  = 0;
-  size_t             last_consec_failures = SIZE_MAX;
+  ares_server_t     *first = NULL;
+  size_t             count = 0;
+  unsigned char      random_byte;
+  size_t             idx;
+
+  if (!channel->has_routes && !channel->rotate) {
+    return ares_slist_first_val(channel->servers);
+  }
 
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
-    const ares_server_t *server = ares_slist_node_val(node);
-
-    if (last_consec_failures != SIZE_MAX &&
-        last_consec_failures < server->consec_failures) {
+    ares_server_t *server = ares_slist_node_val(node);
+    if (server->route != route) {
+      continue;
+    }
+    if (!channel->rotate) {
+      return server;
+    }
+    if (first == NULL) {
+      first = server;
+    } else if (server->consec_failures != first->consec_failures) {
       break;
     }
-
-    last_consec_failures = server->consec_failures;
-    cnt++;
+    count++;
   }
 
-  return cnt;
-}
-
-/* Pick a random *best* server from the list, we first get a random number in
- * the range of the number of *best* servers, then scan until we find that
- * server in the list */
-static ares_server_t *ares_random_server(ares_channel_t *channel)
-{
-  unsigned char      c;
-  size_t             cnt;
-  size_t             idx;
-  ares_slist_node_t *node;
-  size_t             num_servers = count_highest_prio_servers(channel);
-
-  /* Silence coverity, not possible */
-  if (num_servers == 0) {
-    return NULL;
+  if (count < 2) {
+    return first;
   }
 
-  ares_rand_bytes(channel->rand_state, &c, 1);
-
-  cnt = c;
-  idx = cnt % num_servers;
-
-  cnt = 0;
+  ares_rand_bytes(channel->rand_state, &random_byte, 1);
+  idx = random_byte % count;
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
-    if (cnt == idx) {
-      return ares_slist_node_val(node);
+    ares_server_t *server = ares_slist_node_val(node);
+    if (server->route == route) {
+      if (idx == 0) {
+        return server;
+      }
+      idx--;
     }
-
-    cnt++;
   }
-
-  return NULL;
+  return first; /* LCOV_EXCL_LINE: DefensiveCoding */
 }
 
 static void server_probe_cb(void *arg, ares_status_t status, size_t timeouts,
@@ -1398,7 +1413,8 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
   ares_slist_node_t   *node;
   ares_server_t       *probe_server = NULL;
 
-  if (ares_dns_record_get_opcode(query->query) != ARES_OPCODE_QUERY) {
+  if (query->route_generation != channel->route_generation ||
+      ares_dns_record_get_opcode(query->query) != ARES_OPCODE_QUERY) {
     return;
   }
 
@@ -1428,7 +1444,8 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
        node = ares_slist_node_next(node)) {
     ares_server_t *node_val = ares_slist_node_val(node);
     if (node_val != NULL && node_val != server &&
-        node_val->consec_failures > 0 && !node_val->probe_pending &&
+        node_val->route == query->route && node_val->consec_failures > 0 &&
+        !node_val->probe_pending &&
         ares_timedout(&now, &node_val->next_retry_time)) {
       probe_server = node_val;
       break;
@@ -1457,7 +1474,7 @@ static size_t ares_calc_query_timeout(const ares_query_t   *query,
   size_t                timeout  = ares_metrics_server_timeout(server, now);
   size_t                timeplus = timeout;
   size_t                rounds;
-  size_t                num_servers = ares_slist_len(channel->servers);
+  size_t                num_servers = query_server_count(query);
 
   if (num_servers == 0) {
     return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -1647,21 +1664,16 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   unsigned short  qid    = query->qid;
   size_t          serial = query->serial;
 
-  /* Choose the server to send the query to */
-  if (requested_server != NULL) {
-    server = requested_server;
-  } else {
-    /* If rotate is turned on, do a random selection */
-    if (channel->rotate) {
-      server = ares_random_server(channel);
-    } else {
-      /* First server in list */
-      server = ares_slist_first_val(channel->servers);
-    }
+  /* Never reinterpret an old route ID after reconfiguration. */
+  if (query->route_generation != channel->route_generation) {
+    end_query(channel, NULL, query, ARES_ENOSERVER, NULL, requeue);
+    return ARES_ENOSERVER;
   }
 
-  if (server == NULL) {
-    end_query(channel, server, query, ARES_ENOSERVER /* ? */, NULL, requeue);
+  server = requested_server != NULL ? requested_server
+                                    : select_server(channel, query->route);
+  if (server == NULL || server->route != query->route) {
+    end_query(channel, NULL, query, ARES_ENOSERVER, NULL, requeue);
     return ARES_ENOSERVER;
   }
 
