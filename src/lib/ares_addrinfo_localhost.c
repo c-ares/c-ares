@@ -102,8 +102,7 @@ ares_status_t ares_append_ai_node(int aftype, unsigned short port,
     return ARES_EFORMERR;
   }
 
-  node = (tail != NULL) ? ares_append_addrinfo_node_tail(nodes, tail)
-                        : ares_append_addrinfo_node(nodes);
+  node = ares_append_addrinfo_node(nodes, tail);
   if (!node) {
     ares_free(sa);      /* LCOV_EXCL_LINE: OutOfMemory */
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -147,8 +146,11 @@ static ares_status_t
   return status;
 }
 
-static void ares_ai_remove_nonloopback(struct ares_addrinfo_node **nodes)
+static struct ares_addrinfo_node *
+  ares_ai_remove_nonloopback(struct ares_addrinfo_node **nodes)
 {
+  struct ares_addrinfo_node *tail = NULL;
+
   while (*nodes != NULL) {
     struct ares_addrinfo_node *node        = *nodes;
     ares_bool_t                is_loopback = ARES_FALSE;
@@ -166,6 +168,7 @@ static void ares_ai_remove_nonloopback(struct ares_addrinfo_node **nodes)
     }
 
     if (is_loopback) {
+      tail  = node;
       nodes = &node->ai_next;
     } else {
       *nodes        = node->ai_next;
@@ -173,6 +176,8 @@ static void ares_ai_remove_nonloopback(struct ares_addrinfo_node **nodes)
       ares_freeaddrinfo_nodes(node);
     }
   }
+
+  return tail;
 }
 
 static ares_status_t
@@ -267,7 +272,7 @@ ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
   }
 
   /* RFC6761 section 6.3 #3: hosts-file localhost answers must be loopback. */
-  ares_ai_remove_nonloopback(&ai->nodes);
+  tail = ares_ai_remove_nonloopback(&ai->nodes);
 
   /* Discard names from hosts entries with no surviving address. */
   if (ai->nodes == NULL) {
