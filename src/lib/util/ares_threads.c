@@ -351,8 +351,10 @@ struct ares_thread {
   DWORD  id;
 
   void *(*func)(void *arg);
-  void *arg;
-  void *rv;
+  void       *arg;
+  void       *rv;
+  /* Set by ares_thread_detach(); the wrapper frees the struct instead. */
+  ares_bool_t detached;
 };
 
 /* Wrap for pthread compatibility */
@@ -361,6 +363,9 @@ static DWORD WINAPI ares_thread_func(LPVOID lpParameter)
   ares_thread_t *thread = lpParameter;
 
   thread->rv = thread->func(thread->arg);
+  if (thread->detached) {
+    ares_free(thread);
+  }
   return 0;
 }
 
@@ -410,6 +415,14 @@ ares_status_t ares_thread_join(ares_thread_t *thread, void **rv)
   ares_free(thread);
 
   return status;
+}
+
+void ares_thread_detach(ares_thread_t *thread)
+{
+  /* Called by the thread on itself, so ares_thread_func() has yet to write
+   * ->rv: leave the free to it. */
+  CloseHandle(thread->thread);
+  thread->detached = ARES_TRUE;
 }
 
 #  else /* !WIN32 == PTHREAD */
@@ -628,6 +641,13 @@ ares_status_t ares_thread_join(ares_thread_t *thread, void **rv)
   return status;
 }
 
+void ares_thread_detach(ares_thread_t *thread)
+{
+  /* Can only fail for an invalid or already detached handle. */
+  (void)pthread_detach(thread->thread);
+  ares_free(thread);
+}
+
 #  endif
 
 ares_bool_t ares_threadsafety(void)
@@ -712,6 +732,11 @@ ares_status_t ares_thread_join(ares_thread_t *thread, void **rv)
   return ARES_ENOTIMP;
 }
 
+void ares_thread_detach(ares_thread_t *thread)
+{
+  (void)thread; /* LCOV_EXCL_LINE: UntestablePath */
+}
+
 ares_bool_t ares_threadsafety(void)
 {
   return ARES_FALSE;
@@ -740,6 +765,12 @@ ares_status_t ares_channel_threading_init(ares_channel_t *channel)
     goto done;
   }
 
+  channel->cond_queue_waiters = ares_thread_cond_create();
+  if (channel->cond_queue_waiters == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
 done:
   if (status != ARES_SUCCESS) {
     ares_channel_threading_destroy(channel);
@@ -753,6 +784,8 @@ void ares_channel_threading_destroy(ares_channel_t *channel)
   channel->lock = NULL;
   ares_thread_cond_destroy(channel->cond_empty);
   channel->cond_empty = NULL;
+  ares_thread_cond_destroy(channel->cond_queue_waiters);
+  channel->cond_queue_waiters = NULL;
 }
 
 void ares_channel_lock(const ares_channel_t *channel)
@@ -785,6 +818,10 @@ ares_status_t ares_queue_wait_empty(ares_channel_t *channel, int timeout_ms)
   }
 
   ares_thread_mutex_lock(channel->lock);
+  /* Counted so a teardown, which empties the queue and so wakes us, does not
+   * free the lock or the query list before we are done with them.  See
+   * ares_queue_wait_empty_drain(). */
+  channel->queue_waiters++;
   while (ares_llist_len(channel->all_queries)) {
     if (timeout_ms < 0) {
       ares_thread_cond_wait(channel->cond_empty, channel->lock);
@@ -811,6 +848,10 @@ ares_status_t ares_queue_wait_empty(ares_channel_t *channel, int timeout_ms)
       }
     }
   }
+  channel->queue_waiters--;
+  if (channel->queue_waiters == 0) {
+    ares_thread_cond_signal(channel->cond_queue_waiters);
+  }
   ares_thread_mutex_unlock(channel->lock);
   return status;
 }
@@ -828,4 +869,14 @@ void ares_queue_notify_empty(ares_channel_t *channel)
 
   /* Notify all waiters of the conditional */
   ares_thread_cond_broadcast(channel->cond_empty);
+}
+
+void ares_queue_wait_empty_drain(ares_channel_t *channel)
+{
+  /* The queue is empty, so each waiter leaves its loop once it gets the lock,
+   * which waiting on the condition below gives up. */
+  ares_queue_notify_empty(channel);
+  while (channel->queue_waiters > 0) {
+    ares_thread_cond_wait(channel->cond_queue_waiters, channel->lock);
+  }
 }

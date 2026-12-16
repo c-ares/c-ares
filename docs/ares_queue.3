@@ -28,6 +28,14 @@ no longer any queries in queue, or the specified timeout has expired. The
 \fBtimeout_ms\fP parameter is the number of milliseconds to wait for the queue
 to be empty or -1 for Infinite.
 
+If a callback invoked on another thread, such as the event thread, calls
+\fBares_destroy(3)\fP while \fBares_queue_wait_empty(3)\fP is blocked, the
+teardown ends every query, which empties the queue, and waits for
+\fBares_queue_wait_empty(3)\fP to return before freeing the channel.  The
+channel must not be used once it returns.  This applies as of c-ares version
+1.35.0; earlier versions did not support calling \fBares_destroy(3)\fP from a
+callback.
+
 .SH RETURN VALUES
 \fIares_queue_active_queries(3)\fP returns the active query count.
 
@@ -48,5 +56,6 @@ This function was first introduced in c-ares version 1.27.0, and requires the
 c-ares library to be built with threading support.
 
 .SH SEE ALSO
+.BR ares_destroy (3),
 .BR ares_init_options (3),
 .BR ares_threadsafety (3)
