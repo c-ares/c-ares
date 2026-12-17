@@ -47,17 +47,15 @@ static unsigned short generate_unique_qid(ares_channel_t *channel)
 static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
                                         ares_dns_record_t *dnsrec)
 {
-  ares_status_t status = ARES_SUCCESS;
-  const char   *name   = NULL;
-  /* A name is at most 255 octets on the wire, but its presentation form
-   * escapes each non-printable/reserved octet as "\DDD" (4 chars), so a valid
-   * name can require up to ~4 bytes per octet here. */
-  char          dns0x20name[ARES_MAX_NAME_ESCAPED_LEN + 1];
-  unsigned char randdata[(ARES_MAX_NAME_ESCAPED_LEN + 8) / 8];
+  ares_status_t status      = ARES_SUCCESS;
+  const char   *name        = NULL;
+  char         *dns0x20name = NULL;
+  ares_buf_t   *in          = NULL;
+  ares_buf_t   *out         = NULL;
+  unsigned char ch;
+  unsigned char randbits = 0;
+  size_t        nbits    = 0;
   size_t        len;
-  size_t        remaining_bits;
-  size_t        total_bits;
-  size_t        i;
 
   status = ares_dns_record_query_get(dnsrec, 0, &name, NULL, NULL);
   if (status != ARES_SUCCESS) {
@@ -69,42 +67,59 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
     return ARES_SUCCESS;
   }
 
-  if (len >= sizeof(dns0x20name)) {
+  /* A name is at most 255 octets on the wire, but its presentation form
+   * escapes each non-printable/reserved octet as "\DDD" (4 chars), so a valid
+   * name can require up to ~4 bytes per octet here. */
+  if (len > ARES_MAX_NAME_ESCAPED_LEN) {
     status = ARES_EBADNAME;
     goto done;
   }
 
-  memset(dns0x20name, 0, sizeof(dns0x20name));
-
-  /* Fetch the minimum amount of random data we'd need for the string, which
-   * is 1 bit per byte */
-  total_bits     = ((len + 7) / 8) * 8;
-  remaining_bits = total_bits;
-  ares_rand_bytes(channel->rand_state, randdata, total_bits / 8);
+  in  = ares_buf_create_const((const unsigned char *)name, len);
+  out = ares_buf_create();
+  if (in == NULL || out == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   /* Randomly apply 0x20 to name */
-  for (i = 0; i < len; i++) {
-    size_t bit;
-
+  while (ares_buf_fetch_bytes(in, &ch, 1) == ARES_SUCCESS) {
     /* Only apply 0x20 to alpha characters */
-    if (!ares_isalpha(name[i])) {
-      dns0x20name[i] = name[i];
-      continue;
+    if (ares_isalpha(ch)) {
+      /* One random byte provides the coin flips for 8 characters */
+      if (nbits == 0) {
+        ares_rand_bytes(channel->rand_state, &randbits, sizeof(randbits));
+        nbits = 8;
+      }
+
+      if (randbits & 0x01) {
+        ch |= 0x20; /* Set 0x20 */
+      } else {
+        ch &= 0xDF; /* Unset 0x20 */
+      }
+      randbits >>= 1;
+      nbits--;
     }
 
-    /* coin flip */
-    bit = total_bits - remaining_bits;
-    if (randdata[bit / 8] & (1 << (bit % 8))) {
-      dns0x20name[i] = name[i] | 0x20;                          /* Set 0x20 */
-    } else {
-      dns0x20name[i] = (char)(((unsigned char)name[i]) & 0xDF); /* Unset 0x20 */
+    status = ares_buf_append_byte(out, ch);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    remaining_bits--;
   }
+
+  dns0x20name = ares_buf_finish_str(out, NULL);
+  if (dns0x20name == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  out = NULL;
 
   status = ares_dns_record_query_set_name(dnsrec, 0, dns0x20name);
 
 done:
+  ares_buf_destroy(in);
+  ares_buf_destroy(out);
+  ares_free(dns0x20name);
   return status;
 }
 

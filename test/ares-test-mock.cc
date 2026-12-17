@@ -263,6 +263,73 @@ TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {
   EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
+// Question which records the name exactly as it was sent in the request
+struct DNSRecordedQuestion : public DNSQuestion {
+  DNSRecordedQuestion(const std::string &name, int rrtype,
+                      std::vector<std::string> *names)
+    : DNSQuestion(name, rrtype), names_(names)
+  {
+  }
+
+  using DNSQuestion::data;
+
+  std::vector<byte> data(const char              *request_name,
+                         const ares_dns_record_t *dnsrec) const override
+  {
+    names_->push_back(request_name);
+    return DNSQuestion::data(request_name, dnsrec);
+  }
+
+  std::vector<std::string> *names_;
+};
+
+TEST_P(MockUDPChannelTest, DNS0x20OnlyChangesCase) {
+  /* More than 8 letters, as those need more than one byte of random data, and
+   * characters which aren't letters, which need to be left alone. */
+  const std::string        name  = "a1-b2_c3.quitelongexampledomainname.com";
+  const size_t             tries = 40;
+  std::vector<std::string> names;
+  DNSPacket                rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSRecordedQuestion(name, T_A, &names))
+    .add_answer(new DNSARR(name, 0, {1, 2, 3, 4}));
+  ON_CALL(server_, OnRequest(name, T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  for (size_t i = 0; i < tries; i++) {
+    QueryResult result;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+  }
+
+  ASSERT_LE(tries, names.size());
+  for (const std::string &sent : names) {
+    EXPECT_EQ(name.size(), sent.size());
+    EXPECT_STRCASEEQ(name.c_str(), sent.c_str());
+  }
+
+  /* Each letter needs to be seen in both cases.  The odds of this failing with
+   * a working random source are less than 1 in 10^10. */
+  for (size_t i = 0; i < name.size(); i++) {
+    size_t upper = 0;
+    for (const std::string &sent : names) {
+      if (sent.at(i) >= 'A' && sent.at(i) <= 'Z') {
+        upper++;
+      }
+    }
+    if (name.at(i) >= 'a' && name.at(i) <= 'z') {
+      EXPECT_LT(0U, upper) << "never upper case at " << i;
+      EXPECT_GT(names.size(), upper) << "never lower case at " << i;
+    } else {
+      EXPECT_EQ(0U, upper);
+    }
+  }
+}
+
 // UDP only so mock server doesn't get confused by concatenated requests
 TEST_P(MockUDPChannelTest, GetHostByNameParallelLookups) {
   DNSPacket rsp1;
