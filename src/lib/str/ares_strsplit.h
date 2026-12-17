@@ -26,6 +26,29 @@
 #ifndef HEADER_CARES_STRSPLIT_H
 #define HEADER_CARES_STRSPLIT_H
 
+#include "ares.h"
+#include "ares_array.h"
+
+/*! Split a string on delms skipping empty or duplicate elements, returning
+ *  the elements in an array object.
+ *
+ *  Follows the same rules as ares_strsplit_status(): duplicates are matched
+ *  case-insensitively, tokens may contain validated UTF-8 in addition to
+ *  printable ASCII, and input containing no usable entries (NULL, empty,
+ *  delimiters only, or invalid UTF-8) succeeds with zero elements so callers
+ *  can distinguish an empty or unusable value from an allocation failure.
+ *
+ *  \param[in]  in    String to split. May be NULL or empty.
+ *  \param[in]  delms String of characters to treat as a delimiter.
+ *  \param[out] arr   Array of allocated C strings (char * members), or NULL
+ *                    when there are no elements.  Removing a member frees
+ *                    its string.  Free with ares_array_destroy().
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          on invalid arguments.
+ */
+ares_status_t ares_strsplit_array(const char *in, const char *delms,
+                                  ares_array_t **arr);
+
 /*! Split a string on delms skipping empty or duplicate elements.
  *
  *  Tokens may contain validated UTF-8 in addition to printable ASCII (every

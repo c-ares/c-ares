@@ -55,20 +55,17 @@ char **ares_strsplit_duplicate(char **elms, size_t num_elm)
   return out;
 }
 
-ares_status_t ares_strsplit_status(const char *in, const char *delms,
-                                   char ***elms, size_t *num_elm)
+ares_status_t ares_strsplit_array(const char *in, const char *delms,
+                                  ares_array_t **arr)
 {
   ares_status_t status;
   ares_buf_t   *buf = NULL;
 
-  if (elms != NULL) {
-    *elms = NULL;
-  }
-  if (num_elm != NULL) {
-    *num_elm = 0;
+  if (arr != NULL) {
+    *arr = NULL;
   }
 
-  if (delms == NULL || *delms == 0 || elms == NULL || num_elm == NULL) {
+  if (delms == NULL || *delms == 0 || arr == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
@@ -85,24 +82,50 @@ ares_status_t ares_strsplit_status(const char *in, const char *delms,
   /* UTF8 is permitted since every current consumer splits search domain
    * lists, which may contain unicode (IDN) entries that are converted to
    * their punycode form after splitting */
-  status =
-    ares_buf_split_str(buf, (const unsigned char *)delms, ares_strlen(delms),
-                       ARES_BUF_SPLIT_NO_DUPLICATES |
-                         ARES_BUF_SPLIT_CASE_INSENSITIVE | ARES_BUF_SPLIT_UTF8,
-                       0, elms, num_elm);
+  status = ares_buf_split_str_array(
+    buf, (const unsigned char *)delms, ares_strlen(delms),
+    ARES_BUF_SPLIT_NO_DUPLICATES | ARES_BUF_SPLIT_CASE_INSENSITIVE |
+      ARES_BUF_SPLIT_UTF8,
+    0, arr);
   ares_buf_destroy(buf);
 
   if (status == ARES_ENOMEM) {
     return ARES_ENOMEM;
   }
 
-  /* Input with no usable entries (e.g. invalid UTF-8) yields zero elements
-   * without failing configuration loading. */
-  if (status != ARES_SUCCESS) {
-    *elms    = NULL;
+  /* Input with no usable entries (delimiters only, or invalid UTF-8) yields
+   * zero elements without failing configuration loading. */
+  if (status != ARES_SUCCESS || ares_array_len(*arr) == 0) {
+    ares_array_destroy(*arr);
+    *arr = NULL;
+  }
+
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_strsplit_status(const char *in, const char *delms,
+                                   char ***elms, size_t *num_elm)
+{
+  ares_status_t status;
+  ares_array_t *arr = NULL;
+
+  if (elms != NULL) {
+    *elms = NULL;
+  }
+  if (num_elm != NULL) {
     *num_elm = 0;
   }
 
+  if (elms == NULL || num_elm == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  status = ares_strsplit_array(in, delms, &arr);
+  if (status != ARES_SUCCESS || arr == NULL) {
+    return status;
+  }
+
+  *elms = ares_array_finish(arr, num_elm);
   return ARES_SUCCESS;
 }
 

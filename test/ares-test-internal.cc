@@ -378,6 +378,139 @@ TEST_F(LibraryTest, StrsplitStatus)
   }
 }
 
+TEST_F(LibraryTest, StrsplitArray)
+{
+  static const char *empty_inputs[] = {
+    nullptr, "", " ", ", \t ", "\xff\xfe", "a\x01b",
+  };
+  ares_array_t       *arr = nullptr;
+  const char * const *strptr;
+  size_t              i;
+
+  EXPECT_EQ(ARES_EFORMERR, ares_strsplit_array("a b", "", &arr));
+  EXPECT_EQ(nullptr, arr);
+  EXPECT_EQ(ARES_EFORMERR, ares_strsplit_array("a b", nullptr, &arr));
+  EXPECT_EQ(ARES_EFORMERR, ares_strsplit_array("a b", " ", nullptr));
+
+  for (i = 0; i < sizeof(empty_inputs) / sizeof(*empty_inputs); i++) {
+    SCOPED_TRACE(i);
+    arr = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_strsplit_array(empty_inputs[i], ", \t", &arr));
+    EXPECT_EQ(nullptr, arr);
+  }
+
+  /* Same rules as ares_strsplit_status(): empty and case-insensitive
+   * duplicate entries are skipped, order is kept */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_strsplit_array("  a, b, A,c,\td, e,,,D,e,e,E", ", \t", &arr));
+  ASSERT_NE(nullptr, arr);
+  ASSERT_EQ((size_t)5, ares_array_len(arr));
+  for (i = 0; i < 5; i++) {
+    const char expected[2] = { (char)('a' + i), 0 };
+
+    strptr = (const char * const *)ares_array_at_const(arr, i);
+    ASSERT_NE(nullptr, strptr);
+    EXPECT_STREQ(expected, *strptr);
+  }
+
+  /* Removing a member frees its string */
+  EXPECT_EQ(ARES_SUCCESS, ares_array_remove_last(arr));
+  EXPECT_EQ((size_t)4, ares_array_len(arr));
+  ares_array_destroy(arr);
+
+  /* UTF-8 is permitted */
+  EXPECT_EQ(ARES_SUCCESS, ares_strsplit_array(
+                            "b\303\274cher.example example.com", " ", &arr));
+  ASSERT_NE(nullptr, arr);
+  ASSERT_EQ((size_t)2, ares_array_len(arr));
+  strptr = (const char * const *)ares_array_at_const(arr, 0);
+  EXPECT_STREQ("b\303\274cher.example", *strptr);
+  ares_array_destroy(arr);
+
+  for (i = 1; i <= 3; i++) {
+    SCOPED_TRACE(i);
+    SetAllocFail((int)i);
+    arr = nullptr;
+    EXPECT_EQ(ARES_ENOMEM, ares_strsplit_array("example.com", ", ", &arr));
+    EXPECT_EQ(nullptr, arr);
+    ClearFails();
+  }
+}
+
+TEST_F(LibraryTest, CountBitsU32)
+{
+  EXPECT_EQ(0, (int)ares_count_bits_u32(0));
+  EXPECT_EQ(32, (int)ares_count_bits_u32(0xFFFFFFFFU));
+  EXPECT_EQ(2, (int)ares_count_bits_u32(0x80000001U));
+  EXPECT_EQ(20, (int)ares_count_bits_u32(0xFFFFF000U));
+  EXPECT_EQ(1, (int)ares_count_bits_u32(0x00010000U));
+  EXPECT_EQ(16, (int)ares_count_bits_u32(0xAAAA5555U));
+}
+
+TEST_F(LibraryTest, ParseSortlistMasks)
+{
+  struct apattern *sortlist = nullptr;
+  size_t           nsort    = 0;
+  size_t           i;
+
+  static const struct {
+    int           family;
+    unsigned char mask;
+  } expected[] = {
+    { AF_INET,  20  }, /* 130.155.160.0/255.255.240.0 */
+    { AF_INET,  8   }, /* 10.0.0.0/255.0.0.0          */
+    { AF_INET,  32  }, /* 1.2.3.4/255.255.255.255     */
+    { AF_INET,  0   }, /* 1.2.3.0/0.0.0.0             */
+    { AF_INET,  25  }, /* 1.2.3.0/255.255.255.128     */
+    { AF_INET,  26  }, /* 1.2.3.4/26                  */
+    { AF_INET,  8   }, /* 10.1.1.1 (class A)          */
+    { AF_INET,  16  }, /* 129.1.1.1 (class B)         */
+    { AF_INET,  24  }, /* 192.1.1.1 (class C)         */
+    { AF_INET,  24  }, /* 224.1.1.1 (class D)         */
+    { AF_INET6, 126 }, /* 1234::5678/126              */
+    { AF_INET6, 64  }, /* 5678::1234 (natural)        */
+  };
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_parse_sortlist(&sortlist, &nsort,
+                                " 130.155.160.0/255.255.240.0 "
+                                "10.0.0.0/255.0.0.0;1.2.3.4/255.255.255.255 "
+                                "1.2.3.0/0.0.0.0 1.2.3.0/255.255.255.128 "
+                                "1.2.3.4/26 10.1.1.1 129.1.1.1 ; 192.1.1.1 "
+                                "224.1.1.1 1234::5678/126 5678::1234  "));
+  ASSERT_NE(nullptr, sortlist);
+  ASSERT_EQ(sizeof(expected) / sizeof(*expected), nsort);
+  for (i = 0; i < nsort; i++) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(expected[i].family, sortlist[i].addr.family);
+    EXPECT_EQ(expected[i].mask, sortlist[i].mask);
+  }
+  EXPECT_EQ(htonl(0x829BA000), sortlist[0].addr.addr.addr4.s_addr);
+
+  /* Separators only is an empty sortlist, replacing the previous one */
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_sortlist(&sortlist, &nsort, " ; ;  "));
+  EXPECT_EQ(nullptr, sortlist);
+  EXPECT_EQ((size_t)0, nsort);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_sortlist(&sortlist, &nsort, ""));
+  EXPECT_EQ(nullptr, sortlist);
+  EXPECT_EQ((size_t)0, nsort);
+
+  /* Any bad entry rejects the whole list, even after good ones */
+  static const char *bad[] = {
+    "1.2.3.4/33", "1.2.3.4 xyzzy",  "1.2.3.4/255.255.x",
+    "1.2.3.4/",   "1234::5678/129", "1.2.3.4/26 1.2.3.4/26*",
+  };
+  for (i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+    SCOPED_TRACE(bad[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_parse_sortlist(&sortlist, &nsort, "1.2.3.4"));
+    ASSERT_EQ((size_t)1, nsort);
+    EXPECT_EQ(ARES_EBADSTR, ares_parse_sortlist(&sortlist, &nsort, bad[i]));
+    EXPECT_EQ(nullptr, sortlist);
+    EXPECT_EQ((size_t)0, nsort);
+  }
+}
+
 TEST_F(LibraryTest, InetNetPtoN) {
   uint32_t expected;
   struct in_addr a4;
@@ -1872,6 +2005,43 @@ TEST_F(LibraryTest, SysConfigResolvInlineComments)
   EXPECT_STREQ("second.com", sysconfig.domains[1]);
   EXPECT_STREQ("b", sysconfig.lookups);
   EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+  ares_llist_destroy(sysconfig.sconfig);
+  ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  ares_free(sysconfig.sortlist);
+  ares_free(sysconfig.lookups);
+  ares_buf_destroy(buf);
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, SysConfigResolvDuplicateLookupDomain)
+{
+  /* Repeated lookup sources keep only their first position, and the
+   * obsolete "domain" keyword keeps only its first entry. */
+  const char       resolvconf[] = "nameserver 1.2.3.4\n"
+                                  "lookup file bind files dns local resolv\n"
+                                  "domain first.com second.com third.com\n";
+  ares_sysconfig_t sysconfig;
+  ares_channel_t  *channel = nullptr;
+  ares_buf_t      *buf;
+
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  buf = ares_buf_create_const((const unsigned char *)resolvconf,
+                              sizeof(resolvconf) - 1);
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_process_buf(channel, &sysconfig, buf,
+                                       ares_sysconfig_parse_resolv_line));
+  EXPECT_EQ((size_t)1, ares_llist_len(sysconfig.sconfig));
+  EXPECT_STREQ("fb", sysconfig.lookups);
+  ASSERT_EQ((size_t)1, sysconfig.ndomains);
+  EXPECT_STREQ("first.com", sysconfig.domains[0]);
+
+  /* The same through the shared helper used by the other domain tests */
+  EXPECT_EQ("first.com",
+            ResolvConfDomains(channel, "domain first.com second.com\n"));
 
   ares_llist_destroy(sysconfig.sconfig);
   ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
