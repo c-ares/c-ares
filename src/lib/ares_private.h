@@ -518,8 +518,17 @@ ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
 void ares_freeaddrinfo_nodes(struct ares_addrinfo_node *head);
 ares_bool_t ares_is_localhost(const char *name);
 
+/*! Allocate a zeroed addrinfo node and append it to a list in O(1).
+ *
+ *  \param[in,out] head  Head of the list; set to the new node if it was NULL.
+ *  \param[in,out] tail  Must point at the last node of \p *head whenever
+ *                       \p *head is non-NULL (ignored when it is NULL); set
+ *                       to the new node on success.
+ *  \return The new node, or NULL on allocation failure.
+ */
 struct ares_addrinfo_node *
-  ares_append_addrinfo_node(struct ares_addrinfo_node **head);
+  ares_append_addrinfo_node(struct ares_addrinfo_node **head,
+                            struct ares_addrinfo_node **tail);
 void ares_addrinfo_cat_nodes(struct ares_addrinfo_node **head,
                              struct ares_addrinfo_node  *tail);
 
@@ -528,9 +537,22 @@ void ares_freeaddrinfo_cnames(struct ares_addrinfo_cname *head);
 struct ares_addrinfo_cname *
   ares_append_addrinfo_cname(struct ares_addrinfo_cname **head);
 
+/*! Build an addrinfo node for an address and append it to \p *nodes.
+ *
+ *  \param[in]     aftype  AF_INET or AF_INET6.
+ *  \param[in]     port    Port in host byte order.
+ *  \param[in]     ttl     TTL for the address, zero if unknown.
+ *  \param[in]     adata   Address bytes (4 or 16 depending on \p aftype).
+ *  \param[in,out] nodes   Head of the node list.
+ *  \param[in,out] tail    Must point at the last node of \p *nodes whenever
+ *                         \p *nodes is non-NULL; set to the new node on
+ *                         success.
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR.
+ */
 ares_status_t ares_append_ai_node(int aftype, unsigned short port,
                                   unsigned int ttl, const void *adata,
-                                  struct ares_addrinfo_node **nodes);
+                                  struct ares_addrinfo_node **nodes,
+                                  struct ares_addrinfo_node **tail);
 
 void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
                               struct ares_addrinfo_cname  *tail);

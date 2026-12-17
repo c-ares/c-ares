@@ -135,28 +135,27 @@ void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
   last->next = tail;
 }
 
-/* Allocate new addrinfo and append to the tail. */
+/* Allocate a new addrinfo node and append it to the list.  *tail must point
+ * at the last node of *head whenever *head is non-NULL; it is updated to the
+ * new node, so each append is O(1). */
 struct ares_addrinfo_node *
-  ares_append_addrinfo_node(struct ares_addrinfo_node **head)
+  ares_append_addrinfo_node(struct ares_addrinfo_node **head,
+                            struct ares_addrinfo_node **tail)
 {
-  struct ares_addrinfo_node *tail = ares_malloc_zero(sizeof(*tail));
-  struct ares_addrinfo_node *last = *head;
+  struct ares_addrinfo_node *node = ares_malloc_zero(sizeof(*node));
 
-  if (tail == NULL) {
+  if (node == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (!last) {
-    *head = tail;
-    return tail;
+  if (*head == NULL) {
+    *head = node;
+  } else {
+    (*tail)->ai_next = node;
   }
 
-  while (last->ai_next) {
-    last = last->ai_next;
-  }
-
-  last->ai_next = tail;
-  return tail;
+  *tail = node;
+  return node;
 }
 
 void ares_addrinfo_cat_nodes(struct ares_addrinfo_node **head,
@@ -271,6 +270,7 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   ares_status_t               status = ARES_SUCCESS;
   ares_bool_t                 result = ARES_FALSE;
   int                         family = hints->ai_family;
+  struct ares_addrinfo_node  *tail   = NULL;
 
   if (name == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -300,7 +300,8 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
       result =
         ares_inet_pton(AF_INET, name, &addr4) < 1 ? ARES_FALSE : ARES_TRUE;
       if (result) {
-        status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes);
+        status =
+          ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes, &tail);
         if (status != ARES_SUCCESS) {
           ares_freeaddrinfo(ai);
           callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
@@ -315,7 +316,8 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     result =
       ares_inet_pton(AF_INET6, name, &addr6) < 1 ? ARES_FALSE : ARES_TRUE;
     if (result) {
-      status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes);
+      status =
+        ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
       if (status != ARES_SUCCESS) {
         ares_freeaddrinfo(ai);
         callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
@@ -602,6 +604,7 @@ static ares_status_t
   ares_bool_t                passive = ARES_FALSE;
   ares_status_t              status;
   struct ares_addrinfo_node *node;
+  struct ares_addrinfo_node *tail = NULL;
 
   if (hints->ai_flags & ARES_AI_PASSIVE) {
     passive = ARES_TRUE;
@@ -613,7 +616,7 @@ static ares_status_t
     if (!passive) {
       ares_inet_pton(AF_INET6, "::1", &addr6);
     }
-    status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes);
+    status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -625,7 +628,7 @@ static ares_status_t
     if (!passive) {
       ares_inet_pton(AF_INET, "127.0.0.1", &addr4);
     }
-    status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes);
+    status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes, &tail);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }

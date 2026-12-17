@@ -94,6 +94,34 @@ TEST_F(LibraryTest, StringLength) {
   }
 }
 
+TEST_F(LibraryTest, AppendAddrinfoNodeTail)
+{
+  struct ares_addrinfo_node *head = NULL;
+  struct ares_addrinfo_node *tail = NULL;
+  struct ares_addrinfo_node *added[5];
+  struct ares_addrinfo_node *node;
+  size_t                     i;
+
+  for (i = 0; i < 5; i++) {
+    added[i] = ares_append_addrinfo_node(&head, &tail);
+    ASSERT_NE(nullptr, added[i]);
+    EXPECT_EQ(added[i], tail);
+  }
+
+  /* The list holds the nodes in the order they were appended, and ends at
+   * the tail. */
+  i = 0;
+  for (node = head; node != NULL; node = node->ai_next) {
+    ASSERT_LT(i, (size_t)5);
+    EXPECT_EQ(added[i], node);
+    i++;
+  }
+  EXPECT_EQ((size_t)5, i);
+  EXPECT_EQ(nullptr, tail->ai_next);
+
+  ares_freeaddrinfo_nodes(head);
+}
+
 TEST_F(LibraryTest, StringLengthNullPointer) {
   EXPECT_EQ(ares_strlen(NULL), 0);
   EXPECT_EQ(ares_strnlen(NULL, 0), 0);

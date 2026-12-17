@@ -62,6 +62,7 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
   ares_bool_t                 got_cname = ARES_FALSE;
   struct ares_addrinfo_cname *cnames    = NULL;
   struct ares_addrinfo_node  *nodes     = NULL;
+  struct ares_addrinfo_node  *tail      = NULL;
 
   /* Save question hostname and type */
   status = ares_dns_record_query_get(dnsrec, 0, &hostname, &qtype, NULL);
@@ -136,9 +137,9 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
       }
     } else if (rtype == ARES_REC_TYPE_A && want_a) {
       got_a = ARES_TRUE;
-      status =
-        ares_append_ai_node(AF_INET, port, ares_dns_rr_get_ttl(rr),
-                            ares_dns_rr_get_addr(rr, ARES_RR_A_ADDR), &nodes);
+      status = ares_append_ai_node(AF_INET, port, ares_dns_rr_get_ttl(rr),
+                                   ares_dns_rr_get_addr(rr, ARES_RR_A_ADDR),
+                                   &nodes, &tail);
       if (status != ARES_SUCCESS) {
         goto done; /* LCOV_EXCL_LINE: OutOfMemory */
       }
@@ -146,7 +147,7 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
       got_aaaa = ARES_TRUE;
       status = ares_append_ai_node(AF_INET6, port, ares_dns_rr_get_ttl(rr),
                                    ares_dns_rr_get_addr6(rr, ARES_RR_AAAA_ADDR),
-                                   &nodes);
+                                   &nodes, &tail);
       if (status != ARES_SUCCESS) {
         goto done; /* LCOV_EXCL_LINE: OutOfMemory */
       }
