@@ -2204,6 +2204,33 @@ TEST_F(LibraryTest, BufCharset) {
   }
 }
 
+TEST_F(LibraryTest, BufParseBlock)
+{
+  const unsigned char data[] = { 1, 2, 3, 4 };
+  ares_buf_t         *buf    = ares_buf_create_const(data, sizeof(data));
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
+
+  auto read16 = [](ares_buf_t *block, void *arg) {
+    return ares_buf_fetch_be16(block, static_cast<unsigned short *>(arg));
+  };
+  unsigned short value = 0;
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_parse_block(nullptr, 0, read16, &value));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_parse_block(buf, 1, nullptr, &value));
+
+  // A short block can't borrow the next byte, even if the parent has it.
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_parse_block(buf, 1, read16, &value));
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_parse_block(buf, 4, read16, &value));
+  EXPECT_EQ(1u, ares_buf_get_position(buf));
+  EXPECT_EQ(0, value);
+
+  // Success consumes the full block, including the byte the parser skipped.
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_parse_block(buf, 3, read16, &value));
+  EXPECT_EQ(0x0203, value);
+  EXPECT_EQ(0u, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+}
+
 TEST_F(LibraryTest, BufPeekEqual)
 {
   ares_buf_t *a     = ares_buf_create();

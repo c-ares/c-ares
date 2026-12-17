@@ -401,6 +401,24 @@ CARES_EXTERN ares_status_t ares_buf_tag_fetch_into_buf(const ares_buf_t *buf,
  */
 CARES_EXTERN ares_bool_t ares_buf_isprint(const ares_buf_t *buf);
 
+/*! Parser for a read-only block. The buffer is valid only during the call. */
+typedef ares_status_t (*ares_buf_parser_t)(ares_buf_t *block, void *arg);
+
+/*! Parse a length-delimited block without copying its bytes. The parser sees
+ *  the original offsets and may seek backwards, but cannot read past the end
+ *  of the block. Success consumes the full block, including any unused bytes.
+ *  On failure the original position is unchanged.
+ *
+ *  \param[in] buf    Initialized buffer object
+ *  \param[in] len    Block length from the current position
+ *  \param[in] parser Function to parse the block
+ *  \param[in] arg    Argument passed to the parser
+ *  \return ARES_EBADRESP if the block does not fit, otherwise parser status
+ */
+CARES_EXTERN ares_status_t ares_buf_parse_block(ares_buf_t *buf, size_t len,
+                                                ares_buf_parser_t parser,
+                                                void             *arg);
+
 /*! Consume the given number of bytes without reading them.
  *
  *  \param[in] buf    Initialized buffer object

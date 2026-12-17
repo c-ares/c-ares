@@ -640,6 +640,31 @@ ares_bool_t ares_buf_isprint(const ares_buf_t *buf)
   return ares_str_isprint((const char *)data, len);
 }
 
+ares_status_t ares_buf_parse_block(ares_buf_t *buf, size_t len,
+                                   ares_buf_parser_t parser, void *arg)
+{
+  ares_buf_t    block = { 0 };
+  ares_status_t status;
+
+  if (buf == NULL || parser == NULL) {
+    return ARES_EFORMERR;
+  }
+  if (len > ares_buf_len(buf)) {
+    return ARES_EBADRESP;
+  }
+
+  block.data       = buf->data;
+  block.offset     = buf->offset;
+  block.data_len   = buf->offset + len;
+  block.tag_offset = SIZE_MAX;
+
+  status = parser(&block, arg);
+  if (status == ARES_SUCCESS) {
+    buf->offset += len;
+  }
+  return status;
+}
+
 ares_status_t ares_buf_consume(ares_buf_t *buf, size_t len)
 {
   size_t remaining_len = ares_buf_len(buf);
