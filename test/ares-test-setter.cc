@@ -59,6 +59,7 @@ TEST(Setter, CallbacksAgainstConcurrentQueries) {
   opts.timeout = 5;
   opts.tries = 1;
   opts.flags = ARES_FLAG_NOCHECKRESP;
+  ASSERT_EQ(ares_library_init(ARES_LIB_INIT_ALL), ARES_SUCCESS);
   ASSERT_EQ(ares_init_options(&chan, &opts, 0), ARES_SUCCESS);
   ares_set_servers_csv(chan, "127.0.0.1");
 
@@ -67,4 +68,5 @@ TEST(Setter, CallbacksAgainstConcurrentQueries) {
   driver.join();
   setter.join();
   ares_destroy(chan);
+  ares_library_cleanup();
 }
