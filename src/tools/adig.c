@@ -596,7 +596,7 @@ static void print_name(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
 static void print_str(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
 {
   const char *str = ares_dns_rr_get_str(rr, key);
-  printf("\"%s\"", str);
+  print_opt_binp((const unsigned char *)str, ares_strlen(str));
 }
 
 static void print_bin(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
