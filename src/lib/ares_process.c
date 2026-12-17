@@ -878,6 +878,12 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     status = ares_buf_fetch_be16(conn->in_buf, &dns_len);
     if (status != ARES_SUCCESS) {
       ares_buf_tag_rollback(conn->in_buf);
+      /* Drained: no more complete frames are buffered.  This is the normal
+       * end of the loop, not an error, so don't leak the ARES_EBADRESP from
+       * the buffer helpers to the caller: process_read() treats any
+       * non-success status as fatal and would never apply a deferred
+       * connection error reported by read_conn_packets(). */
+      status = ARES_SUCCESS;
       break;
     }
 
@@ -885,6 +891,9 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     status = ares_buf_consume(conn->in_buf, dns_len);
     if (status != ARES_SUCCESS) {
       ares_buf_tag_rollback(conn->in_buf);
+      /* Partial frame: wait for the rest of it to arrive.  Same reasoning
+       * as above, this is not an error. */
+      status = ARES_SUCCESS;
       break;
     }
 
@@ -951,10 +960,11 @@ static ares_status_t process_read(ares_channel_t       *channel,
   }
 
   if (conn_error) {
-    conn = ares_conn_from_fd(channel, read_fd);
-    if (conn != NULL) {
-      handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
-    }
+    /* Apply the deferred error to the connection that reported it, never
+     * re-resolved by descriptor: read_answers() may have run callbacks
+     * that reconfigured the channel and recycled the descriptor number
+     * for a new connection, which must not be failed for this error. */
+    handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
   }
 
   return ARES_SUCCESS;
