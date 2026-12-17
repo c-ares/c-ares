@@ -815,6 +815,92 @@ TEST_F(LibraryTest, HttpsParamsParsedUnsortedWrittenSorted)
   ares_dns_record_destroy(dnsrec2);
 }
 
+// A wire record may carry many SvcParams in any order, including repeats
+// (RFC 9460 section 4.3 pass-through).  They are stored sorted by key with
+// the last occurrence of a repeated key winning, as before; parsing must
+// not insert each param at its sorted position, which is O(n^2) in a count
+// the server controls.
+TEST_F(LibraryTest, HttpsParamsParsedManyUnsortedWithDuplicate)
+{
+  const size_t               param_cnt = 2000;
+  std::vector<unsigned char> msg;
+  ares_dns_record_t         *dnsrec = NULL;
+  const ares_dns_rr_t       *rr;
+  const unsigned char       *val     = NULL;
+  size_t                     val_len = 0;
+  size_t                     i;
+  size_t                     rdlength_pos;
+  size_t                     rdlength;
+
+  /* Header: id 0x1234, response, qdcount 1, ancount 1 */
+  const unsigned char hdr[] = { 0x12, 0x34, 0x81, 0x80, 0x00, 0x01,
+                                0x00, 0x01, 0x00, 0x00, 0x00, 0x00 };
+  /* Question: example.com HTTPS IN */
+  const unsigned char question[] = { 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+                                     0x03, 'c', 'o', 'm', 0x00, 0x00, 0x41,
+                                     0x00, 0x01 };
+  /* Answer header: name pointer, HTTPS IN, TTL 300, RDLENGTH placeholder */
+  const unsigned char answer[] = { 0xC0, 0x0C, 0x00, 0x41, 0x00, 0x01, 0x00,
+                                   0x00, 0x01, 0x2C, 0x00, 0x00 };
+
+  msg.insert(msg.end(), hdr, hdr + sizeof(hdr));
+  msg.insert(msg.end(), question, question + sizeof(question));
+  msg.insert(msg.end(), answer, answer + sizeof(answer));
+  rdlength_pos = msg.size() - 2;
+
+  /* Priority 1, target "." */
+  msg.push_back(0x00);
+  msg.push_back(0x01);
+  msg.push_back(0x00);
+
+  /* port (key 3) = 443 first, so the repeat below must win */
+  msg.push_back(0x00);
+  msg.push_back(0x03);
+  msg.push_back(0x00);
+  msg.push_back(0x02);
+  msg.push_back(0x01);
+  msg.push_back(0xBB);
+
+  /* param_cnt zero-length params with descending keys, none of them key 3 */
+  for (i = 0; i < param_cnt; i++) {
+    unsigned short key = (unsigned short)(60000 - i);
+    msg.push_back((unsigned char)(key >> 8));
+    msg.push_back((unsigned char)(key & 0xFF));
+    msg.push_back(0x00);
+    msg.push_back(0x00);
+  }
+
+  /* port (key 3) again = 8443: last occurrence wins */
+  msg.push_back(0x00);
+  msg.push_back(0x03);
+  msg.push_back(0x00);
+  msg.push_back(0x02);
+  msg.push_back(0x20);
+  msg.push_back(0xFB);
+
+  rdlength              = msg.size() - rdlength_pos - 2;
+  msg[rdlength_pos]     = (unsigned char)(rdlength >> 8);
+  msg[rdlength_pos + 1] = (unsigned char)(rdlength & 0xFF);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(msg.data(), msg.size(), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  rr = ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+
+  /* Sorted ascending, duplicate collapsed: port first, then the rest */
+  EXPECT_EQ(param_cnt + 1, ares_dns_rr_get_opt_cnt(rr, ARES_RR_HTTPS_PARAMS));
+  EXPECT_EQ(ARES_SVCB_PARAM_PORT,
+            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 0, &val, &val_len));
+  ASSERT_EQ((size_t)2, val_len);
+  ASSERT_NE(nullptr, val);
+  EXPECT_EQ(8443, (val[0] << 8) | val[1]);
+  EXPECT_EQ(60000 - param_cnt + 1,
+            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 1, NULL, NULL));
+  EXPECT_EQ(60000, ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, param_cnt,
+                                       NULL, NULL));
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(DefaultChannelTest, ParseNameserverUriLinkLocalUninitialized) {
   // Issue #1299: parse_nameserver_uri did not zero-initialize sconfig.
   // When parsing multiple servers in a loop, if a URI server entry has a link-local
