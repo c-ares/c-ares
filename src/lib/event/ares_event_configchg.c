@@ -84,43 +84,77 @@ static void ares_event_configchg_cb(ares_event_thread_t *e, ares_socket_t fd,
 {
   const ares_event_configchg_t *configchg = data;
 
-  /* Some systems cannot read integer variables if they are not
-   * properly aligned. On other systems, incorrect alignment may
-   * decrease performance. Hence, the buffer used for reading from
-   * the inotify file descriptor should have the same alignment as
-   * struct inotify_event. */
-  unsigned char                 buf[4096]
-    __attribute__((aligned(__alignof__(struct inotify_event))));
-  const struct inotify_event *event;
-  ssize_t                     len;
-  ares_bool_t                 triggered = ARES_FALSE;
+  unsigned char                 buf[4096];
+  ssize_t                       len;
+  ares_bool_t                   triggered = ARES_FALSE;
 
   (void)fd;
   (void)flags;
 
   while (1) {
-    const unsigned char *ptr;
+    ares_buf_t *evbuf;
 
     len = read(configchg->inotify_fd, buf, sizeof(buf));
     if (len <= 0) {
       break;
     }
 
-    /* Loop over all events in the buffer. Says kernel will check the buffer
-     * size provided, so I assume it won't ever return partial events. */
-    for (ptr  = buf; ptr < buf + len;
-         ptr += sizeof(struct inotify_event) + event->len) {
-      event = (const struct inotify_event *)((const void *)ptr);
+    evbuf = ares_buf_create_const(buf, (size_t)len);
+    if (evbuf == NULL) {
+      break; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
 
-      if (event->len == 0 || ares_strlen(event->name) == 0) {
+    /* Loop over all events in the buffer. Says kernel will check the buffer
+     * size provided, so I assume it won't ever return partial events.  Each
+     * event is a fixed header followed by event.len bytes of name.  The
+     * header fields are in host byte order, so the header is copied out
+     * rather than read through the endian-specific fetchers.  A header or
+     * name cut off by the end of the read is dropped; the next read starts
+     * at the next event. */
+    while (ares_buf_len(evbuf) >= sizeof(struct inotify_event)) {
+      struct inotify_event event;
+      unsigned char        name[256];
+      size_t               namelen;
+
+      if (ares_buf_fetch_bytes(evbuf, (unsigned char *)&event, sizeof(event)) !=
+          ARES_SUCCESS) {
+        break; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+
+      if (event.len == 0) {
         continue;
       }
 
-      if (ares_strcaseeq(event->name, "resolv.conf") ||
-          ares_strcaseeq(event->name, "nsswitch.conf")) {
+      /* The name is NUL-terminated within event.len bytes.  Copy it into a
+       * zeroed buffer so it stays a valid C string even when longer than the
+       * copy; a name that long is not one of the files watched for.  Whatever
+       * is left of it is consumed before the copy is looked at, so the next
+       * event starts where it should and an event cut off by the end of the
+       * read is dropped rather than matched on a partial name. */
+      memset(name, 0, sizeof(name));
+      namelen = event.len;
+      if (namelen > sizeof(name) - 1) {
+        namelen = sizeof(name) - 1;
+      }
+      if (ares_buf_fetch_bytes(evbuf, name, namelen) != ARES_SUCCESS) {
+        break; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+      if (event.len > namelen &&
+          ares_buf_consume(evbuf, event.len - namelen) != ARES_SUCCESS) {
+        break; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+
+      if (*name == 0) {
+        continue;
+      }
+
+      if (ares_strcaseeq((const char *)name, "resolv.conf") ||
+          ares_strcaseeq((const char *)name, "nsswitch.conf")) {
         triggered = ARES_TRUE;
       }
     }
+
+    ares_buf_destroy(evbuf);
   }
 
   /* Only process after all events are read.  No need to process more often as
@@ -455,6 +489,33 @@ static void ares_event_configchg_cb(ares_event_thread_t *e, ares_socket_t fd,
   }
 }
 
+/* Look up dns_configuration_notify_key in lib.  The symbol isn't public, so it
+ * has to be resolved by name, and which library carries it differs by OS
+ * release.  On success *sym_out holds the symbol and *handle_out the open
+ * library, which the caller closes when it is done with it.  On failure the
+ * library is closed again and ARES_FALSE is returned. */
+static ares_bool_t
+  ares_configchg_dlsym_notify_key(const char *lib, void **handle_out,
+                                  const char *(**sym_out)(void))
+{
+  void *handle = dlopen(lib, RTLD_LAZY);
+  const char *(*sym)(void);
+
+  if (handle == NULL) {
+    return ARES_FALSE;
+  }
+
+  sym = (const char *(*)(void))dlsym(handle, "dns_configuration_notify_key");
+  if (sym == NULL) {
+    dlclose(handle);
+    return ARES_FALSE;
+  }
+
+  *handle_out = handle;
+  *sym_out    = sym;
+  return ARES_TRUE;
+}
+
 ares_status_t ares_event_configchg_init(ares_event_configchg_t **configchg,
                                         ares_event_thread_t     *e)
 {
@@ -463,13 +524,6 @@ ares_status_t ares_event_configchg_init(ares_event_configchg_t **configchg,
   const char *(*pdns_configuration_notify_key)(void) = NULL;
   const char *notify_key                             = NULL;
   int         flags;
-  size_t      i;
-  const char *searchlibs[] = {
-    "/usr/lib/libSystem.dylib",
-    "/System/Library/Frameworks/SystemConfiguration.framework/"
-    "SystemConfiguration",
-    NULL
-  };
 
   *configchg = ares_malloc_zero(sizeof(**configchg));
   if (*configchg == NULL) {
@@ -477,25 +531,12 @@ ares_status_t ares_event_configchg_init(ares_event_configchg_t **configchg,
   }
 
   /* Load symbol as it isn't normally public */
-  for (i = 0; searchlibs[i] != NULL; i++) {
-    handle = dlopen(searchlibs[i], RTLD_LAZY);
-    if (handle == NULL) {
-      /* Fail, loop! */
-      continue;
-    }
-
-    pdns_configuration_notify_key =
-      (const char *(*)(void))dlsym(handle, "dns_configuration_notify_key");
-    if (pdns_configuration_notify_key != NULL) {
-      break;
-    }
-
-    /* Fail, loop! */
-    dlclose(handle);
-    handle = NULL;
-  }
-
-  if (pdns_configuration_notify_key == NULL) {
+  if (!ares_configchg_dlsym_notify_key("/usr/lib/libSystem.dylib", &handle,
+                                       &pdns_configuration_notify_key) &&
+      !ares_configchg_dlsym_notify_key(
+        "/System/Library/Frameworks/SystemConfiguration.framework/"
+        "SystemConfiguration",
+        &handle, &pdns_configuration_notify_key)) {
     status = ARES_ESERVFAIL;
     goto done;
   }
@@ -558,55 +599,78 @@ struct ares_event_configchg {
   ares_event_thread_t *e;
 };
 
+/* Compare the current size and mtime of path with the last ones seen, which
+ * are kept in filestat under path.  Records the new values, drops the entry
+ * when the file is gone, and sets *changed when either differs from before. */
+static ares_status_t config_file_check(ares_htable_strvp_t *filestat,
+                                       const char *path, ares_bool_t *changed)
+{
+  fileinfo_t *fi = ares_htable_strvp_get_direct(filestat, path);
+  struct stat st;
+
+  if (stat(path, &st) == 0) {
+    if (fi == NULL) {
+      fi = ares_malloc_zero(sizeof(*fi));
+      if (fi == NULL) {
+        return ARES_ENOMEM;
+      }
+      if (!ares_htable_strvp_insert(filestat, path, fi)) {
+        ares_free(fi);
+        return ARES_ENOMEM;
+      }
+    }
+    if (fi->size != (size_t)st.st_size || fi->mtime != (time_t)st.st_mtime) {
+      *changed = ARES_TRUE;
+    }
+    fi->size  = (size_t)st.st_size;
+    fi->mtime = (time_t)st.st_mtime;
+  } else if (fi != NULL) {
+    /* File no longer exists, remove */
+    ares_htable_strvp_remove(filestat, path);
+    *changed = ARES_TRUE;
+  }
+
+  return ARES_SUCCESS;
+}
+
 static ares_status_t config_change_check(ares_htable_strvp_t *filestat,
                                          const char          *resolvconf_path)
 {
-  size_t      i;
-  const char *configfiles[16];
-  ares_bool_t changed = ARES_FALSE;
-  size_t      cnt     = 0;
+  ares_status_t status;
+  ares_bool_t   changed = ARES_FALSE;
 
-  memset(configfiles, 0, sizeof(configfiles));
-
-  configfiles[cnt++] = resolvconf_path;
-  configfiles[cnt++] = "/etc/nsswitch.conf";
-#  ifdef _AIX
-  configfiles[cnt++] = "/etc/netsvc.conf";
-#  endif
-#  ifdef __osf /* Tru64 */
-  configfiles[cnt++] = "/etc/svc.conf";
-#  endif
-#  ifdef __QNX__
-  configfiles[cnt++] = "/etc/net.cfg";
-#  endif
-  configfiles[cnt++] = NULL;
-
-  for (i = 0; configfiles[i] != NULL; i++) {
-    fileinfo_t *fi = ares_htable_strvp_get_direct(filestat, configfiles[i]);
-    struct stat st;
-
-    if (stat(configfiles[i], &st) == 0) {
-      if (fi == NULL) {
-        fi = ares_malloc_zero(sizeof(*fi));
-        if (fi == NULL) {
-          return ARES_ENOMEM;
-        }
-        if (!ares_htable_strvp_insert(filestat, configfiles[i], fi)) {
-          ares_free(fi);
-          return ARES_ENOMEM;
-        }
-      }
-      if (fi->size != (size_t)st.st_size || fi->mtime != (time_t)st.st_mtime) {
-        changed = ARES_TRUE;
-      }
-      fi->size  = (size_t)st.st_size;
-      fi->mtime = (time_t)st.st_mtime;
-    } else if (fi != NULL) {
-      /* File no longer exists, remove */
-      ares_htable_strvp_remove(filestat, configfiles[i]);
-      changed = ARES_TRUE;
-    }
+  /* Each configuration file is checked on its own; the platforms differ only
+   * in which files are watched. */
+  status = config_file_check(filestat, resolvconf_path, &changed);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
+
+  status = config_file_check(filestat, "/etc/nsswitch.conf", &changed);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+#  ifdef _AIX
+  status = config_file_check(filestat, "/etc/netsvc.conf", &changed);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+#  endif
+
+#  ifdef __osf /* Tru64 */
+  status = config_file_check(filestat, "/etc/svc.conf", &changed);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+#  endif
+
+#  ifdef __QNX__
+  status = config_file_check(filestat, "/etc/net.cfg", &changed);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+#  endif
 
   if (changed) {
     return ARES_SUCCESS;
