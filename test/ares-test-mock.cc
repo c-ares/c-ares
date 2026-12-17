@@ -5017,6 +5017,19 @@ TEST_F(LibraryTest, ReconfigureInPendingWriteCallbackNoUseAfterFree) {
 // the servers part-way through c-ares's use of a connection, and they count
 // every call that names ARES_SOCKET_BAD, which a closed connection must never
 // pass to application code.
+//
+// Stream mode, for the DNS-over-TCP framing tests: when "stream" is set,
+// FakeSockSendto() collects the queries c-ares writes in stream->sent, and each
+// FakeSockRecvfrom() hands out the next queued chunk of stream->pending and
+// reports EAGAIN once the chunks run out, so a test controls exactly which
+// bytes of the stream each ares_process_fd() call sees.
+struct FakeSockStream {
+  std::vector<unsigned char> sent;
+  std::vector<unsigned char> pending;
+  std::vector<size_t>        chunks;
+  std::vector<int>           statuses;
+};
+
 struct FakeSockData {
   ares_channel_t    *channel;
   ares_socket_t      next_fd;
@@ -5050,6 +5063,7 @@ struct FakeSockData {
   size_t             sock_state_bad;
   bool               done;
   int                status;
+  FakeSockStream    *stream; /* set: stream mode, see above */
 };
 
 static void FakeSockSetErrno(bool wouldblock)
@@ -5068,6 +5082,24 @@ static void FakeSockSetErrnoRefused(void)
 #else
   errno = ECONNREFUSED;
 #endif
+}
+
+static ares_ssize_t FakeSockStreamRecv(FakeSockStream *s, void *buffer,
+                                       size_t length)
+{
+  size_t len;
+  if (s->chunks.empty()) {
+    FakeSockSetErrno(true);
+    return -1;
+  }
+  len = s->chunks.front();
+  s->chunks.erase(s->chunks.begin());
+  EXPECT_LE(len, length);
+  EXPECT_LE(len, s->pending.size());
+  memcpy(buffer, s->pending.data(), len);
+  s->pending.erase(s->pending.begin(),
+                   s->pending.begin() + static_cast<std::ptrdiff_t>(len));
+  return static_cast<ares_ssize_t>(len);
 }
 
 static ares_socket_t FakeSockSocket(int domain, int type, int protocol,
@@ -5153,6 +5185,9 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
   }
+  if (d->stream != NULL) {
+    return FakeSockStreamRecv(d->stream, buffer, length);
+  }
   if (d->recv_tcp_partial_then_close) {
     size_t frame_len;
     if (d->recv_tcp_stage > 0) {
@@ -5236,6 +5271,11 @@ static ares_ssize_t FakeSockSendto(ares_socket_t sock, const void *buffer,
   d->send_calls++;
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
+  }
+  if (d->stream != NULL) {
+    const unsigned char *b = static_cast<const unsigned char *>(buffer);
+    d->stream->sent.insert(d->stream->sent.end(), b, b + length);
+    return static_cast<ares_ssize_t>(length);
   }
   if (d->recv_tcp_partial_then_close) {
     /* TCP: keep every frame written on the connection, in order. */
@@ -5699,6 +5739,151 @@ TEST_F(LibraryTest, ReconfigureInCloseNoUseAfterFree) {
   EXPECT_EQ(ARES_ENODATA, data.status);
   EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
   EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  ares_destroy(chan);
+}
+
+// State of one DNS-over-TCP framing test: the fake socket functions above,
+// in stream mode.
+struct TcpFrameData {
+  FakeSockData   sock;
+  FakeSockStream stream;
+};
+
+static void TcpFrameCallback(void *arg, ares_status_t status, size_t timeouts,
+                             const ares_dns_record_t *dnsrec)
+{
+  FakeSockStream *s = static_cast<FakeSockStream *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  s->statuses.push_back(static_cast<int>(status));
+}
+
+// Opens a TCP channel on the fake socket functions, sends nqueries queries and
+// flushes them, then answers every query (the query echoed back with QR set,
+// in its own 2-byte length frame) by filling d->stream.pending with the frames,
+// in order.  The caller queues the chunks.
+static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
+                          size_t nqueries)
+{
+  FakeSockStream *s   = &d->stream;
+  size_t          pos = 0;
+  size_t          i;
+
+  memset(&d->sock, 0, sizeof(d->sock));
+  d->sock.stream = s;
+  FakeSockInit(chan, &d->sock, ARES_FLAG_USEVC, 0, false);
+  ASSERT_NE(nullptr, *chan);
+
+  for (i = 0; i < nqueries; i++) {
+    ares_query_dnsrec(*chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      TcpFrameCallback, s, NULL);
+  }
+
+  // Signal the connection writable and readable in one call: the write side
+  // flushes the queries, then the read side finds nothing yet.
+  ares_process_fd(*chan, 100, 100);
+  EXPECT_EQ((size_t)1, d->sock.recv_calls);
+  EXPECT_TRUE(s->statuses.empty());
+
+  // Answer each framed query with itself, QR bit set.
+  for (i = 0; i < nqueries; i++) {
+    size_t len;
+    ASSERT_LE(pos + 2, s->sent.size());
+    len = ((size_t)s->sent[pos] << 8) | (size_t)s->sent[pos + 1];
+    ASSERT_LE(pos + 2 + len, s->sent.size());
+    ASSERT_LE((size_t)12, len);
+    s->pending.insert(
+      s->pending.end(), s->sent.begin() + static_cast<std::ptrdiff_t>(pos),
+      s->sent.begin() + static_cast<std::ptrdiff_t>(pos + 2 + len));
+    // Set QR in the header flags, 2 bytes into the message
+    s->pending[s->pending.size() - len + 2] |= 0x80;
+
+    pos += 2 + len;
+  }
+  EXPECT_EQ(pos, s->sent.size());
+}
+
+// A DNS-over-TCP answer (RFC 1035 section 4.2.2) may arrive split anywhere,
+// even inside its 2-byte length.  The reader must hold the partial frame until
+// the rest arrives, deliver it exactly once, and then deliver a second answer
+// that arrived in the same read as the end of the first.
+TEST_F(LibraryTest, TcpAnswersSplitAcrossReads)
+{
+  TcpFrameData data;
+  size_t       total;
+  size_t       first_len;
+  size_t       cut;
+
+  {
+    ares_channel_t *chan = nullptr;
+    TcpFrameSetup(&chan, &data, 2);
+    total     = data.stream.pending.size();
+    first_len = 2 + (((size_t)data.stream.pending[0] << 8) |
+                     (size_t)data.stream.pending[1]);
+    ares_destroy(chan);
+  }
+
+  // Every way to split the two answers into two reads.
+  for (cut = 1; cut < total; cut++) {
+    TcpFrameData    d;
+    ares_channel_t *chan = nullptr;
+
+    SCOPED_TRACE("cut " + std::to_string(cut));
+    TcpFrameSetup(&chan, &d, 2);
+    ASSERT_EQ(total, d.stream.pending.size());
+
+    d.stream.chunks.push_back(cut);
+    ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+    EXPECT_EQ(cut >= first_len ? (size_t)1 : (size_t)0,
+              d.stream.statuses.size());
+
+    d.stream.chunks.push_back(total - cut);
+    ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+    ASSERT_EQ((size_t)2, d.stream.statuses.size());
+    EXPECT_EQ(ARES_ENODATA, d.stream.statuses[0]);
+    EXPECT_EQ(ARES_ENODATA, d.stream.statuses[1]);
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
+    ares_destroy(chan);
+  }
+}
+
+// The same stream handed out one byte per read: each answer is delivered on
+// the read that completes it, and not before.  Also covers the other ways
+// ares_process_fd() is called: write only, and a read with a different write
+// descriptor (101, which c-ares does not know and ignores).
+TEST_F(LibraryTest, TcpAnswersOneByteReads)
+{
+  TcpFrameData    d;
+  ares_channel_t *chan = nullptr;
+  size_t          first_len;
+  size_t          total;
+  size_t          i;
+
+  TcpFrameSetup(&chan, &d, 2);
+  total = d.stream.pending.size();
+  first_len =
+    2 + (((size_t)d.stream.pending[0] << 8) | (size_t)d.stream.pending[1]);
+
+  // Write only: nothing is read.
+  ares_process_fd(chan, ARES_SOCKET_BAD, 100);
+  EXPECT_EQ((size_t)1, d.sock.recv_calls);
+
+  for (i = 1; i <= total; i++) {
+    d.stream.chunks.push_back(1);
+    if (i % 2) {
+      ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+    } else {
+      ares_process_fd(chan, 100, 101);
+    }
+    EXPECT_EQ(1 + i, d.sock.recv_calls);
+    EXPECT_EQ((i >= first_len ? (size_t)1 : (size_t)0) +
+                (i == total ? (size_t)1 : (size_t)0),
+              d.stream.statuses.size());
+  }
+  ASSERT_EQ((size_t)2, d.stream.statuses.size());
+  EXPECT_EQ(ARES_ENODATA, d.stream.statuses[0]);
+  EXPECT_EQ(ARES_ENODATA, d.stream.statuses[1]);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
   ares_destroy(chan);
 }
 
