@@ -596,14 +596,7 @@ static void print_name(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
 static void print_str(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
 {
   const char *str = ares_dns_rr_get_str(rr, key);
-  /* The parser only guarantees printable ASCII for these fields (HINFO,
-   * NAPTR, CAA tag, URI target), so a '"' or '\\' from the wire would
-   * otherwise end the quoted value early or be mistaken for an escape in
-   * the presentation format.  Escape it the same way as the binary and
-   * alpn values above. */
-  printf("\"");
-  print_opt_bin_escaped((const unsigned char *)str, strlen(str));
-  printf("\"");
+  print_opt_binp((const unsigned char *)str, ares_strlen(str));
 }
 
 static void print_bin(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
