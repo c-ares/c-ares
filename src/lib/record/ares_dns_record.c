@@ -1678,8 +1678,7 @@ ares_status_t ares_dns_rr_opts_sort_dedupe(ares_dns_rr_t    *dns_rr,
     return status; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  deduped =
-    ares_array_create(sizeof(ares_dns_optval_t), ares_dns_opt_free_cb);
+  deduped = ares_array_create(sizeof(ares_dns_optval_t), ares_dns_opt_free_cb);
   if (deduped == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
