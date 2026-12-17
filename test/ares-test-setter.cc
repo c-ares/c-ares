@@ -12,7 +12,7 @@
  * the calls complete. */
 #include "ares.h"
 #include <gtest/gtest.h>
-#include <sys/select.h>
+#include <chrono>
 #include <thread>
 #include <cstring>
 
@@ -32,7 +32,8 @@ void Driver(ares_channel_t *chan) {
       struct timeval now;
       struct timeval *tvp = ares_timeout(chan, &tv, &now);
       if (tvp != nullptr) {
-        select(0, nullptr, nullptr, nullptr, tvp);
+        std::this_thread::sleep_for(std::chrono::seconds(tvp->tv_sec) +
+                                    std::chrono::microseconds(tvp->tv_usec));
       }
       ares_process_fd(chan, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
     }
