@@ -5466,6 +5466,40 @@ TEST_F(LibraryTest, DNSRecordCaaEmptyValue)
   ares_dns_record_destroy(dnsrec);
 }
 
+TEST_F(LibraryTest, DNSRecordCaaEmptyTag)
+{
+  ares_dns_record_t  *dnsrec  = nullptr;
+  ares_dns_rr_t      *rr      = nullptr;
+  unsigned char      *buf     = nullptr;
+  size_t              buflen  = 0;
+  const unsigned char value[] = "letsencrypt.org";
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_CAA,
+                                      ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_CAA, ARES_CLASS_IN, 3600));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u8(rr, ARES_RR_CAA_CRITICAL, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_CAA_VALUE, value,
+                                              sizeof(value) - 1));
+
+  /* RFC 8659 section 4.1: the tag length MUST be at least 1. */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_CAA_TAG, ""));
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_CAA_TAG, "issue"));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSRecordRejectsInvalidBinaryInput) {
   ares_dns_record_t *dnsrec = NULL;
   ares_dns_rr_t     *rr     = NULL;

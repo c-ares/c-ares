@@ -1170,7 +1170,12 @@ static ares_status_t ares_dns_write_rr_caa(ares_buf_t           *buf,
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Tag */
+  /* Tag - RFC 8659 section 4.1: the tag length MUST be at least 1.  The
+   * characters are not checked, so a record parsed from a response can
+   * always be written back. */
+  if (ares_strlen(ares_dns_rr_get_str(rr, ARES_RR_CAA_TAG)) == 0) {
+    return ARES_EFORMERR;
+  }
   status = ares_dns_write_rr_str(buf, rr, ARES_RR_CAA_TAG);
   if (status != ARES_SUCCESS) {
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
