@@ -346,30 +346,42 @@ void ares_process_fd(ares_channel_t *channel, ares_socket_t read_fd,
 
   memset(events, 0, sizeof(events));
 
+  /* Only constant indexes into events[], so the compiler can check them */
   if (read_fd != ARES_SOCKET_BAD) {
-    nevents++;
-    events[nevents - 1].fd      = read_fd;
-    events[nevents - 1].events |= ARES_FD_EVENT_READ;
+    events[0].fd     = read_fd;
+    events[0].events = ARES_FD_EVENT_READ;
+    nevents          = 1;
   }
 
   if (write_fd != ARES_SOCKET_BAD) {
-    if (write_fd != read_fd) {
-      nevents++;
+    if (write_fd == read_fd) {
+      events[0].events |= ARES_FD_EVENT_WRITE;
+    } else if (nevents == 0) {
+      events[0].fd     = write_fd;
+      events[0].events = ARES_FD_EVENT_WRITE;
+      nevents          = 1;
+    } else {
+      events[1].fd     = write_fd;
+      events[1].events = ARES_FD_EVENT_WRITE;
+      nevents          = 2;
     }
-    events[nevents - 1].fd      = write_fd;
-    events[nevents - 1].events |= ARES_FD_EVENT_WRITE;
   }
 
   ares_process_fds(channel, events, nevents, ARES_PROCESS_FLAG_NONE);
 }
 
-static ares_socket_t *channel_socket_list(const ares_channel_t *channel,
-                                          size_t               *num)
+/* There is no good way to iterate across an fd_set, instead we must walk the
+ * connections the channel knows about and check each one against the fd_sets.
+ * Returns the events to process; NULL with *nevents set to 0 if there are none
+ * or on allocation failure. */
+static ares_fd_events_t *channel_fd_events(const ares_channel_t *channel,
+                                           fd_set *read_fds, fd_set *write_fds,
+                                           size_t *nevents)
 {
   ares_slist_node_t *snode;
-  ares_array_t      *arr = ares_array_create(sizeof(ares_socket_t), NULL);
+  ares_array_t      *arr = ares_array_create(sizeof(ares_fd_events_t), NULL);
 
-  *num = 0;
+  *nevents = 0;
 
   if (arr == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -382,24 +394,40 @@ static ares_socket_t *channel_socket_list(const ares_channel_t *channel,
 
     for (node = ares_llist_node_first(server->connections); node != NULL;
          node = ares_llist_node_next(node)) {
-      const ares_conn_t *conn = ares_llist_node_val(node);
-      ares_socket_t     *sptr;
-      ares_status_t      status;
+      const ares_conn_t *conn  = ares_llist_node_val(node);
+      unsigned int       flags = 0;
+      ares_fd_events_t  *event;
 
       if (conn->fd == ARES_SOCKET_BAD) {
         continue;
       }
+#ifndef USE_WINSOCK
+      /* Never set by ares_fds(), and FD_ISSET() would read past the end of
+       * the caller's fd_set. */
+      if (conn->fd >= (ares_socket_t)FD_SETSIZE) {
+        continue;
+      }
+#endif
+      if (read_fds && FD_ISSET(conn->fd, read_fds)) {
+        flags |= ARES_FD_EVENT_READ;
+      }
+      if (write_fds && FD_ISSET(conn->fd, write_fds)) {
+        flags |= ARES_FD_EVENT_WRITE;
+      }
+      if (flags == 0) {
+        continue;
+      }
 
-      status = ares_array_insert_last((void **)&sptr, arr);
-      if (status != ARES_SUCCESS) {
+      if (ares_array_insert_last((void **)&event, arr) != ARES_SUCCESS) {
         ares_array_destroy(arr); /* LCOV_EXCL_LINE: OutOfMemory */
         return NULL;             /* LCOV_EXCL_LINE: OutOfMemory */
       }
-      *sptr = conn->fd;
+      event->fd     = conn->fd;
+      event->events = flags;
     }
   }
 
-  return ares_array_finish(arr, num);
+  return ares_array_finish(arr, nevents);
 }
 
 /* Something interesting happened on the wire, or there was a timeout.
@@ -407,10 +435,7 @@ static ares_socket_t *channel_socket_list(const ares_channel_t *channel,
  */
 void ares_process(ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
 {
-  size_t            i;
-  size_t            num_sockets;
-  ares_socket_t    *socketlist;
-  ares_fd_events_t *events  = NULL;
+  ares_fd_events_t *events;
   size_t            nevents = 0;
 
   if (channel == NULL) {
@@ -419,48 +444,12 @@ void ares_process(ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
 
   ares_channel_lock(channel);
 
-  /* There is no good way to iterate across an fd_set, instead we must pull a
-   * list of all known fds, and iterate across that checking against the fd_set.
-   */
-  socketlist = channel_socket_list(channel, &num_sockets);
+  /* On allocation failure there are no events, but timeouts are still
+   * processed */
+  events = channel_fd_events(channel, read_fds, write_fds, &nevents);
 
-  /* Lets create an events array, maximum number is the number of sockets in
-   * the list, so we'll use that and just track entries with nevents */
-  if (num_sockets) {
-    events = ares_malloc_zero(sizeof(*events) * num_sockets);
-    if (events == NULL) {
-      goto done;
-    }
-  }
-
-  for (i = 0; i < num_sockets; i++) {
-    ares_bool_t had_read = ARES_FALSE;
-#ifndef USE_WINSOCK
-    /* Never set by ares_fds(), and FD_ISSET() would read past the end of
-     * the caller's fd_set. */
-    if (socketlist[i] >= (ares_socket_t)FD_SETSIZE) {
-      continue;
-    }
-#endif
-    if (read_fds && FD_ISSET(socketlist[i], read_fds)) {
-      nevents++;
-      events[nevents - 1].fd      = socketlist[i];
-      events[nevents - 1].events |= ARES_FD_EVENT_READ;
-      had_read                    = ARES_TRUE;
-    }
-    if (write_fds && FD_ISSET(socketlist[i], write_fds)) {
-      if (!had_read) {
-        nevents++;
-      }
-      events[nevents - 1].fd      = socketlist[i];
-      events[nevents - 1].events |= ARES_FD_EVENT_WRITE;
-    }
-  }
-
-done:
   ares_process_fds_nolock(channel, events, nevents, ARES_PROCESS_FLAG_NONE);
   ares_free(events);
-  ares_free(socketlist);
   ares_channel_unlock(channel);
 }
 
@@ -888,8 +877,7 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     }
 
     /* Not enough data for a full response yet */
-    status = ares_buf_consume(conn->in_buf, dns_len);
-    if (status != ARES_SUCCESS) {
+    if (ares_buf_len(conn->in_buf) < dns_len) {
       ares_buf_tag_rollback(conn->in_buf);
       /* Partial frame: wait for the rest of it to arrive.  Same reasoning
        * as above, this is not an error. */
@@ -897,16 +885,18 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
       break;
     }
 
+    /* The whole response is buffered.  Move the tag past the 2 byte length
+     * (RFC 1035 section 4.2.2) so it spans just the DNS message, then consume
+     * the message (can't fail, the length was checked above). */
+    ares_buf_tag(conn->in_buf);
+    ares_buf_consume(conn->in_buf, dns_len);
+
     /* Can't fail except for misuse */
     data = ares_buf_tag_fetch(conn->in_buf, &data_len);
-    if (data == NULL || data_len < 2) {
-      ares_buf_tag_clear(conn->in_buf);
-      break;
+    if (data == NULL) {
+      ares_buf_tag_clear(conn->in_buf); /* LCOV_EXCL_LINE: DefensiveCoding */
+      break;                            /* LCOV_EXCL_LINE: DefensiveCoding */
     }
-
-    /* Strip off 2 bytes length */
-    data     += 2;
-    data_len -= 2;
 
     /* We finished reading this answer; process it */
     status = process_answer(channel, data, data_len, conn, now, &requeue);

@@ -5702,6 +5702,274 @@ TEST_F(LibraryTest, ReconfigureInCloseNoUseAfterFree) {
   ares_destroy(chan);
 }
 
+// Fake TCP socket functions for the DNS-over-TCP framing tests below.  The
+// queries c-ares writes are collected in "sent"; each read hands out the next
+// queued chunk of "pending" and reports EAGAIN once the chunks run out, so a
+// test controls exactly which bytes of the stream each ares_process_fd() call
+// sees.
+struct TcpFrameData {
+  std::vector<unsigned char> sent;
+  std::vector<unsigned char> pending;
+  std::vector<size_t>        chunks;
+  size_t                     recv_calls;
+  std::vector<int>           statuses;
+};
+
+static ares_socket_t TcpFrameSocket(int domain, int type, int protocol,
+                                    void *user_data)
+{
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  (void)user_data;
+  return 100;
+}
+
+static int TcpFrameClose(ares_socket_t sock, void *user_data)
+{
+  (void)sock;
+  (void)user_data;
+  return 0;
+}
+
+static int TcpFrameSetsockopt(ares_socket_t sock, ares_socket_opt_t opt,
+                              const void *val, ares_socklen_t val_size,
+                              void *user_data)
+{
+  (void)sock;
+  (void)val;
+  (void)val_size;
+  (void)user_data;
+  if (opt == ARES_SOCKET_OPT_TCP_FASTOPEN) {
+    return -1;
+  }
+  return 0;
+}
+
+static int TcpFrameConnect(ares_socket_t sock, const struct sockaddr *address,
+                           ares_socklen_t address_len, unsigned int flags,
+                           void *user_data)
+{
+  (void)sock;
+  (void)address;
+  (void)address_len;
+  (void)flags;
+  (void)user_data;
+  return 0;
+}
+
+static ares_ssize_t TcpFrameRecvfrom(ares_socket_t sock, void *buffer,
+                                     size_t length, int flags,
+                                     struct sockaddr *address,
+                                     ares_socklen_t  *address_len,
+                                     void            *user_data)
+{
+  TcpFrameData *d = static_cast<TcpFrameData *>(user_data);
+  size_t        len;
+  (void)sock;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  d->recv_calls++;
+  if (d->chunks.empty()) {
+    FakeSockSetErrno(true);
+    return -1;
+  }
+  len = d->chunks.front();
+  d->chunks.erase(d->chunks.begin());
+  EXPECT_LE(len, length);
+  EXPECT_LE(len, d->pending.size());
+  memcpy(buffer, d->pending.data(), len);
+  d->pending.erase(d->pending.begin(),
+                   d->pending.begin() + static_cast<std::ptrdiff_t>(len));
+  return static_cast<ares_ssize_t>(len);
+}
+
+static ares_ssize_t TcpFrameSendto(ares_socket_t sock, const void *buffer,
+                                   size_t length, int flags,
+                                   const struct sockaddr *address,
+                                   ares_socklen_t address_len, void *user_data)
+{
+  TcpFrameData        *d = static_cast<TcpFrameData *>(user_data);
+  const unsigned char *b = static_cast<const unsigned char *>(buffer);
+  (void)sock;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  d->sent.insert(d->sent.end(), b, b + length);
+  return static_cast<ares_ssize_t>(length);
+}
+
+static int TcpFrameGetsockname(ares_socket_t sock, struct sockaddr *address,
+                               ares_socklen_t *address_len, void *user_data)
+{
+  struct sockaddr_in sin;
+  (void)sock;
+  (void)user_data;
+  if (*address_len < (ares_socklen_t)sizeof(sin)) {
+    FakeSockSetErrno(false);
+    return -1;
+  }
+  memset(&sin, 0, sizeof(sin));
+  sin.sin_family      = AF_INET;
+  sin.sin_port        = htons(40000);
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  memcpy(address, &sin, sizeof(sin));
+  *address_len = sizeof(sin);
+  return 0;
+}
+
+static void TcpFrameCallback(void *arg, ares_status_t status, size_t timeouts,
+                             const ares_dns_record_t *dnsrec)
+{
+  TcpFrameData *d = static_cast<TcpFrameData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  d->statuses.push_back(static_cast<int>(status));
+}
+
+// Opens a TCP channel on the fake socket functions, sends nqueries queries and
+// flushes them, then answers every query (the query echoed back with QR set,
+// in its own 2-byte length frame) by filling d->pending with the frames, in
+// order.  The caller queues the chunks.
+static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
+                          size_t nqueries)
+{
+  struct ares_options             opts;
+  struct ares_socket_functions_ex funcs;
+  size_t                          pos = 0;
+  size_t                          i;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_NOSEARCH | ARES_FLAG_USEVC;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(chan, &opts, ARES_OPT_FLAGS));
+  ASSERT_NE(nullptr, *chan);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(*chan, "127.0.0.1:53055"));
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version      = 1;
+  funcs.asocket      = TcpFrameSocket;
+  funcs.aclose       = TcpFrameClose;
+  funcs.asetsockopt  = TcpFrameSetsockopt;
+  funcs.aconnect     = TcpFrameConnect;
+  funcs.arecvfrom    = TcpFrameRecvfrom;
+  funcs.asendto      = TcpFrameSendto;
+  funcs.agetsockname = TcpFrameGetsockname;
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(*chan, &funcs, d));
+
+  for (i = 0; i < nqueries; i++) {
+    ares_query_dnsrec(*chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      TcpFrameCallback, d, NULL);
+  }
+
+  // Signal the connection writable and readable in one call: the write side
+  // flushes the queries, then the read side finds nothing yet.
+  ares_process_fd(*chan, 100, 100);
+  EXPECT_EQ((size_t)1, d->recv_calls);
+  EXPECT_TRUE(d->statuses.empty());
+
+  // Answer each framed query with itself, QR bit set.
+  for (i = 0; i < nqueries; i++) {
+    size_t len;
+    ASSERT_LE(pos + 2, d->sent.size());
+    len = ((size_t)d->sent[pos] << 8) | (size_t)d->sent[pos + 1];
+    ASSERT_LE(pos + 2 + len, d->sent.size());
+    ASSERT_LE((size_t)12, len);
+    d->pending.insert(
+      d->pending.end(), d->sent.begin() + static_cast<std::ptrdiff_t>(pos),
+      d->sent.begin() + static_cast<std::ptrdiff_t>(pos + 2 + len));
+    // Set QR in the header flags, 2 bytes into the message
+    d->pending[d->pending.size() - len + 2] |= 0x80;
+
+    pos += 2 + len;
+  }
+  EXPECT_EQ(pos, d->sent.size());
+}
+
+// A DNS-over-TCP answer (RFC 1035 section 4.2.2) may arrive split anywhere,
+// even inside its 2-byte length.  The reader must hold the partial frame until
+// the rest arrives, deliver it exactly once, and then deliver a second answer
+// that arrived in the same read as the end of the first.
+TEST_F(LibraryTest, TcpAnswersSplitAcrossReads)
+{
+  TcpFrameData data;
+  size_t       total;
+  size_t       first_len;
+  size_t       cut;
+
+  data.recv_calls = 0;
+  {
+    ares_channel_t *chan = nullptr;
+    TcpFrameSetup(&chan, &data, 2);
+    total     = data.pending.size();
+    first_len = 2 + (((size_t)data.pending[0] << 8) | (size_t)data.pending[1]);
+    ares_destroy(chan);
+  }
+
+  // Every way to split the two answers into two reads.
+  for (cut = 1; cut < total; cut++) {
+    TcpFrameData    d;
+    ares_channel_t *chan = nullptr;
+
+    SCOPED_TRACE("cut " + std::to_string(cut));
+    d.recv_calls = 0;
+    TcpFrameSetup(&chan, &d, 2);
+    ASSERT_EQ(total, d.pending.size());
+
+    d.chunks.push_back(cut);
+    ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+    EXPECT_EQ(cut >= first_len ? (size_t)1 : (size_t)0, d.statuses.size());
+
+    d.chunks.push_back(total - cut);
+    ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+    ASSERT_EQ((size_t)2, d.statuses.size());
+    EXPECT_EQ(ARES_ENODATA, d.statuses[0]);
+    EXPECT_EQ(ARES_ENODATA, d.statuses[1]);
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
+    ares_destroy(chan);
+  }
+}
+
+// The same stream handed out one byte per read: each answer is delivered on
+// the read that completes it, and not before.  Also covers the other ways
+// ares_process_fd() is called: write only, and a read with a different write
+// descriptor (101, which c-ares does not know and ignores).
+TEST_F(LibraryTest, TcpAnswersOneByteReads)
+{
+  TcpFrameData    d;
+  ares_channel_t *chan = nullptr;
+  size_t          first_len;
+  size_t          total;
+  size_t          i;
+
+  d.recv_calls = 0;
+  TcpFrameSetup(&chan, &d, 2);
+  total     = d.pending.size();
+  first_len = 2 + (((size_t)d.pending[0] << 8) | (size_t)d.pending[1]);
+
+  // Write only: nothing is read.
+  ares_process_fd(chan, ARES_SOCKET_BAD, 100);
+  EXPECT_EQ((size_t)1, d.recv_calls);
+
+  for (i = 1; i <= total; i++) {
+    d.chunks.push_back(1);
+    if (i % 2) {
+      ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+    } else {
+      ares_process_fd(chan, 100, 101);
+    }
+    EXPECT_EQ(1 + i, d.recv_calls);
+    EXPECT_EQ((i >= first_len ? (size_t)1 : (size_t)0) +
+                (i == total ? (size_t)1 : (size_t)0),
+              d.statuses.size());
+  }
+  ASSERT_EQ((size_t)2, d.statuses.size());
+  EXPECT_EQ(ARES_ENODATA, d.statuses[0]);
+  EXPECT_EQ(ARES_ENODATA, d.statuses[1]);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
+  ares_destroy(chan);
+}
+
 // The second route to the same freed connection, and the one that drove the
 // change from suppressing the idle sweep to deferring the notification:
 // reconfiguring the servers from the socket-state callback destroys the server
