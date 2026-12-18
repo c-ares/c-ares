@@ -488,12 +488,34 @@ static void ReinitAndWait(ares_channel_t *channel)
 #  endif
 }
 
+/* Reinit until the USEVC flag reaches the expected state (or give up after
+ * a bounded wait).  ares_reinit() is a no-op while a previous reinit is
+ * still pending, so a single call is not always enough to observe a
+ * configuration change. */
+static void ReinitUntilUseVc(ares_channel_t *channel, bool expected)
+{
+  for (int i = 0; i < 50; i++) {
+    ReinitAndWait(channel);
+    if (((channel->flags & ARES_FLAG_USEVC) != 0) == expected) {
+      return;
+    }
+    ares_sleep_time(20);
+  }
+}
+
 /* resolv.conf "options use-vc" is system configuration: it must never
  * override flags the user provided explicitly, at init or on reinit.  When
  * the user did not provide flags it applies, and removing it from the
  * configuration takes effect on reinit instead of sticking forever. */
 TEST_F(LibraryTest, UseVcDoesNotOverrideUserFlags)
 {
+#if defined(__APPLE__) || defined(_WIN32) || defined(__ANDROID__) || \
+  defined(CARES_USE_LIBRESOLV)
+  /* These platforms read system configuration from native APIs rather than
+   * a resolv.conf file, so resolvconf_path (and its use-vc option) is not
+   * honored there. */
+  GTEST_SKIP() << "resolvconf_path not honored on this platform";
+#endif
   ares_channel_t *channel = nullptr;
   EnvValue        res_options("RES_OPTIONS", "ndots:1");
   TempFile        resolvconf("nameserver 127.0.0.1\noptions use-vc\n");
@@ -528,7 +550,7 @@ TEST_F(LibraryTest, UseVcDoesNotOverrideUserFlags)
   EXPECT_NE(0, channel->flags & ARES_FLAG_USEVC);
 
   RewriteFile(resolvconf.filename(), "nameserver 127.0.0.1\n");
-  ReinitAndWait(channel);
+  ReinitUntilUseVc(channel, false);
   EXPECT_EQ(0, channel->flags & ARES_FLAG_USEVC);
   ares_destroy(channel);
 }
