@@ -704,8 +704,15 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
     channel->rotate = sysconfig->rotate;
   }
 
-  if (sysconfig->usevc) {
-    channel->flags |= ARES_FLAG_USEVC;
+  /* System configuration must never override user-provided flags; when
+   * the user did not provide flags, mirror the current use-vc setting so
+   * removing it from the configuration takes effect on reinit. */
+  if (!(channel->optmask & ARES_OPT_FLAGS)) {
+    if (sysconfig->usevc) {
+      channel->flags |= ARES_FLAG_USEVC;
+    } else {
+      channel->flags &= ~(unsigned int)ARES_FLAG_USEVC;
+    }
   }
 
   return ARES_SUCCESS;
