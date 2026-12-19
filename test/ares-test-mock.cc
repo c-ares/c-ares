@@ -2849,6 +2849,192 @@ TEST_P(MockChannelTest, SortListV6) {
   }
 }
 
+TEST_P(MockChannelTest, SortListV4StabilityAndMixed)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSARR("example.com", 100, { 22, 23, 24, 25 }))
+    .add_answer(new DNSARR("example.com", 100, { 10, 2, 0, 2 }))
+    .add_answer(new DNSARR("example.com", 100, { 10, 1, 0, 2 }))
+    .add_answer(new DNSARR("example.com", 100, { 33, 34, 35, 36 }))
+    .add_answer(new DNSARR("example.com", 100, { 10, 2, 0, 1 }))
+    .add_answer(new DNSARR("example.com", 100, { 10, 1, 0, 1 }));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_sortlist(
+              channel_, "fe80::/10 10.2.0.0/16 1234::5678/64 10.0.0.0/8"));
+  HostResult result;
+  ares_gethostbyname(channel_, "example.com.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_EQ(
+    "{'example.com' aliases=[] addrs=["
+    "10.2.0.2, 10.2.0.1, 10.1.0.2, 10.1.0.1, 22.23.24.25, 33.34.35.36]}",
+    ss.str());
+}
+
+TEST_P(MockChannelTest, SortListV6StabilityAndMixed)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_AAAA))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x33, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x21, 0x21, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02 }))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x21, 0x21, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02 }))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x44, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x21, 0x21, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x21, 0x21, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }));
+  ON_CALL(server_, OnRequest("example.com", T_AAAA))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  EXPECT_EQ(
+    ARES_SUCCESS,
+    ares_set_sortlist(channel_, "1.2.3.0/24 2121:2::/32 10.0.0.0/8 2121::/16"));
+  HostResult result;
+  ares_gethostbyname(channel_, "example.com.", AF_INET6, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_EQ("{'example.com' aliases=[] addrs=["
+            "2121:0002:0000:0000:0000:0000:0000:0002, "
+            "2121:0002:0000:0000:0000:0000:0000:0001, "
+            "2121:0001:0000:0000:0000:0000:0000:0002, "
+            "2121:0001:0000:0000:0000:0000:0000:0001, "
+            "3333:0000:0000:0000:0000:0000:0000:0001, "
+            "4444:0000:0000:0000:0000:0000:0000:0001]}",
+            ss.str());
+}
+
+TEST_P(MockChannelTest, SortListSingleAddress)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSARR("example.com", 100, { 22, 23, 24, 25 }));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_sortlist(channel_, "12.13.0.0/16"));
+  HostResult result;
+  ares_gethostbyname(channel_, "example.com.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_EQ("{'example.com' aliases=[] addrs=[22.23.24.25]}", ss.str());
+}
+
+TEST_P(MockChannelTest, SortListUnspecMixedFamilies)
+{
+  DNSPacket rsp6;
+  rsp6.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_AAAA))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x11, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02 }))
+    .add_answer(
+      new DNSAaaaRR("example.com", 100,
+                    { 0x21, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03 }));
+  ON_CALL(server_, OnRequest("example.com", T_AAAA))
+    .WillByDefault(SetReply(&server_, &rsp6));
+
+  DNSPacket rsp4;
+  rsp4.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSARR("example.com", 100, { 12, 13, 14, 15 }))
+    .add_answer(new DNSARR("example.com", 100, { 2, 3, 4, 5 }));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp4));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_sortlist(channel_, "2121::/16 2.3.0.0/16"));
+  HostResult result;
+  ares_gethostbyname(channel_, "example.com.", AF_UNSPEC, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::stringstream ss;
+  ss << result.host_;
+  const std::string expected_v6 = "{'example.com' aliases=[] addrs=["
+                                  "2121:0000:0000:0000:0000:0000:0000:0303, "
+                                  "1111:0000:0000:0000:0000:0000:0000:0202]}";
+  const std::string expected_v4 =
+    "{'example.com' aliases=[] addrs=[2.3.4.5, 12.13.14.15]}";
+  EXPECT_TRUE(ss.str() == expected_v6 || ss.str() == expected_v4) << ss.str();
+}
+
+TEST_P(MockChannelTest, SortListAllocFail)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSARR("example.com", 100, { 22, 23, 24, 25 }))
+    .add_answer(new DNSARR("example.com", 100, { 2, 3, 4, 5 }));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_sortlist(channel_, "2.3.0.0/16"));
+
+  const int kCount = 64;
+  for (int ii = 1; ii <= kCount; ii++) {
+    HostResult result;
+    ClearFails();
+    SetAllocFail(ii);
+    ares_gethostbyname(channel_, "example.com.", AF_INET, HostCallback,
+                       &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    if (result.status_ == ARES_SUCCESS) {
+      std::stringstream ss;
+      ss << result.host_;
+      EXPECT_TRUE(
+        ss.str() == "{'example.com' aliases=[] addrs=[2.3.4.5, 22.23.24.25]}" ||
+        ss.str() == "{'example.com' aliases=[] addrs=[22.23.24.25, 2.3.4.5]}")
+        << " failed alloc #" << ii << ": " << ss.str();
+    } else {
+      EXPECT_NE(ARES_SUCCESS, result.status_);
+    }
+  }
+  ClearFails();
+  ares_destroy(channel_);
+  channel_ = nullptr;
+}
+
 TEST_P(MockChannelTest, GetHostByNameV6IgnoresARecords) {
   DNSPacket rsp;
   rsp.set_response().set_aa()
