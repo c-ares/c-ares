@@ -804,9 +804,10 @@ static ares_bool_t ares_servers_remove_stale(ares_channel_t *channel,
 
   /* Re-read from the head each pass rather than caching the next node.
    * ares_slist_node_destroy() below reaches application callbacks, by way of
-   * ares_destroy_server() -> ares_close_sockets() -> ares_requeue_queries(),
-   * and a nested reconfiguration from one of those destroys the remaining
-   * stale servers -- including whichever one a cached pointer referred to. */
+   * ares_destroy_server() -> ares_close_sockets() and the application's close
+   * function, and a nested reconfiguration from one of those destroys the
+   * remaining stale servers -- including whichever one a cached pointer
+   * referred to. */
   while (snode != NULL) {
     const ares_server_t *server = ares_slist_node_val(snode);
 
@@ -861,6 +862,11 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
   /* Bumped before anything below can reach an application callback, so a
    * nested reconfiguration is distinguishable from our own work. */
   channel->servers_generation++;
+
+  /* A request made from now on does not join a transaction started with the
+   * old server list, so a shared answer always comes from the current one.
+   * The transactions themselves go on for the requests that share them. */
+  channel->merge_generation++;
 
   /* NOTE: a NULL or zero entry server list is considered valid due to
    *       real-world people needing support for this for their test harnesses

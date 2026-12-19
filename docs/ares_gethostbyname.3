@@ -29,9 +29,23 @@ gives the hostname as a NUL-terminated C string, and
 .I family
 gives the desired type of address for the resulting host entry.  When the
 query is complete or has failed, the ares library will invoke \fIcallback\fP.
-Completion or failure of the query may happen immediately, or may happen
-during a later call to \fIares_process(3)\fP, \fIares_destroy(3)\fP or
+Completion or failure of the query may happen before the function returns,
+or during a later call to \fIares_process(3)\fP, \fIares_destroy(3)\fP or
 \fIares_cancel(3)\fP.
+The callback never runs while c-ares is part-way through changing its
+internal state.  A result that is known at once, such as a numeric address, an entry in the hosts file or invalid
+arguments, is delivered just
+before the function returns, after the function has finished its own work.  If
+the function is called from within another c-ares callback, the new callback
+runs after that callback returns, before the outermost c-ares call returns.
+.PP
+There is one exception.  If the memory for the lookup itself cannot be
+allocated, the callback is invoked with \fIARES_ENOMEM\fP immediately, from
+within the function, before the function changes any channel state.
+.PP
+A lookup that tries several names is a single request, however many queries it sends.  The callback
+runs exactly once, including when \fIares_cancel(3)\fP or
+\fIares_destroy(3)\fP ends the lookup between two of its queries.
 .PP
 The callback argument
 .I arg
@@ -66,7 +80,8 @@ The name
 was not found.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or the queue of waiting lookups is full.  See
+.BR ares_set_query_queue_options (3).
 .TP 19
 .B ARES_ECANCELLED
 The query was cancelled.

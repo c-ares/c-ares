@@ -275,6 +275,9 @@ int ares_init_options(ares_channel_t           **channelptr,
   /* One option where zero is valid, so set default value here */
   channel->ndots = 1;
 
+  /* Merging is on unless ares_set_query_queue_options() turns it off */
+  channel->queue_merge = ARES_TRUE;
+
   status = ares_channel_threading_init(channel);
   if (status != ARES_SUCCESS) {
     goto done;
@@ -306,14 +309,57 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
-  channel->queries_being_cancelled = ares_llist_create(NULL);
-  if (channel->queries_being_cancelled == NULL) {
+  channel->queries_by_qid = ares_htable_szvp_create(NULL);
+  if (channel->queries_by_qid == NULL) {
     status = ARES_ENOMEM;
     goto done;
   }
 
-  channel->queries_by_qid = ares_htable_szvp_create(NULL);
-  if (channel->queries_by_qid == NULL) {
+  channel->queries_by_merge_key = ares_htable_binvp_create(NULL);
+  if (channel->queries_by_merge_key == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  channel->requests_by_id = ares_htable_u64vp_create(NULL);
+  if (channel->requests_by_id == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+  channel->next_request_id = 1;
+
+  channel->requests = ares_llist_create(NULL);
+  if (channel->requests == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  channel->retries = ares_llist_create(NULL);
+  if (channel->retries == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  channel->steps = ares_llist_create(NULL);
+  if (channel->steps == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  channel->completions = ares_llist_create(NULL);
+  if (channel->completions == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  channel->queries_waiting = ares_llist_create(NULL);
+  if (channel->queries_waiting == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  channel->queries_followup = ares_llist_create(NULL);
+  if (channel->queries_followup == NULL) {
     status = ARES_ENOMEM;
     goto done;
   }
@@ -438,6 +484,10 @@ ares_status_t ares_reinit(ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
+  /* A request made from now on does not join a transaction started before,
+   * even if a reinit is already in process. */
+  channel->merge_generation++;
+
   /* If a reinit is already in process, lets not do it again. Or if we are
    * shutting down, skip. */
   if (!channel->sys_up || channel->reinit_pending) {
@@ -493,6 +543,11 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
   ares_channel_lock(channel);
 
   ares_rand_state_reinit(channel->rand_state);
+
+  /* As ares_reinit(): a request made from now on does not join a transaction
+   * started before, which another restored copy may answer on the shared
+   * source port. */
+  channel->merge_generation++;
 
   ares_deferred_cb_enter(channel);
 
@@ -583,6 +638,10 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
   ares_strcpy((*dest)->local_dev_name, src->local_dev_name,
               sizeof((*dest)->local_dev_name));
   (*dest)->local_ip4 = src->local_ip4;
+  /* The queue options, but not the work that is outstanding */
+  (*dest)->queue_max_active  = src->queue_max_active;
+  (*dest)->queue_max_pending = src->queue_max_pending;
+  (*dest)->queue_merge       = src->queue_merge;
   memcpy((*dest)->local_ip6, src->local_ip6, sizeof(src->local_ip6));
   ares_channel_unlock(src);
 

@@ -37,6 +37,10 @@ struct search_query {
   ares_callback_dnsrec callback;
   void                *arg;
 
+  /* The request for this lookup.  It owns this structure: its callback,
+   * squery_deliver(), frees it. */
+  ares_request_t      *request;
+
   /* Duplicate of DNS record passed to ares_search_dnsrec() */
   ares_dns_record_t   *dnsrec;
 
@@ -50,66 +54,65 @@ struct search_query {
   ares_bool_t ever_got_nodata; /* did we ever get ARES_ENODATA along the way? */
 };
 
-static void squery_free(struct search_query *squery)
+/* The request's callback.  Hands the result to the application and frees the
+ * lookup.  Runs exactly once: when the lookup ends, is cancelled or is
+ * refused, or inline if its request could not be allocated. */
+static void squery_deliver(void *arg, ares_status_t status, size_t timeouts,
+                           const ares_dns_record_t *dnsrec)
 {
-  if (squery == NULL) {
-    return; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
+  struct search_query *squery = arg;
+
+  (void)timeouts; /* Counted in squery across all its queries */
+
+  squery->callback(squery->arg, status, squery->timeouts, dnsrec);
+
   ares_strsplit_free(squery->names, squery->names_cnt);
   ares_dns_record_destroy(squery->dnsrec);
   ares_free(squery);
 }
 
-/* End a search query by invoking the user callback and freeing the
- * search_query structure.
- */
-static void end_squery(struct search_query *squery, ares_status_t status,
-                       const ares_dns_record_t *dnsrec)
+/* End a search query without a response */
+static void end_squery(struct search_query *squery, ares_status_t status)
 {
-  squery->callback(squery->arg, status, squery->timeouts, dnsrec);
-  squery_free(squery);
+  ares_request_complete(squery->request, status, squery->timeouts, NULL);
+}
+
+/* End a search query from its continuation.  The callback gets the response
+ * the continuation got. */
+static void end_squery_response(struct search_query *squery,
+                                ares_status_t        status)
+{
+  ares_request_complete_step(squery->request, status, squery->timeouts);
 }
 
 static void search_callback(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec);
 
-static ares_status_t ares_search_next(ares_channel_t      *channel,
-                                      struct search_query *squery,
-                                      ares_bool_t         *skip_cleanup)
+/* Send the query for the next name in the search list.  Every outcome is
+ * taken care of, see ares_request_send(). */
+static ares_status_t ares_search_next(struct search_query *squery)
 {
   ares_status_t status;
-
-  *skip_cleanup = ARES_FALSE;
-
-  /* Misuse check */
-  if (squery->next_name_idx >= squery->names_cnt) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   status = ares_dns_record_query_set_name(
     squery->dnsrec, 0, squery->names[squery->next_name_idx++]);
   if (status != ARES_SUCCESS) {
+    end_squery(squery, status);
     return status;
   }
 
-  status = ares_send_nolock(channel, NULL, 0, squery->dnsrec, search_callback,
-                            squery, NULL);
-
-  if (status != ARES_EFORMERR) {
-    *skip_cleanup = ARES_TRUE;
-  }
-
-  return status;
+  return ares_request_send(squery->request, NULL, 0, squery->dnsrec,
+                           search_callback, squery, NULL);
 }
 
+/* Continuation of the query for one name in the search list.  ares_cancel()
+ * and ares_destroy() end the request directly, and with it the query, so the
+ * query never ends with their status. */
 static void search_callback(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec)
 {
-  struct search_query *squery  = (struct search_query *)arg;
-  ares_channel_t      *channel = squery->channel;
-
+  struct search_query *squery = (struct search_query *)arg;
   ares_status_t        mystatus;
-  ares_bool_t          skip_cleanup = ARES_FALSE;
 
   squery->timeouts += timeouts;
 
@@ -130,12 +133,12 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
       /* Issue #852, systemd-resolved may return SERVFAIL or REFUSED on a
        * single label domain name. */
       if (ares_name_label_cnt(squery->names[squery->next_name_idx - 1]) != 1) {
-        end_squery(squery, mystatus, dnsrec);
+        end_squery_response(squery, mystatus);
         return;
       }
       break;
     default:
-      end_squery(squery, mystatus, dnsrec);
+      end_squery_response(squery, mystatus);
       return;
   }
 
@@ -150,20 +153,17 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
   }
 
   if (squery->next_name_idx < squery->names_cnt) {
-    mystatus = ares_search_next(channel, squery, &skip_cleanup);
-    if (mystatus != ARES_SUCCESS && !skip_cleanup) {
-      end_squery(squery, mystatus, NULL);
-    }
+    ares_search_next(squery);
     return;
   }
 
   /* We have no more domains to search, return an appropriate response. */
   if (mystatus == ARES_ENOTFOUND && squery->ever_got_nodata) {
-    end_squery(squery, ARES_ENODATA, NULL);
+    end_squery(squery, ARES_ENODATA);
     return;
   }
 
-  end_squery(squery, mystatus, NULL);
+  end_squery(squery, mystatus);
 }
 
 /* Determine if the domain should be looked up as-is, or if it is eligible
@@ -352,11 +352,36 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
 {
   struct search_query *squery = NULL;
   const char          *name;
-  ares_status_t        status       = ARES_SUCCESS;
-  ares_bool_t          skip_cleanup = ARES_FALSE;
+  ares_status_t        status = ARES_SUCCESS;
 
+  /* Nothing would free squery */
   if (ares_channel_refuses_silently(channel)) {
     return ARES_EDESTRUCTION;
+  }
+
+  /* Allocate a search_query structure to hold the state necessary for
+   * doing multiple lookups.  Part of allocating the request: on failure it is
+   * reported inline, before any channel state changes, as ares_search(3)
+   * documents.
+   */
+  squery = ares_malloc_zero(sizeof(*squery));
+  if (squery == NULL) {
+    callback(arg, ARES_ENOMEM, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM;                  /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  squery->channel         = channel;
+  squery->callback        = callback;
+  squery->arg             = arg;
+  squery->timeouts        = 0;
+  squery->ever_got_nodata = ARES_FALSE;
+
+  /* From here on the request owns squery, and every outcome, including the
+   * input errors below, is delivered through the completion list. */
+  status =
+    ares_request_start(channel, squery_deliver, squery, &squery->request);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   /* Extract the name for the search. Note that searches are only supported for
@@ -378,17 +403,6 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
     goto fail;
   }
 
-  /* Allocate a search_query structure to hold the state necessary for
-   * doing multiple lookups.
-   */
-  squery = ares_malloc_zero(sizeof(*squery));
-  if (squery == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  squery->channel = channel;
-
   /* Duplicate DNS record since, name will need to be rewritten */
   squery->dnsrec = ares_dns_record_duplicate(dnsrec);
   if (squery->dnsrec == NULL) {
@@ -396,29 +410,16 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
     goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  squery->callback        = callback;
-  squery->arg             = arg;
-  squery->timeouts        = 0;
-  squery->ever_got_nodata = ARES_FALSE;
-
   status =
     ares_search_name_list(channel, name, &squery->names, &squery->names_cnt);
   if (status != ARES_SUCCESS) {
     goto fail;
   }
 
-  status = ares_search_next(channel, squery, &skip_cleanup);
-  if (status != ARES_SUCCESS) {
-    goto fail;
-  }
-
-  return status;
+  return ares_search_next(squery);
 
 fail:
-  if (!skip_cleanup) {
-    squery_free(squery);
-    callback(arg, status, 0, NULL);
-  }
+  end_squery(squery, status);
   return status;
 }
 
@@ -476,27 +477,32 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
   size_t             max_udp_size;
   ares_dns_flags_t   rd_flag;
   void              *carg = NULL;
-  ares_bool_t        refused;
   if (channel == NULL || name == NULL) {
     return;
   }
 
   ares_channel_lock(channel);
-  refused = ares_channel_refuses_silently(channel);
-  ares_channel_unlock(channel);
-  if (refused) {
-    return;
+  /* Notifications raised along the way, and the callback of a lookup that
+   * fails here, are delivered once this whole call has unwound.  See
+   * ares_deferred_cb_enter(). */
+  ares_deferred_cb_enter(channel);
+
+  /* Nothing would free carg */
+  if (ares_channel_refuses_silently(channel)) {
+    goto done;
   }
 
   /* For now, ares_search_int() uses the ares_callback prototype. We need to
    * wrap the callback passed to this function in ares_dnsrec_convert_cb, to
    * convert from ares_callback_dnsrec to ares_callback. Allocate the convert
-   * arg structure here.
+   * arg structure here.  Part of allocating the request: on failure it is
+   * reported inline, before any channel state changes, as ares_search(3)
+   * documents.
    */
   carg = ares_dnsrec_convert_arg(callback, arg);
   if (carg == NULL) {
-    callback(arg, ARES_ENOMEM, 0, NULL, 0);
-    return;
+    callback(arg, ARES_ENOMEM, 0, NULL, 0); /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;                              /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   rd_flag      = !(channel->flags & ARES_FLAG_NORECURSE) ? ARES_FLAG_RD : 0;
@@ -505,17 +511,13 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
     &dnsrec, name, (ares_dns_class_t)dnsclass, (ares_dns_rec_type_t)type, 0,
     rd_flag, max_udp_size);
   if (status != ARES_SUCCESS) {
-    callback(arg, (int)status, 0, NULL, 0);
-    ares_free(carg);
-    return;
+    ares_request_fail(channel, ares_dnsrec_convert_cb, carg, status);
+    goto done;
   }
 
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
   ares_search_int(channel, dnsrec, ares_dnsrec_convert_cb, carg);
+
+done:
   ares_deferred_cb_leave(channel);
   ares_channel_unlock(channel);
 

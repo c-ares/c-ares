@@ -56,14 +56,34 @@ Both functions take an initialized ares channel identified by
 The \fIares_send_dnsrec(3)\fP also can be supplied an optional output parameter of
 .IR qid
 to populate the query id as it was placed on the wire.
+The query id is not written while the query waits for an active slot because of
+the limits set with \fIares_set_query_queue_options(3)\fP, as it has none until it
+goes on the wire.
+By default, identical QUERY requests that are outstanding at the same time
+share one query on the wire, see \fIares_set_query_queue_options(3)\fP.  Each
+caller then gets the query id of that shared query, and its callback gets the
+same response, status and timeout count.  Thus a query id is not unique per
+caller and must not be used to tell callers apart.
 
 The \fIares_send_dnsrec(3)\fP function returns an \fIares_status_t\fP response
 code.  This may be useful to know that the query was enqueued properly.  The
 response code does not reflect the result of the query, just the result of the
 enqueuing of the query.
 
-Completion or failure of the query may happen immediately (even before the
-function returning), or may happen later as network events are processed.
+Completion or failure of the query may happen before the function returns, or
+later as network events are processed.  The callback never runs while c-ares
+is part-way through changing its internal state.  A result that is known at
+once, such as an answer from the query cache, a malformed query or a channel
+with no servers, is delivered just before the function returns, after the
+function has finished its own work.  If the function is called from within
+another c-ares callback, the new callback runs after that callback returns,
+before the outermost c-ares call returns.  Callbacks that a callback causes
+are delivered by the same loop, so a callback that starts a new query each
+time it runs does not make the stack grow.
+
+There is one exception.  If the memory for the request itself cannot be
+allocated, the callback is invoked with \fIARES_ENOMEM\fP immediately, from
+within the function, before the function changes any channel state.
 
 When the associated callback is called, it is called with a channel lock so care
 must be taken to ensure any processing is minimal to prevent DNS channel stalls.
@@ -100,7 +120,8 @@ No name servers responded within the timeout period.
 No name servers could be contacted.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or the queue of waiting lookups is full.  See
+.BR ares_set_query_queue_options (3).
 .TP 19
 .B ARES_ECANCELLED
 The query was cancelled.
@@ -157,6 +178,7 @@ does not reflect as much about the response as for other query functions.
 \fBares_send_dnsrec(3)\fP was introduced in c-ares 1.28.0.
 
 .SH SEE ALSO
+.BR ares_set_query_queue_options (3),
 .BR ares_dns_record_create (3),
 .BR ares_process (3),
 .BR ares_search (3),

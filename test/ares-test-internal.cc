@@ -6222,6 +6222,16 @@ TEST_F(LibraryTest, HtableSzvpMisuse) {
   EXPECT_EQ((size_t)0, ares_htable_szvp_num_keys(NULL));
 }
 
+TEST_F(LibraryTest, HtableU64vpMisuse)
+{
+  EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_insert(NULL, 0, NULL));
+  EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_get(NULL, 0, NULL));
+  EXPECT_EQ((void *)NULL, ares_htable_u64vp_get_direct(NULL, 0));
+  EXPECT_EQ(ARES_FALSE, ares_htable_u64vp_remove(NULL, 0));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(NULL));
+  ares_htable_u64vp_destroy(NULL);
+}
+
 TEST_F(LibraryTest, HtableVpvpMisuse) {
   EXPECT_EQ(ARES_FALSE, ares_htable_vpvp_insert(NULL, NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_vpvp_get(NULL, NULL, NULL));
@@ -6479,6 +6489,261 @@ TEST_F(LibraryTest, HtableVpvp) {
   ares_llist_destroy(l);
   ares_htable_vpvp_destroy(h);
 }
+
+static size_t u64vp_freed = 0;
+
+static void u64vp_count_free(void *val)
+{
+  u64vp_freed++;
+  ares_free(val);
+}
+
+/* The key is 64 bits wide on every target: keys that differ only above bit 31
+ * stay distinct. */
+TEST_F(LibraryTest, HtableU64vp)
+{
+  ares_htable_u64vp_t *h    = NULL;
+  ares_uint64_t        base = ((ares_uint64_t)1) << 32;
+  void                *val  = NULL;
+  size_t               i;
+
+#define U64VP_TABLE_SIZE 1000
+
+  u64vp_freed = 0;
+  h           = ares_htable_u64vp_create(u64vp_count_free);
+  ASSERT_NE((void *)NULL, h);
+
+  for (i = 0; i < U64VP_TABLE_SIZE; i++) {
+    void *p = ares_malloc_zero(4);
+    ASSERT_NE((void *)NULL, p);
+    /* Alternate between keys with and without the high word set */
+    EXPECT_TRUE(ares_htable_u64vp_insert(h, (i % 2) ? base + i : i, p));
+  }
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE, ares_htable_u64vp_num_keys(h));
+
+  /* The same low word with a different high word is a different key */
+  EXPECT_TRUE(ares_htable_u64vp_get(h, 2, &val));
+  EXPECT_NE((void *)NULL, val);
+  EXPECT_FALSE(ares_htable_u64vp_get(h, base + 2, &val));
+  EXPECT_EQ((void *)NULL, val);
+  EXPECT_EQ((void *)NULL, ares_htable_u64vp_get_direct(h, base + 2));
+  EXPECT_TRUE(ares_htable_u64vp_get(h, base + 3, NULL));
+  EXPECT_FALSE(ares_htable_u64vp_get(h, 3, NULL));
+
+  /* Replacing a key releases the old value */
+  EXPECT_TRUE(ares_htable_u64vp_insert(h, 2, ares_malloc_zero(4)));
+  EXPECT_EQ((size_t)1, u64vp_freed);
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE, ares_htable_u64vp_num_keys(h));
+
+  /* Removal releases the value, and a second removal is a miss */
+  EXPECT_TRUE(ares_htable_u64vp_remove(h, 2));
+  EXPECT_FALSE(ares_htable_u64vp_remove(h, 2));
+  EXPECT_FALSE(ares_htable_u64vp_get(h, 2, NULL));
+  EXPECT_EQ((size_t)2, u64vp_freed);
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE - 1, ares_htable_u64vp_num_keys(h));
+
+  /* Destroying releases the rest */
+  ares_htable_u64vp_destroy(h);
+  EXPECT_EQ((size_t)U64VP_TABLE_SIZE + 1, u64vp_freed);
+}
+
+TEST_F(LibraryTest, HtableU64vpMaxKeyAndNullValue)
+{
+  ares_htable_u64vp_t *h   = ares_htable_u64vp_create(NULL);
+  ares_uint64_t        max = ~((ares_uint64_t)0);
+  void                *val = &max;
+
+  ASSERT_NE((void *)NULL, h);
+  EXPECT_TRUE(ares_htable_u64vp_insert(h, max, NULL));
+  EXPECT_TRUE(ares_htable_u64vp_insert(h, 0, &val));
+  EXPECT_TRUE(ares_htable_u64vp_get(h, max, &val));
+  EXPECT_EQ((void *)NULL, val);
+  EXPECT_EQ(&val, ares_htable_u64vp_get_direct(h, 0));
+  ares_htable_u64vp_destroy(h);
+}
+
+TEST_F(LibraryTest, HtableU64vpOutOfMemory)
+{
+  ares_htable_u64vp_t *h = NULL;
+  size_t               i;
+
+  /* Creation fails cleanly */
+  for (i = 1; i <= 3; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    h = ares_htable_u64vp_create(NULL);
+    ClearFails();
+    if (h != NULL) {
+      ares_htable_u64vp_destroy(h);
+    }
+  }
+
+  /* Insertion reports failure and leaves the table usable and consistent */
+  h = ares_htable_u64vp_create(NULL);
+  ASSERT_NE((void *)NULL, h);
+  for (i = 1; i <= 3; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    if (!ares_htable_u64vp_insert(h, i, &i)) {
+      EXPECT_FALSE(ares_htable_u64vp_get(h, i, NULL));
+    }
+    ClearFails();
+  }
+  ares_htable_u64vp_destroy(h);
+}
+
+#ifndef CARES_SYMBOL_HIDING
+/* The binary-key table tests are ported from c-ares pull request #1308 by
+ * Cameron Crippen. */
+static void BinvpCountFree(void *val)
+{
+  if (val != nullptr) {
+    ++*static_cast<unsigned int *>(val);
+  }
+}
+
+/* Keys are copied, compared by length and every byte, embedded zeros and case
+ * included, and replacing or removing a key frees its value. */
+TEST_F(LibraryTest, HtableBinvpBinaryKeys)
+{
+  ares_htable_binvp_t *h = ares_htable_binvp_create(BinvpCountFree);
+  ASSERT_NE(nullptr, h);
+  unsigned int        frees[5]       = {};
+  unsigned char       mutable_key[]  = { 'A', 0, 0xff };
+  const unsigned char original_key[] = { 'A', 0, 0xff };
+  const unsigned char other_key[]    = { 'A', 0, 0xfe };
+  const unsigned char lower_key[]    = { 'a', 0, 0xff };
+
+  ASSERT_TRUE(
+    ares_htable_binvp_insert(h, mutable_key, sizeof(mutable_key), &frees[0]));
+  mutable_key[0] = 'B';
+  EXPECT_EQ(&frees[0], ares_htable_binvp_get_direct(h, original_key,
+                                                    sizeof(original_key)));
+  EXPECT_EQ(nullptr,
+            ares_htable_binvp_get_direct(h, mutable_key, sizeof(mutable_key)));
+  ASSERT_TRUE(
+    ares_htable_binvp_insert(h, other_key, sizeof(other_key), &frees[1]));
+  ASSERT_TRUE(ares_htable_binvp_insert(h, original_key, 2, &frees[2]));
+  ASSERT_TRUE(
+    ares_htable_binvp_insert(h, lower_key, sizeof(lower_key), &frees[3]));
+  EXPECT_EQ(4U, ares_htable_binvp_num_keys(h));
+  EXPECT_EQ(&frees[1],
+            ares_htable_binvp_get_direct(h, other_key, sizeof(other_key)));
+  EXPECT_EQ(&frees[2], ares_htable_binvp_get_direct(h, original_key, 2));
+  EXPECT_EQ(&frees[3],
+            ares_htable_binvp_get_direct(h, lower_key, sizeof(lower_key)));
+
+  ASSERT_TRUE(
+    ares_htable_binvp_insert(h, original_key, sizeof(original_key), &frees[4]));
+  EXPECT_EQ(1U, frees[0]);
+  EXPECT_EQ(0U, frees[4]);
+  EXPECT_EQ(4U, ares_htable_binvp_num_keys(h));
+  EXPECT_EQ(&frees[4], ares_htable_binvp_get_direct(h, original_key,
+                                                    sizeof(original_key)));
+  EXPECT_TRUE(ares_htable_binvp_remove(h, original_key, sizeof(original_key)));
+  EXPECT_FALSE(ares_htable_binvp_remove(h, original_key, sizeof(original_key)));
+  EXPECT_EQ(1U, frees[4]);
+  ares_htable_binvp_destroy(h);
+  for (unsigned int count : frees) {
+    EXPECT_EQ(1U, count);
+  }
+}
+
+/* A zero-length key is valid, also as NULL.  NULL with a length is not. */
+TEST_F(LibraryTest, HtableBinvpEmptyAndInvalidKeys)
+{
+  ares_htable_binvp_t *h = ares_htable_binvp_create(nullptr);
+  ASSERT_NE(nullptr, h);
+  unsigned char key[] = { 0 };
+  void         *out   = key;
+
+  EXPECT_FALSE(ares_htable_binvp_get(h, nullptr, 0, &out));
+  EXPECT_EQ(nullptr, out);
+  EXPECT_TRUE(ares_htable_binvp_insert(h, nullptr, 0, key));
+  EXPECT_EQ(key, ares_htable_binvp_get_direct(h, key, 0));
+  EXPECT_TRUE(ares_htable_binvp_insert(h, key, 0, nullptr));
+  EXPECT_EQ(1U, ares_htable_binvp_num_keys(h));
+  EXPECT_TRUE(ares_htable_binvp_get(h, nullptr, 0, &out));
+  EXPECT_EQ(nullptr, out);
+  EXPECT_TRUE(ares_htable_binvp_get(h, key, 0, nullptr));
+  EXPECT_EQ(nullptr, ares_htable_binvp_get_direct(h, nullptr, 0));
+  EXPECT_FALSE(ares_htable_binvp_insert(h, nullptr, 1, key));
+  out = key;
+  EXPECT_FALSE(ares_htable_binvp_get(h, nullptr, 1, &out));
+  EXPECT_EQ(nullptr, out);
+  EXPECT_FALSE(ares_htable_binvp_remove(h, nullptr, 1));
+  EXPECT_TRUE(ares_htable_binvp_insert(h, key, sizeof(key), key));
+  EXPECT_EQ(2U, ares_htable_binvp_num_keys(h));
+  EXPECT_TRUE(ares_htable_binvp_remove(h, key, 0));
+  EXPECT_FALSE(ares_htable_binvp_get(h, nullptr, 0, nullptr));
+  EXPECT_EQ(key, ares_htable_binvp_get_direct(h, key, sizeof(key)));
+  ares_htable_binvp_destroy(h);
+}
+
+TEST_F(LibraryTest, HtableBinvpMisuse)
+{
+  unsigned char key[] = { 1 };
+  void         *out   = key;
+
+  EXPECT_FALSE(ares_htable_binvp_insert(nullptr, key, sizeof(key), key));
+  EXPECT_FALSE(ares_htable_binvp_get(nullptr, key, sizeof(key), &out));
+  EXPECT_EQ(nullptr, out);
+  EXPECT_EQ(nullptr, ares_htable_binvp_get_direct(nullptr, key, sizeof(key)));
+  EXPECT_FALSE(ares_htable_binvp_remove(nullptr, key, sizeof(key)));
+  EXPECT_EQ(0U, ares_htable_binvp_num_keys(nullptr));
+  ares_htable_binvp_destroy(nullptr);
+}
+
+/* Many keys of different lengths, sharing prefixes, stay distinct */
+TEST_F(LibraryTest, HtableBinvpManyKeys)
+{
+  ares_htable_binvp_t *h = ares_htable_binvp_create(nullptr);
+  unsigned char        key[64];
+  size_t               i;
+
+  ASSERT_NE(nullptr, h);
+  memset(key, 0, sizeof(key));
+  for (i = 1; i <= sizeof(key); i++) {
+    EXPECT_TRUE(ares_htable_binvp_insert(h, key, i, &key[i - 1]));
+  }
+  EXPECT_EQ(sizeof(key), ares_htable_binvp_num_keys(h));
+  for (i = 1; i <= sizeof(key); i++) {
+    EXPECT_EQ(&key[i - 1], ares_htable_binvp_get_direct(h, key, i));
+  }
+  ares_htable_binvp_destroy(h);
+}
+
+/* Creation and insertion fail cleanly without memory */
+TEST_F(LibraryTest, HtableBinvpOutOfMemory)
+{
+  ares_htable_binvp_t *h     = NULL;
+  unsigned char        key[] = { 'k', 0, 'y' };
+  size_t               i;
+
+  for (i = 1; i <= 3; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    h = ares_htable_binvp_create(NULL);
+    ClearFails();
+    if (h != NULL) {
+      ares_htable_binvp_destroy(h);
+    }
+  }
+
+  h = ares_htable_binvp_create(NULL);
+  ASSERT_NE((void *)NULL, h);
+  for (i = 1; i <= 3; i++) {
+    key[1] = (unsigned char)i;
+    ClearFails();
+    SetAllocFail(i);
+    if (!ares_htable_binvp_insert(h, key, sizeof(key), &i)) {
+      EXPECT_FALSE(ares_htable_binvp_get(h, key, sizeof(key), NULL));
+    }
+    ClearFails();
+  }
+  ares_htable_binvp_destroy(h);
+}
+#endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, BufSplitStr) {
   ares_buf_t  *buf   = NULL;

@@ -38,8 +38,13 @@
 #  include <unistd.h>
 #endif
 
+#include <set>
 #include <sstream>
 #include <vector>
+
+extern "C" {
+#include "ares_private.h"
+}
 
 using testing::InvokeWithoutArgs;
 using testing::DoAll;
@@ -795,6 +800,10 @@ class MockUDPMaxQueriesTest
 };
 
 TEST_P(MockUDPMaxQueriesTest, GetHostByNameParallelLookups) {
+  /* Counts the sockets the queries rotate through, so every query must go on
+   * the wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -3034,8 +3043,11 @@ TEST_P(MockChannelTest, CancelActiveQueryCount)
   EXPECT_TRUE(second.done_);
   EXPECT_EQ(ARES_ECANCELLED, second.status_);
 
+  /* Requests are counted until their callback runs: the second request's
+   * cancellation is still undelivered while the first callback runs.  A
+   * request whose own callback is running is not counted. */
   ASSERT_EQ(2, active_queries.size());
-  EXPECT_EQ(0, active_queries[0]);
+  EXPECT_EQ(1, active_queries[0]);
   EXPECT_EQ(0, active_queries[1]);
 }
 
@@ -3060,8 +3072,11 @@ TEST_P(MockChannelTest, CancelReentrantActiveQueryCount)
   EXPECT_TRUE(second.done_);
   EXPECT_EQ(ARES_ECANCELLED, second.status_);
 
+  /* Requests are counted until their callback runs: the second request's
+   * cancellation is still undelivered while the first callback runs.  A
+   * request whose own callback is running is not counted. */
   ASSERT_EQ(2, active_queries.size());
-  EXPECT_EQ(0, active_queries[0]);
+  EXPECT_EQ(1, active_queries[0]);
   EXPECT_EQ(0, active_queries[1]);
 }
 
@@ -3803,8 +3818,8 @@ TEST_F(LibraryTest, NewQueryInDestroyCallbackIsRefusedAndNotified) {
 // request is refused without a further notification, and hands nothing back.
 // Whatever the library allocated for that request before the refusal must not
 // be leaked.  Each entry point below allocates a different wrapper before it
-// reaches ares_send_nolock(); ARES_ENOSERVER, ARES_ENOMEM and the like are not
-// involved.  SendDnsrec allocates no wrapper and is the control.
+// reaches ares_request_start(); ARES_ENOSERVER, ARES_ENOMEM and the like are
+// not involved.  SendDnsrec allocates no wrapper and is the control.
 enum DestroyRetryKind {
   kRetryQueryDnsrec,
   kRetryQueryLegacy,
@@ -3980,7 +3995,7 @@ static void DestroyRetryStart(DestroyRetryData *data) {
       DestroyRetryAddrInfo(data, AF_INET6);
       break;
     case kRetryGetAddrInfoUnspec:
-      // Starts an A and an AAAA query, both refused.
+      // One request for both families, refused before any query exists.
       DestroyRetryAddrInfo(data, AF_UNSPEC);
       break;
     case kRetryGetHostByName:
@@ -4452,12 +4467,15 @@ TEST_P(MockUDPSingleTryTest, CancelInSiblingCallbackConnErrorNoUseAfterFree) {
                     QueryCallback, &result, NULL);
 
   /* The write failure above tears the connection down, which ends the first
-   * query, whose callback cancels the channel and frees this one. */
+   * query.  Its callback cancels the channel. */
   EXPECT_TRUE(data.done);
-  /* The sibling is cancelled from the first query's callback rather than
-   * requeued; pin that rather than leaving it unstated. */
+  EXPECT_EQ((size_t)1, data.cbs);
+  /* Callbacks no longer run in the middle of the send: the first query's
+   * callback runs only once ares_query_dnsrec() unwinds, by which time the
+   * sibling has ended on its own failed write.  The cancel finds nothing
+   * left to cancel. */
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ECANCELLED, result.status_);
+  EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
 }
 
 // The socket-state callback -- registered with ARES_OPT_SOCK_STATE_CB, the
@@ -5773,6 +5791,10 @@ static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
   d->sock.stream = s;
   FakeSockInit(chan, &d->sock, ARES_FLAG_USEVC, 0, false);
   ASSERT_NE(nullptr, *chan);
+  /* Every query must go on the wire as its own frame: identical queries would
+   * otherwise share one. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(*chan, 0, 0, ARES_FALSE));
 
   for (i = 0; i < nqueries; i++) {
     ares_query_dnsrec(*chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
@@ -7792,6 +7814,1938 @@ std::string PrintFamily(const testing::TestParamInfo<int> &info)
   name += af_tostr(info.param);
   return name;
 }
+
+#ifndef CARES_SYMBOL_HIDING
+// Request objects: each public send/query call creates a request that the
+// channel owns, keyed by a 64-bit ID that is never reused.  A request leaves
+// the channel's table before its callback runs, so a stale ID is a lookup
+// miss.
+
+struct RequestIdArg {
+  ares_channel_t *channel;
+  ares_uint64_t   id;
+  int             calls;
+  ares_status_t   status;
+  bool            found_in_callback;
+  // channel->next_request_id as the callback saw it: equal to id when the
+  // request had not been created yet, id + 1 when it had.
+  ares_uint64_t   next_id_in_callback;
+  // Set to start another query from inside the callback.
+  bool            resubmit;
+  ares_uint64_t   resubmit_id;
+};
+
+static void IgnoreCallback(void *data, ares_status_t status, size_t timeouts,
+                           const ares_dns_record_t *dnsrec)
+{
+  (void)data;
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+}
+
+static void RequestIdCallback(void *data, ares_status_t status, size_t timeouts,
+                              const ares_dns_record_t *dnsrec)
+{
+  RequestIdArg *arg = (RequestIdArg *)data;
+  (void)timeouts;
+  (void)dnsrec;
+  arg->calls++;
+  arg->status              = status;
+  arg->found_in_callback   = (ares_request_find(arg->channel, arg->id) != NULL);
+  arg->next_id_in_callback = arg->channel->next_request_id;
+  if (arg->resubmit) {
+    arg->resubmit    = false;
+    arg->resubmit_id = arg->channel->next_request_id;
+    ares_query_dnsrec(arg->channel, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, IgnoreCallback, NULL, NULL);
+  }
+}
+
+static RequestIdArg MakeRequestIdArg(ares_channel_t *channel)
+{
+  RequestIdArg arg;
+  memset(&arg, 0, sizeof(arg));
+  arg.channel = channel;
+  return arg;
+}
+
+class MockRequestTest : public MockChannelTest {
+public:
+  void SetGoogleReply()
+  {
+    reply_.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("www.google.com", T_A))
+      .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
+    ON_CALL(server_, OnRequest("www.google.com", T_A))
+      .WillByDefault(SetReply(&server_, &reply_));
+  }
+
+  DNSPacket reply_;
+};
+
+TEST_P(MockRequestTest, QueryCreatesRequestRemovedBeforeCallback)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  /* Outstanding: the channel owns it and finds it by ID. */
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)1, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  EXPECT_EQ(arg.id + 1, channel_->next_request_id);
+
+  Process();
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_EQ(ARES_SUCCESS, arg.status);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+}
+
+TEST_P(MockRequestTest, SendCreatesRequestRemovedBeforeCallback)
+{
+  SetGoogleReply();
+
+  ares_dns_record_t *req = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&req, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(req, "www.google.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel_, req, RequestIdCallback, &arg, NULL));
+  ares_dns_record_destroy(req);
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+
+  Process();
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+}
+
+TEST_P(MockRequestTest, LegacyQueryCreatesRequest)
+{
+  SetGoogleReply();
+
+  SearchResult  result;
+  ares_uint64_t id = channel_->next_request_id;
+  ares_query(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+             SearchCallback, &result);
+  EXPECT_EQ(id + 1, channel_->next_request_id);
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, id));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, id));
+}
+
+TEST_P(MockRequestTest, IdsAreNeverReused)
+{
+  SetGoogleReply();
+
+  std::set<ares_uint64_t> seen;
+  ares_uint64_t           prev = 0;
+  for (int i = 0; i < 20; i++) {
+    RequestIdArg arg = MakeRequestIdArg(channel_);
+    arg.id           = channel_->next_request_id;
+    EXPECT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, "www.google.com",
+                                              ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                              RequestIdCallback, &arg, NULL));
+    EXPECT_TRUE(seen.insert(arg.id).second) << "id " << arg.id << " reused";
+    EXPECT_GT(arg.id, prev);
+    prev = arg.id;
+    /* While outstanding, the channel owns a request with exactly this ID */
+    ares_request_t *request = ares_request_find(channel_, arg.id);
+    ASSERT_NE((void *)NULL, request);
+    EXPECT_EQ(arg.id, request->id);
+    Process();
+    EXPECT_EQ(1, arg.calls);
+    /* Completion does not free the ID for reuse */
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+    EXPECT_GT(channel_->next_request_id, arg.id);
+  }
+
+  /* IDs of completed requests stay misses once later requests exist. */
+  for (std::set<ares_uint64_t>::iterator it = seen.begin(); it != seen.end();
+       ++it) {
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, *it));
+  }
+}
+
+TEST_P(MockRequestTest, ConcurrentRequestsGetDistinctIds)
+{
+  SetGoogleReply();
+
+  RequestIdArg args[5];
+  for (size_t i = 0; i < 5; i++) {
+    args[i]    = MakeRequestIdArg(channel_);
+    args[i].id = channel_->next_request_id;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, RequestIdCallback, &args[i],
+                                NULL));
+  }
+  EXPECT_EQ((size_t)5, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  for (size_t i = 0; i < 5; i++) {
+    EXPECT_NE((void *)NULL, ares_request_find(channel_, args[i].id));
+    if (i > 0) {
+      EXPECT_GT(args[i].id, args[i - 1].id);
+    }
+  }
+  Process();
+  for (size_t i = 0; i < 5; i++) {
+    EXPECT_EQ(1, args[i].calls);
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, args[i].id));
+  }
+}
+
+TEST_P(MockRequestTest, RequestStartedFromCallbackGetsNewId)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  arg.resubmit     = true;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  Process();
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_GT(arg.resubmit_id, arg.id);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+}
+
+TEST_P(MockRequestTest, CancelRemovesRequestBeforeCallback)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+
+  ares_cancel(channel_);
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_EQ(ARES_ECANCELLED, arg.status);
+  EXPECT_FALSE(arg.found_in_callback);
+  EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id));
+  EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+}
+
+TEST_P(MockRequestTest, DestroyRemovesRequestBeforeCallback)
+{
+  SetGoogleReply();
+
+  RequestIdArg arg = MakeRequestIdArg(channel_);
+  arg.id           = channel_->next_request_id;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL));
+  EXPECT_NE((void *)NULL, ares_request_find(channel_, arg.id));
+
+  ares_destroy(channel_);
+  channel_ = nullptr;
+  EXPECT_EQ(1, arg.calls);
+  EXPECT_EQ(ARES_EDESTRUCTION, arg.status);
+  EXPECT_FALSE(arg.found_in_callback);
+}
+
+static void NoopRequestCallback(void *data, ares_status_t status,
+                                size_t                   timeouts,
+                                const ares_dns_record_t *dnsrec)
+{
+  (void)data;
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+}
+
+// Fail each allocation made by ares_request_create() in turn.  The first one
+// is the request itself, the rest belong to registering it in the table.  A
+// failed create returns NULL, consumes no ID and leaves nothing in the table.
+TEST_P(MockRequestTest, RequestCreateAllocFailures)
+{
+  const int kMax = 16;
+  int       ii;
+
+  for (ii = 1; ii <= kMax; ii++) {
+    ares_uint64_t   id = channel_->next_request_id;
+    ares_request_t *request;
+
+    ClearFails();
+    SetAllocFail(ii);
+    request = ares_request_create(channel_, NoopRequestCallback, NULL);
+    ClearFails();
+
+    if (request != NULL) {
+      EXPECT_EQ(id, request->id);
+      EXPECT_EQ(id + 1, channel_->next_request_id);
+      EXPECT_EQ(request, ares_request_find(channel_, id));
+      /* End it the way the library does, which also runs its callback */
+      ares_deferred_cb_enter(channel_);
+      ares_request_complete(request, ARES_ECANCELLED, 0, NULL);
+      ares_deferred_cb_leave(channel_);
+      EXPECT_EQ((void *)NULL, ares_request_find(channel_, id));
+      break;
+    }
+    EXPECT_EQ(id, channel_->next_request_id) << "alloc #" << ii;
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, id)) << "alloc #" << ii;
+    EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id))
+      << "alloc #" << ii;
+  }
+
+  /* Alloc #1 is the request and the table insert allocates at least once
+   * more, so creation failed at least twice before it succeeded.  Reaching a
+   * success below kMax shows every allocation of the create was failed. */
+  EXPECT_GE(ii, 3);
+  EXPECT_LE(ii, kMax);
+}
+
+// Fail each of the first allocations of the synchronous send path in turn.
+// Every failure must be reported once, as ARES_ENOMEM, and leave no request
+// behind.  The sweep covers the allocation of the request, its insert into the
+// table, the insert into all_queries and the insert by qid.
+//
+// The sweep runs twice.  Within a pass, a failed list-node allocation in the
+// request table leaves an empty list in that table slot.  The next iteration
+// reuses the same request ID, hence the same slot, and so needs one allocation
+// fewer: every later allocation moves one place earlier, and the pass steps
+// over the all_queries insert.  Whether a slot already holds a list depends on
+// the table's random seed, so the second pass reaching the all_queries insert
+// is likely rather than guaranteed.  (The window is capped at 64 allocations by
+// SetAllocFail(), which is short of the connection setup that follows;
+// RequestCreateAllocFailures above covers creation exactly.)
+TEST_P(MockRequestTest, SendOutOfMemory)
+{
+  SetGoogleReply();
+
+  const int kCount        = 64;
+  int       before_create = 0;
+  int       after_create  = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int ii = 1; ii <= kCount; ii++) {
+      RequestIdArg arg = MakeRequestIdArg(channel_);
+      arg.id           = channel_->next_request_id;
+
+      ClearFails();
+      SetAllocFail(ii);
+      ares_status_t status =
+        ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN,
+                          ARES_REC_TYPE_A, RequestIdCallback, &arg, NULL);
+      ClearFails();
+
+      if (status == ARES_ENOMEM) {
+        /* Reported synchronously, exactly once */
+        EXPECT_EQ(1, arg.calls) << "pass " << pass << " alloc #" << ii;
+        EXPECT_EQ(ARES_ENOMEM, arg.status)
+          << "pass " << pass << " alloc #" << ii;
+        if (arg.next_id_in_callback == arg.id) {
+          before_create++;
+        } else {
+          EXPECT_EQ(arg.id + 1, arg.next_id_in_callback)
+            << "pass " << pass << " alloc #" << ii;
+          after_create++;
+        }
+      } else {
+        EXPECT_EQ(ARES_SUCCESS, status) << "pass " << pass << " alloc #" << ii;
+      }
+      Process();
+      EXPECT_EQ(1, arg.calls) << "pass " << pass << " alloc #" << ii;
+      EXPECT_FALSE(arg.found_in_callback)
+        << "pass " << pass << " alloc #" << ii;
+      EXPECT_EQ((void *)NULL, ares_request_find(channel_, arg.id))
+        << "pass " << pass << " alloc #" << ii;
+      EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id))
+        << "pass " << pass << " alloc #" << ii;
+      EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+        << "pass " << pass << " alloc #" << ii;
+    }
+  }
+  /* The request is not yet created for some failures and exists for others. */
+  EXPECT_GE(before_create, 4);
+  EXPECT_GE(after_create, 4);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRequestTest,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+#endif /* !CARES_SYMBOL_HIDING */
+
+// Deferred callbacks.  A callback never runs inline from inside a c-ares state
+// change: every result, including a failure to start the lookup, goes onto the
+// channel's completion list, and the outermost c-ares call delivers that list
+// in one loop just before it returns.  The one exception is a failure to
+// allocate the request itself, reported inline with ARES_ENOMEM before any
+// channel state changes.
+//
+// "Depth" below is how many of the test's callbacks are on the stack at once.
+// Delivery from one loop keeps it at 1: a callback caused by another callback
+// runs after that one returns, never inside it.
+
+struct DeferredLog {
+  ares_channel_t          *channel;
+  std::vector<std::string> events;
+  int                      depth;
+  int                      max_depth;
+  int                      calls;
+  // Remaining resubmissions for the chain test.
+  int                      resubmit;
+  // Set by the inner callback when it runs, read by the submitting callback.
+  bool                     inner_done;
+
+  explicit DeferredLog(ares_channel_t *chan)
+    : channel(chan), depth(0), max_depth(0), calls(0), resubmit(0),
+      inner_done(false)
+  {
+  }
+
+  void Enter()
+  {
+    calls++;
+    depth++;
+    if (depth > max_depth) {
+      max_depth = depth;
+    }
+  }
+
+  void Leave()
+  {
+    depth--;
+  }
+};
+
+static std::string DeferredStatus(ares_status_t status)
+{
+  return ares_strerror((int)status);
+}
+
+static void DeferredInnerCallback(void *arg, ares_status_t status,
+                                  size_t                   timeouts,
+                                  const ares_dns_record_t *dnsrec)
+{
+  DeferredLog *log = static_cast<DeferredLog *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  log->Enter();
+  log->inner_done = true;
+  log->events.push_back(std::string("inner:") + DeferredStatus(status));
+  log->Leave();
+}
+
+static void DeferredInnerLegacyCallback(void *arg, int status, int timeouts,
+                                        unsigned char *abuf, int alen)
+{
+  (void)abuf;
+  (void)alen;
+  DeferredInnerCallback(arg, (ares_status_t)status, (size_t)timeouts, NULL);
+}
+
+// One way of starting a lookup that ends without going on the wire.
+struct DeferredFailureKind {
+  const char   *name;
+  ares_status_t expected;
+  // Starts the lookup with DeferredInnerCallback and the log as its argument.
+  void (*submit)(DeferredLog *log, const char *cached_name);
+};
+
+static void SubmitOnion(DeferredLog *log, const char *cached_name)
+{
+  (void)cached_name;
+  ares_query_dnsrec(log->channel, "example.onion", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, DeferredInnerCallback, log, NULL);
+}
+
+static void SubmitNullName(DeferredLog *log, const char *cached_name)
+{
+  (void)cached_name;
+  ares_query_dnsrec(log->channel, NULL, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    DeferredInnerCallback, log, NULL);
+}
+
+static void SubmitShortLegacySend(DeferredLog *log, const char *cached_name)
+{
+  const unsigned char qbuf[4] = { 0, 0, 0, 0 };
+  (void)cached_name;
+  ares_send(log->channel, qbuf, (int)sizeof(qbuf), DeferredInnerLegacyCallback,
+            log);
+}
+
+static void SubmitCacheHit(DeferredLog *log, const char *cached_name)
+{
+  ares_query_dnsrec(log->channel, cached_name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    DeferredInnerCallback, log, NULL);
+}
+
+static void SubmitNoServers(DeferredLog *log, const char *cached_name)
+{
+  char *servers = ares_get_servers_csv(log->channel);
+  (void)cached_name;
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(log->channel, ""));
+  ares_query_dnsrec(log->channel, "www.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, DeferredInnerCallback, log, NULL);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(log->channel, servers));
+  ares_free_string(servers);
+}
+
+static const DeferredFailureKind deferred_failure_kinds[] = {
+  { "onion",     ARES_ENOTFOUND, SubmitOnion           },
+  { "null-name", ARES_EFORMERR,  SubmitNullName        },
+  { "short-buf", ARES_EBADQUERY, SubmitShortLegacySend },
+  { "cache-hit", ARES_SUCCESS,   SubmitCacheHit        },
+  { "no-server", ARES_ENOSERVER, SubmitNoServers       },
+};
+
+struct DeferredOuterArg {
+  DeferredLog               *log;
+  const DeferredFailureKind *kind;
+  const char                *name;
+};
+
+// Runs from answer processing and starts a lookup that ends at once.
+static void DeferredOuterCallback(void *arg, ares_status_t status,
+                                  size_t                   timeouts,
+                                  const ares_dns_record_t *dnsrec)
+{
+  DeferredOuterArg *outer = static_cast<DeferredOuterArg *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  outer->log->Enter();
+  EXPECT_EQ(ARES_SUCCESS, status);
+  outer->log->events.push_back("outer-begin");
+  outer->kind->submit(outer->log, outer->name);
+  outer->log->events.push_back(outer->log->inner_done ? "returned-after-inner"
+                                                      : "returned");
+  outer->log->events.push_back("outer-end");
+  outer->log->Leave();
+}
+
+class MockDeferredCallbackTest
+  : public MockChannelOptsTest,
+    public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  // The query cache is on, for lookups answered without going on the wire.
+  MockDeferredCallbackTest()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          FillOptions(&opts_), ARES_OPT_QUERY_CACHE)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(*opts));
+    opts->qcache_max_ttl = 3600;
+    return opts;
+  }
+
+  // Answer an A query for name with a cacheable record.
+  void Answer(const std::string &name)
+  {
+    DNSPacket *reply = new DNSPacket();
+    reply->set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 1, 2, 3, 4 }));
+    replies_.push_back(std::unique_ptr<DNSPacket>(reply));
+    ON_CALL(server_, OnRequest(name, T_A))
+      .WillByDefault(SetReply(&server_, reply));
+  }
+
+  std::vector<std::unique_ptr<DNSPacket>> replies_;
+
+private:
+  struct ares_options opts_;
+};
+
+// A lookup that ends without going on the wire, started from inside a
+// callback, has its callback run once that callback returns -- not inline,
+// from inside the call that started it.
+TEST_P(MockDeferredCallbackTest, SyncFailureFromCallbackRunsAfterIt)
+{
+  for (size_t i = 0;
+       i < sizeof(deferred_failure_kinds) / sizeof(*deferred_failure_kinds);
+       i++) {
+    const DeferredFailureKind *kind = &deferred_failure_kinds[i];
+    std::string                name = std::string(kind->name) + ".example.com";
+    SCOPED_TRACE(kind->name);
+    Answer(name);
+    // Only the outer lookup goes on the wire: the cache hit is answered
+    // without it.
+    EXPECT_CALL(server_, OnRequest(name, T_A)).Times(1);
+
+    DeferredLog      log(channel_);
+    DeferredOuterArg outer = { &log, kind, name.c_str() };
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, DeferredOuterCallback, &outer,
+                                NULL));
+    Process();
+
+    std::vector<std::string> expected;
+    expected.push_back("outer-begin");
+    expected.push_back("returned");
+    expected.push_back("outer-end");
+    expected.push_back(std::string("inner:") + DeferredStatus(kind->expected));
+    EXPECT_EQ(expected, log.events);
+    EXPECT_EQ(1, log.max_depth);
+    EXPECT_EQ(2, log.calls);
+  }
+}
+
+// The same failures started at the top level still have their callback run
+// exactly once, before the public call returns.
+TEST_P(MockDeferredCallbackTest, SyncFailureRunsBeforeCallReturns)
+{
+  Answer("www.google.com");
+  QueryResult primed;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &primed, NULL);
+  Process();
+  EXPECT_TRUE(primed.done_);
+
+  for (size_t i = 0;
+       i < sizeof(deferred_failure_kinds) / sizeof(*deferred_failure_kinds);
+       i++) {
+    const DeferredFailureKind *kind = &deferred_failure_kinds[i];
+    SCOPED_TRACE(kind->name);
+
+    DeferredLog log(channel_);
+    kind->submit(&log, "www.google.com");
+    std::vector<std::string> expected;
+    expected.push_back(std::string("inner:") + DeferredStatus(kind->expected));
+    EXPECT_EQ(expected, log.events);
+    EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+  }
+}
+
+struct DeferredNoMemArg {
+  DeferredLog *log;
+  int          inline_nomem;
+  int          deferred_nomem;
+  int          inner_expected;
+};
+
+// Fails each allocation of a lookup started from inside a callback in turn.
+static void DeferredNoMemOuterCallback(void *arg, ares_status_t status,
+                                       size_t                   timeouts,
+                                       const ares_dns_record_t *dnsrec)
+{
+  DeferredNoMemArg *nomem = static_cast<DeferredNoMemArg *>(arg);
+  DeferredLog      *log   = nomem->log;
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+  log->Enter();
+
+  for (int ii = 1; ii <= 32; ii++) {
+    size_t        active = ares_queue_active_queries(log->channel);
+    ares_status_t rc;
+
+    log->inner_done = false;
+    LibraryTest::ClearFails();
+    LibraryTest::SetAllocFail(ii);
+    rc = ares_query_dnsrec(log->channel, "nomem.example.com", ARES_CLASS_IN,
+                           ARES_REC_TYPE_A, DeferredInnerCallback, log, NULL);
+    LibraryTest::ClearFails();
+    nomem->inner_expected++;
+
+    if (log->inner_done) {
+      // Only allocating the request itself may fail inline, and then nothing
+      // in the channel has changed.
+      EXPECT_EQ(ARES_ENOMEM, rc) << ii;
+      EXPECT_EQ(active, ares_queue_active_queries(log->channel)) << ii;
+      nomem->inline_nomem++;
+    } else if (rc == ARES_ENOMEM) {
+      nomem->deferred_nomem++;
+    }
+  }
+
+  log->Leave();
+}
+
+// Out of memory while starting a lookup is delivered through the completion
+// list like any other failure, except when the request itself cannot be
+// allocated.  Either way the callback runs exactly once.
+TEST_P(MockDeferredCallbackTest, OutOfMemoryFromCallback)
+{
+  Answer("www.google.com");
+  Answer("nomem.example.com");
+
+  DeferredLog      log(channel_);
+  DeferredNoMemArg nomem = { &log, 0, 0, 0 };
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    DeferredNoMemOuterCallback, &nomem, NULL);
+  Process();
+
+  EXPECT_GE(nomem.inline_nomem, 1);
+  EXPECT_GE(nomem.deferred_nomem, 3);
+  // Every lookup started in the sweep got exactly one callback, and the outer
+  // one got its own.  Only the inline failures ran inside the outer callback.
+  EXPECT_EQ(nomem.inner_expected + 1, log.calls);
+  EXPECT_EQ(2, log.max_depth);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
+// The first allocation of ares_send_dnsrec() is the request.  Failing it
+// reports ARES_ENOMEM inline, before the call returns, with no lookup left
+// behind.
+TEST_P(MockDeferredCallbackTest, RequestAllocFailureIsInline)
+{
+  ares_dns_record_t *req = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&req, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(req, "www.google.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+
+  DeferredLog log(channel_);
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_send_dnsrec(channel_, req, DeferredInnerCallback, &log, NULL));
+  ClearFails();
+  ares_dns_record_destroy(req);
+
+  std::vector<std::string> expected;
+  expected.push_back("inner:" + DeferredStatus(ARES_ENOMEM));
+  EXPECT_EQ(expected, log.events);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
+static void DeferredResubmitCallback(void *arg, ares_status_t status,
+                                     size_t                   timeouts,
+                                     const ares_dns_record_t *dnsrec)
+{
+  DeferredLog *log = static_cast<DeferredLog *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  log->Enter();
+  log->events.push_back(DeferredStatus(status));
+  if (log->resubmit > 0) {
+    log->resubmit--;
+    ares_query_dnsrec(log->channel, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, DeferredResubmitCallback, log, NULL);
+  }
+  log->Leave();
+}
+
+// A callback that starts another lookup which is answered from the cache, many
+// times over.  Delivered recursively this would need one stack frame set per
+// lookup; delivered from one loop the stack never grows.
+TEST_P(MockDeferredCallbackTest, ResubmitChainDoesNotRecurse)
+{
+  Answer("www.google.com");
+  QueryResult primed;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &primed, NULL);
+  Process();
+  EXPECT_TRUE(primed.done_);
+
+  const int   kChain = 20000;
+  DeferredLog log(channel_);
+  log.resubmit = kChain;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    DeferredResubmitCallback, &log, NULL);
+
+  // Every one ran before the first call returned.
+  EXPECT_EQ(kChain + 1, log.calls);
+  EXPECT_EQ(1, log.max_depth);
+  EXPECT_EQ(0, log.resubmit);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
+struct DeferredCancelArg {
+  DeferredLog *log;
+  QueryResult  late;
+  int          cancelled;
+};
+
+static void DeferredCancelledCallback(void *arg, ares_status_t status,
+                                      size_t                   timeouts,
+                                      const ares_dns_record_t *dnsrec)
+{
+  DeferredCancelArg *cancel = static_cast<DeferredCancelArg *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  cancel->log->Enter();
+  EXPECT_EQ(ARES_ECANCELLED, status);
+  cancel->cancelled++;
+  // Started after the cancel, so it is not cancelled.
+  if (cancel->cancelled == 1) {
+    ares_query_dnsrec(cancel->log->channel, "late.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &cancel->late, NULL);
+  }
+  cancel->log->Leave();
+}
+
+static void DeferredCancellingCallback(void *arg, ares_status_t status,
+                                       size_t                   timeouts,
+                                       const ares_dns_record_t *dnsrec)
+{
+  DeferredCancelArg *cancel = static_cast<DeferredCancelArg *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  cancel->log->Enter();
+  EXPECT_EQ(ARES_SUCCESS, status);
+  // Outstanding now, so this one is cancelled with the other.
+  ares_query_dnsrec(cancel->log->channel, "never.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_AAAA, DeferredCancelledCallback, cancel,
+                    NULL);
+  ares_cancel(cancel->log->channel);
+  // The cancelled callbacks have not run yet: they run after this one.
+  EXPECT_EQ(0, cancel->cancelled);
+  cancel->log->Leave();
+}
+
+// ares_cancel() and new lookups from inside a callback delivered by answer
+// processing.  Each callback runs exactly once, and none inside another.
+TEST_P(MockDeferredCallbackTest, CancelAndResubmitFromCallback)
+{
+  Answer("www.google.com");
+  Answer("late.example.com");
+
+  DeferredLog       log(channel_);
+  DeferredCancelArg cancel;
+  cancel.log       = &log;
+  cancel.cancelled = 0;
+
+  // Never answered, so it is still outstanding when the other completes.
+  ares_query_dnsrec(channel_, "never.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, DeferredCancelledCallback, &cancel, NULL);
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    DeferredCancellingCallback, &cancel, NULL);
+  Process();
+
+  EXPECT_EQ(2, cancel.cancelled);
+  EXPECT_EQ(3, log.calls);
+  EXPECT_EQ(1, log.max_depth);
+  EXPECT_TRUE(cancel.late.done_);
+  EXPECT_EQ(ARES_SUCCESS, cancel.late.status_);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
+static void DeferredDestroyRetryCallback(void *arg, ares_status_t status,
+                                         size_t                   timeouts,
+                                         const ares_dns_record_t *dnsrec)
+{
+  DeferredLog *log = static_cast<DeferredLog *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  log->Enter();
+  log->events.push_back(DeferredStatus(status));
+  // Retry on any failure, the pattern ares_destroy(3) bounds.  Also cancel,
+  // which has nothing left to do while the channel is being destroyed.
+  ares_cancel(log->channel);
+  ares_query_dnsrec(log->channel, "www.google.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, DeferredDestroyRetryCallback, log, NULL);
+  log->Leave();
+}
+
+// A callback that retries on ARES_EDESTRUCTION while ares_destroy() runs.  The
+// retry is refused and notified once, after the callback returns.  The retry
+// made from that notification is refused without another.
+TEST_P(MockDeferredCallbackTest, RetryOnDestructionDoesNotRecurse)
+{
+  const int   kQueries = 3;
+  DeferredLog log(channel_);
+
+  // Never answered, so all are outstanding when the channel goes down.
+  for (int i = 0; i < kQueries; i++) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "never.example.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, DeferredDestroyRetryCallback,
+                                &log, NULL));
+  }
+
+  ares_destroy(channel_);
+  channel_ = nullptr; /* destroyed here, don't let the fixture repeat it */
+
+  // Each outstanding query, then each refused retry, exactly once.
+  EXPECT_EQ(2 * kQueries, log.calls);
+  EXPECT_EQ(1, log.max_depth);
+  std::vector<std::string> expected(2 * kQueries,
+                                    DeferredStatus(ARES_EDESTRUCTION));
+  EXPECT_EQ(expected, log.events);
+}
+
+struct DeferredFollowUpArg {
+  ares_channel_t *channel;
+  QueryResult     follow_up;
+  ares_status_t   status;
+};
+
+static void DeferredFollowUpCallback(void *arg, ares_status_t status,
+                                     size_t                   timeouts,
+                                     const ares_dns_record_t *dnsrec)
+{
+  DeferredFollowUpArg *follow = static_cast<DeferredFollowUpArg *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  follow->status = status;
+  ares_query_dnsrec(follow->channel, "late.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, QueryCallback, &follow->follow_up, NULL);
+}
+
+// The connection is only closed as idle once the callbacks have run, so a
+// lookup started from a callback still reuses it rather than opening another,
+// as it did when the callback ran inline.  Covers callbacks delivered by answer
+// processing and by ares_cancel().
+TEST_P(MockDeferredCallbackTest, FollowUpFromCallbackReusesConnection)
+{
+  Answer("www.google.com");
+  Answer("late.example.com");
+
+  int created = 0;
+  ares_set_socket_callback(channel_, CountSocketCreate, &created);
+
+  DeferredFollowUpArg answered;
+  answered.channel = channel_;
+  answered.status  = ARES_SUCCESS;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    DeferredFollowUpCallback, &answered, NULL);
+  Process();
+  EXPECT_EQ(ARES_SUCCESS, answered.status);
+  EXPECT_TRUE(answered.follow_up.done_);
+  EXPECT_EQ(1, created);
+
+  // Never answered, so it is still outstanding when it is cancelled.
+  DeferredFollowUpArg cancelled;
+  cancelled.channel = channel_;
+  cancelled.status  = ARES_SUCCESS;
+  created           = 0;
+  ares_query_dnsrec(channel_, "never.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, DeferredFollowUpCallback, &cancelled,
+                    NULL);
+  ares_cancel(channel_);
+  EXPECT_EQ(ARES_ECANCELLED, cancelled.status);
+  Process();
+  EXPECT_TRUE(cancelled.follow_up.done_);
+  EXPECT_EQ(ARES_SUCCESS, cancelled.follow_up.status_);
+  EXPECT_EQ(1, created);
+}
+
+static void DeferredCancelChannelCallback(void *arg, ares_status_t status,
+                                          size_t                   timeouts,
+                                          const ares_dns_record_t *dnsrec)
+{
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS, status);
+  ares_cancel(static_cast<ares_channel_t *>(arg));
+}
+
+// The same with ares_cancel() called from a callback.  The cancelled lookup's
+// callback runs only after that callback returns, and the connection must
+// still be open for the lookup it starts.
+TEST_P(MockDeferredCallbackTest, FollowUpFromNestedCancelReusesConnection)
+{
+  Answer("www.google.com");
+  Answer("late.example.com");
+
+  int created = 0;
+  ares_set_socket_callback(channel_, CountSocketCreate, &created);
+
+  // Never answered, so it is still outstanding when it is cancelled.
+  DeferredFollowUpArg cancelled;
+  cancelled.channel = channel_;
+  cancelled.status  = ARES_SUCCESS;
+  ares_query_dnsrec(channel_, "never.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, DeferredFollowUpCallback, &cancelled,
+                    NULL);
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    DeferredCancelChannelCallback, channel_, NULL);
+  Process();
+
+  EXPECT_EQ(ARES_ECANCELLED, cancelled.status);
+  EXPECT_TRUE(cancelled.follow_up.done_);
+  EXPECT_EQ(ARES_SUCCESS, cancelled.follow_up.status_);
+  EXPECT_EQ(1, created);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockDeferredCallbackTest,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+
+#ifndef CARES_SYMBOL_HIDING
+// Every lookup entry point creates one request.  A composite lookup
+// (getaddrinfo, search, gethostbyname, gethostbyaddr, getnameinfo) is one
+// request that owns its wire queries for the life of the lookup, and a lookup
+// answered without the network creates a request too, completed through the
+// deferred path like any other.  The exception is a getnameinfo result that
+// needs no DNS, which at the top level is delivered without a request.
+
+struct EntryResult {
+  explicit EntryResult(ares_channel_t *chan)
+    : channel(chan), calls(0), status(-1), requests(0), queries(0),
+      events(nullptr), restart(nullptr)
+  {
+  }
+
+  ares_channel_t           *channel;
+  int                       calls;
+  int                       status;
+  // Name or address the callback reported, if any.
+  std::string               node;
+  // Service getnameinfo reported, if any.
+  std::string               service;
+  // Channel state as the callback saw it: registered requests, and wire
+  // queries still outstanding or waiting for their continuation.
+  size_t                    requests;
+  size_t                    queries;
+  // When set, the callback logs itself here.
+  std::vector<std::string> *events;
+  // When set, the callback calls it on every call, to start a lookup again.
+  void (*restart)(EntryResult *r);
+};
+
+static void EntryRecord(EntryResult *r, int status, const char *node)
+{
+  r->calls++;
+  r->status   = status;
+  r->node     = node ? node : "";
+  r->requests = ares_htable_u64vp_num_keys(r->channel->requests_by_id);
+  r->queries =
+    ares_llist_len(r->channel->all_queries) + ares_llist_len(r->channel->steps);
+  if (r->events != nullptr) {
+    r->events->push_back(std::string("inner:") + ares_strerror(status));
+  }
+  if (r->restart != nullptr) {
+    r->restart(r);
+  }
+}
+
+static void EntryAddrInfoCallback(void *arg, int status, int timeouts,
+                                  struct ares_addrinfo *ai)
+{
+  (void)timeouts;
+  EntryRecord(static_cast<EntryResult *>(arg), status,
+              (ai != nullptr && ai->nodes != nullptr) ? "addrinfo" : nullptr);
+  ares_freeaddrinfo(ai);
+}
+
+static void EntryHostCallback(void *arg, int status, int timeouts,
+                              struct hostent *host)
+{
+  std::string name;
+  (void)timeouts;
+  if (host != nullptr) {
+    name = HostEnt(host).name_;
+  }
+  EntryRecord(static_cast<EntryResult *>(arg), status,
+              host != nullptr ? name.c_str() : nullptr);
+}
+
+static void EntryNameInfoCallback(void *arg, int status, int timeouts,
+                                  char *node, char *service)
+{
+  EntryResult *r = static_cast<EntryResult *>(arg);
+  (void)timeouts;
+  r->service = service ? service : "";
+  EntryRecord(r, status, node);
+}
+
+static void EntrySearchCallback(void *arg, int status, int timeouts,
+                                unsigned char *abuf, int alen)
+{
+  (void)timeouts;
+  (void)abuf;
+  (void)alen;
+  EntryRecord(static_cast<EntryResult *>(arg), status, nullptr);
+}
+
+static void EntrySearchDnsrecCallback(void *arg, ares_status_t status,
+                                      size_t                   timeouts,
+                                      const ares_dns_record_t *dnsrec)
+{
+  (void)timeouts;
+  (void)dnsrec;
+  EntryRecord(static_cast<EntryResult *>(arg), (int)status, nullptr);
+}
+
+static void EntrySockaddr(const char *addr, unsigned short port,
+                          struct sockaddr_in *sin)
+{
+  memset(sin, 0, sizeof(*sin));
+  sin->sin_family = AF_INET;
+  sin->sin_port   = htons(port);
+  EXPECT_EQ(1, ares_inet_pton(AF_INET, addr, &sin->sin_addr));
+}
+
+static void EntryAddrInfo(EntryResult *r, const char *name, const char *service,
+                          int family)
+{
+  struct ares_addrinfo_hints hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = family;
+  ares_getaddrinfo(r->channel, name, service, &hints, EntryAddrInfoCallback, r);
+}
+
+static void EntryHostByAddr(EntryResult *r, const char *addr)
+{
+  struct in_addr in;
+  EXPECT_EQ(1, ares_inet_pton(AF_INET, addr, &in));
+  ares_gethostbyaddr(r->channel, &in, (int)sizeof(in), AF_INET,
+                     EntryHostCallback, r);
+}
+
+static void EntryNameInfo(EntryResult *r, const char *addr, unsigned short port,
+                          int flags)
+{
+  struct sockaddr_in sin;
+  EntrySockaddr(addr, port, &sin);
+  ares_getnameinfo(r->channel, (const struct sockaddr *)&sin,
+                   (ares_socklen_t)sizeof(sin), flags, EntryNameInfoCallback,
+                   r);
+}
+
+// Lookups that need the network.  The names are answered by
+// MockEntryRequestTest::Answer().
+static void StartNetAddrInfo(EntryResult *r)
+{
+  EntryAddrInfo(r, "www", nullptr, AF_UNSPEC);
+}
+
+static void StartNetHostByName(EntryResult *r)
+{
+  ares_gethostbyname(r->channel, "www", AF_INET, EntryHostCallback, r);
+}
+
+static void StartNetSearch(EntryResult *r)
+{
+  ares_search(r->channel, "www", ARES_CLASS_IN, ARES_REC_TYPE_A,
+              EntrySearchCallback, r);
+}
+
+static void StartNetSearchDnsrec(EntryResult *r)
+{
+  ares_dns_record_t *dnsrec = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create_query(&dnsrec, "www", ARES_CLASS_IN,
+                                         ARES_REC_TYPE_A, 0, ARES_FLAG_RD, 0));
+  ares_search_dnsrec(r->channel, dnsrec, EntrySearchDnsrecCallback, r);
+  ares_dns_record_destroy(dnsrec);
+}
+
+static void StartNetHostByAddr(EntryResult *r)
+{
+  EntryHostByAddr(r, "10.0.0.3");
+}
+
+static void StartNetNameInfo(EntryResult *r)
+{
+  EntryNameInfo(r, "10.0.0.3", 0, ARES_NI_NAMEREQD);
+}
+
+// Lookups answered without the network: numeric addresses, the hosts file
+// (EntryHostsFile, which has 10.0.0.1 hosts.example.com) and input errors.
+static void StartNumericAddrInfo(EntryResult *r)
+{
+  EntryAddrInfo(r, "10.1.2.3", nullptr, AF_INET);
+}
+
+static void StartHostsAddrInfo(EntryResult *r)
+{
+  EntryAddrInfo(r, "hosts.example.com", nullptr, AF_INET);
+}
+
+static void StartServiceAddrInfo(EntryResult *r)
+{
+  EntryAddrInfo(r, nullptr, "80", AF_INET);
+}
+
+static void StartBadFamilyAddrInfo(EntryResult *r)
+{
+  EntryAddrInfo(r, "www", nullptr, 12345);
+}
+
+static void StartNumericHostByName(EntryResult *r)
+{
+  ares_gethostbyname(r->channel, "10.1.2.3", AF_INET, EntryHostCallback, r);
+}
+
+static void StartHostsHostByName(EntryResult *r)
+{
+  ares_gethostbyname(r->channel, "hosts.example.com", AF_INET,
+                     EntryHostCallback, r);
+}
+
+static void StartHostsHostByAddr(EntryResult *r)
+{
+  EntryHostByAddr(r, "10.0.0.1");
+}
+
+static void StartBadFamilyHostByAddr(EntryResult *r)
+{
+  struct in_addr in;
+  memset(&in, 0, sizeof(in));
+  ares_gethostbyaddr(r->channel, &in, (int)sizeof(in), 12345, EntryHostCallback,
+                     r);
+}
+
+static void StartNumericNameInfo(EntryResult *r)
+{
+  EntryNameInfo(r, "10.1.2.3", 8080,
+                ARES_NI_LOOKUPHOST | ARES_NI_NUMERICHOST |
+                  ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICSERV);
+}
+
+static void StartHostsNameInfo(EntryResult *r)
+{
+  EntryNameInfo(r, "10.0.0.1", 0, ARES_NI_NAMEREQD);
+}
+
+static void StartServiceNameInfo(EntryResult *r)
+{
+  EntryNameInfo(r, "10.0.0.1", 53, ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICSERV);
+}
+
+static void StartBadSockaddrNameInfo(EntryResult *r)
+{
+  struct sockaddr_in sin;
+  EntrySockaddr("10.0.0.1", 0, &sin);
+  ares_getnameinfo(r->channel, (const struct sockaddr *)&sin, 1, 0,
+                   EntryNameInfoCallback, r);
+}
+
+static void StartBadFlagsNameInfo(EntryResult *r)
+{
+  EntryNameInfo(r, "10.0.0.1", 0, ARES_NI_NUMERICHOST | ARES_NI_NAMEREQD);
+}
+
+static void StartOnionSearch(EntryResult *r)
+{
+  ares_search(r->channel, "x.onion", ARES_CLASS_IN, ARES_REC_TYPE_A,
+              EntrySearchCallback, r);
+}
+
+struct EntryKind {
+  const char *name;
+  void (*start)(EntryResult *r);
+  int         status;
+  const char *node;
+};
+
+static const EntryKind entry_net_kinds[] = {
+  { "getaddrinfo",   StartNetAddrInfo,     ARES_SUCCESS, "addrinfo"        },
+  { "gethostbyname", StartNetHostByName,   ARES_SUCCESS, "www.second.org"  },
+  { "search",        StartNetSearch,       ARES_SUCCESS, ""                },
+  { "search_dnsrec", StartNetSearchDnsrec, ARES_SUCCESS, ""                },
+  { "gethostbyaddr", StartNetHostByAddr,   ARES_SUCCESS, "ptr.example.com" },
+  { "getnameinfo",   StartNetNameInfo,     ARES_SUCCESS, "ptr.example.com" },
+};
+
+static const EntryKind entry_sync_kinds[] = {
+  { "getaddrinfo-numeric",     StartNumericAddrInfo,     ARES_SUCCESS,   "addrinfo" },
+  { "getaddrinfo-hosts",       StartHostsAddrInfo,       ARES_SUCCESS,   "addrinfo" },
+  { "getaddrinfo-service",     StartServiceAddrInfo,     ARES_SUCCESS,   "addrinfo" },
+  { "getaddrinfo-badfamily",   StartBadFamilyAddrInfo,   ARES_ENOTIMP,   ""         },
+  { "gethostbyname-numeric",   StartNumericHostByName,   ARES_SUCCESS,   "10.1.2.3" },
+  { "gethostbyname-hosts",     StartHostsHostByName,     ARES_SUCCESS,
+   "hosts.example.com"                                                              },
+  { "gethostbyaddr-hosts",     StartHostsHostByAddr,     ARES_SUCCESS,
+   "hosts.example.com"                                                              },
+  { "gethostbyaddr-badfamily", StartBadFamilyHostByAddr, ARES_ENOTIMP,   ""         },
+  { "getnameinfo-numeric",     StartNumericNameInfo,     ARES_SUCCESS,   "10.1.2.3" },
+  { "getnameinfo-hosts",       StartHostsNameInfo,       ARES_SUCCESS,
+   "hosts.example.com"                                                              },
+  { "getnameinfo-service",     StartServiceNameInfo,     ARES_SUCCESS,   ""         },
+  { "getnameinfo-badsockaddr", StartBadSockaddrNameInfo, ARES_ENOTIMP,   ""         },
+  { "search-onion",            StartOnionSearch,         ARES_ENOTFOUND, ""         },
+  { "getnameinfo-badflags",    StartBadFlagsNameInfo,    ARES_EBADFLAGS, ""         },
+};
+
+// getnameinfo results that need no DNS.  At the top level they use no request
+// ID: they are delivered before the call returns without a request.
+static bool EntryAnsweredWithoutRequest(const EntryKind *kind)
+{
+  return kind->start == StartNumericNameInfo ||
+         kind->start == StartServiceNameInfo ||
+         kind->start == StartBadSockaddrNameInfo ||
+         kind->start == StartBadFlagsNameInfo;
+}
+
+// The service getnameinfo reports for a kind, "" for every other entry point.
+static const char *EntryExpectedService(const EntryKind *kind)
+{
+  if (kind->start == StartNumericNameInfo) {
+    return "8080";
+  }
+  if (kind->start == StartServiceNameInfo) {
+    return "53";
+  }
+  return "";
+}
+
+// Server actions for MockEntryRequestTest
+ACTION_P(SampleRequests, test)
+{
+  test->TakeSample();
+}
+
+ACTION_P(StartCanceller, test)
+{
+  test->StartCancellerQuery();
+}
+
+// Creates the hosts file before the channel that reads it.
+class EntryHostsFile {
+public:
+  EntryHostsFile() : hosts_("10.0.0.1 hosts.example.com\n10.0.0.2 foo\n")
+  {
+  }
+
+protected:
+  TempFile hosts_;
+};
+
+class MockEntryRequestTest
+  : public EntryHostsFile,
+    public MockChannelOptsTest,
+    public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  explicit MockEntryRequestTest(const char *lookups = "fb")
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          FillOptions(&opts_, hosts_.filename(), lookups),
+                          ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS),
+      sample_id_(0), canceller_(nullptr), canceller_result_(false)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts,
+                                          const char          *hosts,
+                                          const char          *lookups)
+  {
+    memset(opts, 0, sizeof(*opts));
+    opts->hosts_path = const_cast<char *>(hosts);
+    opts->lookups    = const_cast<char *>(lookups);
+    return opts;
+  }
+
+  // Answers for the lookups that need the network.  "www" is tried as
+  // www.first.com, which does not exist, then as www.second.org.
+  void Answer()
+  {
+    DNSPacket *pkt;
+
+    pkt = Reply("www.first.com", T_A);
+    pkt->set_rcode(NXDOMAIN);
+    pkt = Reply("www.first.com", T_AAAA);
+    pkt->set_rcode(NXDOMAIN);
+    pkt = Reply("www.second.org", T_A);
+    pkt->add_answer(new DNSARR("www.second.org", 100, { 2, 3, 4, 5 }));
+    Reply("www.second.org", T_AAAA);
+    pkt = Reply("3.0.0.10.in-addr.arpa", T_PTR);
+    pkt->add_answer(
+      new DNSPtrRR("3.0.0.10.in-addr.arpa", 100, "ptr.example.com"));
+    pkt = Reply("cancel.example.com", T_A);
+    pkt->add_answer(new DNSARR("cancel.example.com", 100, { 1, 2, 3, 4 }));
+  }
+
+  // An answer the server sends for name and type
+  DNSPacket *Reply(const std::string &name, int type)
+  {
+    DNSPacket *reply = new DNSPacket();
+    reply->set_response().set_aa().add_question(new DNSQuestion(name, type));
+    replies_.push_back(std::unique_ptr<DNSPacket>(reply));
+    ON_CALL(server_, OnRequest(name, type))
+      .WillByDefault(DoAll(SampleRequests(this), SetReply(&server_, reply)));
+    return reply;
+  }
+
+  // Requests as the channel holds them, recorded each time the server gets a
+  // query, while the lookup is between two of its steps.
+  struct Sample {
+    size_t requests;
+    bool   found;
+  };
+
+  void TakeSample()
+  {
+    Sample s;
+    s.requests = ares_htable_u64vp_num_keys(channel_->requests_by_id);
+    s.found    = ares_request_find(channel_, sample_id_) != NULL;
+    samples_.push_back(s);
+  }
+
+  // The server gets the query for name and type, but does not answer it.
+  // Instead it starts a query whose callback calls ares_cancel().
+  void CancelOn(const std::string &name, int type)
+  {
+    ON_CALL(server_, OnRequest(name, type)).WillByDefault(StartCanceller(this));
+  }
+
+  static void CancellingCallback(void *arg, ares_status_t status,
+                                 size_t                   timeouts,
+                                 const ares_dns_record_t *dnsrec)
+  {
+    MockEntryRequestTest *test = static_cast<MockEntryRequestTest *>(arg);
+    (void)timeouts;
+    (void)dnsrec;
+    test->canceller_result_ = (status == ARES_SUCCESS);
+    ares_cancel(test->channel_);
+  }
+
+  void StartCancellerQuery()
+  {
+    if (canceller_ != nullptr) {
+      return;
+    }
+    canceller_ = channel_;
+    ares_query_dnsrec(channel_, "cancel.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, CancellingCallback, this, NULL);
+  }
+
+  std::vector<std::unique_ptr<DNSPacket>> replies_;
+  std::vector<Sample>                     samples_;
+  ares_uint64_t                           sample_id_;
+  ares_channel_t                         *canceller_;
+  bool                                    canceller_result_;
+
+private:
+  struct ares_options opts_;
+};
+
+// The same, with DNS tried before the hosts file, so a gethostbyaddr lookup
+// has the hosts file left to try while its query is outstanding.
+class MockEntryRequestDnsFirstTest : public MockEntryRequestTest {
+public:
+  MockEntryRequestDnsFirstTest() : MockEntryRequestTest("bf")
+  {
+  }
+};
+
+// AC: each entry point registers exactly one request for the whole lookup,
+// however many queries the lookup sends, and the request leaves the table
+// before the callback runs.  No query of the lookup is left by then.
+TEST_P(MockEntryRequestTest, EachEntryPointRegistersOneRequest)
+{
+  Answer();
+
+  for (size_t i = 0; i < sizeof(entry_net_kinds) / sizeof(*entry_net_kinds);
+       i++) {
+    const EntryKind *kind = &entry_net_kinds[i];
+    SCOPED_TRACE(kind->name);
+
+    EntryResult r(channel_);
+    samples_.clear();
+    sample_id_ = channel_->next_request_id;
+    kind->start(&r);
+    EXPECT_EQ(sample_id_ + 1, channel_->next_request_id);
+    EXPECT_NE((void *)NULL, ares_request_find(channel_, sample_id_));
+    EXPECT_EQ((size_t)1, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+
+    Process();
+    EXPECT_EQ(1, r.calls);
+    EXPECT_EQ(kind->status, r.status);
+    EXPECT_EQ(std::string(kind->node), r.node);
+    /* No request for any step of the lookup */
+    EXPECT_EQ(sample_id_ + 1, channel_->next_request_id);
+    EXPECT_EQ((size_t)0, r.requests);
+    EXPECT_EQ((size_t)0, r.queries);
+    EXPECT_EQ((void *)NULL, ares_request_find(channel_, sample_id_));
+
+    EXPECT_FALSE(samples_.empty());
+    for (size_t j = 0; j < samples_.size(); j++) {
+      EXPECT_EQ((size_t)1, samples_[j].requests) << "query " << j;
+      EXPECT_TRUE(samples_[j].found) << "query " << j;
+    }
+  }
+}
+
+// AC: lookups answered without the network create a request too, except
+// getnameinfo results that need no DNS.  At the top level the callback runs
+// before the call returns.
+TEST_P(MockEntryRequestTest, SyncResultsCreateRequest)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  for (size_t i = 0; i < sizeof(entry_sync_kinds) / sizeof(*entry_sync_kinds);
+       i++) {
+    const EntryKind *kind = &entry_sync_kinds[i];
+    SCOPED_TRACE(kind->name);
+
+    EntryResult   r(channel_);
+    ares_uint64_t id = channel_->next_request_id;
+    kind->start(&r);
+    EXPECT_EQ(1, r.calls);
+    EXPECT_EQ(kind->status, r.status);
+    EXPECT_EQ(std::string(kind->node), r.node);
+    EXPECT_EQ(std::string(EntryExpectedService(kind)), r.service);
+    EXPECT_EQ(id + (EntryAnsweredWithoutRequest(kind) ? 0 : 1),
+              channel_->next_request_id);
+    EXPECT_EQ((size_t)0, r.requests);
+    EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  }
+}
+
+struct EntryOuterArg {
+  EntryResult     *inner;
+  const EntryKind *kind;
+  ares_uint64_t    ids_used;
+};
+
+static void EntryOuterCallback(void *arg, ares_status_t status, size_t timeouts,
+                               const ares_dns_record_t *dnsrec)
+{
+  EntryOuterArg *outer = static_cast<EntryOuterArg *>(arg);
+  EntryResult   *inner = outer->inner;
+  ares_uint64_t  id    = inner->channel->next_request_id;
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS, status);
+  inner->events->push_back("outer-begin");
+  outer->kind->start(inner);
+  outer->ids_used = inner->channel->next_request_id - id;
+  inner->events->push_back(inner->calls ? "returned-after-inner" : "returned");
+  inner->events->push_back("outer-end");
+}
+
+// AC: a lookup answered without the network, started from inside a callback,
+// has its callback run after that callback returns, not inline from inside
+// the call that started it.
+TEST_P(MockEntryRequestTest, SyncResultsFromCallbackRunAfterIt)
+{
+  Answer();
+
+  for (size_t i = 0; i < sizeof(entry_sync_kinds) / sizeof(*entry_sync_kinds);
+       i++) {
+    const EntryKind *kind = &entry_sync_kinds[i];
+    SCOPED_TRACE(kind->name);
+
+    std::vector<std::string> events;
+    EntryResult              inner(channel_);
+    EntryOuterArg            outer = { &inner, kind, 0 };
+    inner.events                   = &events;
+    ares_query_dnsrec(channel_, "cancel.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, EntryOuterCallback, &outer, NULL);
+    Process();
+
+    std::vector<std::string> expected;
+    expected.push_back("outer-begin");
+    expected.push_back("returned");
+    expected.push_back("outer-end");
+    expected.push_back(std::string("inner:") + ares_strerror(kind->status));
+    EXPECT_EQ(expected, events);
+    EXPECT_EQ(1, inner.calls);
+    EXPECT_EQ(std::string(kind->node), inner.node);
+    EXPECT_EQ(std::string(EntryExpectedService(kind)), inner.service);
+    EXPECT_EQ((ares_uint64_t)1, outer.ids_used);
+  }
+}
+
+// AC: ares_cancel() from a callback while a composite lookup is part-way
+// through, with steps still to come, ends the lookup exactly once with
+// ARES_ECANCELLED.  None of its remaining steps runs: the search name after
+// the one in flight is never queried, and gethostbyaddr does not fall back to
+// the hosts file, which has an entry for the address.
+TEST_P(MockEntryRequestDnsFirstTest, CancelFromCallbackMidLookup)
+{
+  struct Case {
+    const char *name;
+    void (*start)(EntryResult *r);
+    const char *cancel_name;
+    int         cancel_type;
+  };
+
+  static const Case cases[] = {
+    /* AAAA is outstanding, A is answered */
+    { "getaddrinfo",   StartNetAddrInfo,     "www.first.com",         T_AAAA },
+    /* The first name is answered NXDOMAIN, more names follow the second */
+    { "gethostbyname", StartNetHostByName,   "www.second.org",        T_A    },
+    { "search",        StartNetSearch,       "www.second.org",        T_A    },
+    /* The hosts file comes after DNS */
+    { "gethostbyaddr", StartHostsHostByAddr, "1.0.0.10.in-addr.arpa", T_PTR  },
+    { "getnameinfo",   StartHostsNameInfo,   "1.0.0.10.in-addr.arpa", T_PTR  },
+  };
+
+  Answer();
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_))
+    .Times(testing::AnyNumber());
+  EXPECT_CALL(server_, OnRequest("www.third.gov", testing::_)).Times(0);
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+    SCOPED_TRACE(cases[i].name);
+    canceller_        = nullptr;
+    canceller_result_ = false;
+    CancelOn(cases[i].cancel_name, cases[i].cancel_type);
+
+    EntryResult r(channel_);
+    cases[i].start(&r);
+    Process();
+
+    EXPECT_TRUE(canceller_result_);
+    EXPECT_EQ(1, r.calls);
+    EXPECT_EQ(ARES_ECANCELLED, r.status);
+    EXPECT_EQ(std::string(""), r.node);
+    EXPECT_EQ((size_t)0, r.requests);
+    EXPECT_EQ((size_t)0, r.queries);
+
+    /* Restore the answer for the next case */
+    Answer();
+  }
+}
+
+// AC: ares_cancel() ends composite lookups whose later steps have not been
+// started yet.  Each callback runs once, and the lookup leaves no query
+// behind.
+TEST_P(MockEntryRequestDnsFirstTest, CancelEndsLookupsWithStepsToCome)
+{
+  Answer();
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_))
+    .Times(testing::AnyNumber());
+  EXPECT_CALL(server_, OnRequest("www.second.org", testing::_)).Times(0);
+  EXPECT_CALL(server_, OnRequest("www.third.gov", testing::_)).Times(0);
+
+  std::vector<std::unique_ptr<EntryResult>> results;
+  for (size_t i = 0; i < sizeof(entry_net_kinds) / sizeof(*entry_net_kinds);
+       i++) {
+    results.push_back(std::unique_ptr<EntryResult>(new EntryResult(channel_)));
+    entry_net_kinds[i].start(results.back().get());
+  }
+  ares_cancel(channel_);
+
+  EXPECT_EQ((size_t)0, ares_llist_len(channel_->all_queries));
+  EXPECT_EQ((size_t)0, ares_llist_len(channel_->steps));
+  EXPECT_EQ((size_t)0, ares_htable_szvp_num_keys(channel_->queries_by_qid));
+  for (size_t i = 0; i < results.size(); i++) {
+    SCOPED_TRACE(entry_net_kinds[i].name);
+    EXPECT_EQ(1, results[i]->calls);
+    EXPECT_EQ(ARES_ECANCELLED, results[i]->status);
+    EXPECT_EQ((size_t)0, results[i]->queries);
+  }
+  Process();
+}
+
+// AC: ares_destroy() ends composite lookups whose later steps have not been
+// started yet, each exactly once.  A callback that starts its lookup again on
+// every call is refused once; the lookup it starts from that refusal is
+// refused without a callback, and leaves nothing behind (checked by the leak
+// checkers).
+TEST_P(MockEntryRequestDnsFirstTest, DestroyEndsLookupsWithStepsToCome)
+{
+  const size_t nkinds = sizeof(entry_net_kinds) / sizeof(*entry_net_kinds);
+
+  std::vector<std::unique_ptr<EntryResult>> results;
+  for (size_t i = 0; i < nkinds; i++) {
+    results.push_back(std::unique_ptr<EntryResult>(new EntryResult(channel_)));
+    entry_net_kinds[i].start(results.back().get());
+    results.back()->restart = entry_net_kinds[i].start;
+  }
+
+  ares_destroy(channel_);
+  channel_ = nullptr; /* destroyed here, don't let the fixture repeat it */
+
+  for (size_t i = 0; i < nkinds; i++) {
+    SCOPED_TRACE(entry_net_kinds[i].name);
+    /* The lookup, then the refusal of the one started again */
+    EXPECT_EQ(2, results[i]->calls);
+    EXPECT_EQ(ARES_EDESTRUCTION, results[i]->status);
+  }
+}
+
+// Socket functions that call ares_cancel() when a socket is connected to port
+// 0.  The queries go to the mock server's port; only sorting the addresses of
+// a getaddrinfo result (RFC 6724) connects to the port of the result, 0 when
+// no service is given.
+struct EntrySortCanceller {
+  ares_channel_t                 *channel;
+  struct ares_socket_functions_ex defaults;
+  int                             cancels;
+};
+
+static int EntrySortCancelConnect(ares_socket_t          sock,
+                                  const struct sockaddr *address,
+                                  ares_socklen_t         address_len,
+                                  unsigned int flags, void *user_data)
+{
+  EntrySortCanceller *c = static_cast<EntrySortCanceller *>(user_data);
+  unsigned short      port =
+    (address->sa_family == AF_INET)
+      ? ((const struct sockaddr_in *)(const void *)address)->sin_port
+      : ((const struct sockaddr_in6 *)(const void *)address)->sin6_port;
+
+  if (port == 0) {
+    c->cancels++;
+    ares_cancel(c->channel);
+  }
+  /* The default functions take no user data */
+  return c->defaults.aconnect(sock, address, address_len, flags, NULL);
+}
+
+// The application's socket functions run while getaddrinfo sorts its result,
+// after the lookup is answered.  The answer is no longer pending, so an
+// ares_cancel() from there leaves it its result, see ares_cancel(3): exactly
+// one callback, with the addresses.
+TEST_P(MockEntryRequestTest, CancelFromSocketFunctionsWhileSorting)
+{
+  static const EntryKind *kinds[] = {
+    &entry_sync_kinds[1], /* getaddrinfo, hosts file */
+    &entry_net_kinds[0],  /* getaddrinfo, DNS */
+    &entry_sync_kinds[5], /* gethostbyname, hosts file */
+    &entry_net_kinds[1],  /* gethostbyname, DNS */
+  };
+  EntrySortCanceller canceller;
+  canceller.channel  = channel_;
+  canceller.defaults = channel_->sock_funcs;
+  canceller.cancels  = 0;
+
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  funcs.aconnect                        = EntrySortCancelConnect;
+  ares_set_socket_functions_ex(channel_, &funcs, &canceller);
+
+  Answer();
+
+  for (size_t i = 0; i < sizeof(kinds) / sizeof(*kinds); i++) {
+    SCOPED_TRACE(kinds[i]->name);
+    canceller.cancels = 0;
+
+    EntryResult r(channel_);
+    kinds[i]->start(&r);
+    Process();
+
+    /* The sort connected to the address of the result */
+    EXPECT_EQ(1, canceller.cancels);
+    EXPECT_EQ(1, r.calls);
+    EXPECT_EQ(ARES_SUCCESS, r.status);
+    EXPECT_EQ(std::string(kinds[i]->node), r.node);
+    EXPECT_EQ((size_t)0, r.requests);
+    EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+  }
+}
+
+// Records each query the server gets, as name/type
+ACTION_P(EntryRecordQuery, seen)
+{
+  seen->push_back(arg0 + "/" + std::to_string(arg1));
+}
+
+// The search domains are "onion" and "example.com", so "foo" is tried as
+// "foo.onion" first.  The hosts file comes after DNS and has "foo".
+class MockEntryOnionDomainTest
+  : public EntryHostsFile,
+    public MockChannelOptsTest,
+    public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  MockEntryOnionDomainTest()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          FillOptions(&opts_, hosts_.filename()),
+                          ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS |
+                            ARES_OPT_DOMAINS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts,
+                                          const char          *hosts)
+  {
+    static const char *domains[] = { "onion", "example.com" };
+    memset(opts, 0, sizeof(*opts));
+    opts->hosts_path = const_cast<char *>(hosts);
+    opts->lookups    = const_cast<char *>("bf");
+    opts->domains    = const_cast<char **>(domains);
+    opts->ndomains   = 2;
+    return opts;
+  }
+
+  // The server answers name and type with reply, and records the query
+  void Reply(const std::string &name, int type, DNSPacket *reply)
+  {
+    ON_CALL(server_, OnRequest(name, type))
+      .WillByDefault(
+        DoAll(EntryRecordQuery(&seen_), SetReply(&server_, reply)));
+  }
+
+  // The server answers name and type with NXDOMAIN, and records the query
+  void NotFound(const std::string &name, int type)
+  {
+    DNSPacket *reply = new DNSPacket();
+    reply->set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+      new DNSQuestion(name, type));
+    replies_.push_back(std::unique_ptr<DNSPacket>(reply));
+    Reply(name, type, reply);
+  }
+
+  std::vector<std::string>                seen_;
+  std::vector<std::unique_ptr<DNSPacket>> replies_;
+
+private:
+  struct ares_options opts_;
+};
+
+// A name the search domains turn into a ".onion" name is never queried
+// (RFC 7686); getaddrinfo goes on to the next name, and then to the hosts
+// file.
+TEST_P(MockEntryOnionDomainTest, GetAddrInfoSkipsOnionName)
+{
+  NotFound("foo.onion", T_A);
+  NotFound("foo.onion", T_AAAA);
+  NotFound("foo.example.com", T_A);
+  NotFound("foo.example.com", T_AAAA);
+  NotFound("foo", T_A);
+  NotFound("foo", T_AAAA);
+
+  AddrInfoResult             result;
+  struct ares_addrinfo_hints hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  ares_getaddrinfo(channel_, "foo", NULL, &hints, AddrInfoCallback, &result);
+  Process();
+
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  ASSERT_NE(nullptr, result.ai_.get());
+  const struct ares_addrinfo_node *node = result.ai_->nodes;
+  ASSERT_NE(nullptr, node);
+  EXPECT_EQ(nullptr, node->ai_next);
+  ASSERT_EQ(AF_INET, node->ai_family);
+  char addr[INET_ADDRSTRLEN];
+  ares_inet_ntop(
+    AF_INET,
+    &((const struct sockaddr_in *)(const void *)node->ai_addr)->sin_addr, addr,
+    sizeof(addr));
+  EXPECT_EQ(std::string("10.0.0.2"), addr);
+
+  std::vector<std::string> expected;
+  expected.push_back("foo.example.com/" + std::to_string(T_AAAA));
+  expected.push_back("foo.example.com/" + std::to_string(T_A));
+  expected.push_back("foo/" + std::to_string(T_AAAA));
+  expected.push_back("foo/" + std::to_string(T_A));
+  std::sort(expected.begin(), expected.end());
+  std::sort(seen_.begin(), seen_.end());
+  EXPECT_EQ(expected, seen_);
+}
+
+// Characterisation guard: ares_search() goes on past the ".onion" name to the
+// next one.  It does not exercise ares_request_fail_query(): search sends
+// each name with ares_request_send(), which has no ".onion" check, so the
+// server does get the query for "foo.onion", as before lookups had requests.
+// This test does not depend on that.
+TEST_P(MockEntryOnionDomainTest, SearchGoesOnPastOnionName)
+{
+  NotFound("foo.onion", T_A);
+  DNSPacket found;
+  found.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("foo.example.com", T_A))
+    .add_answer(new DNSARR("foo.example.com", 100, { 1, 2, 3, 4 }));
+  Reply("foo.example.com", T_A, &found);
+  NotFound("foo", T_A);
+
+  SearchResult result;
+  ares_search(channel_, "foo", C_IN, T_A, SearchCallback, &result);
+  Process();
+
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  ASSERT_FALSE(seen_.empty());
+  EXPECT_EQ("foo.example.com/" + std::to_string(T_A), seen_.back());
+}
+
+struct EntryNoMemArg {
+  const EntryKind                           *kind;
+  int                                        inline_nomem;
+  std::vector<std::unique_ptr<EntryResult>> *results;
+};
+
+// Fails each allocation of a lookup started from inside a callback in turn.
+static void EntryNoMemOuterCallback(void *arg, ares_status_t status,
+                                    size_t                   timeouts,
+                                    const ares_dns_record_t *dnsrec)
+{
+  EntryNoMemArg  *nomem   = static_cast<EntryNoMemArg *>(arg);
+  ares_channel_t *channel = nullptr;
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS, status);
+
+  for (int ii = 1; ii <= 48; ii++) {
+    EntryResult *r;
+
+    channel = (channel != nullptr) ? channel : nomem->results->front()->channel;
+    nomem->results->push_back(
+      std::unique_ptr<EntryResult>(new EntryResult(channel)));
+    r = nomem->results->back().get();
+
+    ares_uint64_t id = channel->next_request_id;
+    LibraryTest::ClearFails();
+    LibraryTest::SetAllocFail(ii);
+    nomem->kind->start(r);
+    LibraryTest::ClearFails();
+
+    if (r->calls != 0) {
+      // Only a failure to allocate the request runs the callback inline, and
+      // then no request was created.
+      EXPECT_EQ(ARES_ENOMEM, r->status) << "alloc #" << ii;
+      EXPECT_EQ(id, channel->next_request_id) << "alloc #" << ii;
+      nomem->inline_nomem++;
+    }
+  }
+}
+
+// AC: out of memory while starting a composite lookup.  Allocating the
+// request, and the state the entry point keeps for it, fails inline; any
+// later allocation fails through the completion list.  Either way the
+// callback runs exactly once and nothing leaks (checked by the leak checkers).
+TEST_P(MockEntryRequestTest, CompositeOutOfMemory)
+{
+  /* Not search_dnsrec: the test's own query record would fail too */
+  static const EntryKind *kinds[] = {
+    &entry_net_kinds[0],  &entry_net_kinds[1],  &entry_net_kinds[2],
+    &entry_net_kinds[4],  &entry_net_kinds[5],  &entry_sync_kinds[0],
+    &entry_sync_kinds[2], &entry_sync_kinds[4], &entry_sync_kinds[8],
+  };
+  int deferred_nomem = 0;
+
+  Answer();
+
+  for (size_t i = 0; i < sizeof(kinds) / sizeof(*kinds); i++) {
+    SCOPED_TRACE(kinds[i]->name);
+
+    std::vector<std::unique_ptr<EntryResult>> results;
+    /* Placeholder holding the channel for the outer callback */
+    results.push_back(std::unique_ptr<EntryResult>(new EntryResult(channel_)));
+    EntryNoMemArg nomem = { kinds[i], 0, &results };
+    ares_query_dnsrec(channel_, "cancel.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, EntryNoMemOuterCallback, &nomem, NULL);
+    Process();
+
+    EXPECT_GE(nomem.inline_nomem, 1);
+    for (size_t j = 1; j < results.size(); j++) {
+      EXPECT_EQ(1, results[j]->calls) << "alloc #" << j;
+      if (results[j]->status == ARES_ENOMEM) {
+        deferred_nomem++;
+      }
+    }
+    deferred_nomem -= nomem.inline_nomem;
+    EXPECT_EQ((size_t)0, ares_htable_u64vp_num_keys(channel_->requests_by_id));
+    EXPECT_EQ((size_t)0, ares_llist_len(channel_->all_queries));
+  }
+  EXPECT_GE(deferred_nomem, 10);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEntryRequestTest,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEntryRequestDnsFirstTest,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEntryOnionDomainTest,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+#endif /* !CARES_SYMBOL_HIDING */
+
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, NoDNS0x20MockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 

@@ -110,14 +110,34 @@ static void ares_deferred_cb_flush(ares_channel_t *channel)
   }
   channel->deferred_cb_depth++;
 
-  /* Both kinds of deferred notification share this one delivery point.  Loop
-   * rather than calling each once: a socket-state callback may put the library
-   * on a path that queues a server-state notification, and the reverse, and
-   * both belong to this delivery point rather than the next one. */
-  while (ares_array_len(channel->sock_state_queue) > 0 ||
-         ares_array_len(channel->server_state_queue) > 0) {
-    ares_sock_state_dispatch(channel);
-    ares_server_state_dispatch(channel);
+  /* Retries, request completions, the continuations of composite lookups, the
+   * promotion of waiting queries and both kinds of deferred notification
+   * share this one delivery point.  Loop rather than calling each once: any
+   * of these callbacks may put the library on a path that queues another
+   * kind, and that belongs to this delivery point rather than the next one.
+   *
+   * Completions go first.  A lookup callback used to run inline, before any
+   * notification the same call queued, and this keeps that order. */
+  for (;;) {
+    while (ares_llist_len(channel->retries) > 0 ||
+           ares_llist_len(channel->steps) > 0 ||
+           ares_llist_len(channel->completions) > 0 ||
+           ares_request_can_promote(channel) ||
+           ares_array_len(channel->sock_state_queue) > 0 ||
+           ares_array_len(channel->server_state_queue) > 0) {
+      ares_request_dispatch(channel);
+      ares_sock_state_dispatch(channel);
+      ares_server_state_dispatch(channel);
+    }
+
+    /* Close idle connections only now that every callback has run: a lookup
+     * started from one of them reuses a connection that is still open, as it
+     * did when callbacks ran inline.  Closing notifies, so deliver again. */
+    if (!channel->conn_cleanup_pending) {
+      break;
+    }
+    channel->conn_cleanup_pending = ARES_FALSE;
+    ares_check_cleanup_conns(channel);
   }
 
   /* The outermost call is unwinding and the callbacks above have run, so

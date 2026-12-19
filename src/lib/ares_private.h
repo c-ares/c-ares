@@ -50,6 +50,8 @@
 #include "dsa/ares_slist.h"
 #include "ares_htable_strvp.h"
 #include "ares_htable_szvp.h"
+#include "ares_htable_u64vp.h"
+#include "ares_htable_binvp.h"
 #include "ares_htable_asvp.h"
 #include "ares_htable_dict.h"
 #include "ares_htable_vpvp.h"
@@ -145,6 +147,116 @@ W32_FUNC const char *_w32_GetHostsFile(void);
 struct ares_query;
 typedef struct ares_query ares_query_t;
 
+struct ares_request;
+typedef struct ares_request ares_request_t;
+
+/*! Continuation of a composite lookup, run when one of the transactions of its
+ *  request ends.  It runs from the delivery of the completion list, never from
+ *  inside processing, so it may start the lookup's next transaction with
+ *  ares_request_send() or end the request with ares_request_complete().
+ *
+ *  It does not run once its request has ended: ending a request drops the
+ *  transactions whose continuation has not run yet.
+ *
+ *  \param[in] arg       Argument given to ares_request_send().
+ *  \param[in] status    Outcome of the transaction.
+ *  \param[in] timeouts  Number of timeouts the transaction saw.
+ *  \param[in] dnsrec    Response, or NULL.  Borrowed: the transaction may
+ *                       have been shared with other requests, see
+ *                       ares_query_share_t.  Valid until the continuation
+ *                       returns, or, if it ends its request with
+ *                       ares_request_complete_step(), until that request's
+ *                       callback returns.
+ */
+typedef void (*ares_request_step_t)(void *arg, ares_status_t status,
+                                    size_t                   timeouts,
+                                    const ares_dns_record_t *dnsrec);
+
+/*! A transaction that several requests share, because they asked the same
+ *  question at the same time, see ares_query_merge().  Only one query goes on
+ *  the wire.  Every request that shares it has an owner query of its own,
+ *  which carries that request's continuation and never goes on the wire.  The
+ *  wire query is one of these owners, normally the first.
+ *
+ *  The share is allocated when the first request joins, so the end of a
+ *  transaction, and the cancellation of one owner, never allocate.  When the
+ *  transaction ends, every owner gets the same status, timeout count and
+ *  response.  The response is borrowed: the share owns it and frees it with
+ *  itself, once the last owner is done with it. */
+typedef struct {
+  /*! The query on the wire, or NULL once the transaction has ended */
+  ares_query_t      *wire;
+  /*! Owner queries of the requests that share the transaction, oldest first.
+   *  The wire query is one of them.  Empty once the transaction has ended. */
+  ares_llist_t      *owners;
+  /*! Response of the ended transaction, or NULL */
+  ares_dns_record_t *dnsrec;
+  /*! Owners, and holders of the response they handed on, not yet done with
+   *  the share: owner queries, the running continuation and requests waiting
+   *  for their callback.  The share is freed when this drops to 0. */
+  size_t             refs;
+} ares_query_share_t;
+
+/*! A request is the caller-visible unit of one public lookup call.  The channel
+ *  owns it and finds it by its ID in ares_channel_t.requests_by_id.
+ *
+ *  The ID comes from a channel-wide 64-bit counter and is never reused, so an
+ *  ID that is not in the table belongs to a request that has already ended.
+ *  No reference count is needed to tell the two apart.
+ *
+ *  A request owns its transactions (ares_query_t, the wire queries).  A plain
+ *  send or query owns one, and its outcome is the request's outcome.  A
+ *  composite lookup (getaddrinfo, search, gethostbyaddr and the lookups built
+ *  on them) owns several over its life, each with an ares_request_step_t
+ *  continuation that decides what comes next.  Internal chains, such as
+ *  ares_getnameinfo() on top of ares_gethostbyaddr(), share one request.
+ *
+ *  A request ends with ares_request_complete(), which frees every transaction
+ *  it still owns, records the outcome and puts the request on the channel's
+ *  completion list.  Its callback runs later, when the outermost library call
+ *  delivers that list; see ares_deferred_cb_enter(). */
+struct ares_request {
+  ares_channel_t      *channel;
+  ares_uint64_t        id; /*!< Never reused for the life of the channel */
+  /*! Run once at the end.  The user callback, or for a composite lookup a
+   *  function that hands the lookup's result to the user callback and frees
+   *  the lookup's state. */
+  ares_callback_dnsrec callback;
+  void                *arg; /*!< Argument for the callback */
+  /*! Transactions this request owns: on the wire, or ended with their
+   *  continuation still to run.  Empty once the request has ended. */
+  ares_llist_t        *queries;
+  /*! In ares_channel_t.requests while outstanding, then moved to
+   *  ares_channel_t.completions.  Allocated with the request, so completing
+   *  it never allocates. */
+  ares_llist_node_t   *node;
+  /*! Set by ares_request_complete().  The request is waiting for its callback
+   *  and takes no new transactions. */
+  ares_bool_t          ended;
+  /* Outcome recorded on completion and passed to the callback. */
+  ares_status_t        status;
+  size_t               timeouts;
+  /*! Response, or NULL.  Owned, unless share is set. */
+  ares_dns_record_t   *dnsrec;
+  /*! Share that owns dnsrec when it is the response of a shared transaction.
+   *  The request releases it after the callback, see ares_query_share_t. */
+  ares_query_share_t  *share;
+  /*! Refused because the channel is being destroyed.  See
+   *  ares_channel_t.in_shutdown_refusal. */
+  ares_bool_t          shutdown_refusal;
+  /*! A failed-server recovery probe, which no application started.  See
+   *  ares_channel_t.num_probe_requests. */
+  ares_bool_t          probe;
+  /*! Set once one of its transactions has gone on the wire: when the request
+   *  sends one, when it joins a shared transaction that is on the wire or
+   *  waits to be sent again, or when a shared transaction it joined while
+   *  waiting is promoted, which sets it for every owner.  A later transaction
+   *  of the request that has to wait for a slot waits in
+   *  ares_channel_t.queries_followup, ahead of the transactions of requests
+   *  that have not started. */
+  ares_bool_t          active;
+};
+
 /* State to represent a DNS query */
 struct ares_query {
   /* Query ID from qbuf, for faster lookup, and current timeout */
@@ -165,7 +277,47 @@ struct ares_query {
    */
   ares_slist_node_t   *node_queries_by_timeout;
   ares_llist_node_t   *node_queries_to_conn;
+  /*! In ares_channel_t.all_queries until the query ends.  Moves to
+   *  ares_channel_t.retries while the query waits to be sent again, and back
+   *  when it is.  If the query ends with a continuation still to run, it moves
+   *  to ares_channel_t.steps. */
   ares_llist_node_t   *node_all_queries;
+  /*! In ares_request_t.queries of the request that owns this query */
+  ares_llist_node_t   *node_request;
+  /*! In ares_channel_t.queries_waiting or ares_channel_t.queries_followup
+   *  while the query waits for an active slot, NULL otherwise.  A waiting query
+   *  has no query ID and no timeout. */
+  ares_llist_node_t   *node_waiting;
+  /*! A recovery probe, sent to a named server outside the queue limits.  See
+   *  ares_channel_t.num_probes. */
+  ares_bool_t          probe;
+
+  /*! The request this transaction belongs to.  A shared transaction has an
+   *  owner query for each request, see ares_query_share_t. */
+  ares_request_t      *request;
+  /*! Continuation run when this query ends, or NULL if its outcome is the
+   *  outcome of its request. */
+  ares_request_step_t  step;
+  void                *step_arg;
+  /*! Outcome kept for the continuation while the query waits in
+   *  ares_channel_t.steps.  The response is owned, unless share is set. */
+  ares_status_t        step_status;
+  ares_dns_record_t   *step_dnsrec;
+
+  /*! The shared transaction this query is an owner of, or NULL.  Holds a
+   *  reference until the query is freed or hands it on. */
+  ares_query_share_t  *share;
+  /*! In ares_query_share_t.owners until the shared transaction ends */
+  ares_llist_node_t   *node_share;
+  /*! Key under which this query can be joined, in
+   *  ares_channel_t.queries_by_merge_key, or NULL.  Set while the query is a
+   *  transaction that has not ended, see ares_query_merge(). */
+  unsigned char       *merge_key;
+  size_t               merge_key_len;
+
+  /*! Server to send the query to again, or NULL for normal selection.  Only
+   *  set while the query is in ares_channel_t.retries. */
+  ares_server_t       *retry_server;
 
   /* connection handle query is associated with */
   ares_conn_t         *conn;
@@ -173,17 +325,17 @@ struct ares_query {
   /* Query */
   ares_dns_record_t   *query;
 
-  ares_callback_dnsrec callback;
-  void                *arg;
-
   /* Query status */
   size_t        try_count; /* Number of times we tried this query already. */
   size_t        cookie_try_count; /* Attempt count for cookie resends */
   ares_bool_t   using_tcp;
   ares_status_t error_status;
   size_t        timeouts;   /* number of timeouts we saw for this request */
-  ares_bool_t   no_retries; /* do not perform any additional retries, this is
-                             * set when a query is to be canceled */
+  /*! Do not perform any additional retries for this query's request.  Set
+   *  for recovery probes, and when getaddrinfo no longer needs the answer.
+   *  A shared transaction retries while one of its owners wants it to, see
+   *  ares_query_retry_wanted(). */
+  ares_bool_t   no_retries;
 };
 
 struct apattern {
@@ -245,14 +397,75 @@ struct ares_channeldata {
 
   /* All active queries in a single list */
   ares_llist_t        *all_queries;
-  /* Queries currently being cancelled */
-  ares_llist_t        *queries_being_cancelled;
   /* Queries bucketed by qid, for quickly dispatching DNS responses: */
   ares_htable_szvp_t  *queries_by_qid;
 
   /*! Monotonic source for ares_query_t.serial.  Never reused for the life of
    *  the channel, so a recycled query id cannot impersonate an older query. */
   size_t               query_serial;
+
+  /*! Queries waiting for an active slot, oldest first.  Promoted by
+   *  ares_request_promote() from the outermost ares_deferred_cb_leave(), once
+   *  queries_followup is empty. */
+  ares_llist_t        *queries_waiting;
+  /*! Waiting queries of requests that are already active, see
+   *  ares_request_t.active, oldest first.  Promoted before queries_waiting, so
+   *  the next step of a lookup in progress does not wait behind the whole
+   *  backlog.  Together with queries_waiting, these count against
+   *  queue_max_pending. */
+  ares_llist_t        *queries_followup;
+  /*! Queries to send again, oldest first.  Answer, timeout and
+   *  connection-close processing only record a retry here, see
+   *  ares_requeue_query().  ares_request_dispatch() sends them from the
+   *  outermost ares_deferred_cb_leave(), except that the first send of a query
+   *  sends that query's own retries before it returns, see
+   *  ares_query_resend().  Such a query keeps its query ID, and so its active
+   *  slot, while it waits. */
+  ares_llist_t        *retries;
+  /*! Maximum number of queries on the wire, recovery probes excluded.  0 means
+   *  unlimited. */
+  size_t               queue_max_active;
+  /*! Maximum number of queries in queries_waiting and queries_followup
+   *  together.  0 means unlimited. */
+  size_t               queue_max_pending;
+  /*! Whether identical queries share a transaction.  Set by
+   *  ares_set_query_queue_options(); on by default. */
+  ares_bool_t          queue_merge;
+  /*! Transactions that a new request can join, bucketed by merge key, see
+   *  ares_query_merge(). */
+  ares_htable_binvp_t *queries_by_merge_key;
+  /*! Part of every merge key.  Changing the server list and ares_reinit()
+   *  advance it, so no new request joins a transaction started before. */
+  size_t               merge_generation;
+  /*! Response of the continuation that is running, and the share that owns
+   *  it, or NULL.  See ares_request_complete_step(). */
+  ares_dns_record_t   *step_dnsrec;
+  ares_query_share_t  *step_share;
+  /*! Recovery probes holding a query ID.  A query holds an ID in
+   *  queries_by_qid exactly while it is on the wire, so the queries that hold
+   *  an active slot are the keys of that table minus these. */
+  size_t               num_probes;
+  /*! Recovery probe requests that are outstanding or whose completion is not
+   *  delivered yet.  They are in requests_by_id, then in completions, like any
+   *  request, so the requests an application started are the keys of that
+   *  table plus the completions minus these.  See ares_request_num_app(). */
+  size_t               num_probe_requests;
+
+  /*! Outstanding requests bucketed by ID. */
+  ares_htable_u64vp_t *requests_by_id;
+  /*! Outstanding requests, oldest first.  Holds each request's list node until
+   *  the request completes. */
+  ares_llist_t        *requests;
+  /*! Queries of outstanding requests that have ended with a continuation
+   *  still to run, oldest first.  Run before the completions by the outermost
+   *  ares_deferred_cb_leave(), see ares_request_step_t. */
+  ares_llist_t        *steps;
+  /*! Completed requests whose callbacks have not run yet, in completion
+   *  order.  Delivered by the outermost ares_deferred_cb_leave(). */
+  ares_llist_t        *completions;
+  /*! ID given to the next request.  Starts at 1 and only increases, so an ID
+   *  is never reused for the life of the channel. */
+  ares_uint64_t        next_request_id;
 
   /* Queries bucketed by timeout, for quickly handling timeouts: */
   ares_slist_t        *queries_by_timeout;
@@ -275,6 +488,10 @@ struct ares_channeldata {
    *  zero.  Shared by every deferred callback kind rather than one counter
    *  per kind, so the delivery rule exists in exactly one place. */
   size_t               deferred_cb_depth;
+  /*! Close idle connections once the outermost region has delivered its
+   *  callbacks, so a lookup started from one of them can still reuse a
+   *  connection.  See ares_deferred_cb_leave(). */
+  ares_bool_t          conn_cleanup_pending;
 
   /*! Servers and connections that have been unlinked from every lookup
    *  structure but not yet freed, because a library call was in progress and
@@ -353,23 +570,80 @@ struct ares_channeldata {
    * sure we don't take action. */
   ares_bool_t                         sys_up;
 
-  /*! Set while ares_send_nolock() is running the refusal notification for a
-   *  channel being destroyed.  Bounds the recursion at one frame when the
-   *  application's callback responds by starting another lookup. */
+  /*! Set while the callback of a request refused because the channel is
+   *  being destroyed runs.  ares_request_start() refuses a request made from
+   *  inside that callback without another notification, so a callback that
+   *  responds to the refusal by starting another lookup cannot loop. */
   ares_bool_t                         in_shutdown_refusal;
 };
 
 /* Does the domain end in ".onion" or ".onion."? Case-insensitive. */
 ares_bool_t ares_is_onion_domain(const char *name);
 
-/* Returns one of the normal ares status codes like ARES_SUCCESS */
-ares_status_t ares_send_query(ares_server_t *requested_server /* Optional */,
+/*! Send a query that holds a query ID: pick the server, write the query to a
+ *  connection and start its timeout.  A failure that leaves tries ends in a
+ *  retry recorded with ares_requeue_query(), so nothing is sent again from
+ *  here.  Runs the application's socket functions.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region, and never from
+ *  answer, timeout or connection-close processing.
+ *
+ *  \param[in] requested_server  Server to use, or NULL for normal selection.
+ *  \param[in] query             Query to send.
+ *  \param[in] now               Current time.
+ *  \return ARES_SUCCESS if the query is on the wire or waits to be sent
+ *          again.  Otherwise it has ended, or a reentrant call freed it, and
+ *          must not be touched.
+ */
+ares_status_t ares_send_query(ares_server_t *requested_server,
                               ares_query_t *query, const ares_timeval_t *now);
-ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
-                                 ares_status_t      status,
+
+/*! Record the outcome of a failed try.  If the query has tries left, take it
+ *  off its connection and record a retry in ares_channel_t.retries, sent
+ *  again later with normal server selection, never from inside the processing
+ *  that failed.  The query keeps its query ID, and so its active slot.
+ *  Otherwise end it with its error.  For a shared transaction, see
+ *  ares_query_retry_wanted().  Never sends and never allocates.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in] query          Query that failed.
+ *  \param[in] status         Why it failed, kept as its error.  ARES_SUCCESS
+ *                            keeps the error it already has.
+ *  \param[in] inc_try_count  Whether this counts as a try.
+ *  \param[in] dnsrec         Response that caused the failure, or NULL.
+ *                            Ownership is taken.
+ *  \return ARES_SUCCESS if a retry was recorded, ARES_ETIMEOUT if the query
+ *          ended.
+ */
+ares_status_t ares_requeue_query(ares_query_t *query, ares_status_t status,
                                  ares_bool_t        inc_try_count,
-                                 ares_dns_record_t *dnsrec,
-                                 ares_array_t     **requeue);
+                                 ares_dns_record_t *dnsrec);
+
+/*! Is the query the caller captured still the one holding \a qid?
+ *
+ *  A query id is a 16-bit wire value reissued as soon as the query holding it
+ *  is detached, so it names a slot rather than a query, and comparing the
+ *  pointer as well does not help: the replacement is often allocated at the
+ *  address the freed one had.  The serial is a channel-wide counter that is
+ *  never reused.
+ *
+ *  \param[in] channel  Initialized ares channel.  Lock must be held.
+ *  \param[in] qid      Query ID captured from the query.
+ *  \param[in] serial   ares_query_t.serial captured with it.
+ *  \return ARES_TRUE if that query still holds the query ID.
+ */
+ares_bool_t ares_query_is_live(const ares_channel_t *channel,
+                               unsigned short qid, size_t serial);
+
+/*! Send a query from ares_channel_t.retries again.  Called by
+ *  ares_request_dispatch() for the head of the list, and by the first send of
+ *  a query for that query's own retries, wherever it is in the list.  Neither
+ *  runs inside answer, timeout or connection-close processing.
+ *
+ *  \param[in] query  Query in ares_channel_t.retries.
+ */
+void ares_query_resend(ares_query_t *query);
 
 /*! Count the number of labels (dots+1) in a domain */
 size_t ares_name_label_cnt(const char *name);
@@ -400,17 +674,309 @@ void *ares_dnsrec_convert_arg(ares_callback callback, void *arg);
 void ares_dnsrec_convert_cb(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec);
 
-/*! Unlink a query from every list and table that tracks it.
+/*! Take a query off the wire: remove it from its connection, the timeout list
+ *  and the query ID table, and stop new requests joining it.  Its query ID
+ *  can be handed out again afterwards.
  *
- *  Must be called before running application code that could reach the query
- *  again, so a reentrant teardown cannot find it and end it a second time.
- *
- *  \param[in] query  Query to detach.  Safe to call more than once on the
- *                    same query.
+ *  \param[in] query  Query to detach.  Safe to call more than once.
  */
 void ares_detach_query(ares_query_t *query);
 
+/*! Detach and free a transaction, and remove it from its request.
+ *
+ *  If the query is a shared transaction that other requests still own, only
+ *  the ownership of its request is freed, and the transaction goes on for the
+ *  others, see ares_query_share_leave().
+ *
+ *  Does not free the request that owns it, see ares_request_complete().
+ *
+ *  \param[in] query  Query to free.
+ */
 void ares_free_query(ares_query_t *query);
+
+/*! Take one owner out of a shared transaction, before it is freed.  If it is
+ *  the query on the wire and other owners remain, the wire query takes over
+ *  the ownership of one of them and the query that held that ownership leaves
+ *  instead, so the transaction, its query ID and its place in every list carry
+ *  on.  Never allocates.
+ *
+ *  \param[in] query  Query leaving its shared transaction, or a query that is
+ *                    not shared.
+ *  \return the query to free: \a query, or the one that now holds its
+ *          ownership.  It is no longer shared, and no longer on the wire if
+ *          other owners remain.
+ */
+ares_query_t *ares_query_share_leave(ares_query_t *query);
+
+/*! Should a transaction that failed a try retry?  A query that is not shared
+ *  retries unless it asked for no retries.  A shared transaction retries while
+ *  one of its owners wants it to.  Each owner that asked for no retries leaves
+ *  it now and ends with the transaction's error and no response, as its own
+ *  transaction would have.  Never allocates.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in] query  Query on the wire that failed a try, with
+ *                    query->error_status set.
+ *  \return ARES_TRUE if the transaction is to retry.
+ */
+ares_bool_t ares_query_retry_wanted(ares_query_t *query);
+
+/*! Create a request and register it in the channel's request table under a new
+ *  ID.  Also allocates the list node that ares_request_complete() later moves
+ *  to the completion list.
+ *
+ *  This is the one allocation whose failure the caller reports by running the
+ *  callback inline with ARES_ENOMEM, as nothing else exists to defer it with.
+ *
+ *  \param[in] channel   Channel that owns the request.  Lock must be held.
+ *  \param[in] callback  User callback, run once when the request ends.
+ *  \param[in] arg       User argument for the callback.
+ *  \return the request, or NULL on out of memory.  No ID is consumed and no
+ *          channel state changes then.
+ */
+ares_request_t *ares_request_create(ares_channel_t      *channel,
+                                    ares_callback_dnsrec callback, void *arg);
+
+/*! Start the request for a new lookup.  Every lookup starts here, before it
+ *  changes any other channel state.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in]  channel   Channel that owns the request.  Lock must be held.
+ *  \param[in]  callback  User callback.
+ *  \param[in]  arg       User argument for the callback.
+ *  \param[out] request   The new request on success, NULL otherwise.
+ *  \return ARES_SUCCESS when the lookup can go ahead.  Otherwise the lookup
+ *          is over and the callback taken care of:
+ *          - ARES_ENOMEM: the request could not be allocated, and the callback
+ *            has already run, inline, with ARES_ENOMEM.
+ *          - ARES_EDESTRUCTION: the channel is being destroyed.  The refusal
+ *            is delivered through the completion list, or not at all for a
+ *            request made from inside a refusal notification
+ *            (ares_destroy(3)).
+ */
+ares_status_t ares_request_start(ares_channel_t      *channel,
+                                 ares_callback_dnsrec callback, void *arg,
+                                 ares_request_t **request);
+
+/*! Fail a lookup before it started: start a request for it and complete it
+ *  with \a status, so the callback runs from the completion list like any
+ *  other.  ares_request_start() decides instead when it refuses the request.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in] channel   Channel that owns the request.  Lock must be held.
+ *  \param[in] callback  User callback.
+ *  \param[in] arg       User argument for the callback.
+ *  \param[in] status    Status to report.
+ *  \return the status reported to the callback, or the one
+ *          ares_request_start() returned.
+ */
+ares_status_t ares_request_fail(ares_channel_t      *channel,
+                                ares_callback_dnsrec callback, void *arg,
+                                ares_status_t status);
+
+/*! Look up a request by ID.
+ *
+ *  \param[in] channel  Channel that owns the request.  Lock must be held.
+ *  \param[in] id       Request ID.
+ *  \return the request, or NULL if no such request is outstanding.  An ID
+ *          that was issued but whose request has ended is not found.
+ */
+ares_request_t *ares_request_find(const ares_channel_t *channel,
+                                  ares_uint64_t         id);
+
+/*! Count the outstanding requests that an application started: those that
+ *  have not ended, waiting ones included, and those whose callback has not run
+ *  yet.  A request whose callback is running is not counted.  Internal
+ *  recovery probes are not counted.  Constant time.
+ *
+ *  \param[in] channel  Channel that owns the requests.  Lock must be held.
+ *  \return the number of outstanding application requests.
+ */
+size_t ares_request_num_app(const ares_channel_t *channel);
+
+/*! End a request.  Frees every transaction it still owns, so none outlives
+ *  it, removes it from the request table and queues it on the channel's
+ *  completion list.  The callback does not run here; the outermost
+ *  ares_deferred_cb_leave() runs it.  Never allocates, so it cannot fail.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region, at most once per
+ *  request.
+ *
+ *  \param[in] request   Request to end.  Lock must be held.
+ *  \param[in] status    Status for the callback.
+ *  \param[in] timeouts  Timeout count for the callback.
+ *  \param[in] dnsrec    Response for the callback, or NULL.  The request takes
+ *                       ownership and frees it after the callback returns.
+ */
+void ares_request_complete(ares_request_t *request, ares_status_t status,
+                           size_t timeouts, ares_dns_record_t *dnsrec);
+
+/*! End a request, from the continuation that is running, with the response
+ *  that continuation got.  The request keeps that response, which may be
+ *  shared with other requests, until its callback returns.  Otherwise as
+ *  ares_request_complete().
+ *
+ *  \param[in] request   Request to end.  Lock must be held.
+ *  \param[in] status    Status for the callback.
+ *  \param[in] timeouts  Timeout count for the callback.
+ */
+void ares_request_complete_step(ares_request_t *request, ares_status_t status,
+                                size_t timeouts);
+
+/*! Flags controlling behavior for ares_send_nolock() and ares_request_send() */
+typedef enum {
+  ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
+  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
+} ares_send_flags_t;
+
+/*! Let a new transaction join an identical transaction that has not ended, or
+ *  make it one that later transactions can join.
+ *
+ *  Only call for a QUERY opcode transaction that names no server, with merging
+ *  on.  The key is the query as the caller wrote it, query ID excluded, so it
+ *  is built before DNS 0x20 changes the case of the name, plus \a flags and
+ *  ares_channel_t.merge_generation.
+ *
+ *  A query that joins becomes an owner of the shared transaction, never goes
+ *  on the wire and needs nothing more.  It takes no active or waiting slot.
+ *
+ *  \param[in]  query   New query, with its request written to query->query
+ *                      and no query ID yet.
+ *  \param[in]  flags   Flags from ares_send_flags_t.
+ *  \param[out] joined  Whether the query joined a transaction.
+ *  \param[out] qid     Query ID of the joined transaction, if not NULL.  Set
+ *                      only when it is on the wire.
+ *  \return ARES_SUCCESS, or ARES_ENOMEM.  The query is unchanged then, and
+ *          the caller ends it.
+ */
+ares_status_t ares_query_merge(ares_query_t *query, ares_send_flags_t flags,
+                               ares_bool_t *joined, unsigned short *qid);
+
+/*! Start a transaction for a request and send it, or queue it.
+ *
+ *  A cache hit ends the transaction at once and takes no slot.  With merging
+ *  on, a QUERY transaction then joins an identical one that has not ended, if
+ *  any, see ares_query_merge(), and takes no slot either.  Otherwise the
+ *  transaction goes on the wire now if an active slot is free and no other
+ *  query is waiting ahead of it, else it waits, with no query ID and no
+ *  timeout, until ares_request_promote() sends it.  It waits in
+ *  ares_channel_t.queries_followup if the request is already active, else in
+ *  ares_channel_t.queries_waiting.  A transaction sent to \a server, a
+ *  recovery probe, is outside the limits, never waits and never merges.
+ *
+ *  Every outcome is taken care of, so the caller need not act on the returned
+ *  status.  A failure after the transaction exists ends the transaction like
+ *  any other outcome, see ares_request_end_query().  If the transaction itself
+ *  cannot be allocated, or cannot wait because the pending limit is reached or
+ *  memory is short, the request ends with ARES_ENOMEM.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in]  request   Request that owns the transaction.  Lock must be
+ *                        held.  Nothing is sent if it has already ended.
+ *  \param[in]  server    Server to send to, or NULL for normal selection.
+ *  \param[in]  flags     Flags from ares_send_flags_t.
+ *  \param[in]  dnsrec    Query to send.  Duplicated, not taken over.
+ *  \param[in]  step      Continuation run when the transaction ends, or NULL
+ *                        if its outcome is the outcome of the request.
+ *  \param[in]  step_arg  Argument for the continuation.
+ *  \param[out] qid       Query ID used, if not NULL.  Set only when the
+ *                        transaction went on the wire or was answered from
+ *                        the cache; a waiting transaction has none yet.
+ *  \return ARES_SUCCESS if the transaction is on its way or waiting,
+ *          otherwise the status it or the request ended with.
+ */
+ares_status_t ares_request_send(ares_request_t *request, ares_server_t *server,
+                                ares_send_flags_t        flags,
+                                const ares_dns_record_t *dnsrec,
+                                ares_request_step_t step, void *step_arg,
+                                unsigned short *qid);
+
+/*! Start a transaction for a request that failed before it could be sent,
+ *  and end it with that status, see ares_request_end_query().  Its
+ *  continuation sees the failure as the outcome of the transaction.  If the
+ *  transaction itself cannot be allocated, the request ends with ARES_ENOMEM.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region.
+ *
+ *  \param[in] request   Request that owns the transaction.  Lock must be held.
+ *                       Nothing happens if it has already ended.
+ *  \param[in] status    Why the transaction failed.
+ *  \param[in] step      Continuation run with the failure.
+ *  \param[in] step_arg  Argument for the continuation.
+ */
+void ares_request_fail_query(ares_request_t *request, ares_status_t status,
+                             ares_request_step_t step, void *step_arg);
+
+/*! Build a query for a name the way ares_query() does and send it as a
+ *  transaction of a request, see ares_request_send().  If the query cannot be
+ *  built, the transaction fails with that status, see
+ *  ares_request_fail_query().
+ *
+ *  \param[in] request   Request that owns the transaction.  Lock must be held.
+ *  \param[in] name      Name to query.
+ *  \param[in] dnsclass  Class of the query.
+ *  \param[in] type      Type of the query.
+ *  \param[in] step      Continuation run when the transaction ends.
+ *  \param[in] step_arg  Argument for the continuation.
+ */
+void ares_request_query(ares_request_t *request, const char *name,
+                        ares_dns_class_t dnsclass, ares_dns_rec_type_t type,
+                        ares_request_step_t step, void *step_arg);
+
+/*! End a transaction.  Without a continuation, this ends its request with the
+ *  same outcome.  Otherwise the query is taken off the wire and queued on
+ *  ares_channel_t.steps, and its continuation runs when the outermost
+ *  ares_deferred_cb_leave() delivers.  A shared transaction ends this way for
+ *  each of its owners, oldest first, with the same status and timeout count;
+ *  the share takes the response and lends it to each.  Never allocates.
+ *
+ *  Must be called inside an ares_deferred_cb_enter() region, at most once per
+ *  query.
+ *
+ *  \param[in] query   Query that ended.  Lock must be held.
+ *  \param[in] status  Outcome.
+ *  \param[in] dnsrec  Response, or NULL.  Ownership is taken.
+ */
+void ares_request_end_query(ares_query_t *query, ares_status_t status,
+                            ares_dns_record_t *dnsrec);
+
+/*! Can a waiting query go on the wire?  True when one is waiting and an
+ *  active slot is free.  Constant time.
+ *
+ *  \param[in] channel  Initialized ares channel.  Lock must be held.
+ *  \return ARES_TRUE if ares_request_promote() has work to do.
+ */
+ares_bool_t ares_request_can_promote(const ares_channel_t *channel);
+
+/*! Put the next waiting query on the wire, the oldest in
+ *  ares_channel_t.queries_followup or else in ares_channel_t.queries_waiting:
+ *  give it a query ID and send it, which starts its timeout.  Every outcome of
+ *  the send is taken care of as in ares_request_send().  Only call when
+ *  ares_request_can_promote() is true.
+ *
+ *  Runs only from ares_request_dispatch(), so no answer, timeout or
+ *  connection-close processing is under way.
+ *
+ *  \param[in] channel  Initialized ares channel.  Lock must be held.
+ */
+void ares_request_promote(ares_channel_t *channel);
+
+/*! Send the queries that recorded a retry, run the continuations of ended
+ *  transactions and the callbacks of completed requests, each in the order
+ *  they were queued, and free each request after its callback.  Retries run
+ *  first, as their queries are still on the wire, then continuations, as they
+ *  belong to lookups that have not ended yet.  Once none of these is left,
+ *  promote waiting queries into the active slots that are free.  Whatever a
+ *  retry, continuation, callback or promotion queues runs in this same loop.
+ *  Called only from the shared deferred-callback flush.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_request_dispatch(ares_channel_t *channel);
 
 unsigned short ares_generate_new_id(ares_rand_state *state);
 ares_status_t ares_expand_name_validated(const unsigned char *encoded,
@@ -621,11 +1187,16 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
                                 ares_callback_dnsrec callback, void *arg,
                                 unsigned short *qid);
 
-/*! Flags controlling behavior for ares_send_nolock() */
-typedef enum {
-  ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
-  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
-} ares_send_flags_t;
+/*! The status ares_query() reports for an outcome: a response is converted
+ *  from its response code and answer count, see
+ *  ares_dns_query_reply_tostatus().
+ *
+ *  \param[in] status  Outcome of the query.
+ *  \param[in] dnsrec  Response.  Not NULL when status is ARES_SUCCESS.
+ *  \return the status to report.
+ */
+ares_status_t ares_query_reply_status(ares_status_t            status,
+                                      const ares_dns_record_t *dnsrec);
 
 /* Similar to ares_send_dnsrec() except does not take a channel lock, allows
  * specifying a particular server to use, and also flags controlling behavior.
@@ -641,7 +1212,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
  *  inside the ARES_EDESTRUCTION notification of a refused request.  See
  *  ares_destroy(3).
  *
- *  Check this before allocating anything for the request: ares_send_nolock()
+ *  Check this before allocating anything for the request: ares_request_start()
  *  refuses such a request without invoking its callback, so nothing would
  *  release what the request allocated.
  *
@@ -664,7 +1235,9 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
                                       size_t nevents, unsigned int flags);
 
 /* Same as ares_gethostbyaddr() except does not take a channel lock.  Use this
- * if a channel lock is already held */
+ * if a channel lock is already held, inside an ares_deferred_cb_enter()
+ * region.  Creates the lookup's request; a caller that chains its own result
+ * onto the callback shares it. */
 void ares_gethostbyaddr_nolock(ares_channel_t *channel, const void *addr,
                                int addrlen, int family,
                                ares_host_callback callback, void *arg);
@@ -713,8 +1286,10 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
 
-/*! Check if the queue is empty, if so, wake any waiters.  This is only
- *  effective if built with threading support.
+/*! Wake any ares_queue_wait_empty() waiters if no application request is
+ *  outstanding, see ares_request_num_app().  ares_queue_wait_empty() waits for
+ *  the same condition.  This is only effective if built with threading
+ *  support.
  *
  *  Must be holding a channel lock when calling this function.
  *
@@ -754,9 +1329,9 @@ void ares_conn_reap(ares_conn_t *conn);
 void ares_server_reap(ares_server_t *server);
 
 /*! Enter a region that may produce application notifications the library is
- *  not in a position to deliver yet -- socket-state and server-state changes.
- *  Nesting is counted; queued notifications are delivered by the outermost
- *  leave.
+ *  not in a position to deliver yet -- request completions, socket-state and
+ *  server-state changes.  Nesting is counted; queued notifications are
+ *  delivered by the outermost leave.
  *
  *  The outermost region must be opened by the public entry point itself
  *  (ares_send_dnsrec(), ares_query_dnsrec(), ares_search(), ares_getaddrinfo(),
@@ -773,7 +1348,12 @@ void ares_server_reap(ares_server_t *server);
 void ares_deferred_cb_enter(ares_channel_t *channel);
 
 /*! Leave such a region.  The outermost leave delivers the queues, at which
- *  point the library holds no connection a reentrant call could free.
+ *  point the library holds no connection a reentrant call could free and is
+ *  not part-way through a state change.  It then closes idle connections if
+ *  ares_channel_t.conn_cleanup_pending asks for it.  Callbacks run with the
+ *  delivery itself counted as a region, so a library call made from one of
+ *  them queues its own notifications for this same delivery rather than
+ *  nesting another.
  *
  *  \param[in] channel  Initialized ares channel.
  */
@@ -877,8 +1457,8 @@ ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
 void ares_cookie_reset_client(ares_server_t *server);
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
-                                   ares_conn_t *conn, const ares_timeval_t *now,
-                                   ares_array_t **requeue);
+                                   ares_conn_t             *conn,
+                                   const ares_timeval_t    *now);
 
 ares_status_t ares_channel_threading_init(ares_channel_t *channel);
 void ares_channel_threading_destroy(ares_channel_t *channel);
