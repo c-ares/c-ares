@@ -1556,28 +1556,9 @@ static ares_status_t ares_dns_parse_buf(ares_buf_t *buf, unsigned int flags,
     goto fail;
   }
 
-  if (ancount > 0) {
-    status = ares_dns_record_rr_prealloc(*dnsrec, ARES_SECTION_ANSWER, ancount);
-    if (status != ARES_SUCCESS) {
-      goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-  }
-
-  if (nscount > 0) {
-    status =
-      ares_dns_record_rr_prealloc(*dnsrec, ARES_SECTION_AUTHORITY, nscount);
-    if (status != ARES_SUCCESS) {
-      goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-  }
-
-  if (arcount > 0) {
-    status =
-      ares_dns_record_rr_prealloc(*dnsrec, ARES_SECTION_ADDITIONAL, arcount);
-    if (status != ARES_SUCCESS) {
-      goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-  }
+  /* Use the counts as loop bounds. Grow each section in
+   * ares_dns_record_rr_add() as we reach its records, so a header alone
+   * never determines how much storage to reserve. */
 
   /* Parse Answers */
   for (i = 0; i < ancount; i++) {

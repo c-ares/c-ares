@@ -397,34 +397,6 @@ size_t ares_dns_record_rr_cnt(const ares_dns_record_t *dnsrec,
   return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
 }
 
-ares_status_t ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
-                                          ares_dns_section_t sect, size_t cnt)
-{
-  ares_array_t *arr = NULL;
-
-  if (dnsrec == NULL || !ares_dns_section_isvalid(sect)) {
-    return ARES_EFORMERR;
-  }
-
-  switch (sect) {
-    case ARES_SECTION_ANSWER:
-      arr = dnsrec->an;
-      break;
-    case ARES_SECTION_AUTHORITY:
-      arr = dnsrec->ns;
-      break;
-    case ARES_SECTION_ADDITIONAL:
-      arr = dnsrec->ar;
-      break;
-  }
-
-  if (cnt < ares_array_len(arr)) {
-    return ARES_EFORMERR;
-  }
-
-  return ares_array_set_size(arr, cnt);
-}
-
 ares_status_t ares_dns_record_rr_add(ares_dns_rr_t    **rr_out,
                                      ares_dns_record_t *dnsrec,
                                      ares_dns_section_t sect, const char *name,
