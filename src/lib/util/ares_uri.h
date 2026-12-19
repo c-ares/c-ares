@@ -179,11 +179,17 @@ ares_status_t ares_uri_del_query_key(ares_uri_t *uri, const char *key);
  *
  *  \param[in] uri Initialized URI object
  *  \param[in] key Key to retrieve.
- *  \return string representing value, may be NULL if either not found or
- *          NULL value set.  There is currently no way to indicate the
- *          difference.
+ *  \return Value, or NULL if absent or valueless. Use ares_uri_has_query_key()
+ *          to distinguish these cases.
  */
 const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key);
+
+/*! Check for a query key, including one with no value.
+ *  \param[in] uri Initialized URI object
+ *  \param[in] key Case-insensitive key
+ *  \return ARES_TRUE if the key is present.
+ */
+ares_bool_t ares_uri_has_query_key(const ares_uri_t *uri, const char *key);
 
 /*! Retrieve a complete list of query keys.
  *

@@ -157,6 +157,11 @@ may return any of the following values:
 .B ARES_SUCCESS
 The name servers configuration was successfully initialized.
 .TP 15
+.B ARES_EBADSTR
+The server list contains an invalid entry or an unsupported URI, including
+a DNS server URI with the \fIdomain\fP parameter. The previous server list
+is unchanged.
+.TP 15
 .B ARES_ENOMEM
 The process's available memory was exhausted.
 .TP 15

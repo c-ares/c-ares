@@ -273,6 +273,12 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     goto done;
   }
 
+  /* Ignoring a domain would make this server eligible for every query. */
+  if (ares_uri_has_query_key(uri, "domain")) {
+    status = ARES_EBADSTR;
+    goto done;
+  }
+
   ares_strcpy(hoststr, ares_uri_get_host(uri), sizeof(hoststr));
   ll_scope = strchr(hoststr, '%');
   if (ll_scope != NULL) {
