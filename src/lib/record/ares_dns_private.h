@@ -74,8 +74,6 @@ ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
  *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR on misuse */
 ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
                                       unsigned char *val, size_t val_len);
-ares_status_t ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
-                                          ares_dns_section_t sect, size_t cnt);
 ares_dns_rr_t *ares_dns_get_opt_rr(ares_dns_record_t *rec);
 const ares_dns_rr_t *ares_dns_get_opt_rr_const(const ares_dns_record_t *rec);
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,

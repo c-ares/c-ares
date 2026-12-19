@@ -4951,6 +4951,52 @@ TEST_F(LibraryTest, DNSRecord) {
   EXPECT_EQ(ARES_FALSE, ares_dns_rr_get_opt_byid(NULL, ARES_RR_A_ADDR, 1, NULL, NULL));
 }
 
+TEST_F(LibraryTest, DNSRecordStorageFollowsParsing)
+{
+  const char   owner[]      = "record.example";
+  const size_t count        = 16;
+  const size_t section_size = count * sizeof(ares_dns_rr_t);
+  DNSPacket    pkt;
+  pkt.set_response().add_question(new DNSQuestion("example", T_A));
+  for (int i = 0; i < static_cast<int>(count); ++i) {
+    pkt.add_answer(new DNSARR(owner, 100 + i, { 192, 0, 2, 1 }))
+      .add_auth(new DNSNsRR("example", 200 + i, "ns.example"))
+      .add_additional(new DNSARR("ns.example", 300 + i, { 192, 0, 2, 2 }));
+  }
+  const std::vector<byte> data = pkt.data();
+  ares_dns_record_t      *rec  = nullptr;
+
+  // Fail while copying the first owner. No section should have requested
+  // storage for all its records yet.
+  SetAllocSizeFail(sizeof(owner));
+  SetAllocSizeFail(section_size);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_parse(data.data(), data.size(), 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+  EXPECT_FALSE(AllocSizeFailPending(sizeof(owner)));
+  EXPECT_TRUE(AllocSizeFailPending(section_size));
+  ClearFails();
+
+  // The same allocation is needed later, after several successful appends.
+  SetAllocSizeFail(section_size);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_parse(data.data(), data.size(), 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+  EXPECT_FALSE(AllocSizeFailPending(section_size));
+  ClearFails();
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(data.data(), data.size(), 0, &rec));
+  unsigned int ttl = 100;
+  for (auto section : { ARES_SECTION_ANSWER, ARES_SECTION_AUTHORITY,
+                        ARES_SECTION_ADDITIONAL }) {
+    EXPECT_EQ(count, ares_dns_record_rr_cnt(rec, section));
+    for (size_t i = 0; i < count; ++i) {
+      const ares_dns_rr_t *rr = ares_dns_record_rr_get_const(rec, section, i);
+      EXPECT_EQ(ttl + i, ares_dns_rr_get_ttl(rr));
+    }
+    ttl += 100;
+  }
+  ares_dns_record_destroy(rec);
+}
+
 TEST_F(LibraryTest, DNSNameCompression14Bit) {
   ares_dns_record_t          *dnsrec = NULL;
   ares_dns_rr_t              *rr     = NULL;
