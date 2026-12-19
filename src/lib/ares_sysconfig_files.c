@@ -494,6 +494,9 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
       status = ARES_EFORMERR;
       goto done;
     }
+    /* No overflow guard on purpose: wrapping needs a timeout over ~49 days,
+     * which only local configuration can set, and each try is capped at 5s
+     * unless maxtimeout is set. */
     sysconfig->timeout_ms = valint * 1000;
   } else if (ares_streq(key, "retry") || ares_streq(key, "attempts")) {
     if (valint == 0 || valint > 255) {

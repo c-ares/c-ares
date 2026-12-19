@@ -383,6 +383,8 @@ static void *ares_event_thread(void *arg)
 
     tvout = ares_timeout(e->channel, NULL, &tv);
     if (tvout != NULL) {
+      /* No overflow guard on purpose: this is the time until the next query
+       * timeout, which is capped per try by maxtimeout (an int) or 5s. */
       timeout_ms =
         (unsigned long)((tvout->tv_sec * 1000) + (tvout->tv_usec / 1000) + 1);
     }
