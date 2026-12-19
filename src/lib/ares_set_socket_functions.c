@@ -109,16 +109,22 @@ ares_status_t
     return ARES_EFORMERR;
   }
 
-  memset(&channel->sock_funcs, 0, sizeof(channel->sock_funcs));
-
-  /* Copy individually for ABI compliance.  memcpy() with a sizeof would do
-   * invalid reads */
+  /* Validate the callbacks before changing channel state */
   if (funcs->version >= 1) {
     if (funcs->asocket == NULL || funcs->aclose == NULL ||
         funcs->asetsockopt == NULL || funcs->aconnect == NULL ||
         funcs->arecvfrom == NULL || funcs->asendto == NULL) {
       return ARES_EFORMERR;
     }
+  }
+
+  ares_channel_lock(channel);
+
+  memset(&channel->sock_funcs, 0, sizeof(channel->sock_funcs));
+
+  /* Copy individually for ABI compliance.  memcpy() with a sizeof would do
+   * invalid reads */
+  if (funcs->version >= 1) {
     channel->sock_funcs.version         = funcs->version;
     channel->sock_funcs.flags           = funcs->flags;
     channel->sock_funcs.asocket         = funcs->asocket;
@@ -137,6 +143,8 @@ ares_status_t
 
 
   channel->sock_func_cb_data = user_data;
+
+  ares_channel_unlock(channel);
 
   return ARES_SUCCESS;
 }
@@ -610,11 +618,18 @@ void ares_set_socket_functions(ares_channel_t                     *channel,
                                const struct ares_socket_functions *funcs,
                                void                               *data)
 {
-  if (channel == NULL || channel->optmask & ARES_OPT_EVENT_THREAD) {
+  if (channel == NULL) {
+    return;
+  }
+
+  ares_channel_lock(channel);
+  if (channel->optmask & ARES_OPT_EVENT_THREAD) {
+    ares_channel_unlock(channel);
     return;
   }
 
   channel->legacy_sock_funcs         = funcs;
   channel->legacy_sock_funcs_cb_data = data;
   ares_set_socket_functions_ex(channel, &legacy_socket_functions, channel);
+  ares_channel_unlock(channel);
 }

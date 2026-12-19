@@ -1379,9 +1379,13 @@ static ares_status_t set_servers_csv(ares_channel_t *channel, const char *_csv)
     return ARES_ENODATA;
   }
 
+  /* Parsing a link-local server consults channel->sock_funcs to resolve its
+   * interface, so keep the whole operation under the channel lock like every
+   * other public function referencing a channel. */
+  ares_channel_lock(channel);
+
   if (ares_strlen(_csv) == 0) {
     /* blank all servers */
-    ares_channel_lock(channel);
     status = ares_servers_update(channel, NULL, ARES_TRUE);
     ares_channel_unlock(channel);
     return status;
@@ -1389,11 +1393,11 @@ static ares_status_t set_servers_csv(ares_channel_t *channel, const char *_csv)
 
   status = ares_sconfig_append_fromstr(channel, &slist, _csv, ARES_FALSE);
   if (status != ARES_SUCCESS) {
+    ares_channel_unlock(channel);
     ares_llist_destroy(slist);
     return status;
   }
 
-  ares_channel_lock(channel);
   status = ares_servers_update(channel, slist, ARES_TRUE);
   ares_channel_unlock(channel);
 

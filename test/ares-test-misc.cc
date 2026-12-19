@@ -1148,6 +1148,104 @@ static unsigned int StubIfNametoindex(const char *ifname, void *user_data)
   return 7;
 }
 
+#ifdef CARES_THREADS
+static void SocketSetterNoopHost(void *arg, int status, int timeouts,
+                                 struct hostent *host)
+{
+  (void)arg;
+  (void)status;
+  (void)timeouts;
+  (void)host;
+}
+
+/* ares_set_socket_functions_ex() is a public function referencing a channel,
+ * so it must take the channel lock like every other public function.  Setting
+ * the socket callbacks while queries are being dispatched on another thread
+ * otherwise races with reads of channel->sock_funcs and can expose a partially
+ * updated callback table. */
+TEST_F(LibraryTest, SetSocketFunctionsConcurrentQueries)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  struct ares_options             opts;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.tries   = 1;
+  opts.timeout = 1000;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS));
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:1"));
+
+  std::thread driver([channel]() {
+    for (int i = 0; i < 500; i++) {
+      ares_gethostbyname(channel, "socket-setter.test", AF_INET,
+                         SocketSetterNoopHost, nullptr);
+    }
+  });
+  std::thread setter([channel, &funcs]() {
+    for (int i = 0; i < 500; i++) {
+      ares_set_socket_functions_ex(channel, &funcs, nullptr);
+    }
+  });
+
+  driver.join();
+  setter.join();
+  ares_destroy(channel);
+}
+
+/* ares_set_servers_csv() parses its input, including a link-local server's
+ * interface name, before installing the servers. Parsing reads
+ * channel->sock_funcs to resolve the interface, so it must run under the
+ * channel lock and not race with a concurrent ares_set_socket_functions_ex(). */
+TEST_F(LibraryTest, SetServersCsvLinkLocalConcurrentSocketFunctions)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, nullptr, 0));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  std::thread parser([channel]() {
+    for (int i = 0; i < 500; i++) {
+      ares_set_servers_csv(channel, "dns://[fe80::1%7]:53");
+    }
+  });
+  std::thread setter([channel, &funcs]() {
+    for (int i = 0; i < 500; i++) {
+      ares_set_socket_functions_ex(channel, &funcs, nullptr);
+    }
+  });
+
+  parser.join();
+  setter.join();
+  ares_destroy(channel);
+}
+#endif /* CARES_THREADS */
+
 // ares_set_servers_ports_csv() accepts "-._" in common link local interface
 // names, while ares_get_servers_csv() writes the server through
 // ares_uri_set_host() whenever the UDP and TCP ports differ, and that function
