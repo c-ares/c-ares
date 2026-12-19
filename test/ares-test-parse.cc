@@ -595,6 +595,47 @@ TEST_F(LibraryTest, ParseMultipleOptRejected) {
   EXPECT_EQ(nullptr, dnsrec);
 }
 
+TEST_F(LibraryTest, ParseShortAddressBeforeNextAnswer)
+{
+  DNSPacket pkt;
+  pkt.set_response()
+    .add_question(new DNSQuestion("a.test", T_A))
+    .add_answer(new DNSARR("a.test", 60, { 192, 0, 2 }))
+    .add_answer(new DNSARR("a.test", 60, { 192, 0, 2, 1 }));
+  const std::vector<byte> data = pkt.data();
+  ares_dns_record_t      *rec  = nullptr;
+  EXPECT_EQ(ARES_EBADRESP, ares_dns_parse(data.data(), data.size(), 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+}
+
+TEST_F(LibraryTest, ParsePaddedCompressedCname)
+{
+  const byte data[] = {
+    0x12, 0x34, 0x81, 0x80, 0,   1,
+    0,    2,    0,    0,    0,   0,  // one question, two answers
+    1,    'a',  4,    't',  'e', 's',
+    't',  0,    0,    1,    0,   1,  // a.test IN A
+    0xc0, 0x0c, 0,    5,    0,   1,
+    0,    0,    0,    60,   0,   6,  // CNAME
+    1,    'b',  0xc0, 0x0e, 0,   0,  // b.test plus two unused bytes
+    0xc0, 0x24, 0,    1,    0,   1,
+    0,    0,    0,    60,   0,   4,  // owner points into CNAME
+    192,  0,    2,    1
+  };
+  ares_dns_record_t *rec = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(data, sizeof(data), 0, &rec));
+  const ares_dns_rr_t *alias =
+    ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 0);
+  const ares_dns_rr_t *addr =
+    ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 1);
+  ASSERT_NE(nullptr, alias);
+  ASSERT_NE(nullptr, addr);
+  EXPECT_STREQ("b.test", ares_dns_rr_get_str(alias, ARES_RR_CNAME_CNAME));
+  EXPECT_STREQ("b.test", ares_dns_rr_get_name(addr));
+  EXPECT_EQ(ARES_REC_TYPE_A, ares_dns_rr_get_type(addr));
+  ares_dns_record_destroy(rec);
+}
+
 // RFC 3597 section 4 recommends decompressing these older RR types on read,
 // while still prohibiting compression in their outgoing RDATA.
 TEST_F(LibraryTest, ParseCompressedLegacyRdataNames)
