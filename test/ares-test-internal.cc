@@ -1882,6 +1882,40 @@ TEST_F(LibraryTest, SysConfigEmptySearchValue)
   }
 }
 
+TEST_F(LibraryTest, SysConfigEmptyResOptions)
+{
+  /* An empty or blank options value holds no option.  The empty string used
+   * to be reported as ARES_ENOMEM, which makes ares_init_by_sysconfig()
+   * abandon the whole system configuration. */
+  static const char *values[] = { "", " ", "\t", " \t " };
+  ares_sysconfig_t   sysconfig;
+  size_t             i;
+
+  for (i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(i);
+    memset(&sysconfig, 0, sizeof(sysconfig));
+    /* Stands in for configuration gathered from the system before this */
+    sysconfig.ndots = 5;
+
+    EXPECT_EQ(ARES_SUCCESS, ares_sysconfig_set_options(&sysconfig, values[i]));
+    EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+    EnvValue v1("LOCALDOMAIN", "example.com");
+    EnvValue v2("RES_OPTIONS", values[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_init_by_environment(&sysconfig));
+    EXPECT_EQ((size_t)1, sysconfig.ndomains);
+    EXPECT_EQ((size_t)5, sysconfig.ndots);
+    ares_strsplit_free(sysconfig.domains, sysconfig.ndomains);
+  }
+
+  /* A real allocation failure is still reported: the first allocation is the
+   * buffer wrapping the options string. */
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_sysconfig_set_options(&sysconfig, "ndots:3"));
+  ClearFails();
+}
+
 TEST_F(LibraryTest, SysConfigResolvEmptySearch)
 {
   /* The same for a resolv.conf "search" or "domain" line: the rest of the
