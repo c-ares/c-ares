@@ -692,6 +692,8 @@ void ares_set_query_enqueue_cb(ares_channel_t       *channel,
     return;
   }
 
+  ares_channel_lock(channel);
   channel->query_enqueue_cb      = callback;
   channel->query_enqueue_cb_data = user_data;
+  ares_channel_unlock(channel);
 }
