@@ -299,6 +299,19 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
       struct in_addr addr4;
       result =
         ares_inet_pton(AF_INET, name, &addr4) < 1 ? ARES_FALSE : ARES_TRUE;
+      if (result && family == AF_INET6) {
+        /* The name is an address literal, so there is nothing to look up, but
+         * an IPv4 address is not an answer to a request for AF_INET6.  The
+         * AF_INET6 block below is already restricted to the families that
+         * accept it, and ares_getaddrinfo(3) documents ai_family as the
+         * family to return, with AF_UNSPEC the only value that takes both.
+         * Appending the node below would hand back a struct sockaddr_in to a
+         * caller that asked for AF_INET6 only.  ARES_ENODATA matches what a
+         * name with only A records returns for the same request. */
+        ares_freeaddrinfo(ai);
+        callback(arg, ARES_ENODATA, 0, NULL);
+        return ARES_TRUE;
+      }
       if (result) {
         status =
           ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes, &tail);
