@@ -427,7 +427,12 @@ static ares_status_t punycode_decode(ares_buf_t *inbuf, ares_buf_t *outbuf)
 
     /* Return to the tag and read the basic code points again; this leaves
      * the position on the delimiter */
-    ares_buf_tag_rollback(inbuf);
+    /* Silence coverity: the tag was set above and nothing clears it, so this
+     * cannot fail */
+    status = ares_buf_tag_rollback(inbuf);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
 
     for (j = 0; j < num_ascii_chars; j++) {
       unsigned int *cp = NULL;
