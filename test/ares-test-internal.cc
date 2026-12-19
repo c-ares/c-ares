@@ -974,12 +974,166 @@ TEST_F(LibraryTest, IfaceIPsAllocFail)
 }
 #  endif
 
+static unsigned int test_htable_hash_u32(const void *key, unsigned int seed)
+{
+  const unsigned int *k = static_cast<const unsigned int *>(key);
+  return ares_htable_hash_FNV1a(reinterpret_cast<const unsigned char *>(k),
+                                sizeof(*k), seed);
+}
+
+static const void *test_htable_bucket_key_u32(const void *bucket)
+{
+  return bucket;
+}
+
+static void test_htable_bucket_free_u32(void *bucket)
+{
+  ares_free(bucket);
+}
+
+static ares_bool_t test_htable_key_eq_u32(const void *k1, const void *k2)
+{
+  return (*static_cast<const unsigned int *>(k1) ==
+          *static_cast<const unsigned int *>(k2))
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+static unsigned int test_htable_hash_const(const void *key, unsigned int seed)
+{
+  (void)key;
+  (void)seed;
+  return 42;
+}
+
 TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ(NULL, ares_htable_create(NULL, NULL, NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_insert(NULL, NULL));
   EXPECT_EQ(NULL, ares_htable_get(NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_remove(NULL, NULL));
   EXPECT_EQ((size_t)0, ares_htable_num_keys(NULL));
+  EXPECT_EQ(ARES_EFORMERR, ares_htable_all_buckets_into(NULL, NULL));
+}
+
+TEST_F(LibraryTest, HtableAllBucketsInto)
+{
+  ares_htable_t *h =
+    ares_htable_create(test_htable_hash_u32, test_htable_bucket_key_u32,
+                       test_htable_bucket_free_u32, test_htable_key_eq_u32);
+  ares_htable_t *h_col =
+    ares_htable_create(test_htable_hash_const, test_htable_bucket_key_u32,
+                       test_htable_bucket_free_u32, test_htable_key_eq_u32);
+  ares_array_t *out   = ares_array_create(sizeof(const void *), NULL);
+  void         *probe = nullptr;
+
+  ASSERT_NE(nullptr, h);
+  ASSERT_NE(nullptr, h_col);
+  ASSERT_NE(nullptr, out);
+
+  /* Invalid arguments */
+  EXPECT_EQ(ARES_EFORMERR, ares_htable_all_buckets_into(NULL, out));
+  EXPECT_EQ(ARES_EFORMERR, ares_htable_all_buckets_into(h, NULL));
+
+  /* Empty table succeeds and leaves output empty without allocating */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_all_buckets_into(h, out));
+  EXPECT_EQ((size_t)0, ares_array_len(out));
+  probe = ares_malloc(1);
+  EXPECT_EQ(nullptr, probe);
+  ares_free(probe);
+  ClearFails();
+
+  /* Keys that all hash into the same bucket (collisions) */
+  for (unsigned int i = 1; i <= 16; i++) {
+    unsigned int *v = static_cast<unsigned int *>(ares_malloc(sizeof(*v)));
+    ASSERT_NE(nullptr, v);
+    *v = i;
+    ASSERT_EQ(ARES_TRUE, ares_htable_insert(h_col, v));
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_all_buckets_into(h_col, out));
+  EXPECT_EQ((size_t)16, ares_array_len(out));
+  {
+    std::vector<size_t> seen(17, 0);
+    for (size_t i = 0; i < ares_array_len(out); i++) {
+      const void * const *bptr =
+        static_cast<const void * const *>(ares_array_at_const(out, i));
+      ASSERT_NE(nullptr, bptr);
+      const unsigned int *v = static_cast<const unsigned int *>(*bptr);
+      ASSERT_NE(nullptr, v);
+      ASSERT_GE(*v, 1u);
+      ASSERT_LE(*v, 16u);
+      seen[*v]++;
+    }
+    for (unsigned int i = 1; i <= 16; i++) {
+      EXPECT_EQ((size_t)1, seen[i]);
+    }
+  }
+
+  /* Empty table clears previously populated output without allocating */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_all_buckets_into(h, out));
+  EXPECT_EQ((size_t)0, ares_array_len(out));
+  probe = ares_malloc(1);
+  EXPECT_EQ(nullptr, probe);
+  ares_free(probe);
+  ClearFails();
+
+  /* Populate 64 keys so out (currently capacity 16) must grow */
+  for (unsigned int i = 1; i <= 64; i++) {
+    unsigned int *v = static_cast<unsigned int *>(ares_malloc(sizeof(*v)));
+    ASSERT_NE(nullptr, v);
+    *v = i;
+    ASSERT_EQ(ARES_TRUE, ares_htable_insert(h, v));
+  }
+
+  /* SetAllocFail during growth returns ARES_ENOMEM and leaves out consistent */
+  ASSERT_EQ(ARES_SUCCESS, ares_htable_all_buckets_into(h_col, out));
+  EXPECT_EQ((size_t)16, ares_array_len(out));
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_htable_all_buckets_into(h, out));
+  ClearFails();
+  EXPECT_EQ((size_t)0, ares_array_len(out));
+  EXPECT_EQ(nullptr, ares_array_first(out));
+
+  /* Subsequent call grows out and populates all 64 buckets */
+  ASSERT_EQ(ARES_SUCCESS, ares_htable_all_buckets_into(h, out));
+  EXPECT_EQ((size_t)64, ares_array_len(out));
+
+  /* Reusing the same out across calls performs zero new allocations */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_all_buckets_into(h, out));
+  EXPECT_EQ((size_t)64, ares_array_len(out));
+  {
+    unsigned int remove_key = 64;
+    EXPECT_EQ(ARES_TRUE, ares_htable_remove(h, &remove_key));
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_all_buckets_into(h, out));
+  EXPECT_EQ((size_t)63, ares_array_len(out));
+  probe = ares_malloc(1);
+  EXPECT_EQ(nullptr, probe);
+  ares_free(probe);
+  ClearFails();
+
+  {
+    std::vector<size_t> seen(65, 0);
+    for (size_t i = 0; i < ares_array_len(out); i++) {
+      const void * const *bptr =
+        static_cast<const void * const *>(ares_array_at_const(out, i));
+      ASSERT_NE(nullptr, bptr);
+      const unsigned int *v = static_cast<const unsigned int *>(*bptr);
+      ASSERT_NE(nullptr, v);
+      ASSERT_GE(*v, 1u);
+      ASSERT_LE(*v, 63u);
+      seen[*v]++;
+    }
+    for (unsigned int i = 1; i <= 63; i++) {
+      EXPECT_EQ((size_t)1, seen[i]);
+    }
+  }
+
+  ares_array_destroy(out);
+  ares_htable_destroy(h_col);
+  ares_htable_destroy(h);
 }
 
 TEST_F(LibraryTest, URITerminalDotSegments)
@@ -2830,6 +2984,20 @@ TEST_F(LibraryTest, TimevalDiffEqualUsec)
   EXPECT_EQ(500000u, diff.usec);
 }
 
+#  if defined(HAVE_PIPE) && defined(CARES_THREADS) && !defined(_WIN32)
+static void test_evsys_pipe_read_cb(ares_event_thread_t *e, ares_socket_t fd,
+                                    void *data, ares_event_flags_t flags)
+{
+  char byte;
+  int *called = static_cast<int *>(data);
+  (void)e;
+  (void)flags;
+  if (read(fd, &byte, 1) == 1) {
+    (*called)++;
+  }
+}
+#  endif
+
 #  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
     !defined(_WIN32)
 TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
@@ -2837,29 +3005,138 @@ TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
   int                 fds[2];
   ares_event_thread_t e;
   ares_event_t        ev;
+  ares_llist_node_t  *node;
   int                 fail;
+  int                 called = 0;
 
   ASSERT_EQ(0, pipe(fds));
 
   memset(&e, 0, sizeof(e));
   memset(&ev, 0, sizeof(ev));
+  e.mutex           = ares_thread_mutex_create();
+  e.ev_updates      = ares_llist_create(NULL);
   e.ev_sock_handles = ares_htable_asvp_create(NULL);
+  ASSERT_NE(nullptr, e.mutex);
+  ASSERT_NE(nullptr, e.ev_updates);
   ASSERT_NE(nullptr, e.ev_sock_handles);
 
+  /* Uninitialized ev_sys_data must return 0 cleanly */
+  EXPECT_EQ((size_t)0, ares_evsys_poll.wait(&e, 1));
+
+  ASSERT_EQ(ARES_TRUE, ares_evsys_poll.init(&e));
+
+  ev.e     = &e;
   ev.fd    = fds[0];
   ev.flags = ARES_EVENT_FLAG_READ;
   ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
 
-  /* Exercise every allocation failure path in ares_evsys_poll.wait (buckets,
-   * fdlist, and pollfd).  Failing pollfd must free fdlist instead of leaking.
-   */
+  /* Exercise every allocation failure path in ares_evsys_poll.wait (creating
+   * and growing the htable scratch array, growing fds, and growing pollfds). */
   for (fail = 1; fail <= 4; fail++) {
-    SetAllocFail(fail);
-    ares_evsys_poll.wait(&e, 1);
+    SetAllocFail((fail == 1) ? 1 : 2);
+    EXPECT_EQ((size_t)0, ares_evsys_poll.wait(&e, 1));
+    ClearFails();
+  }
+
+  /* Warm fds and pollfds capacity, then confirm steady-state wait delivers a
+   * ready event with zero allocations. */
+  EXPECT_EQ((size_t)0, ares_evsys_poll.wait(&e, 1));
+  ev.cb   = test_evsys_pipe_read_cb;
+  ev.data = &called;
+  ASSERT_EQ((ssize_t)1, write(fds[1], "x", 1));
+  SetAllocFail(1);
+  EXPECT_EQ((size_t)1, ares_evsys_poll.wait(&e, 100));
+  EXPECT_EQ(1, called);
+  {
+    void *probe = ares_malloc(1);
+    EXPECT_EQ(nullptr, probe);
+    ares_free(probe);
   }
   ClearFails();
 
+  while ((node = ares_llist_node_first(e.ev_updates)) != NULL) {
+    ares_event_t *queued =
+      static_cast<ares_event_t *>(ares_llist_node_claim(node));
+    if (queued->free_data_cb && queued->data) {
+      queued->free_data_cb(queued->data);
+    }
+    ares_free(queued);
+  }
+  ares_llist_destroy(e.ev_updates);
   ares_htable_asvp_destroy(e.ev_sock_handles);
+  ares_evsys_poll.destroy(&e);
+  ares_thread_mutex_destroy(e.mutex);
+  close(fds[0]);
+  close(fds[1]);
+}
+#  endif
+
+#  if defined(HAVE_PIPE) && defined(CARES_THREADS) && !defined(_WIN32)
+TEST_F(LibraryTest, EventSelectWaitAllocFailNoLeak)
+{
+  int                 fds[2];
+  ares_event_thread_t e;
+  ares_event_t        ev;
+  ares_llist_node_t  *node;
+  int                 fail;
+  int                 called = 0;
+
+  ASSERT_EQ(0, pipe(fds));
+
+  memset(&e, 0, sizeof(e));
+  memset(&ev, 0, sizeof(ev));
+  e.mutex           = ares_thread_mutex_create();
+  e.ev_updates      = ares_llist_create(NULL);
+  e.ev_sock_handles = ares_htable_asvp_create(NULL);
+  ASSERT_NE(nullptr, e.mutex);
+  ASSERT_NE(nullptr, e.ev_updates);
+  ASSERT_NE(nullptr, e.ev_sock_handles);
+
+  EXPECT_EQ((size_t)0, ares_evsys_select.wait(&e, 1));
+
+  ASSERT_EQ(ARES_TRUE, ares_evsys_select.init(&e));
+
+  ev.e     = &e;
+  ev.fd    = fds[0];
+  ev.flags = ARES_EVENT_FLAG_READ;
+  ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
+
+  /* Exercise every allocation failure path in ares_evsys_select.wait (creating
+   * and growing the htable scratch array, and growing es->fds). */
+  for (fail = 1; fail <= 3; fail++) {
+    SetAllocFail((fail == 1) ? 1 : 2);
+    EXPECT_EQ((size_t)0, ares_evsys_select.wait(&e, 1));
+    ClearFails();
+  }
+
+  /* Warm fds capacity, then confirm steady-state wait delivers a ready event
+   * with zero allocations. */
+  EXPECT_EQ((size_t)0, ares_evsys_select.wait(&e, 1));
+  ev.cb   = test_evsys_pipe_read_cb;
+  ev.data = &called;
+  ASSERT_EQ((ssize_t)1, write(fds[1], "x", 1));
+  SetAllocFail(1);
+  EXPECT_EQ((size_t)1, ares_evsys_select.wait(&e, 100));
+  EXPECT_EQ(1, called);
+  {
+    void *probe = ares_malloc(1);
+    EXPECT_EQ(nullptr, probe);
+    ares_free(probe);
+  }
+  ClearFails();
+
+  while ((node = ares_llist_node_first(e.ev_updates)) != NULL) {
+    ares_event_t *queued =
+      static_cast<ares_event_t *>(ares_llist_node_claim(node));
+    if (queued->free_data_cb && queued->data) {
+      queued->free_data_cb(queued->data);
+    }
+    ares_free(queued);
+  }
+  ares_llist_destroy(e.ev_updates);
+  ares_htable_asvp_destroy(e.ev_sock_handles);
+  ares_evsys_select.destroy(&e);
+  ares_thread_mutex_destroy(e.mutex);
   close(fds[0]);
   close(fds[1]);
 }
@@ -5898,6 +6175,7 @@ TEST_F(LibraryTest, DNSParseFlags) {
 
 TEST_F(LibraryTest, ArrayMisuse) {
   EXPECT_EQ(NULL, ares_array_create(0, NULL));
+  ares_array_clear(NULL);
   ares_array_destroy(NULL);
   EXPECT_EQ(NULL, ares_array_finish(NULL, NULL));
   EXPECT_EQ(0, ares_array_len(NULL));
@@ -6192,6 +6470,7 @@ TEST_F(LibraryTest, HtableAsvpMisuse) {
   EXPECT_EQ(ARES_FALSE, ares_htable_asvp_get(NULL, ARES_SOCKET_BAD, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_asvp_remove(NULL, ARES_SOCKET_BAD));
   EXPECT_EQ((size_t)0, ares_htable_asvp_num_keys(NULL));
+  EXPECT_EQ(ARES_EFORMERR, ares_htable_asvp_keys(NULL, NULL));
 }
 
 TEST_F(LibraryTest, HtableStrvpMisuse) {
@@ -6213,6 +6492,7 @@ TEST_F(LibraryTest, HtableDictMisuse) {
   EXPECT_EQ(ARES_FALSE, ares_htable_dict_get(NULL, NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_dict_remove(NULL, NULL));
   EXPECT_EQ((size_t)0, ares_htable_dict_num_keys(NULL));
+  EXPECT_EQ(nullptr, ares_htable_dict_keys(NULL, NULL));
 }
 
 TEST_F(LibraryTest, HtableSzvpMisuse) {
@@ -6433,6 +6713,72 @@ TEST_F(LibraryTest, ArrayClaimFrontThenReuse) {
   }
 
   EXPECT_EQ((size_t)0, ares_array_len(a));
+  ares_array_destroy(a);
+}
+
+TEST_F(LibraryTest, ArrayClear)
+{
+  ares_array_t *a   = NULL;
+  void         *ptr = NULL;
+
+  /* Clearing an array with a destructor frees elements (even with offset > 0)
+   * and is idempotent on repeated clears. */
+  a = ares_array_create(sizeof(array_member_t), array_member_destroy);
+  ASSERT_NE(nullptr, a);
+
+  /* Clear while empty */
+  ares_array_clear(a);
+  EXPECT_EQ((size_t)0, ares_array_len(a));
+
+  for (unsigned int i = 0; i < 8; i++) {
+    ASSERT_EQ(ARES_SUCCESS, ares_array_insert_last(&ptr, a));
+    array_member_init(ptr, i + 1);
+  }
+  /* Advance internal offset before clearing */
+  ASSERT_EQ(ARES_SUCCESS, ares_array_remove_first(a));
+  ASSERT_EQ(ARES_SUCCESS, ares_array_remove_first(a));
+  EXPECT_EQ((size_t)6, ares_array_len(a));
+
+  ares_array_clear(a);
+  EXPECT_EQ((size_t)0, ares_array_len(a));
+  EXPECT_EQ(nullptr, ares_array_first(a));
+  EXPECT_EQ(nullptr, ares_array_last(a));
+
+  /* Second clear must be a safe no-op (no double-free) */
+  ares_array_clear(a);
+  EXPECT_EQ((size_t)0, ares_array_len(a));
+
+  /* Re-inserting after clear works cleanly */
+  ASSERT_EQ(ARES_SUCCESS, ares_array_insert_last(&ptr, a));
+  array_member_init(ptr, 99);
+  EXPECT_EQ((size_t)1, ares_array_len(a));
+  EXPECT_EQ(99u, static_cast<array_member_t *>(ares_array_first(a))->id);
+  ares_array_destroy(a);
+
+  /* Clearing a POD array retains its capacity and re-insertion zeroes slots
+   * without allocating. */
+  a = ares_array_create(sizeof(size_t), NULL);
+  ASSERT_NE(nullptr, a);
+  ASSERT_EQ(ARES_SUCCESS, ares_array_set_size(a, 8));
+
+  for (size_t i = 0; i < 8; i++) {
+    size_t v = 1000 + i;
+    ASSERT_EQ(ARES_SUCCESS, ares_array_insertdata_last(a, &v));
+  }
+  ares_array_clear(a);
+  EXPECT_EQ((size_t)0, ares_array_len(a));
+
+  SetAllocFail(1);
+  for (size_t i = 0; i < 8; i++) {
+    ASSERT_EQ(ARES_SUCCESS, ares_array_insert_last(&ptr, a));
+    /* Reused slot must be zero-initialized */
+    EXPECT_EQ((size_t)0, *static_cast<size_t *>(ptr));
+    *static_cast<size_t *>(ptr) = 2000 + i;
+  }
+  ClearFails();
+  EXPECT_EQ((size_t)8, ares_array_len(a));
+  EXPECT_EQ((size_t)2007, *static_cast<size_t *>(ares_array_last(a)));
+
   ares_array_destroy(a);
 }
 
@@ -6731,6 +7077,120 @@ TEST_F(LibraryTest, HtableAsvp) {
   EXPECT_EQ(0, ares_htable_asvp_num_keys(h));
 
   ares_llist_destroy(l);
+  ares_htable_asvp_destroy(h);
+}
+
+TEST_F(LibraryTest, HtableAsvpKeys)
+{
+  ares_htable_asvp_t *h     = ares_htable_asvp_create(ares_free);
+  ares_array_t       *out   = ares_array_create(sizeof(ares_socket_t), NULL);
+  void               *probe = nullptr;
+
+  ASSERT_NE(nullptr, h);
+  ASSERT_NE(nullptr, out);
+
+  /* Invalid arguments */
+  EXPECT_EQ(ARES_EFORMERR, ares_htable_asvp_keys(NULL, out));
+  EXPECT_EQ(ARES_EFORMERR, ares_htable_asvp_keys(h, NULL));
+
+  /* Empty table clears output and succeeds without allocating */
+  {
+    ares_socket_t dummy = static_cast<ares_socket_t>(999);
+    ASSERT_EQ(ARES_SUCCESS, ares_array_insertdata_last(out, &dummy));
+  }
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_asvp_keys(h, out));
+  EXPECT_EQ((size_t)0, ares_array_len(out));
+  probe = ares_malloc(1);
+  EXPECT_EQ(nullptr, probe);
+  ares_free(probe);
+  ClearFails();
+
+  /* Populate table with 64 sockets */
+  for (size_t i = 1; i <= 64; i++) {
+    test_htable_asvp_t *a =
+      static_cast<test_htable_asvp_t *>(ares_malloc_zero(sizeof(*a)));
+    ASSERT_NE(nullptr, a);
+    a->s = static_cast<ares_socket_t>(i);
+    ASSERT_EQ(ARES_TRUE, ares_htable_asvp_insert(h, a->s, a));
+  }
+
+  /* First call grows internal scratch and output array and copies all keys */
+  ASSERT_EQ(ARES_SUCCESS, ares_htable_asvp_keys(h, out));
+  EXPECT_EQ((size_t)64, ares_array_len(out));
+  {
+    std::vector<size_t> seen(65, 0);
+    for (size_t i = 0; i < ares_array_len(out); i++) {
+      const ares_socket_t *kp =
+        static_cast<const ares_socket_t *>(ares_array_at_const(out, i));
+      ASSERT_NE(nullptr, kp);
+      ASSERT_GE(*kp, static_cast<ares_socket_t>(1));
+      ASSERT_LE(*kp, static_cast<ares_socket_t>(64));
+      seen[static_cast<size_t>(*kp)]++;
+    }
+    for (size_t i = 1; i <= 64; i++) {
+      EXPECT_EQ((size_t)1, seen[i]);
+    }
+  }
+
+  /* Reusing out across calls performs zero new allocations */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_asvp_keys(h, out));
+  EXPECT_EQ((size_t)64, ares_array_len(out));
+  EXPECT_EQ(ARES_TRUE,
+            ares_htable_asvp_remove(h, static_cast<ares_socket_t>(64)));
+  EXPECT_EQ(ARES_SUCCESS, ares_htable_asvp_keys(h, out));
+  EXPECT_EQ((size_t)63, ares_array_len(out));
+  probe = ares_malloc(1);
+  EXPECT_EQ(nullptr, probe);
+  ares_free(probe);
+  ClearFails();
+
+  /* Allocation failure sweep across every growth point (scratch create,
+   * scratch grow, output grow) returns ARES_ENOMEM and leaves out empty. */
+  {
+    int oom_count = 0;
+    for (int fail = 1; fail <= 8; fail++) {
+      SCOPED_TRACE(fail);
+      ares_htable_asvp_t *h2   = ares_htable_asvp_create(ares_free);
+      ares_array_t       *out2 = ares_array_create(sizeof(ares_socket_t), NULL);
+      ares_status_t       st;
+
+      ASSERT_NE(nullptr, h2);
+      ASSERT_NE(nullptr, out2);
+      for (size_t i = 1; i <= 16; i++) {
+        test_htable_asvp_t *a =
+          static_cast<test_htable_asvp_t *>(ares_malloc_zero(sizeof(*a)));
+        ASSERT_NE(nullptr, a);
+        a->s = static_cast<ares_socket_t>(i);
+        ASSERT_EQ(ARES_TRUE, ares_htable_asvp_insert(h2, a->s, a));
+      }
+
+      SetAllocFail(fail);
+      st = ares_htable_asvp_keys(h2, out2);
+      ClearFails();
+
+      if (st == ARES_SUCCESS) {
+        EXPECT_EQ((size_t)16, ares_array_len(out2));
+        ares_array_destroy(out2);
+        ares_htable_asvp_destroy(h2);
+        break;
+      }
+      EXPECT_EQ(ARES_ENOMEM, st);
+      EXPECT_EQ((size_t)0, ares_array_len(out2));
+      oom_count++;
+
+      /* Table and output remain usable after OOM */
+      EXPECT_EQ(ARES_SUCCESS, ares_htable_asvp_keys(h2, out2));
+      EXPECT_EQ((size_t)16, ares_array_len(out2));
+
+      ares_array_destroy(out2);
+      ares_htable_asvp_destroy(h2);
+    }
+    EXPECT_GE(oom_count, 3);
+  }
+
+  ares_array_destroy(out);
   ares_htable_asvp_destroy(h);
 }
 

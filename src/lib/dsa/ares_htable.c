@@ -138,37 +138,41 @@ fail:
   return NULL;
 }
 
-const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num)
+ares_status_t ares_htable_all_buckets_into(const ares_htable_t *htable,
+                                           ares_array_t        *out)
 {
-  const void **out = NULL;
-  size_t       cnt = 0;
-  size_t       i;
+  ares_status_t status;
+  size_t        i;
 
-  if (htable == NULL || num == NULL) {
-    return NULL; /* LCOV_EXCL_LINE */
+  if (htable == NULL || out == NULL) {
+    return ARES_EFORMERR;
   }
 
-  *num = 0;
+  ares_array_clear(out);
 
   if (htable->num_keys == 0) {
-    return NULL;
+    return ARES_SUCCESS;
   }
 
-  out = ares_malloc_zero(sizeof(*out) * htable->num_keys);
-  if (out == NULL) {
-    return NULL; /* LCOV_EXCL_LINE */
+  status = ares_array_set_size(out, htable->num_keys);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   for (i = 0; i < htable->size; i++) {
     ares_llist_node_t *node;
     for (node = ares_llist_node_first(htable->buckets[i]); node != NULL;
          node = ares_llist_node_next(node)) {
-      out[cnt++] = ares_llist_node_val(node);
+      const void *val = ares_llist_node_val(node);
+      status          = ares_array_insertdata_last(out, &val);
+      if (status != ARES_SUCCESS) {
+        ares_array_clear(out); /* LCOV_EXCL_LINE: DefensiveCoding */
+        return status;         /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
     }
   }
 
-  *num = cnt;
-  return out;
+  return ARES_SUCCESS;
 }
 
 /*! Grabs the Hashtable index from the key and length.  The h index is

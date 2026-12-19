@@ -97,6 +97,13 @@ CARES_EXTERN ares_status_t ares_array_set_size(ares_array_t *arr, size_t size);
 CARES_EXTERN ares_status_t ares_array_sort(ares_array_t    *arr,
                                            ares_array_cmp_t cmp);
 
+/*! Remove all members from the array without releasing its allocated
+ *  capacity.  If a destructor is set, it is called on each member.
+ *
+ *  \param[in] arr     Initialized array object.
+ */
+CARES_EXTERN void ares_array_clear(ares_array_t *arr);
+
 /*! Destroy an array object.  If a destructor is set, will be called on each
  *  member of the array.
  *
