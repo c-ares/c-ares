@@ -7621,6 +7621,151 @@ TEST_F(LibraryTest, SubnetMatch)
     }
   }
 }
+
+TEST_F(LibraryTest, ServerMetricsRecordAndTimeout)
+{
+  ares_channel_t     channel   = {};
+  ares_server_t      server    = {};
+  ares_query_t       query     = {};
+  ares_dns_record_t *dnsrec    = NULL;
+  ares_dns_record_t *dnsrec_nx = NULL;
+  ares_dns_record_t *dnsrec_sf = NULL;
+  ares_timeval_t     now       = {};
+
+  channel.timeout    = 2000;
+  channel.maxtimeout = 0;
+  server.channel     = &channel;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 1, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec_nx, 1, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NXDOMAIN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec_sf, 1, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_SERVFAIL));
+  ares_tvnow(&now);
+  query.ts = now;
+
+  /* Initial state falls back to channel->timeout */
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+
+  /* Ignored statuses and error rcodes leave buckets untouched */
+  ares_metrics_record(&query, &server, ARES_ETIMEOUT, dnsrec);
+  ares_metrics_record(&query, NULL, ARES_SUCCESS, dnsrec);
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec_sf);
+  EXPECT_EQ((ares_uint64_t)0, server.metrics[ARES_METRIC_1MINUTE].total_count);
+
+  /* Fewer than MIN_COUNT_FOR_AVERAGE samples falls back to channel->timeout */
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec_nx);
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec_nx);
+  EXPECT_EQ((ares_uint64_t)2, server.metrics[ARES_METRIC_1MINUTE].total_count);
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &now));
+
+  /* Reaching MIN_COUNT_FOR_AVERAGE activates bucket average * 5, clamped by
+   * MIN_TIMEOUT_MS (250) and MAX_TIMEOUT_MS (5000). */
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+  ares_tvnow(&now);
+  EXPECT_EQ((ares_uint64_t)3, server.metrics[ARES_METRIC_1MINUTE].total_count);
+  EXPECT_GE(server.metrics[ARES_METRIC_1MINUTE].latency_min_ms, 1U);
+  EXPECT_GE(server.metrics[ARES_METRIC_1MINUTE].latency_max_ms,
+            server.metrics[ARES_METRIC_1MINUTE].latency_min_ms);
+  EXPECT_EQ((size_t)250, ares_metrics_server_timeout(&server, &now));
+
+  /* Direct bucket average -> 100ms avg * 5 = 500ms, capped by maxtimeout */
+  server.metrics[ARES_METRIC_1MINUTE].total_ms    = 300;
+  server.metrics[ARES_METRIC_1MINUTE].total_count = 3;
+  EXPECT_EQ((size_t)500, ares_metrics_server_timeout(&server, &now));
+
+  channel.maxtimeout = 400;
+  EXPECT_EQ((size_t)400, ares_metrics_server_timeout(&server, &now));
+  channel.maxtimeout = 0;
+
+  /* Advancing past the 1-minute bucket falls back to prev_total_ms when the
+   * coarser buckets don't yet meet MIN_COUNT_FOR_AVERAGE, and to
+   * channel->timeout when no bucket qualifies. */
+  ares_timeval_t next_min  = now;
+  next_min.sec            += 60;
+  for (int b = ARES_METRIC_15MINUTES; b < ARES_METRIC_COUNT; b++) {
+    server.metrics[b].total_count = 0;
+  }
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &next_min));
+  server.metrics[ARES_METRIC_1MINUTE].prev_ts =
+    server.metrics[ARES_METRIC_1MINUTE].ts;
+  server.metrics[ARES_METRIC_1MINUTE].prev_total_ms    = 600;
+  server.metrics[ARES_METRIC_1MINUTE].prev_total_count = 3;
+  server.metrics[ARES_METRIC_1MINUTE].ts               = 0;
+  server.metrics[ARES_METRIC_1MINUTE].total_count      = 0;
+  EXPECT_EQ((size_t)1000, ares_metrics_server_timeout(&server, &next_min));
+
+  /* Small timestamps where divisor >= now->sec skip previous bucket lookup */
+  ares_timeval_t early = { 10, 0 };
+  EXPECT_EQ((size_t)2000, ares_metrics_server_timeout(&server, &early));
+
+  ares_dns_record_destroy(dnsrec_sf);
+  ares_dns_record_destroy(dnsrec_nx);
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, ServerMetricsBounds)
+{
+  ares_channel_t     channel = {};
+  ares_server_t      server  = {};
+  ares_query_t       query   = {};
+  ares_dns_record_t *dnsrec  = NULL;
+  ares_timeval_t     now     = {};
+
+  channel.timeout    = 100; /* below MIN_TIMEOUT_MS */
+  channel.maxtimeout = 0;
+  server.channel     = &channel;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 1, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+
+  /* Default timeout is still clamped to MIN_TIMEOUT_MS (250) */
+  ares_tvnow(&now);
+  EXPECT_EQ((size_t)250, ares_metrics_server_timeout(&server, &now));
+
+  /* Future query->ts (backward clock jump) clamps elapsed ms to 1ms */
+  query.ts     = now;
+  query.ts.sec = now.sec + 60;
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+  EXPECT_EQ(1U, server.metrics[ARES_METRIC_1MINUTE].latency_max_ms);
+  EXPECT_EQ((ares_uint64_t)1, server.metrics[ARES_METRIC_1MINUTE].total_ms);
+
+  /* Huge elapsed time saturates at UINT_MAX without wrapping negative/small */
+  query.ts.sec  = now.sec - (ares_int64_t)(UINT_MAX / 1000) - 10;
+  query.ts.usec = 0;
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+  EXPECT_EQ(UINT_MAX, server.metrics[ARES_METRIC_1MINUTE].latency_max_ms);
+
+  /* Bucket rollover copies current values into prev_* and resets min/max */
+  server.metrics[ARES_METRIC_1MINUTE].ts -= 1;
+  query.ts                                = now;
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+  EXPECT_EQ((ares_uint64_t)2,
+            server.metrics[ARES_METRIC_1MINUTE].prev_total_count);
+  EXPECT_EQ((ares_uint64_t)1, server.metrics[ARES_METRIC_1MINUTE].total_count);
+
+  /* Near-UINT64_MAX total_ms does not overflow on subsequent recording */
+  server.metrics[ARES_METRIC_1MINUTE].total_ms    = ~((ares_uint64_t)0);
+  server.metrics[ARES_METRIC_1MINUTE].total_count = 10;
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+  EXPECT_EQ(~((ares_uint64_t)0), server.metrics[ARES_METRIC_1MINUTE].total_ms);
+  EXPECT_EQ((ares_uint64_t)10, server.metrics[ARES_METRIC_1MINUTE].total_count);
+
+  /* Huge bucket average saturates multiplication before clamping to MAX_TIMEOUT
+   */
+  ares_tvnow(&now);
+  server.metrics[ARES_METRIC_1MINUTE].ts          = (time_t)(now.sec / 60);
+  server.metrics[ARES_METRIC_1MINUTE].total_count = 3;
+  server.metrics[ARES_METRIC_1MINUTE].total_ms    = (~((ares_uint64_t)0)) - 3;
+  EXPECT_EQ((size_t)5000, ares_metrics_server_timeout(&server, &now));
+
+  ares_dns_record_destroy(dnsrec);
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 }  // namespace test
