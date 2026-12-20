@@ -590,6 +590,12 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
   size_t        num;
   size_t        i;
 
+  /* An empty string holds no nameservers.  ares_buf_create_const() rejects
+   * zero-length data, which must not be reported as an allocation failure. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
   /* On Windows, there may be more than one nameserver specified in the same
    * registry key, so we parse input as a space or comma separated list.
    */
