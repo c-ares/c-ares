@@ -54,6 +54,7 @@ TEST_F(DefaultChannelTest, GetServersFailures) {
   SetAllocFail(2);
   EXPECT_EQ(ARES_ENOMEM, ares_get_servers(channel_, &servers));
   EXPECT_EQ(ARES_ENODATA, ares_get_servers(nullptr, &servers));
+  EXPECT_EQ(nullptr, ares_get_servers_csv(nullptr));
 }
 
 TEST_F(DefaultChannelTest, SetServers) {
