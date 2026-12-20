@@ -1706,7 +1706,7 @@ ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
 
   /* No options */
   if (*options == NULL) {
-    return ARES_SUCCESS;
+    return ARES_ENOTFOUND;
   }
 
   /* Remove every occurrence, an EDNS option code may repeat (RFC 8914
