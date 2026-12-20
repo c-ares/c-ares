@@ -982,6 +982,18 @@ TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ((size_t)0, ares_htable_num_keys(NULL));
 }
 
+TEST_F(LibraryTest, URISetEmptyPath)
+{
+  ares_uri_t *uri = ares_uri_create();
+  ASSERT_NE(nullptr, uri);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_path(uri, "/old"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_path(uri, ""));
+  EXPECT_STREQ("/", ares_uri_get_path(uri));
+
+  ares_uri_destroy(uri);
+}
+
 TEST_F(LibraryTest, URITerminalDotSegments)
 {
   const struct {
