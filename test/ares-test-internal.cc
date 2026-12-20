@@ -1916,6 +1916,31 @@ TEST_F(LibraryTest, SysConfigEmptyResOptions)
   ClearFails();
 }
 
+TEST_F(LibraryTest, SysConfigAppendEmptyServerString)
+{
+  ares_channel_t *channel = nullptr;
+  ares_llist_t   *slist   = nullptr;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  /* An empty server string holds no entries in either mode. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sconfig_append_fromstr(channel, &slist, "", ARES_FALSE));
+  EXPECT_EQ(nullptr, slist);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sconfig_append_fromstr(channel, &slist, "", ARES_TRUE));
+  EXPECT_EQ(nullptr, slist);
+
+  /* A real allocation failure is still reported. */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_sconfig_append_fromstr(channel, &slist, "1.2.3.4", ARES_TRUE));
+  ClearFails();
+  EXPECT_EQ(nullptr, slist);
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, SysConfigResolvEmptySearch)
 {
   /* The same for a resolv.conf "search" or "domain" line: the rest of the
