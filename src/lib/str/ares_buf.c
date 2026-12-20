@@ -1012,7 +1012,7 @@ size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
   ares_bool_t          found = ARES_FALSE;
 
   if (ptr == NULL || charset == NULL || len == 0) {
-    return 0;
+    return require_charset ? SIZE_MAX : 0;
   }
 
   /* Optimize for single character searches */
@@ -1095,7 +1095,7 @@ size_t ares_buf_consume_until_seq(ares_buf_t *buf, const unsigned char *seq,
   size_t               consume_len = 0;
 
   if (ptr == NULL || seq == NULL || len == 0) {
-    return 0;
+    return require_seq ? SIZE_MAX : 0;
   }
 
   p = ares_memmem(ptr, remaining_len, seq, len);
