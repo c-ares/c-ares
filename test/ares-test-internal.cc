@@ -6180,11 +6180,29 @@ TEST_F(LibraryTest, BufMisuse) {
   EXPECT_EQ((size_t)0,
             ares_buf_consume_last_charset(NULL, NULL, 0, ARES_FALSE));
   EXPECT_EQ(SIZE_MAX, ares_buf_consume_last_charset(NULL, NULL, 0, ARES_TRUE));
+  EXPECT_EQ((size_t)0,
+            ares_buf_consume_until_charset(NULL, NULL, 0, ARES_FALSE));
+  EXPECT_EQ(SIZE_MAX, ares_buf_consume_until_charset(NULL, NULL, 0, ARES_TRUE));
+  EXPECT_EQ((size_t)0, ares_buf_consume_until_seq(NULL, NULL, 0, ARES_FALSE));
+  EXPECT_EQ(SIZE_MAX, ares_buf_consume_until_seq(NULL, NULL, 0, ARES_TRUE));
   EXPECT_EQ(ARES_FALSE, ares_buf_begins_with(NULL, NULL, 0));
   EXPECT_EQ(ARES_FALSE, ares_buf_begins_with_ci(NULL, NULL, 0));
   EXPECT_EQ((size_t)0, ares_buf_get_position(NULL));
   EXPECT_NE(ARES_SUCCESS, ares_buf_set_position(NULL, 0));
   EXPECT_NE(ARES_SUCCESS, ares_buf_parse_dns_binstr(NULL, 0, NULL, NULL));
+}
+
+TEST_F(LibraryTest, BufConsumeRequiredNotFound)
+{
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+
+  EXPECT_EQ(SIZE_MAX, ares_buf_consume_until_charset(
+                        buf, (const unsigned char *)":", 1, ARES_TRUE));
+  EXPECT_EQ(SIZE_MAX, ares_buf_consume_until_seq(
+                        buf, (const unsigned char *)"://", 3, ARES_TRUE));
+  EXPECT_EQ((size_t)0, ares_buf_len(buf));
+  ares_buf_destroy(buf);
 }
 
 TEST_F(LibraryTest, HtableAsvpMisuse) {
