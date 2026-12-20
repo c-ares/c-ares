@@ -677,6 +677,10 @@ static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
       continue;
     }
 
+    if (!ares_streq(server->ll_iface, s->ll_iface)) {
+      continue;
+    }
+
     return node;
   }
   return NULL;
@@ -704,6 +708,10 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
 
     if (ares_sconfig_get_port(channel, server, ARES_FALSE) !=
         ares_sconfig_get_port(channel, p, ARES_FALSE)) {
+      continue;
+    }
+
+    if (!ares_streq(server->ll_iface, p->ll_iface)) {
       continue;
     }
 
@@ -786,6 +794,10 @@ static ares_bool_t ares_server_in_newconfig(const ares_server_t *server,
     }
 
     if (server->udp_port != ares_sconfig_get_port(channel, s, ARES_FALSE)) {
+      continue;
+    }
+
+    if (!ares_streq(server->ll_iface, s->ll_iface)) {
       continue;
     }
 
