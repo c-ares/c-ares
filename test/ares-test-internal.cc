@@ -4264,6 +4264,24 @@ TEST_F(LibraryTest, DNSWriteMaximumMessageSize)
   ares_free_string(msg);
 }
 
+TEST_F(LibraryTest, DNSRecordDelOptNotFound)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+
+  EXPECT_EQ(ARES_ENOTFOUND, ares_dns_rr_del_opt_byid(rr, ARES_RR_OPT_OPTIONS,
+                                                     ARES_OPT_PARAM_NSID));
+
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSRecord) {
   ares_dns_record_t   *dnsrec = NULL;
   ares_dns_rr_t       *rr     = NULL;
