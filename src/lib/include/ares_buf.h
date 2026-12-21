@@ -566,7 +566,9 @@ CARES_EXTERN size_t ares_buf_consume_last_charset(ares_buf_t          *buf,
  *                                if ARES_FALSE it will simply consume the
  *                                rest of the buffer.  If ARES_TRUE will return
  *                                SIZE_MAX if not found.
- *  \return number of characters consumed
+ *  \return number of characters consumed.  On invalid parameters nothing is
+ *          consumed and 0 (or SIZE_MAX if require_seq is ARES_TRUE) is
+ *          returned.
  */
 CARES_EXTERN size_t ares_buf_consume_until_seq(ares_buf_t          *buf,
                                                const unsigned char *seq,
