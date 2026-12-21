@@ -38,6 +38,8 @@ jobs:
           TEST_DEBUGGER: gdb
         run: |
           ./ci/build.sh
+          grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
+          nm -D cmakebld/lib/libcares.so | grep __stack_chk_fail
           sudo ./ci/test.sh
       - name: "Autotools: build and test c-ares"
         env:
