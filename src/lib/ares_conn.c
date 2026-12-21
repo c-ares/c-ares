@@ -589,12 +589,10 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
 
   *conn_out = NULL;
 
-  conn = ares_malloc(sizeof(*conn));
+  conn = ares_malloc_zero(sizeof(*conn));
   if (conn == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
-
-  memset(conn, 0, sizeof(*conn));
   conn->fd              = ARES_SOCKET_BAD;
   conn->server          = server;
   conn->queries_to_conn = ares_llist_create(NULL);

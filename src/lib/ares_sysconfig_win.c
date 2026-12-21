@@ -98,9 +98,13 @@ static ares_bool_t get_REG_SZ(HKEY hKey, const WCHAR *leafKeyName,
     return ARES_FALSE;
   }
 
+  if ((size_t)size > SIZE_MAX - sizeof(WCHAR)) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
   /* Allocate buffer of indicated size plus one given that string
      might have been stored without null termination */
-  val = ares_malloc_zero(size + sizeof(WCHAR));
+  val = ares_malloc_zero((size_t)size + sizeof(WCHAR));
   if (val == NULL) {
     return ARES_FALSE;
   }
@@ -114,7 +118,7 @@ static ares_bool_t get_REG_SZ(HKEY hKey, const WCHAR *leafKeyName,
 
   /* Convert to UTF8 */
   len = WideCharToMultiByte(CP_UTF8, 0, val, -1, NULL, 0, NULL, NULL);
-  if (len == 0) {
+  if (len <= 0) {
     ares_free(val);
     return ARES_FALSE;
   }

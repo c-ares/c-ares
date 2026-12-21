@@ -122,6 +122,9 @@ static ares_status_t ares_array_move(ares_array_t *arr, size_t dest_idx,
   void       *dest_ptr;
   const void *src_ptr;
   size_t      nmembers;
+  size_t      dest_off;
+  size_t      src_off;
+  size_t      move_bytes;
 
   if (arr == NULL || dest_idx >= arr->alloc_cnt || src_idx >= arr->alloc_cnt) {
     return ARES_EFORMERR;
@@ -132,17 +135,27 @@ static ares_status_t ares_array_move(ares_array_t *arr, size_t dest_idx,
     return ARES_SUCCESS;
   }
 
-  dest_ptr = (unsigned char *)arr->arr + (dest_idx * arr->member_size);
-  src_ptr  = (unsigned char *)arr->arr + (src_idx * arr->member_size);
-
   /* Check to make sure shifting to the right won't overflow our allocation
    * boundary */
   if (dest_idx > src_idx && arr->cnt + (dest_idx - src_idx) > arr->alloc_cnt) {
     return ARES_EFORMERR;
   }
 
+  if (src_idx < arr->offset || (src_idx - arr->offset) > arr->cnt) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
   nmembers = arr->cnt - (src_idx - arr->offset);
-  memmove(dest_ptr, src_ptr, nmembers * arr->member_size);
+
+  if (ares_size_t_mul_overflow(dest_idx, arr->member_size, &dest_off) ||
+      ares_size_t_mul_overflow(src_idx, arr->member_size, &src_off) ||
+      ares_size_t_mul_overflow(nmembers, arr->member_size, &move_bytes)) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  dest_ptr = (unsigned char *)arr->arr + dest_off;
+  src_ptr  = (unsigned char *)arr->arr + src_off;
+  memmove(dest_ptr, src_ptr, move_bytes);
 
   return ARES_SUCCESS;
 }
