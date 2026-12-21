@@ -91,7 +91,18 @@ char **ares_strsplit(const char *in, const char *delms, size_t *num_elm);
 /* Frees the result returned from ares_strsplit(). */
 void ares_strsplit_free(char **elms, size_t num_elm);
 
-/* Duplicate the array */
-char **ares_strsplit_duplicate(char **elms, size_t num_elm);
+/*! Append a copy to an array of owned strings. Create the array on demand.
+ *  \param[in,out] arr  String array or pointer to a NULL array
+ *  \param[in]     str  String to copy
+ *  \return ARES_SUCCESS, ARES_EFORMERR for a NULL output, or ARES_ENOMEM
+ */
+ares_status_t ares_str_array_append(ares_array_t **arr, const char *str);
+
+/*! Borrow a string until its owning array is modified or destroyed.
+ *  \param[in] arr  Array of owned strings
+ *  \param[in] idx  Zero-based index
+ *  \return The string, or NULL if the index is out of range
+ */
+const char *ares_str_array_at(const ares_array_t *arr, size_t idx);
 
 #endif /* HEADER_CARES_STRSPLIT_H */

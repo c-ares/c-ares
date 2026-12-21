@@ -98,7 +98,7 @@ const unsigned char ares_ebcdic_to_ascii_table[256] = {
 /* Convert an EBCDIC buffer (up to len bytes) into a NUL-terminated ASCII
  * string in out, which must be at least len+1 bytes.  Stops at the first
  * NUL; trailing EBCDIC blank (0x40) padding becomes ASCII spaces, which
- * ares_strsplit() then drops as empty tokens. */
+ * ares_strsplit_array() then drops as empty tokens. */
 void ares_ebcdic_to_ascii_str(const char *ebcdic, size_t len, char *out)
 {
   size_t i;
@@ -334,15 +334,14 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
 
   /* --- Extract domain search list (B2: convert whole field, no truncation) ---
    * The field is EBCDIC, space-separated, blank-padded.  Convert the whole
-   * buffer first; EBCDIC 0x40 becomes ASCII ' ', which ares_strsplit then
+   * buffer first; EBCDIC 0x40 becomes ASCII ' ', which ares_strsplit_array then
    * uses as a delimiter -- correctly splitting all domains and dropping the
    * trailing blank padding as empty tokens. */
   {
     char search_ascii[sizeof(header2->search_list) + 1]; /* +1 for NUL (B2) */
     ares_ebcdic_to_ascii_str(header2->search_list, sizeof(header2->search_list),
                              search_ascii);
-    status = ares_strsplit_status(search_ascii, ", ", &sysconfig->domains,
-                                  &sysconfig->ndomains);
+    status = ares_strsplit_array(search_ascii, ", ", &sysconfig->domains);
     if (status != ARES_SUCCESS) {
       ares_free(buffer);
       return status;
@@ -352,13 +351,13 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
   /* --- Fall back to domain_name if search list yielded no domains (B7) ---
    * CHGTCPDMN DMNNAME(...) sets a primary domain independently of the
    * search list; use it as a single-entry search domain when needed. */
-  if (sysconfig->ndomains == 0 && header2->domain_name[0] != '\0' &&
+  if (ares_array_len(sysconfig->domains) == 0 &&
+      header2->domain_name[0] != '\0' &&
       header2->domain_name[0] != EBCDIC_SPACE) {
     char domain_ascii[sizeof(header2->domain_name) + 1];
     ares_ebcdic_to_ascii_str(header2->domain_name, sizeof(header2->domain_name),
                              domain_ascii);
-    status = ares_strsplit_status(domain_ascii, " ", &sysconfig->domains,
-                                  &sysconfig->ndomains);
+    status = ares_strsplit_array(domain_ascii, " ", &sysconfig->domains);
     if (status != ARES_SUCCESS) {
       ares_free(buffer);
       return status;
