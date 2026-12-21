@@ -145,13 +145,24 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
         return;
       }
       if (sa->sa_family == AF_INET6) {
-        ares_inet_ntop(AF_INET6, &addr6->sin6_addr, ipbuf, IPBUFSIZ);
+        if (ares_inet_ntop(AF_INET6, &addr6->sin6_addr, ipbuf, IPBUFSIZ) ==
+            NULL) {
+          /* LCOV_EXCL_START: DefensiveCoding */
+          callback(arg, ARES_EFORMERR, 0, NULL, NULL);
+          return;
+          /* LCOV_EXCL_STOP */
+        }
         /* If the system supports scope IDs, use it */
 #ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
         append_scopeid(addr6, flags, ipbuf, sizeof(ipbuf));
 #endif
       } else {
-        ares_inet_ntop(AF_INET, &addr->sin_addr, ipbuf, IPBUFSIZ);
+        if (ares_inet_ntop(AF_INET, &addr->sin_addr, ipbuf, IPBUFSIZ) == NULL) {
+          /* LCOV_EXCL_START: DefensiveCoding */
+          callback(arg, ARES_EFORMERR, 0, NULL, NULL);
+          return;
+          /* LCOV_EXCL_STOP */
+        }
       }
       /* They also want a service */
       if (flags & ARES_NI_LOOKUPSERVICE) {
@@ -253,10 +264,27 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
   /* We couldn't find the host, but it's OK, we can use the IP */
   else if (status == ARES_ENOTFOUND && !(niquery->flags & ARES_NI_NAMEREQD)) {
     char ipbuf[IPBUFSIZ];
+    ipbuf[0] = 0;
     if (niquery->family == AF_INET) {
-      ares_inet_ntop(AF_INET, &niquery->addr.addr4.sin_addr, ipbuf, IPBUFSIZ);
+      if (ares_inet_ntop(AF_INET, &niquery->addr.addr4.sin_addr, ipbuf,
+                         IPBUFSIZ) == NULL) {
+        /* LCOV_EXCL_START: DefensiveCoding */
+        niquery->callback(niquery->arg, ARES_EFORMERR, (int)niquery->timeouts,
+                          NULL, NULL);
+        ares_free(niquery);
+        return;
+        /* LCOV_EXCL_STOP */
+      }
     } else {
-      ares_inet_ntop(AF_INET6, &niquery->addr.addr6.sin6_addr, ipbuf, IPBUFSIZ);
+      if (ares_inet_ntop(AF_INET6, &niquery->addr.addr6.sin6_addr, ipbuf,
+                         IPBUFSIZ) == NULL) {
+        /* LCOV_EXCL_START: DefensiveCoding */
+        niquery->callback(niquery->arg, ARES_EFORMERR, (int)niquery->timeouts,
+                          NULL, NULL);
+        ares_free(niquery);
+        return;
+        /* LCOV_EXCL_STOP */
+      }
 #ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
       append_scopeid(&niquery->addr.addr6, niquery->flags, ipbuf,
                      sizeof(ipbuf));

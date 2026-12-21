@@ -270,11 +270,20 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
   }
 
   while (orig_len - ares_buf_len(buf) < remaining_len) {
+    size_t rem;
+
     status = ares_buf_fetch_bytes(buf, &len, 1);
     if (status != ARES_SUCCESS) {
       break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
+    /* Enforce the RR RDATA boundary before peeking, allocating, or consuming
+     * bytes so a malformed length cannot spill into a subsequent RR. */
+    rem = remaining_len - (orig_len - ares_buf_len(buf));
+    if (len > rem) {
+      status = ARES_EBADRESP;
+      break;
+    }
 
     /* When used by the _str() parser, it really needs to be validated to
      * be a valid printable ascii string.  Do that here */

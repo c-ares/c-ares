@@ -235,7 +235,7 @@ static ares_bool_t ares_server_blacklisted(const struct ares_addr *addr)
 
   size_t i;
 
-  if (addr->family != AF_INET6) {
+  if (addr == NULL || addr->family != AF_INET6) {
     return ARES_FALSE;
   }
 
@@ -1110,12 +1110,26 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
     goto done;
   }
 
-  ares_inet_ntop(server->addr.family, &server->addr.addr, addr, sizeof(addr));
+  if (ares_inet_ntop(server->addr.family, &server->addr.addr, addr,
+                     sizeof(addr)) == NULL) {
+    /* LCOV_EXCL_START: DefensiveCoding */
+    status = ARES_EFORMERR;
+    goto done;
+    /* LCOV_EXCL_STOP */
+  }
 
   if (ares_strlen(server->ll_iface)) {
     char addr_iface[256];
+    int  n;
 
-    snprintf(addr_iface, sizeof(addr_iface), "%s%%%s", addr, server->ll_iface);
+    n = snprintf(addr_iface, sizeof(addr_iface), "%s%%%s", addr,
+                 server->ll_iface);
+    if (n < 0 || (size_t)n >= sizeof(addr_iface)) {
+      /* LCOV_EXCL_START: DefensiveCoding */
+      status = ARES_EFORMERR;
+      goto done;
+      /* LCOV_EXCL_STOP */
+    }
     status = ares_uri_set_host(uri, addr_iface);
   } else {
     status = ares_uri_set_host(uri, addr);
@@ -1167,7 +1181,10 @@ ares_status_t ares_get_server_addr(const ares_server_t *server, ares_buf_t *buf)
     }
   }
 
-  ares_inet_ntop(server->addr.family, &server->addr.addr, addr, sizeof(addr));
+  if (ares_inet_ntop(server->addr.family, &server->addr.addr, addr,
+                     sizeof(addr)) == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
   status = ares_buf_append_str(buf, addr);
   if (status != ARES_SUCCESS) {

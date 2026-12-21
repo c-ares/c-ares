@@ -57,6 +57,7 @@ extern "C" {
 #include "str/ares_idnamap.h"
 #include "dsa/ares_htable.h"
 #include "event/ares_event.h"
+#include "record/ares_dns_multistring.h"
 
 #ifdef HAVE_ARPA_INET_H
 #include <arpa/inet.h>
@@ -7620,6 +7621,59 @@ TEST_F(LibraryTest, SubnetMatch)
       }
     }
   }
+}
+
+TEST_F(LibraryTest, DnsMultistringRdataBoundary) {
+  /* 4-byte RDATA followed by 8 bytes of trailing data (next RR in message).
+   * The length byte (6) exceeds the remaining 3 bytes of RDATA even though
+   * 11 bytes remain in the overall message buffer. */
+  const unsigned char bad_data[] = {
+    0x06, 'a', 'b', 'c',
+    'N', 'E', 'X', 'T', '_', 'R', 'R', '!'
+  };
+  ares_buf_t             *buf  = NULL;
+  ares_dns_multistring_t *strs = NULL;
+
+  /* Output mode (validate_printable = ARES_FALSE) */
+  buf = ares_buf_create_const(bad_data, sizeof(bad_data));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, 4, &strs, ARES_FALSE));
+  EXPECT_EQ(nullptr, strs);
+  EXPECT_EQ(sizeof(bad_data) - 1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+
+  /* Output mode (validate_printable = ARES_TRUE) */
+  buf = ares_buf_create_const(bad_data, sizeof(bad_data));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, 4, &strs, ARES_TRUE));
+  EXPECT_EQ(nullptr, strs);
+  EXPECT_EQ(sizeof(bad_data) - 1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+
+  /* Skip/consume mode (strs == NULL) */
+  buf = ares_buf_create_const(bad_data, sizeof(bad_data));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_dns_multistring_parse_buf(buf, 4, NULL, ARES_FALSE));
+  EXPECT_EQ(sizeof(bad_data) - 1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+
+  /* Valid 6-byte RDATA (2 strings: "hi", "ok") followed by 4 trailing bytes */
+  const unsigned char good_data[] = {
+    0x02, 'h', 'i', 0x02, 'o', 'k',
+    'T', 'A', 'I', 'L'
+  };
+  buf = ares_buf_create_const(good_data, sizeof(good_data));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_multistring_parse_buf(buf, 6, &strs, ARES_TRUE));
+  ASSERT_NE(nullptr, strs);
+  EXPECT_EQ(2u, ares_dns_multistring_cnt(strs));
+  EXPECT_EQ(4u, ares_buf_len(buf));
+  ares_dns_multistring_destroy(strs);
+  ares_buf_destroy(buf);
 }
 #endif /* !CARES_SYMBOL_HIDING */
 

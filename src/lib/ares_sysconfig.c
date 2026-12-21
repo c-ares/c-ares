@@ -449,10 +449,16 @@ static ares_status_t
 
     sa_family_t    family = addr[i].sin.sin_family;
     if (family == AF_INET) {
-      ares_inet_ntop(family, &addr[i].sin.sin_addr, ipaddr, sizeof(ipaddr));
+      if (ares_inet_ntop(family, &addr[i].sin.sin_addr, ipaddr,
+                         sizeof(ipaddr)) == NULL) {
+        continue; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
       port = ntohs(addr[i].sin.sin_port);
     } else if (family == AF_INET6) {
-      ares_inet_ntop(family, &addr[i].sin6.sin6_addr, ipaddr, sizeof(ipaddr));
+      if (ares_inet_ntop(family, &addr[i].sin6.sin6_addr, ipaddr,
+                         sizeof(ipaddr)) == NULL) {
+        continue; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
       port     = ntohs(addr[i].sin6.sin6_port);
       ll_scope = addr[i].sin6.sin6_scope_id;
     } else {

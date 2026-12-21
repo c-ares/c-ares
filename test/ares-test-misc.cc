@@ -342,6 +342,14 @@ TEST_F(LibraryTest, InetNtoP) {
 
   /* Unsupported address family */
   EXPECT_EQ(nullptr, ares_inet_ntop(AF_UNSPEC, &addr, buffer, sizeof(buffer)));
+
+  /* Defensive NULL pointer and zero/negative length checks */
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, nullptr, buffer, sizeof(buffer)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, &addr, nullptr, sizeof(buffer)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET6, nullptr, buffer, sizeof(buffer)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET6, v6_cases[0].raw, nullptr,
+                                    sizeof(buffer)));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET6, v6_cases[0].raw, buffer, 0));
 }
 
 TEST_F(LibraryTest, Mkquery) {

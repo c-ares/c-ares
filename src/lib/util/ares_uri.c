@@ -482,7 +482,13 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
   addr.family = AF_UNSPEC;
   if (ares_dns_pton(hoststr, &addr, &addrlen) != NULL) {
     char ipaddr[INET6_ADDRSTRLEN];
-    ares_inet_ntop(addr.family, &addr.addr, ipaddr, sizeof(ipaddr));
+    if (ares_inet_ntop(addr.family, &addr.addr, ipaddr, sizeof(ipaddr)) ==
+        NULL) {
+      /* LCOV_EXCL_START: DefensiveCoding */
+      status = ARES_EBADNAME;
+      goto done;
+      /* LCOV_EXCL_STOP */
+    }
     /* Only IPv6 is allowed to have a scope */
     if (has_scope && addr.family != AF_INET6) {
       status = ARES_EBADNAME;
