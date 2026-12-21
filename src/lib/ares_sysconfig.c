@@ -72,9 +72,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
   struct __res_state *res = 0;
   size_t              count4;
   size_t              count6;
-  int                 i;
+  size_t              i;
   __STATEEXTIPV6     *v6;
-  arse__llist_t      *sconfig = NULL;
   ares_status_t       status;
 
   if (0 == res) {
@@ -91,6 +90,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
   v6 = res->__res_extIPv6;
   if (res->nscount > 0) {
     count4 = (size_t)res->nscount;
+  } else {
+    count4 = 0;
   }
 
   if (v6 && v6->__stat_nscount > 0) {
@@ -107,8 +108,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
     addr.family            = AF_INET;
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr,
-                                 htons(addr_in->sin_port),
-                                 htons(addr_in->sin_port), NULL);
+                                 ntohs(addr_in->sin_port),
+                                 ntohs(addr_in->sin_port), NULL);
 
     if (status != ARES_SUCCESS) {
       return status;
@@ -124,8 +125,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
            sizeof(addr_in->sin6_addr));
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr,
-                                 htons(addr_in->sin_port),
-                                 htons(addr_in->sin_port), NULL);
+                                 ntohs(addr_in->sin6_port),
+                                 ntohs(addr_in->sin6_port), NULL);
 
     if (status != ARES_SUCCESS) {
       return status;
