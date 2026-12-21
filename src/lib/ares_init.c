@@ -146,7 +146,7 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
   /* Enable EDNS by default */
   if (!(channel->optmask & ARES_OPT_FLAGS)) {
     /* OR, not assign: system configuration may have already set flags
-     * such as ARES_FLAG_USEVC from resolv.conf "options use-vc". */
+     * such as ARES_FLAG_USEVC from "options use-vc". */
     channel->flags |= ARES_FLAG_EDNS;
   }
   if (channel->ednspsz == 0) {

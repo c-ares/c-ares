@@ -200,6 +200,7 @@ typedef struct ares_hosts_file ares_hosts_file_t;
 struct ares_channeldata {
   /* Configuration data */
   unsigned int         flags;
+  ares_bool_t          usevc_from_sysconfig;
   size_t               timeout; /* in milliseconds */
   size_t               tries;
   size_t               ndots;

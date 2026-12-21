@@ -114,6 +114,11 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
 
   if (channel->optmask & ARES_OPT_FLAGS) {
     options->flags = (int)channel->flags;
+    /* A USEVC added by system configuration is not a user flag; leaving
+     * it in the saved options would turn it into one on ares_dup(). */
+    if (channel->usevc_from_sysconfig) {
+      options->flags &= ~(int)ARES_FLAG_USEVC;
+    }
   }
 
   /* We convert ARES_OPT_TIMEOUT to ARES_OPT_TIMEOUTMS in
