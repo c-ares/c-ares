@@ -1217,6 +1217,56 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, SetServersCsvLinkLocalDistinctInterfaces)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  ares_channel_t                 *dup     = nullptr;
+  char                           *csv     = nullptr;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  /* Two link-local servers with the same address but different interfaces
+   * are distinct next hops. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel, "[fe80::1]:53%eth0,[fe80::1]:53%eth1"));
+  csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth0,[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+  ASSERT_NE(nullptr, dup);
+  csv = ares_get_servers_csv(dup);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth0,[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ares_destroy(dup);
+
+  /* Changing the interface replaces the server rather than keeping the
+   * old one alongside it. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "[fe80::1]:53%eth1"));
+  csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, UsageErrors) {
   ares_cancel(NULL);
   ares_set_socket_callback(NULL, NULL, NULL);
