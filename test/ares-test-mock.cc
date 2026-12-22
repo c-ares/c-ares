@@ -5056,6 +5056,7 @@ struct FakeSockData {
   size_t             cb_calls;
   size_t             close_calls;
   size_t             send_calls;
+  bool               send_wouldblock_once;
   ares_socket_t      closed_fds[8];
   size_t             n_closed;
   bool               reuse_closed_fd;
@@ -5277,6 +5278,11 @@ static ares_ssize_t FakeSockSendto(ares_socket_t sock, const void *buffer,
     d->stream->sent.insert(d->stream->sent.end(), b, b + length);
     return static_cast<ares_ssize_t>(length);
   }
+  if (d->send_wouldblock_once) {
+    d->send_wouldblock_once = false;
+    FakeSockSetErrno(true);
+    return -1;
+  }
   if (d->recv_tcp_partial_then_close) {
     /* TCP: keep every frame written on the connection, in order. */
     if (d->query_len + length <= sizeof(d->query)) {
@@ -5459,6 +5465,42 @@ TEST_F(LibraryTest, ReconfigureInFastOpenGetsocknameNoUseAfterFree) {
   EXPECT_TRUE(data.done);
   EXPECT_EQ(ARES_ECANCELLED, data.status);
   EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  ares_destroy(chan);
+}
+
+// A UDP send that reports EAGAIN leaves the datagram queued on the connection.
+// The caller must be told to watch the socket for writability so the datagram
+// can be flushed once the socket is writable again.
+TEST_F(LibraryTest, UdpWouldBlockKeepsWriteInterest)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+  ares_socket_t   socks[ARES_GETSOCK_MAXNUM];
+  int             bitmask;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, 0);
+  data.send_wouldblock_once = true;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+
+  bitmask = ares_getsock(chan, socks, ARES_GETSOCK_MAXNUM);
+  ASSERT_NE(0, bitmask);
+  EXPECT_NE(0, ARES_GETSOCK_WRITABLE(bitmask, 0));
+
+  // Report the socket writable; the queued datagram is finally written and
+  // write interest is cleared.
+  ares_process_fd(chan, ARES_SOCKET_BAD, socks[0]);
+  EXPECT_NE((size_t)0, data.query_len);
+
+  bitmask = ares_getsock(chan, socks, ARES_GETSOCK_MAXNUM);
+  ASSERT_NE(0, bitmask);
+  EXPECT_EQ(0, ARES_GETSOCK_WRITABLE(bitmask, 0));
+
+  ares_cancel(chan);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_ECANCELLED, data.status);
   ares_destroy(chan);
 }
 
