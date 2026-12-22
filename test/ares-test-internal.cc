@@ -4246,6 +4246,31 @@ TEST_F(LibraryTest, DNSRecordTxtCombinedAfterChange)
   ares_dns_record_destroy(dnsrec);
 }
 
+// Replacing the TXT value is transactional: a failed allocation must leave
+// all existing strings and the combined value untouched.
+TEST_F(LibraryTest, DNSRecordTxtSetBinAllocFail)
+{
+  for (int ii = 1; ii <= 16; ii++) {
+    ares_dns_record_t *rec = nullptr;
+    ares_dns_rr_t     *r   = TxtTestRecord(&rec);
+    ares_status_t      status;
+
+    SetAllocFail(ii);
+    status =
+      ares_dns_rr_set_bin(r, ARES_RR_TXT_DATA, (const unsigned char *)"xyz", 3);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      EXPECT_EQ("xyz", TxtMembers(r)) << " failed alloc #" << ii;
+      EXPECT_EQ("xyz", TxtCombined(r)) << " failed alloc #" << ii;
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, status) << " failed alloc #" << ii;
+      EXPECT_EQ("ab cd ef", TxtMembers(r)) << " failed alloc #" << ii;
+      EXPECT_EQ("abcdef", TxtCombined(r)) << " failed alloc #" << ii;
+    }
+    ares_dns_record_destroy(rec);
+  }
+}
+
 // A parse with failing allocations either fails cleanly or produces the full
 // combined value.
 TEST_F(LibraryTest, DNSRecordTxtParseAllocFail)
