@@ -1369,8 +1369,8 @@ static void SetterQueryDriver(ares_channel_t *channel)
   for (int i = 0; i < 200; i++) {
     ares_gethostbyname(channel, "setter.test", AF_INET, NoopSetterHost,
                        nullptr);
-    struct timeval tv = { 0, 1000 };
-    struct timeval now;
+    struct timeval  tv = { 0, 1000 };
+    struct timeval  now;
     struct timeval *tvp = ares_timeout(channel, &tv, &now);
     if (tvp != nullptr) {
       std::this_thread::sleep_for(std::chrono::seconds(tvp->tv_sec) +
@@ -1415,10 +1415,9 @@ TEST_F(LibraryTest, SetterCallbacksAgainstConcurrentQueries)
   opts.flags   = ARES_FLAG_NOCHECKRESP;
   opts.timeout = 5;
   opts.tries   = 1;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_init_options(&channel, &opts,
-                              ARES_OPT_FLAGS | ARES_OPT_TIMEOUT |
-                                ARES_OPT_TRIES));
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts,
+                                            ARES_OPT_FLAGS | ARES_OPT_TIMEOUT |
+                                              ARES_OPT_TRIES));
   ASSERT_EQ(ARES_SUCCESS,
             ares_set_socket_functions_ex(channel, &funcs, nullptr));
   ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1"));
