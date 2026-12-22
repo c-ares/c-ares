@@ -1419,6 +1419,10 @@ char *ares_get_servers_csv(const ares_channel_t *channel)
   char              *out = NULL;
   ares_slist_node_t *node;
 
+  if (channel == NULL) {
+    return NULL;
+  }
+
   ares_channel_lock(channel);
 
   buf = ares_buf_create();
