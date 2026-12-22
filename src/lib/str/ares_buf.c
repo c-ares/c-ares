@@ -207,7 +207,7 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len)
+ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len)
 {
   if (buf == NULL || ares_buf_is_const(buf) || len > ares_buf_len(buf)) {
     return ARES_EFORMERR;
@@ -245,18 +245,21 @@ ares_status_t ares_buf_append_byte(ares_buf_t *buf, unsigned char b)
   return ares_buf_append(buf, &b, 1);
 }
 
-static void ares_buf_store_be16(unsigned char *dest, unsigned short u16)
-{
-  dest[0] = (unsigned char)((u16 >> 8) & 0xff);
-  dest[1] = (unsigned char)(u16 & 0xff);
-}
-
 ares_status_t ares_buf_append_be16(ares_buf_t *buf, unsigned short u16)
 {
-  unsigned char bytes[2];
+  ares_status_t status;
 
-  ares_buf_store_be16(bytes, u16);
-  return ares_buf_append(buf, bytes, sizeof(bytes));
+  status = ares_buf_append_byte(buf, (unsigned char)((u16 >> 8) & 0xff));
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_append_byte(buf, (unsigned char)(u16 & 0xff));
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  return ARES_SUCCESS;
 }
 
 ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf, size_t pos)
@@ -265,7 +268,7 @@ ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf, size_t pos)
 
   /* Check against the current data, including both bytes of the prefix,
    * before doing any offset arithmetic. */
-  if (buf == NULL || buf->alloc_buf == NULL || len < 2 || pos > len - 2) {
+  if (buf == NULL || ares_buf_is_const(buf) || len < 2 || pos > len - 2) {
     return ARES_EFORMERR;
   }
 
@@ -274,7 +277,8 @@ ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf, size_t pos)
     return ARES_EBADQUERY;
   }
 
-  ares_buf_store_be16(buf->alloc_buf + buf->offset + pos, (unsigned short)len);
+  buf->alloc_buf[buf->offset + pos]     = (unsigned char)((len >> 8) & 0xff);
+  buf->alloc_buf[buf->offset + pos + 1] = (unsigned char)(len & 0xff);
   return ARES_SUCCESS;
 }
 
