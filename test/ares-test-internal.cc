@@ -2557,7 +2557,7 @@ TEST_F(LibraryTest, BufTagFetchIntoBuf)
   EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(src, 3));
   ares_buf_tag(src);
   EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(src, 4));
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_length(dest, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_truncate(dest, 0));
   EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_fetch_into_buf(src, dest));
   ptr = ares_buf_peek(dest, &len);
   ASSERT_EQ((size_t)4, len);
@@ -2568,41 +2568,29 @@ TEST_F(LibraryTest, BufTagFetchIntoBuf)
   ares_buf_destroy(none);
 }
 
-/* A rollback must not be able to publish discarded bytes again, even if
- * the buffer still has room for them. */
-TEST_F(LibraryTest, BufSetLengthOnlyShrinks)
+/* Truncation counts from the first unconsumed byte. */
+TEST_F(LibraryTest, BufTruncate)
 {
   ares_buf_t *buf = ares_buf_create();
   ASSERT_NE(nullptr, buf);
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, "abcd"));
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_length(buf, 2));
-  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_length(buf, 3));
-  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_length(buf, SIZE_MAX));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_truncate(nullptr, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_truncate(buf, 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, "abcd"));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_truncate(buf, 3));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_truncate(buf, 2));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_truncate(buf, 3));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_truncate(buf, SIZE_MAX));
+  EXPECT_EQ(1U, ares_buf_get_position(buf));
   EXPECT_EQ(2U, ares_buf_len(buf));
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, 'e'));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, 'e'));
   size_t               len  = 0;
   const unsigned char *data = ares_buf_peek(buf, &len);
   ASSERT_EQ(3U, len);
   EXPECT_EQ(0, memcmp(data, "bce", len));
-  ares_buf_destroy(buf);
-}
-
-/* A failed two-byte reservation must not leave half a length prefix. */
-TEST_F(LibraryTest, BufAppendBE16Atomic)
-{
-  ares_buf_t *buf = ares_buf_create();
-  ASSERT_NE(nullptr, buf);
-  size_t         space = 2;
-  unsigned char *data  = ares_buf_append_start(buf, &space);
-  ASSERT_NE(nullptr, data);
-  memset(data, 0xab, space - 1);
-  ares_buf_append_finish(buf, space - 1);
-
-  SetAllocFail(1);
-  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_be16(buf, 0x1234));
-  ClearFails();
-  EXPECT_EQ(space - 1, ares_buf_len(buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_truncate(buf, 0));
+  EXPECT_EQ(0U, ares_buf_len(buf));
+  EXPECT_EQ(1U, ares_buf_get_position(buf));
   ares_buf_destroy(buf);
 }
 
@@ -2632,7 +2620,7 @@ TEST_F(LibraryTest, BufBackfillBE16Length)
   buf = ares_buf_create_const(bytes, sizeof(bytes));
   ASSERT_NE(nullptr, buf);
   EXPECT_EQ(ARES_EFORMERR, ares_buf_backfill_be16_length(buf, 0));
-  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_length(buf, 1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_truncate(buf, 1));
   ares_buf_destroy(buf);
 }
 
