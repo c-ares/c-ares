@@ -580,15 +580,7 @@ static char *ares_uri_path_normalize(const char *path)
   ares_bool_t   trailing_slash = ARES_FALSE;
 
   path_len = ares_strlen(path);
-
-  /* An empty path normalizes to the root path.  ares_buf_create_const()
-   * rejects zero-length data, so don't let that look like an allocation
-   * failure. */
-  if (path_len == 0) {
-    return ares_strdup("/");
-  }
-
-  inpath = ares_buf_create_const((const unsigned char *)path, path_len);
+  inpath   = ares_buf_create_const((const unsigned char *)path, path_len);
   if (inpath == NULL) {
     status = ARES_ENOMEM;
     goto done;
@@ -684,7 +676,7 @@ ares_status_t ares_uri_set_path(ares_uri_t *uri, const char *path)
     return ARES_EBADSTR;
   }
 
-  if (path != NULL) {
+  if (ares_strlen(path) != 0) {
     temp = ares_uri_path_normalize(path);
     if (temp == NULL) {
       return ARES_ENOMEM;
