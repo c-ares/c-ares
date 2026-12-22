@@ -1184,13 +1184,13 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
   size_t i;
 
   for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, section); i++) {
-    const ares_dns_rr_t *rr;
-    ares_dns_rec_type_t  type;
-    ares_bool_t          allow_compress;
+    const ares_dns_rr_t  *rr;
+    ares_dns_rec_type_t   type;
+    ares_bool_t           allow_compress;
     ares_dns_write_ctx_t *ctxptr = NULL;
-    size_t               pos_len;
-    ares_status_t        status;
-    unsigned int         ttl;
+    size_t                pos_len;
+    ares_status_t         status;
+    unsigned int          ttl;
 
     rr = ares_dns_record_rr_get_const(dnsrec, section, i);
     if (rr == NULL) {
@@ -1409,7 +1409,7 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
 done:
   ares_array_destroy(ctx.namelist);
   if (status != ARES_SUCCESS) {
-    ares_buf_set_length(buf, orig_len);
+    ares_buf_truncate(buf, orig_len);
   }
 
   return status;
@@ -1444,7 +1444,7 @@ ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
 
 done:
   if (status != ARES_SUCCESS) {
-    ares_buf_set_length(buf, orig_len);
+    ares_buf_truncate(buf, orig_len);
   }
   return status;
 }
