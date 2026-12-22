@@ -3646,10 +3646,7 @@ static QueryResult g_replacement_result;
 static void NewQueryOnFailingWriteCallback(void *arg, ares_status_t status,
                                            size_t                   timeouts,
                                            const ares_dns_record_t *dnsrec) {
-  /* ares_set_socket_functions() stores the pointer rather than copying it, so
-   * this must outlive the call. */
-  static ares_socket_functions sock_funcs;
-  CancelInCbData              *data = static_cast<CancelInCbData *>(arg);
+  CancelInCbData *data = static_cast<CancelInCbData *>(arg);
   (void)status;
   (void)timeouts;
   (void)dnsrec;
@@ -3662,9 +3659,6 @@ static void NewQueryOnFailingWriteCallback(void *arg, ares_status_t status,
   }
   data->done = true;
 
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = LibraryTest::ares_sendv_fail;
-  ares_set_socket_functions(data->channel, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   ares_query_dnsrec(data->channel, "www.probe.com", ARES_CLASS_IN,
@@ -3679,6 +3673,11 @@ static void NewQueryOnFailingWriteCallback(void *arg, ares_status_t status,
 // case above: it needs nothing more than a connection error.
 TEST_P(MockUDPSingleTryTest, NewQueryInCancelCallbackConnErrorNoDoubleFree) {
   CancelInCbData data;
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = LibraryTest::ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   data.channel = channel_;
   data.done    = false;
   data.cbs     = 0;
@@ -4114,6 +4113,11 @@ static void PendingWriteNotifyCallback(void *data)
 }
 
 TEST_P(MockTCPSingleTryStayOpenTest, ReconfigureInPendingWriteFailureCallback) {
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -4141,11 +4145,6 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReconfigureInPendingWriteFailureCallback) {
   EXPECT_TRUE(pending);
   EXPECT_FALSE(data.done);
 
-  /* ares_set_socket_functions() stores the pointer rather than copying it. */
-  static ares_socket_functions sock_funcs;
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = ares_sendv_fail;
-  ares_set_socket_functions(channel_, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   ares_process_pending_write(channel_);
@@ -4239,6 +4238,11 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreFlushesPendingWrite) {
 // next ares_process_pending_write() call, never inside
 // ares_reinit_after_restore(), where its callback could re-enter the library.
 TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreDefersPendingWriteFailure) {
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -4261,11 +4265,6 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreDefersPendingWriteFailure
                     QueryCallback, &held, NULL);
   EXPECT_TRUE(pending);
 
-  /* ares_set_socket_functions() stores the pointer rather than copying it. */
-  static ares_socket_functions sock_funcs;
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = ares_sendv_fail;
-  ares_set_socket_functions(channel_, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
@@ -4433,6 +4432,11 @@ TEST_P(MockUDPSingleTryTest, CancelInCallbackServerRemovalNoDoubleFree) {
 // that aborts inside handle_conn_error() before control returns here.
 TEST_P(MockUDPSingleTryTest, CancelInSiblingCallbackConnErrorNoUseAfterFree) {
   CancelInCbData data;
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   data.channel = channel_;
   data.done    = false;
   data.cbs     = 0;
@@ -4441,10 +4445,6 @@ TEST_P(MockUDPSingleTryTest, CancelInSiblingCallbackConnErrorNoUseAfterFree) {
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
                     CancelChannelCallback, &data, NULL);
 
-  ares_socket_functions sock_funcs;
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = ares_sendv_fail;
-  ares_set_socket_functions(channel_, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   QueryResult result;
@@ -5363,6 +5363,21 @@ static void FakeSockReconfigureCallback(void *arg, ares_status_t status,
   }
 }
 
+static void FakeSockMakeFuncs(struct ares_socket_functions_ex *funcs,
+                              unsigned int                     flags)
+{
+  memset(funcs, 0, sizeof(*funcs));
+  funcs->version      = 1;
+  funcs->flags        = flags;
+  funcs->asocket      = FakeSockSocket;
+  funcs->aclose       = FakeSockClose;
+  funcs->asetsockopt  = FakeSockSetsockopt;
+  funcs->aconnect     = FakeSockConnect;
+  funcs->arecvfrom    = FakeSockRecvfrom;
+  funcs->asendto      = FakeSockSendto;
+  funcs->agetsockname = FakeSockGetsockname;
+}
+
 static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
                          int extra_flags, unsigned int sockfunc_flags,
                          bool sock_state = true)
@@ -5389,17 +5404,180 @@ static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
   data->next_fd             = 100;
   data->getsockname_last_fd = ARES_SOCKET_BAD;
 
-  memset(&funcs, 0, sizeof(funcs));
-  funcs.version      = 1;
-  funcs.flags        = sockfunc_flags;
-  funcs.asocket      = FakeSockSocket;
-  funcs.aclose       = FakeSockClose;
-  funcs.asetsockopt  = FakeSockSetsockopt;
-  funcs.aconnect     = FakeSockConnect;
-  funcs.arecvfrom    = FakeSockRecvfrom;
-  funcs.asendto      = FakeSockSendto;
-  funcs.agetsockname = FakeSockGetsockname;
+  FakeSockMakeFuncs(&funcs, sockfunc_flags);
   EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(*chan, &funcs, data));
+}
+
+TEST_F(LibraryTest, SocketFunctionsSwapFreshChannelAndRefuseInUse)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  b.next_fd = 100;
+  FakeSockInit(&chan, &a, 0, 0);
+
+  /* Swapping on a fresh channel works. */
+  FakeSockMakeFuncs(&funcs, 0);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &b));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &a));
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  EXPECT_FALSE(a.done);
+  EXPECT_GT(ares_queue_active_queries(chan), (size_t)0);
+
+  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &b));
+
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  EXPECT_EQ(ARES_ECANCELLED, a.status);
+  ares_destroy(chan);
+
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
+  EXPECT_EQ((size_t)0, b.send_calls);
+  EXPECT_EQ((ares_socket_t)100, b.next_fd);
+}
+
+struct LegacySockCounts {
+  unsigned int asocket;
+  unsigned int aclose;
+  unsigned int aconnect;
+  unsigned int arecvfrom;
+  unsigned int asendv;
+};
+
+static ares_socket_t LegacySockAsocket(int domain, int type, int protocol,
+                                       void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  counts->asocket++;
+  return ARES_SOCKET_BAD;
+}
+
+static int LegacySockAclose(ares_socket_t sock, void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  counts->aclose++;
+  return 0;
+}
+
+static int LegacySockAconnect(ares_socket_t          sock,
+                              const struct sockaddr *address,
+                              ares_socklen_t address_len, void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  (void)address;
+  (void)address_len;
+  counts->aconnect++;
+  return 0;
+}
+
+static ares_ssize_t LegacySockArecvfrom(ares_socket_t sock, void *buffer,
+                                        size_t length, int flags,
+                                        struct sockaddr *address,
+                                        ares_socklen_t  *address_len,
+                                        void            *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  counts->arecvfrom++;
+  FakeSockSetErrno(true);
+  return -1;
+}
+
+static ares_ssize_t LegacySockAsendv(ares_socket_t       sock,
+                                     const struct iovec *data, int len,
+                                     void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  (void)data;
+  (void)len;
+  counts->asendv++;
+  FakeSockSetErrno(true);
+  return -1;
+}
+
+TEST_F(LibraryTest, LegacySocketFunctionsNoOpWhileInUse)
+{
+  ares_channel_t              *chan = nullptr;
+  FakeSockData                 a;
+  struct LegacySockCounts      counts;
+  struct ares_socket_functions legacy;
+
+  memset(&a, 0, sizeof(a));
+  memset(&counts, 0, sizeof(counts));
+  FakeSockInit(&chan, &a, 0, 0);
+
+  memset(&legacy, 0, sizeof(legacy));
+  legacy.asocket   = LegacySockAsocket;
+  legacy.aclose    = LegacySockAclose;
+  legacy.aconnect  = LegacySockAconnect;
+  legacy.arecvfrom = LegacySockArecvfrom;
+  legacy.asendv    = LegacySockAsendv;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  EXPECT_FALSE(a.done);
+
+  ares_set_socket_functions(chan, &legacy, &counts);
+
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  ares_destroy(chan);
+
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ(0U, counts.asocket);
+  EXPECT_EQ(0U, counts.aclose);
+  EXPECT_EQ(0U, counts.aconnect);
+  EXPECT_EQ(0U, counts.arecvfrom);
+  EXPECT_EQ(0U, counts.asendv);
+}
+
+TEST_F(LibraryTest, SocketFunctionsRejectedCallKeepsInstalled)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  b.next_fd = 100;
+  FakeSockInit(&chan, &a, 0, 0);
+
+  /* Missing required callback: validation must fail before touching state. */
+  FakeSockMakeFuncs(&funcs, 0);
+  funcs.asocket = NULL;
+  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &b));
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  EXPECT_FALSE(a.done);
+  EXPECT_GT(a.next_fd, (ares_socket_t)100);
+  EXPECT_EQ((ares_socket_t)100, b.next_fd);
+
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  ares_destroy(chan);
+
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
 }
 
 // The getsockname function runs for every new connection, after the checks
