@@ -4351,6 +4351,29 @@ TEST_F(LibraryTest, DNSWriteMaximumMessageSize)
   ares_free_string(msg);
 }
 
+TEST_F(LibraryTest, DNSRecordRrAddAnyRejected)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  /* ANY is a query-only match type, not a response resource record. */
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_record_rr_add(
+                             &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                             ARES_REC_TYPE_ANY, ARES_CLASS_IN, 300));
+  EXPECT_EQ(nullptr, rr);
+  EXPECT_EQ((size_t)0, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+
+  /* It remains valid for the question section. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_ANY,
+                                      ARES_CLASS_IN));
+
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSRecordDelOptNotFound)
 {
   ares_dns_record_t *dnsrec = NULL;
@@ -4359,6 +4382,7 @@ TEST_F(LibraryTest, DNSRecordDelOptNotFound)
   ASSERT_EQ(ARES_SUCCESS,
             ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_RD,
                                    ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+
   ASSERT_EQ(ARES_SUCCESS,
             ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
                                    ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
