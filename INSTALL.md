@@ -75,6 +75,10 @@ by running configure like:
 
     ./configure --disable-shared
 
+On Linux with GCC or Clang, configure adds `-fstack-protector-strong` to
+the library by default if the link check succeeds. Use
+`--disable-stack-protector` to skip adding the flag.
+
 If you're a c-ares developer and use gcc, you might want to enable more
 debug options with the `--enable-debug` option.
 

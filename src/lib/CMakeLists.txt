@@ -12,7 +12,7 @@ IF (CARES_STACK_PROTECTOR AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COM
 	INCLUDE (CMakePushCheckState)
 	CMAKE_PUSH_CHECK_STATE (RESET)
 	SET (CMAKE_REQUIRED_FLAGS "-fstack-protector-strong")
-	CHECK_C_SOURCE_COMPILES ("int main(void) { volatile char buf[16]; buf[0] = 0; return buf[0]; }"
+	CHECK_C_SOURCE_COMPILES ("int main(void) { char buf[16]; char *volatile p = buf; return !p; }"
 	                         CARES_HAVE_STACK_PROTECTOR_STRONG)
 	CMAKE_POP_CHECK_STATE ()
 	IF (CARES_HAVE_STACK_PROTECTOR_STRONG)

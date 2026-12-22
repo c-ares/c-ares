@@ -103,6 +103,10 @@ AC_ARG_ENABLE(symbol-hiding,
   ]
 )
 
+AC_ARG_ENABLE(stack-protector,
+  AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
+  [], [enable_stack_protector=yes])
+
 AC_ARG_ENABLE(tests,
   AS_HELP_STRING([--disable-tests], [disable building of test suite. Built by default if GoogleTest is found.]),
   [ build_tests="$enableval" ],
@@ -242,6 +246,16 @@ fi
 AM_CONDITIONAL(CARES_SYMBOL_HIDING, test "x$symbol_hiding" = "xyes")
 AC_SUBST(CARES_SYMBOL_HIDING_CFLAG)
 
+CARES_STACK_PROTECTOR_CFLAG=""
+case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl Keep the buffer's address visible even when the compiler optimizes the test.
+    AX_CHECK_LINK_FLAG([-fstack-protector-strong],
+      [CARES_STACK_PROTECTOR_CFLAG="-fstack-protector-strong"], [], [],
+      [AC_LANG_PROGRAM([], [[char buf[16]; char *volatile p = buf; return !p;]])])
+    ;;
+esac
+AC_SUBST(CARES_STACK_PROTECTOR_CFLAG)
 
 if test "$enable_warnings" = "yes"; then
   AX_APPEND_COMPILE_FLAGS([-Wall -Wextra -Waggregate-return -Wcast-align -Wcast-qual -Wconversion -Wdeclaration-after-statement -Wdouble-promotion -Wfloat-equal -Wformat-security -Winit-self -Wjump-misses-init -Wlogical-op -Wmissing-braces -Wmissing-declarations -Wmissing-format-attribute -Wmissing-include-dirs -Wmissing-prototypes -Wnested-externs -Wno-coverage-mismatch -Wold-style-definition -Wpacked -Wpedantic -Wpointer-arith -Wredundant-decls -Wshadow -Wsign-conversion -Wstrict-overflow -Wstrict-prototypes -Wtrampolines -Wundef -Wunreachable-code -Wunused -Wvariadic-macros -Wvla -Wwrite-strings -Werror=implicit-int -Werror=implicit-function-declaration -Werror=partial-availability -Wno-long-long ],
