@@ -209,12 +209,8 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
 
 ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len)
 {
-  if (buf == NULL || ares_buf_is_const(buf)) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  if (len >= buf->alloc_buf_len - buf->offset) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (buf == NULL || ares_buf_is_const(buf) || len > ares_buf_len(buf)) {
+    return ARES_EFORMERR;
   }
 
   buf->data_len = len + buf->offset;
