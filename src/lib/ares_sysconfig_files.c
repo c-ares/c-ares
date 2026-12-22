@@ -174,6 +174,15 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
         return ARES_EBADSTR;
       }
 
+      /* A dotted netmask must be a contiguous prefix of one bits.  Reject a
+       * non-contiguous mask instead of treating it as the count of its set
+       * bits, which would match addresses outside the specified mask. */
+      {
+        unsigned int inv = ~(unsigned int)ntohl(maskaddr.addr.addr4.s_addr);
+        if ((inv & (inv + 1)) != 0) {
+          return ARES_EBADSTR;
+        }
+      }
       /* The number of set bits doesn't depend on byte order */
       pat->mask = ares_count_bits_u32((unsigned int)maskaddr.addr.addr4.s_addr);
     }
