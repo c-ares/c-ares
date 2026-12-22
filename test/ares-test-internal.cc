@@ -974,12 +974,93 @@ TEST_F(LibraryTest, IfaceIPsAllocFail)
 }
 #  endif
 
+TEST_F(LibraryTest, DNSParseQuestion)
+{
+  /* Header and question for www.example.com A IN, then an A record cut off
+   * two bytes into its RDATA */
+  unsigned char       msg[]  = { 0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01,
+                                 0x00, 0x00, 0x00, 0x00, 0x03, 'w',  'w',  'w',
+                                 0x07, 'e',  'x',  'a',  'm',  'p',  'l',  'e',
+                                 0x03, 'c',  'o',  'm',  0x00, 0x00, 0x01, 0x00,
+                                 0x01, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00,
+                                 0x00, 0x00, 0x3C, 0x00, 0x04, 0x01, 0x02 };
+  ares_dns_record_t  *dnsrec = NULL;
+  const char         *name   = NULL;
+  ares_dns_rec_type_t qtype;
+  ares_dns_class_t    qclass;
+
+  /* The full parser rejects it ... */
+  EXPECT_NE(ARES_SUCCESS, ares_dns_parse(msg, sizeof(msg), 0, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* ... but the header and question are intact */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse_question(msg, sizeof(msg), &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  EXPECT_EQ(0x1234, ares_dns_record_get_id(dnsrec));
+  EXPECT_EQ((size_t)1, ares_dns_record_query_cnt(dnsrec));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_get(dnsrec, 0, &name, &qtype, &qclass));
+  EXPECT_STREQ("www.example.com", name);
+  EXPECT_EQ(ARES_REC_TYPE_A, qtype);
+  EXPECT_EQ(ARES_CLASS_IN, qclass);
+  EXPECT_EQ((size_t)0, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+  ares_dns_record_destroy(dnsrec);
+
+  /* Question cut short */
+  dnsrec = (ares_dns_record_t *)1;
+  EXPECT_NE(ARES_SUCCESS, ares_dns_parse_question(msg, 20, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* Shorter than a header */
+  dnsrec = (ares_dns_record_t *)1;
+  EXPECT_NE(ARES_SUCCESS, ares_dns_parse_question(msg, 4, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* No question */
+  msg[5] = 0;
+  EXPECT_EQ(ARES_EBADRESP, ares_dns_parse_question(msg, sizeof(msg), &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* Two questions */
+  msg[5] = 2;
+  EXPECT_EQ(ARES_EBADRESP, ares_dns_parse_question(msg, sizeof(msg), &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+
+  /* Invalid arguments; a valid output pointer is still cleared */
+  dnsrec = reinterpret_cast<ares_dns_record_t *>(msg);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse_question(NULL, 1, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+  dnsrec = reinterpret_cast<ares_dns_record_t *>(msg);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse_question(msg, 0, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse_question(msg, sizeof(msg), NULL));
+}
+
 TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ(NULL, ares_htable_create(NULL, NULL, NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_insert(NULL, NULL));
   EXPECT_EQ(NULL, ares_htable_get(NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_remove(NULL, NULL));
   EXPECT_EQ((size_t)0, ares_htable_num_keys(NULL));
+}
+
+TEST_F(LibraryTest, URISetEmptyPath)
+{
+  ares_uri_t *uri = ares_uri_create();
+  char       *out = NULL;
+  ASSERT_NE(nullptr, uri);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "dns"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "192.0.2.1"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_path(uri, "/old"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_path(uri, ""));
+  EXPECT_EQ(nullptr, ares_uri_get_path(uri));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("dns://192.0.2.1", out);
+  ares_free(out);
+
+  ares_uri_destroy(uri);
 }
 
 TEST_F(LibraryTest, URITerminalDotSegments)
@@ -1914,6 +1995,31 @@ TEST_F(LibraryTest, SysConfigEmptyResOptions)
   SetAllocFail(1);
   EXPECT_EQ(ARES_ENOMEM, ares_sysconfig_set_options(&sysconfig, "ndots:3"));
   ClearFails();
+}
+
+TEST_F(LibraryTest, SysConfigAppendEmptyServerString)
+{
+  ares_channel_t *channel = nullptr;
+  ares_llist_t   *slist   = nullptr;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  /* An empty server string holds no entries in either mode. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sconfig_append_fromstr(channel, &slist, "", ARES_FALSE));
+  EXPECT_EQ(nullptr, slist);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sconfig_append_fromstr(channel, &slist, "", ARES_TRUE));
+  EXPECT_EQ(nullptr, slist);
+
+  /* A real allocation failure is still reported. */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_sconfig_append_fromstr(channel, &slist, "1.2.3.4", ARES_TRUE));
+  ClearFails();
+  EXPECT_EQ(nullptr, slist);
+
+  ares_destroy(channel);
 }
 
 TEST_F(LibraryTest, SysConfigResolvEmptySearch)
@@ -4239,6 +4345,31 @@ TEST_F(LibraryTest, DNSRecordTxtCombinedAfterChange)
   ares_dns_record_destroy(dnsrec);
 }
 
+// Replacing the TXT value is transactional: a failed allocation must leave
+// all existing strings and the combined value untouched.
+TEST_F(LibraryTest, DNSRecordTxtSetBinAllocFail)
+{
+  for (int ii = 1; ii <= 16; ii++) {
+    ares_dns_record_t *rec = nullptr;
+    ares_dns_rr_t     *r   = TxtTestRecord(&rec);
+    ares_status_t      status;
+
+    SetAllocFail(ii);
+    status =
+      ares_dns_rr_set_bin(r, ARES_RR_TXT_DATA, (const unsigned char *)"xyz", 3);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      EXPECT_EQ("xyz", TxtMembers(r)) << " failed alloc #" << ii;
+      EXPECT_EQ("xyz", TxtCombined(r)) << " failed alloc #" << ii;
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, status) << " failed alloc #" << ii;
+      EXPECT_EQ("ab cd ef", TxtMembers(r)) << " failed alloc #" << ii;
+      EXPECT_EQ("abcdef", TxtCombined(r)) << " failed alloc #" << ii;
+    }
+    ares_dns_record_destroy(rec);
+  }
+}
+
 // A parse with failing allocations either fails cleanly or produces the full
 // combined value.
 TEST_F(LibraryTest, DNSRecordTxtParseAllocFail)
@@ -4378,6 +4509,29 @@ TEST_F(LibraryTest, DNSWriteMaximumMessageSize)
   ares_free_string(msg);
 }
 
+TEST_F(LibraryTest, DNSRecordRrAddAnyRejected)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  /* ANY is a query-only match type, not a response resource record. */
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_record_rr_add(
+                             &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                             ARES_REC_TYPE_ANY, ARES_CLASS_IN, 300));
+  EXPECT_EQ(nullptr, rr);
+  EXPECT_EQ((size_t)0, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+
+  /* It remains valid for the question section. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_ANY,
+                                      ARES_CLASS_IN));
+
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSRecordDelOptNotFound)
 {
   ares_dns_record_t *dnsrec = NULL;
@@ -4386,6 +4540,7 @@ TEST_F(LibraryTest, DNSRecordDelOptNotFound)
   ASSERT_EQ(ARES_SUCCESS,
             ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_RD,
                                    ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+
   ASSERT_EQ(ARES_SUCCESS,
             ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
                                    ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
@@ -6348,6 +6503,8 @@ TEST_F(LibraryTest, BufMisuse) {
   EXPECT_EQ((size_t)0, ares_buf_consume_whitespace(NULL, ARES_FALSE));
   EXPECT_EQ((size_t)0, ares_buf_consume_nonwhitespace(NULL));
   EXPECT_EQ((size_t)0, ares_buf_consume_line(NULL, ARES_FALSE));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_consume(NULL, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_consume(NULL, 1));
   EXPECT_NE(ARES_SUCCESS, ares_buf_append_codepoint(NULL, 0x41));
   EXPECT_NE(ARES_SUCCESS, ares_buf_fetch_codepoint(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_buf_len_utf8(NULL, NULL));

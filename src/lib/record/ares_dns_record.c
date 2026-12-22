@@ -1378,6 +1378,7 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
 
   if (ares_dns_rr_key_datatype(key) == ARES_DATATYPE_ABINP) {
     ares_dns_multistring_t **strs = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+
     if (strs == NULL) {
       return ARES_EFORMERR;
     }
@@ -1389,10 +1390,7 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
       }
     }
 
-    /* Clear all existing entries as this is an override */
-    ares_dns_multistring_clear(*strs);
-
-    return ares_dns_multistring_add_own(*strs, val, len);
+    return ares_dns_multistring_replace_own(*strs, val, len);
   }
 
   bin = ares_dns_rr_data_ptr(dns_rr, key, &bin_len);

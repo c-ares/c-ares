@@ -654,8 +654,13 @@ ares_bool_t ares_buf_isprint(const ares_buf_t *buf)
 
 ares_status_t ares_buf_consume(ares_buf_t *buf, size_t len)
 {
-  size_t remaining_len = ares_buf_len(buf);
+  size_t remaining_len;
 
+  if (buf == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  remaining_len = ares_buf_len(buf);
   if (remaining_len < len) {
     return ARES_EBADRESP;
   }
