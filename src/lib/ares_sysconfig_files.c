@@ -297,16 +297,9 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
     return status;
   }
 
-  /* A "domain" directive keeps only the first entry. Don't retain a
-   * potentially large backing allocation for the discarded suffixes. */
-  if (single_domain && ares_array_len(domains) > 1) {
-    ares_array_t *first = NULL;
-    status = ares_str_array_append(&first, ares_str_array_at(domains, 0));
-    ares_array_destroy(domains);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-    domains = first;
+  /* A "domain" directive keeps only the first entry. */
+  while (single_domain && ares_array_len(domains) > 1) {
+    ares_array_remove_last(domains);
   }
 
   ares_array_destroy(sysconfig->domains);

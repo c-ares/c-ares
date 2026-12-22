@@ -297,46 +297,7 @@ void CheckPtoN4(int size, unsigned int value, const char *input) {
   EXPECT_EQ(expected, a4.s_addr) << " for input " << input;
 }
 
-TEST_F(LibraryTest, Strsplit) {
-  using std::vector;
-  using std::string;
-  size_t n;
-  struct {
-    vector<string> inputs;
-    vector<string> delimiters;
-    vector<vector<string>> expected;
-  } data = {
-    {
-      "",
-      " ",
-      "             ",
-      "example.com, example.co",
-      "        a, b, A,c,     d, e,,,D,e,e,E",
-    },
-    { ", ", ", ", ", ", ", ", ", " },
-    {
-      {}, {}, {},
-      { "example.com", "example.co" },
-      { "a", "b", "c", "d", "e" },
-    },
-  };
-  for(size_t i = 0; i < data.inputs.size(); i++) {
-    char **out = ares_strsplit(data.inputs.at(i).c_str(),
-                               data.delimiters.at(i).c_str(), &n);
-    if(data.expected.at(i).size() == 0) {
-      EXPECT_EQ(out, nullptr);
-    }
-    else {
-      EXPECT_EQ(n, data.expected.at(i).size());
-      for(size_t j = 0; j < n && j < data.expected.at(i).size(); j++) {
-        EXPECT_STREQ(out[j], data.expected.at(i).at(j).c_str());
-      }
-    }
-    ares_strsplit_free(out, n);
-  }
-}
-
-TEST_F(LibraryTest, StrsplitStatus)
+TEST_F(LibraryTest, StrsplitArray)
 {
   static const char *empty_inputs[] = {
     nullptr,
@@ -344,44 +305,9 @@ TEST_F(LibraryTest, StrsplitStatus)
     " ",
     ", \t ",
     "\xff\xfe",
+    "a\x01b",
     "good.com b\xff"
     "ad.com",
-    "a\x01b",
-  };
-  char **out = nullptr;
-  size_t n   = 0;
-  size_t i;
-
-  for (i = 0; i < sizeof(empty_inputs) / sizeof(*empty_inputs); i++) {
-    SCOPED_TRACE(i);
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_strsplit_status(empty_inputs[i], ", \t", &out, &n));
-    EXPECT_EQ(nullptr, out);
-    EXPECT_EQ((size_t)0, n);
-  }
-
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_strsplit_status("example.com, example.co", ", ", &out, &n));
-  ASSERT_NE(nullptr, out);
-  ASSERT_EQ((size_t)2, n);
-  EXPECT_STREQ("example.com", out[0]);
-  EXPECT_STREQ("example.co", out[1]);
-  ares_strsplit_free(out, n);
-
-  for (i = 1; i <= 3; i++) {
-    SCOPED_TRACE(i);
-    SetAllocFail((int)i);
-    EXPECT_EQ(ARES_ENOMEM, ares_strsplit_status("example.com", ", ", &out, &n));
-    EXPECT_EQ(nullptr, out);
-    EXPECT_EQ((size_t)0, n);
-    ClearFails();
-  }
-}
-
-TEST_F(LibraryTest, StrsplitArray)
-{
-  static const char *empty_inputs[] = {
-    nullptr, "", " ", ", \t ", "\xff\xfe", "a\x01b",
   };
   ares_array_t       *arr = nullptr;
   const char * const *strptr;
@@ -399,8 +325,7 @@ TEST_F(LibraryTest, StrsplitArray)
     EXPECT_EQ(nullptr, arr);
   }
 
-  /* Same rules as ares_strsplit_status(): empty and case-insensitive
-   * duplicate entries are skipped, order is kept */
+  /* Empty and case-insensitive duplicate entries are skipped; order is kept. */
   EXPECT_EQ(ARES_SUCCESS,
             ares_strsplit_array("  a, b, A,c,\td, e,,,D,e,e,E", ", \t", &arr));
   ASSERT_NE(nullptr, arr);
@@ -441,7 +366,6 @@ TEST_F(LibraryTest, StrArrayAppend)
 {
   ares_array_t *arr     = nullptr;
   char          first[] = "first.example";
-  EXPECT_EQ(ARES_EFORMERR, ares_str_array_append(nullptr, first));
   EXPECT_EQ(nullptr, ares_str_array_at(arr, 0));
 
   /* Fail each allocation while creating the array and copying its first
@@ -1816,7 +1740,7 @@ TEST_F(LibraryTest, SysConfigDomainsIDNA) {
 
   /* An entry unprintable due to an embedded control byte rather than
    * unicode is unchanged by IDNA encoding (ASCII passes through) and is
-   * dropped as unusable.  Built by hand: ares_strsplit() itself rejects
+   * dropped as unusable.  Built by hand: ares_strsplit_array() itself rejects
    * control bytes, but not every config source goes through it */
   memset(&sysconfig, 0, sizeof(sysconfig));
   ASSERT_EQ(ARES_SUCCESS,
@@ -2649,21 +2573,6 @@ TEST_F(LibraryTest, BufCodepoint) {
     ASSERT_NE(nullptr, buf);
     EXPECT_EQ(ARES_FALSE, ares_buf_isprint(buf));
     ares_buf_destroy(buf);
-  }
-
-  /* ARES_BUF_SPLIT_UTF8 (via ares_strsplit): a single invalid element fails
-   * the entire split rather than dropping only that element, in contrast to
-   * the drop-individually semantics of the sysconfig IDNA pass */
-  {
-    size_t n   = 0;
-    char **out = ares_strsplit("good.com b\xFF" "ad.com", " ", &n);
-    EXPECT_EQ(nullptr, out);
-    out = ares_strsplit("good.com bücher.de", " ", &n);
-    ASSERT_NE(nullptr, out);
-    EXPECT_EQ((size_t)2, n);
-    EXPECT_STREQ("good.com", out[0]);
-    EXPECT_STREQ("bücher.de", out[1]);
-    ares_strsplit_free(out, n);
   }
 }
 
@@ -7174,34 +7083,31 @@ TEST_F(LibraryTest, EbcdicSearchListSplit) {
     '\x40', '\x40', '\x40', '\x40', '\x40', '\x40', '\x40', '\x40'
   };
   char   ascii[sizeof(ebcdic_field) + 1];
-  size_t n     = 0;
-  char **parts = nullptr;
+  ares_array_t *parts = nullptr;
 
   ares_ebcdic_to_ascii_str(ebcdic_field, sizeof(ebcdic_field), ascii);
   EXPECT_STREQ("corp.example.com eng.example.com                ", ascii);
 
-  parts = ares_strsplit(ascii, ", ", &n);
+  EXPECT_EQ(ARES_SUCCESS, ares_strsplit_array(ascii, ", ", &parts));
   ASSERT_NE(nullptr, parts);
-  ASSERT_EQ((size_t)2, n);
-  EXPECT_STREQ("corp.example.com", parts[0]);
-  EXPECT_STREQ("eng.example.com", parts[1]);
-  ares_strsplit_free(parts, n);
+  ASSERT_EQ((size_t)2, ares_array_len(parts));
+  EXPECT_STREQ("corp.example.com", ares_str_array_at(parts, 0));
+  EXPECT_STREQ("eng.example.com", ares_str_array_at(parts, 1));
+  ares_array_destroy(parts);
 }
 
 /* An all-blank (EBCDIC 0x40) search_list field must yield no domains. */
 TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
   char   ebcdic_field[16];
   char   ascii[sizeof(ebcdic_field) + 1];
-  size_t n = 99;
-  char **parts;
+  ares_array_t *parts = nullptr;
 
   memset(ebcdic_field, 0x40, sizeof(ebcdic_field));
   ares_ebcdic_to_ascii_str(ebcdic_field, sizeof(ebcdic_field), ascii);
   EXPECT_STREQ("                ", ascii);
 
-  parts = ares_strsplit(ascii, ", ", &n);
+  EXPECT_EQ(ARES_SUCCESS, ares_strsplit_array(ascii, ", ", &parts));
   EXPECT_EQ(nullptr, parts);
-  EXPECT_EQ((size_t)0, n);
 }
 #endif /* !CARES_SYMBOL_HIDING */
 

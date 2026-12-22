@@ -569,20 +569,6 @@ ares_status_t ares_sysconfig_domains_idna(ares_sysconfig_t *sysconfig)
     return ARES_SUCCESS;
   }
 
-  /* Most search lists are already usable. Keep their existing storage. */
-  if (count <= ARES_MAX_SEARCH_DOMAINS) {
-    size_t i;
-    for (i = 0; i < count; i++) {
-      const char *domain = ares_str_array_at(domains, i);
-      if (!ares_str_isprint(domain, ares_strlen(domain))) {
-        break;
-      }
-    }
-    if (i == count) {
-      return ARES_SUCCESS;
-    }
-  }
-
   /* Limit the storage kept by the channel, even if the input was large.
    * Count usable suffixes only: a failed conversion must not cost a slot. */
   result = ares_array_create(sizeof(char *), ares_free_str_member);
@@ -687,8 +673,6 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
     channel->nsort    = sysconfig->nsortlist;
   }
 
-  /* Transfer the completed list only after the fallible steps above.
-   * The old list is freed with the temporary config outside the lock. */
   if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
     ares_array_t *old  = channel->domains;
     channel->domains   = sysconfig->domains;
