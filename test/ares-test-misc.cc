@@ -1254,6 +1254,15 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalDistinctInterfaces)
   ares_free_string(csv);
 
   ares_destroy(dup);
+
+  /* Changing the interface replaces the server rather than keeping the
+   * old one alongside it. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "[fe80::1]:53%eth1"));
+  csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
   ares_destroy(channel);
 }
 
