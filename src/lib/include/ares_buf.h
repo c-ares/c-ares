@@ -105,8 +105,7 @@ CARES_EXTERN ares_status_t ares_buf_append_byte(ares_buf_t   *buf,
 CARES_EXTERN ares_status_t ares_buf_append_str(ares_buf_t *buf,
                                                const char *str);
 
-/*! Append a 16bit Big Endian number to the buffer.  On failure neither
- *  byte is appended.
+/*! Append a 16bit Big Endian number to the buffer.
  *
  *  \param[in]  buf     Initialized buffer object
  *  \param[in]  u16     16bit integer
@@ -184,15 +183,18 @@ CARES_EXTERN ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
                                                     const unsigned char *data,
                                                     size_t               len);
 
-/*! Truncate the unconsumed data to a previous length.  Discarded bytes
- *  cannot be restored by increasing the length.  To fill a two-byte
- *  length prefix use ares_buf_backfill_be16_length().
+/*! Keep the first len unconsumed bytes and discard the rest.
  *
- *  \param[in]  buf  Writable buffer
- *  \param[in]  len  New length, at most ares_buf_len(buf)
- *  \return ARES_SUCCESS or ARES_EFORMERR for an invalid buffer or length
+ *  \param[in] buf  Writable buffer
+ *  \param[in] len  Number of bytes to keep, counted from the first
+ *                  unconsumed byte
+ *  \return ARES_SUCCESS, or ARES_EFORMERR if buf is NULL or read-only,
+ *          or if len exceeds ares_buf_len(buf).
  */
-CARES_EXTERN ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len);
+CARES_EXTERN ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len);
+
+/* Keep the remaining callers buildable during the rename. */
+#define ares_buf_set_length ares_buf_truncate
 
 
 /*! Start a dynamic append operation that returns a buffer suitable for
