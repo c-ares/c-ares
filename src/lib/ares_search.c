@@ -166,15 +166,36 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
   end_squery(squery, mystatus, NULL);
 }
 
+/* Return true if name ends in an unescaped '.', meaning it is fully
+ * qualified and must not be combined with search domains.  A backslash
+ * escapes the character after it, so a dot preceded by an odd number of
+ * backslashes is part of a label, not the root separator. */
+static ares_bool_t ares_search_name_is_absolute(const char *name)
+{
+  size_t len = ares_strlen(name);
+  size_t idx;
+  size_t backslashes = 0;
+
+  if (len == 0 || name[len - 1] != '.') {
+    return ARES_FALSE;
+  }
+
+  idx = len - 1;
+  while (idx > 0 && name[idx - 1] == '\\') {
+    backslashes++;
+    idx--;
+  }
+
+  return (backslashes % 2 == 0) ? ARES_TRUE : ARES_FALSE;
+}
+
 /* Determine if the domain should be looked up as-is, or if it is eligible
  * for search by appending domains */
 static ares_bool_t ares_search_eligible(const ares_channel_t *channel,
                                         const char           *name)
 {
-  size_t len = ares_strlen(name);
-
-  /* Name ends in '.', cannot search */
-  if (len && name[len - 1] == '.') {
+  /* Name ends in the root '.', cannot search */
+  if (ares_search_name_is_absolute(name)) {
     return ARES_FALSE;
   }
 
@@ -194,7 +215,16 @@ size_t ares_name_label_cnt(const char *name)
     return 0;
   }
 
-  for (p = name; p != NULL && *p != 0; p++) {
+  for (p = name; *p != 0; p++) {
+    /* A backslash escapes the following character (or starts a decimal
+     * escape), so a '.' following it is label data, not a separator. */
+    if (*p == '\\') {
+      p++;
+      if (*p == 0) {
+        break;
+      }
+      continue;
+    }
     if (*p == '.') {
       ndots++;
     }
