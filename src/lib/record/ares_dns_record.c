@@ -1369,7 +1369,6 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
 {
   unsigned char **bin;
   size_t         *bin_len = NULL;
-  ares_status_t   status;
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_BIN &&
       ares_dns_rr_key_datatype(key) != ARES_DATATYPE_BINP &&
@@ -1379,28 +1378,19 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
 
   if (ares_dns_rr_key_datatype(key) == ARES_DATATYPE_ABINP) {
     ares_dns_multistring_t **strs = ares_dns_rr_data_ptr(dns_rr, key, NULL);
-    ares_dns_multistring_t  *replacement;
 
     if (strs == NULL) {
       return ARES_EFORMERR;
     }
 
-    /* Build the replacement first so an allocation failure preserves the
-     * existing strings. */
-    replacement = ares_dns_multistring_create();
-    if (replacement == NULL) {
-      return ARES_ENOMEM;
+    if (*strs == NULL) {
+      *strs = ares_dns_multistring_create();
+      if (*strs == NULL) {
+        return ARES_ENOMEM;
+      }
     }
 
-    status = ares_dns_multistring_add_own(replacement, val, len);
-    if (status != ARES_SUCCESS) {
-      ares_dns_multistring_destroy(replacement);
-      return status;
-    }
-
-    ares_dns_multistring_destroy(*strs);
-    *strs = replacement;
-    return ARES_SUCCESS;
+    return ares_dns_multistring_replace_own(*strs, val, len);
   }
 
   bin = ares_dns_rr_data_ptr(dns_rr, key, &bin_len);
