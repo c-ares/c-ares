@@ -712,6 +712,8 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
     }
 
     if (!ares_streq(server->ll_iface, p->ll_iface)) {
+      /* The same link-local address on two interfaces is two different
+       * servers, RFC 4007 section 6. */
       continue;
     }
 
@@ -893,11 +895,9 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
     if (snode != NULL) {
       ares_server_t *server = ares_slist_node_val(snode);
 
-      /* Copy over link-local settings.  Its possible some of this data has
-       * changed, maybe ...  */
+      /* The interface name is part of the match, but its index may have
+       * changed if the interface was recreated under the same name. */
       if (ares_strlen(sconfig->ll_iface)) {
-        ares_strcpy(server->ll_iface, sconfig->ll_iface,
-                    sizeof(server->ll_iface));
         server->ll_scope = sconfig->ll_scope;
       }
 
