@@ -249,20 +249,36 @@ ares_status_t ares_buf_append_byte(ares_buf_t *buf, unsigned char b)
   return ares_buf_append(buf, &b, 1);
 }
 
+static void ares_buf_store_be16(unsigned char *dest, unsigned short u16)
+{
+  dest[0] = (unsigned char)((u16 >> 8) & 0xff);
+  dest[1] = (unsigned char)(u16 & 0xff);
+}
+
 ares_status_t ares_buf_append_be16(ares_buf_t *buf, unsigned short u16)
 {
-  ares_status_t status;
+  unsigned char bytes[2];
 
-  status = ares_buf_append_byte(buf, (unsigned char)((u16 >> 8) & 0xff));
-  if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  ares_buf_store_be16(bytes, u16);
+  return ares_buf_append(buf, bytes, sizeof(bytes));
+}
+
+ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf, size_t pos)
+{
+  size_t len = ares_buf_len(buf);
+
+  /* Check against the current data, including both bytes of the prefix,
+   * before doing any offset arithmetic. */
+  if (buf == NULL || buf->alloc_buf == NULL || len < 2 || pos > len - 2) {
+    return ARES_EFORMERR;
   }
 
-  status = ares_buf_append_byte(buf, (unsigned char)(u16 & 0xff));
-  if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  len -= pos + 2;
+  if (len > 65535) {
+    return ARES_EBADQUERY;
   }
 
+  ares_buf_store_be16(buf->alloc_buf + buf->offset + pos, (unsigned short)len);
   return ARES_SUCCESS;
 }
 
