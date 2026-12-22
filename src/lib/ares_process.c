@@ -607,25 +607,16 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
       read_again = ARES_TRUE;
     }
 
-    /* If UDP, overwrite length */
-    if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-      /* The read buffer is grown in powers of two, so a single recvfrom() can
-       * return more than the 2-byte length prefix is able to represent.  A
-       * datagram that large can't be a valid DNS message, and writing the
-       * truncated (unsigned short)count would desync the framing of everything
-       * buffered after it, so discard it.  Standard UDP can't actually deliver
-       * a payload this large (max is 65507 IPv4 / 65527 IPv6); the only vector
-       * is IPv6 jumbograms (RFC 2675), which DNS never uses.  This is purely
-       * defense-in-depth. */
-      if (count > 65535) {
-        ares_buf_set_length(conn->in_buf, start_len);
-        break;
-      }
-      len = ares_buf_len(conn->in_buf);
+    /* Queue UDP datagrams with the same length prefix as TCP.  A read can
+     * use all the available capacity, so discard an unrepresentable length
+     * without disturbing any previously queued messages. */
+    if (!(conn->flags & ARES_CONN_FLAG_TCP) &&
+        ares_buf_backfill_be16_length(conn->in_buf, start_len) !=
+          ARES_SUCCESS) {
       ares_buf_set_length(conn->in_buf, start_len);
-      ares_buf_append_be16(conn->in_buf, (unsigned short)count);
-      ares_buf_set_length(conn->in_buf, len);
+      break;
     }
+
     /* Try to read again only if *we* set up the socket, otherwise it may be
      * a blocking socket and would cause recvfrom to hang. */
   } while (read_again);
