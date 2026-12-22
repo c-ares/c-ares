@@ -985,11 +985,18 @@ TEST_F(LibraryTest, HtableMisuse) {
 TEST_F(LibraryTest, URISetEmptyPath)
 {
   ares_uri_t *uri = ares_uri_create();
+  char       *out = NULL;
   ASSERT_NE(nullptr, uri);
 
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "dns"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "192.0.2.1"));
   EXPECT_EQ(ARES_SUCCESS, ares_uri_set_path(uri, "/old"));
   EXPECT_EQ(ARES_SUCCESS, ares_uri_set_path(uri, ""));
-  EXPECT_STREQ("/", ares_uri_get_path(uri));
+  EXPECT_EQ(nullptr, ares_uri_get_path(uri));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("dns://192.0.2.1", out);
+  ares_free(out);
 
   ares_uri_destroy(uri);
 }
