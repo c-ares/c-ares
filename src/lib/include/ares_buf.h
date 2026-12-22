@@ -193,9 +193,6 @@ CARES_EXTERN ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
  */
 CARES_EXTERN ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len);
 
-/* Keep the remaining callers buildable during the rename. */
-#define ares_buf_set_length ares_buf_truncate
-
 
 /*! Start a dynamic append operation that returns a buffer suitable for
  *  writing.  A desired minimum length is passed in, and the actual allocated
