@@ -105,14 +105,29 @@ CARES_EXTERN ares_status_t ares_buf_append_byte(ares_buf_t   *buf,
 CARES_EXTERN ares_status_t ares_buf_append_str(ares_buf_t *buf,
                                                const char *str);
 
-/*! Append a 16bit Big Endian number to the buffer.
+/*! Append a 16bit Big Endian number to the buffer.  On failure neither
+ *  byte is appended.
  *
  *  \param[in]  buf     Initialized buffer object
- *  \param[out] u16     16bit integer
+ *  \param[in]  u16     16bit integer
  *  \return ARES_SUCCESS or one of the c-ares error codes
  */
 CARES_EXTERN ares_status_t ares_buf_append_be16(ares_buf_t    *buf,
                                                 unsigned short u16);
+
+/*! Fill an existing two-byte big-endian prefix with the number of bytes
+ *  following it.  Save ares_buf_len() before appending the placeholder.
+ *  Only append between saving the position and filling the prefix.
+ *  This does not allocate or change the length, read position or tag.
+ *
+ *  \param[in] buf  Writable buffer
+ *  \param[in] pos  Prefix position relative to the first unconsumed byte
+ *  \return ARES_SUCCESS, ARES_EFORMERR for an invalid buffer or position,
+ *          or ARES_EBADQUERY if the payload exceeds 65535 bytes.  On
+ *          failure the buffer is unchanged.
+ */
+CARES_EXTERN ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf,
+                                                         size_t      pos);
 
 /*! Append a 32bit Big Endian number to the buffer.
  *
@@ -169,18 +184,13 @@ CARES_EXTERN ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
                                                     const unsigned char *data,
                                                     size_t               len);
 
-/*! Sets the current buffer length.  This *may* be used if there is a need to
- *  override a prior position in the buffer, such as if there is a length
- *  prefix that isn't easily predictable, and you must go back and overwrite
- *  that position.
+/*! Truncate the unconsumed data to a previous length.  Discarded bytes
+ *  cannot be restored by increasing the length.  To fill a two-byte
+ *  length prefix use ares_buf_backfill_be16_length().
  *
- *  Only valid on non-const buffers.  Length provided must not exceed current
- *  allocated buffer size, but otherwise there are very few protections on
- *  this function.  Use cautiously.
- *
- *  \param[in]  buf  Initialized buffer object
- *  \param[in]  len  Length to set
- *  \return ARES_SUCCESS or one of the c-ares error codes
+ *  \param[in]  buf  Writable buffer
+ *  \param[in]  len  New length, at most ares_buf_len(buf)
+ *  \return ARES_SUCCESS or ARES_EFORMERR for an invalid buffer or length
  */
 CARES_EXTERN ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len);
 
