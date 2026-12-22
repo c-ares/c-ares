@@ -783,6 +783,13 @@ TEST_F(LibraryTest, SearchNameListOrder)
   char  root[]    = ".";
   char *domains[] = { first, root };
 
+  /* An escaped dot is label data, not a label separator or root indicator */
+  EXPECT_EQ(size_t{ 1 }, ares_name_label_cnt("a\\.b"));
+  EXPECT_EQ(size_t{ 1 }, ares_name_label_cnt("a\\."));
+  EXPECT_EQ(size_t{ 2 }, ares_name_label_cnt("a\\\\.b"));
+  EXPECT_EQ(size_t{ 2 }, ares_name_label_cnt("a\\\\."));
+  EXPECT_EQ(size_t{ 2 }, ares_name_label_cnt("a\\.b.c"));
+
   struct {
     const char              *name;
     unsigned int             ndots;
@@ -803,6 +810,34 @@ TEST_F(LibraryTest, SearchNameListOrder)
     ares_channel_t channel = {};
     channel.flags          = ARES_FLAG_NOALIASES | tc.flags;
     channel.ndots          = tc.ndots;
+    channel.domains        = domains;
+    channel.ndomains       = 2;
+    char **names           = nullptr;
+    size_t count           = 0;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_search_name_list(&channel, tc.name, &names, &count));
+    EXPECT_EQ(tc.expected.size(), count);
+    for (size_t i = 0; i < count && i < tc.expected.size(); i++) {
+      EXPECT_STREQ(tc.expected[i].c_str(), names[i]);
+    }
+    ares_strsplit_free(names, count);
+  }
+
+  /* Escaped dots do not count toward ndots and an escaped trailing dot does
+   * not make the name fully qualified. */
+  struct {
+    const char              *name;
+    std::vector<std::string> expected;
+  } escaped_cases[] = {
+    { "a\\.b", { "a\\.b.first.example", "a\\.b.", "a\\.b" } },
+    { "a\\.",  { "a\\..first.example", "a\\..", "a\\." }    },
+  };
+
+  for (const auto &tc : escaped_cases) {
+    SCOPED_TRACE(tc.name);
+    ares_channel_t channel = {};
+    channel.flags          = ARES_FLAG_NOALIASES;
+    channel.ndots          = 1;
     channel.domains        = domains;
     channel.ndomains       = 2;
     char **names           = nullptr;
