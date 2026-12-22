@@ -84,6 +84,9 @@ struct host_query {
 
   /* Track nodata responses to possibly override final result */
   size_t                nodata_cnt;
+
+  /* Whether name is a localhost name (RFC 6761 section 6.3) */
+  ares_bool_t           is_localhost;
 };
 
 static const struct ares_addrinfo_hints default_hints = {
@@ -395,16 +398,32 @@ static void end_hquery(struct host_query *hquery, ares_status_t status)
   hquery_free(hquery, ARES_FALSE);
 }
 
-ares_bool_t ares_is_localhost(const char *name)
+ares_status_t ares_is_localhost(const char *name, ares_bool_t *is_localhost)
 {
+  if (is_localhost == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
   /* RFC 6761 section 6.3: "localhost." and names within ".localhost." are
    * localhost names.  Accept them with or without the trailing root dot. */
   if (ares_strcaseeq(name, "localhost") || ares_strcaseeq(name, "localhost.") ||
       ares_str_caseendswith(name, ".localhost") ||
       ares_str_caseendswith(name, ".localhost.")) {
-    return ARES_TRUE;
+    *is_localhost = ARES_TRUE;
+    return ARES_SUCCESS;
   }
-  return ARES_FALSE;
+
+  *is_localhost = ARES_FALSE;
+
+  /* Only a name with an escape can decode to something other than its
+   * presentation form, e.g. "\108ocalhost" is sent as "localhost" */
+  if (name == NULL ||
+      ares_memmem((const unsigned char *)name, ares_strlen(name),
+                  (const unsigned char *)"\\", 1) == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  return ares_dns_name_in_tld(name, "localhost", ARES_TRUE, is_localhost);
 }
 
 static ares_status_t file_lookup(struct host_query *hquery)
@@ -412,11 +431,8 @@ static ares_status_t file_lookup(struct host_query *hquery)
   const ares_hosts_entry_t *entry = NULL;
   ares_status_t             status;
 
-  /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
-  if (ares_is_onion_domain(hquery->name)) {
-    return ARES_ENOTFOUND;
-  }
-
+  /* ".onion" names (RFC 7686) were already refused by ares_getaddrinfo_int()
+   * and never get this far. */
   status = ares_hosts_search_host(
     hquery->channel,
     (hquery->hints.ai_flags & ARES_AI_ENVHOSTS) ? ARES_TRUE : ARES_FALSE,
@@ -440,7 +456,7 @@ done:
   /* RFC6761 section 6.3 #3 requires loopback addresses for localhost names.
    * Preserve valid hosts entries, discard non-loopback addresses and fill in
    * missing families. Ignore hosts-file errors except allocation failures. */
-  if (status != ARES_ENOMEM && ares_is_localhost(hquery->name)) {
+  if (status != ARES_ENOMEM && hquery->is_localhost) {
     return ares_addrinfo_localhost(hquery->name, hquery->port, &hquery->hints,
                                    hquery->ai);
   }
@@ -455,7 +471,7 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
        * queries for localhost names to their configured caching DNS
        * server(s)."
        * Otherwise, DNS lookup. */
-      if (!ares_is_localhost(hquery->name) && next_dns_lookup(hquery)) {
+      if (!hquery->is_localhost && next_dns_lookup(hquery)) {
         break;
       }
 
@@ -652,6 +668,7 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   int                   family;
   struct ares_addrinfo *ai;
   ares_status_t         status;
+  ares_bool_t           is_onion = ARES_FALSE;
 
   if (ares_channel_refuses_silently(channel)) {
     return;
@@ -677,7 +694,13 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;
   }
 
-  if (ares_is_onion_domain(name)) {
+  /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+    return;                              /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     callback(arg, ARES_ENOTFOUND, 0, NULL);
     return;
   }
@@ -743,6 +766,13 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     hquery_free(hquery, ARES_TRUE);
     callback(arg, ARES_ENOMEM, 0, NULL);
     return;
+  }
+
+  status = ares_is_localhost(name, &hquery->is_localhost);
+  if (status != ARES_SUCCESS) {
+    hquery_free(hquery, ARES_TRUE);      /* LCOV_EXCL_LINE: OutOfMemory */
+    callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+    return;                              /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   status =

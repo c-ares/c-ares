@@ -451,6 +451,77 @@ TEST_F(LibraryTest, CreateQueryOnionDomain) {
                               &p, &len, 0));
 }
 
+// The query writer decodes escapes (RFC 1035 5.1): these are x.onion on the
+// wire and must be refused just like it.
+static const char * const escaped_onion_names[] = { "dontleak.\\111nion",
+                                                    "dontleak.onio\\110",
+                                                    "dontleak.\\079NION." };
+
+TEST_F(LibraryTest, CreateQueryOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    byte *p   = nullptr;
+    int   len = 0;
+    EXPECT_EQ(ARES_ENOTFOUND,
+              ares_create_query(name, C_IN, T_A, 0x1234, 0, &p, &len, 0))
+      << name;
+    EXPECT_EQ(nullptr, p);
+  }
+}
+
+TEST_F(DefaultChannelTest, HostByNameOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    HostResult result;
+    ares_gethostbyname(channel_, name, AF_INET, HostCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, HostByNameFileOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    struct hostent *h = nullptr;
+    EXPECT_EQ(ARES_ENOTFOUND,
+              ares_gethostbyname_file(channel_, name, AF_INET, &h))
+      << name;
+    EXPECT_EQ(nullptr, h);
+  }
+}
+
+TEST_F(DefaultChannelTest, GetAddrinfoOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    AddrInfoResult             result;
+    struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+    hints.ai_family                  = AF_UNSPEC;
+    ares_getaddrinfo(channel_, name, NULL, &hints, AddrInfoCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, SearchOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    SearchResult result;
+    ares_search(channel_, name, C_IN, T_A, SearchCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, QueryOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    SearchResult result;
+    ares_query(channel_, name, C_IN, T_A, SearchCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
 TEST_F(DefaultChannelTest, HostByNameOnionDomain) {
   HostResult result;
   ares_gethostbyname(channel_, "dontleak.onion", AF_INET, HostCallback, &result);

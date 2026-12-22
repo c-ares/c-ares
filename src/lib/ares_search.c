@@ -354,6 +354,7 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   const char          *name;
   ares_status_t        status       = ARES_SUCCESS;
   ares_bool_t          skip_cleanup = ARES_FALSE;
+  ares_bool_t          is_onion     = ARES_FALSE;
 
   if (ares_channel_refuses_silently(channel)) {
     return ARES_EDESTRUCTION;
@@ -373,7 +374,11 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   }
 
   /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
-  if (ares_is_onion_domain(name)) {
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     status = ARES_ENOTFOUND;
     goto fail;
   }
