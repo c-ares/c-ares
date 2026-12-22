@@ -591,7 +591,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     if (err != ARES_CONN_ERR_SUCCESS) {
       ares_buf_append_finish(conn->in_buf, 0);
       if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-        ares_buf_set_length(conn->in_buf, start_len);
+        ares_buf_truncate(conn->in_buf, start_len);
       }
       break;
     }
@@ -613,7 +613,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     if (!(conn->flags & ARES_CONN_FLAG_TCP) &&
         ares_buf_backfill_be16_length(conn->in_buf, start_len) !=
           ARES_SUCCESS) {
-      ares_buf_set_length(conn->in_buf, start_len);
+      ares_buf_truncate(conn->in_buf, start_len);
       break;
     }
 
