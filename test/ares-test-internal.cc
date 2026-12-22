@@ -6216,6 +6216,8 @@ TEST_F(LibraryTest, BufMisuse) {
   EXPECT_EQ((size_t)0, ares_buf_consume_whitespace(NULL, ARES_FALSE));
   EXPECT_EQ((size_t)0, ares_buf_consume_nonwhitespace(NULL));
   EXPECT_EQ((size_t)0, ares_buf_consume_line(NULL, ARES_FALSE));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_consume(NULL, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_consume(NULL, 1));
   EXPECT_NE(ARES_SUCCESS, ares_buf_append_codepoint(NULL, 0x41));
   EXPECT_NE(ARES_SUCCESS, ares_buf_fetch_codepoint(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_buf_len_utf8(NULL, NULL));
