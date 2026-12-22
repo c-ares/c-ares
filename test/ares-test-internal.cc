@@ -2462,6 +2462,105 @@ TEST_F(LibraryTest, BufTagFetchIntoBuf)
   ares_buf_destroy(none);
 }
 
+/* A rollback must not be able to publish discarded bytes again, even if
+ * the buffer still has room for them. */
+TEST_F(LibraryTest, BufSetLengthOnlyShrinks)
+{
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, "abcd"));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_length(buf, 2));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_length(buf, 3));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_length(buf, SIZE_MAX));
+  EXPECT_EQ(2U, ares_buf_len(buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, 'e'));
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  ASSERT_EQ(3U, len);
+  EXPECT_EQ(0, memcmp(data, "bce", len));
+  ares_buf_destroy(buf);
+}
+
+/* A failed two-byte reservation must not leave half a length prefix. */
+TEST_F(LibraryTest, BufAppendBE16Atomic)
+{
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  size_t         space = 2;
+  unsigned char *data  = ares_buf_append_start(buf, &space);
+  ASSERT_NE(nullptr, data);
+  memset(data, 0xab, space - 1);
+  ares_buf_append_finish(buf, space - 1);
+
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_be16(buf, 0x1234));
+  ClearFails();
+  EXPECT_EQ(space - 1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+}
+
+TEST_F(LibraryTest, BufBackfillBE16Length)
+{
+  const unsigned char bytes[]    = { 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3 };
+  const unsigned char expected[] = { 0xaa, 0xbb, 0, 3, 1, 2, 3 };
+  ares_buf_t         *buf        = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_backfill_be16_length(nullptr, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_backfill_be16_length(buf, 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append(buf, bytes, sizeof(bytes)));
+  ares_buf_tag(buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_backfill_be16_length(buf, SIZE_MAX));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_backfill_be16_length(buf, 5));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_backfill_be16_length(buf, 1));
+  EXPECT_EQ(1U, ares_buf_get_position(buf));
+  EXPECT_EQ(6U, ares_buf_len(buf));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_tag_rollback(buf));
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  ASSERT_EQ(sizeof(expected), len);
+  EXPECT_EQ(0, memcmp(data, expected, len));
+  ares_buf_destroy(buf);
+
+  buf = ares_buf_create_const(bytes, sizeof(bytes));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_backfill_be16_length(buf, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_length(buf, 1));
+  ares_buf_destroy(buf);
+}
+
+TEST_F(LibraryTest, BufBackfillBE16LengthLimits)
+{
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append_be16(buf, 0xabcd));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_backfill_be16_length(buf, 0));
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  ASSERT_EQ(2U, len);
+  EXPECT_EQ(0, data[0]);
+  EXPECT_EQ(0, data[1]);
+
+  std::vector<unsigned char> payload(65535, 0xab);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append(buf, payload.data(), payload.size()));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_backfill_be16_length(buf, 0));
+  data = ares_buf_peek(buf, &len);
+  ASSERT_EQ(65537U, len);
+  EXPECT_EQ(0xff, data[0]);
+  EXPECT_EQ(0xff, data[1]);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append_byte(buf, 0xcd));
+  EXPECT_EQ(ARES_EBADQUERY, ares_buf_backfill_be16_length(buf, 0));
+  data = ares_buf_peek(buf, &len);
+  ASSERT_EQ(65538U, len);
+  EXPECT_EQ(0xff, data[0]);
+  EXPECT_EQ(0xff, data[1]);
+  EXPECT_EQ(0, memcmp(data + 2, payload.data(), payload.size()));
+  EXPECT_EQ(0xcd, data[len - 1]);
+  ares_buf_destroy(buf);
+}
+
 TEST_F(LibraryTest, BufCodepoint) {
   /* Encode boundaries for each UTF-8 sequence length, plus invalid scalar
    * values, verified byte-exact and round-tripped through the decoder */
@@ -4205,6 +4304,21 @@ TEST_F(LibraryTest, DNSWriteOversizedRdlength)
   EXPECT_EQ(nullptr, msg);
   EXPECT_EQ(0U, msglen);
 
+#ifndef CARES_SYMBOL_HIDING
+  /* The failed frame and its TCP prefix must both be rolled back, even
+   * if growing the buffer reclaimed bytes before the queued data. */
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, "abc"));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
+  EXPECT_EQ(ARES_EBADQUERY, ares_dns_write_buf_tcp(dnsrec, buf));
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  ASSERT_EQ(2U, len);
+  EXPECT_EQ(0, memcmp(data, "bc", len));
+  ares_buf_destroy(buf);
+#endif
+
   ares_dns_record_destroy(dnsrec);
   ares_free_string(msg);
 }
@@ -5521,6 +5635,49 @@ static size_t CheckAdditionalOwnerFrame(const unsigned char *data, size_t len,
     ares_dns_record_destroy(parsed);
   }
   return off + 2 + msg_len;
+}
+
+/* RAW_RR supplies its own type.  OPT carries an extended response code,
+ * version and flags in the TTL field (RFC 6891 6.1.3).  Only the ordinary
+ * record's TTL should be aged, even with a partially consumed queue. */
+TEST_F(LibraryTest, DNSWriteBufTCPRawAndOpt)
+{
+  const unsigned char expected[] = {
+    0xbb, 0x00, 0x24, /* queued byte, TCP length */
+    0x12, 0x34, 0x80, 0x07, 0,    0, 0, 1,    0,  0, 0, 1,          /* header */
+    0,    0xfd, 0xe8, 0,    1,    0, 0, 0,    40, 0, 2, 0xde, 0xad, /* RAW_RR */
+    0,    0,    41,   0x04, 0xd0, 1, 0, 0x80, 0,  0, 0              /* OPT */
+  };
+  const unsigned char raw[]  = { 0xde, 0xad };
+  ares_dns_record_t  *dnsrec = nullptr;
+  ares_dns_rr_t      *rr     = nullptr;
+  ares_buf_t         *buf    = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append_be16(buf, 0xaabb));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_BADCOOKIE));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "",
+                                   ARES_REC_TYPE_RAW_RR, ARES_CLASS_IN, 42));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_RAW_RR_TYPE, 0xfde8));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_bin(rr, ARES_RR_RAW_RR_DATA, raw, sizeof(raw)));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE, 1232));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_OPT_FLAGS, 0x8000));
+  ares_dns_record_ttl_decrement(dnsrec, 2);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp(dnsrec, buf));
+  size_t               len  = 0;
+  const unsigned char *data = ares_buf_peek(buf, &len);
+  ASSERT_EQ(sizeof(expected), len);
+  EXPECT_EQ(0, memcmp(data, expected, len));
+  ares_buf_destroy(buf);
+  ares_dns_record_destroy(dnsrec);
 }
 
 /* Two queries queued back to back in one connection buffer, as
