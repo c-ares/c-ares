@@ -363,7 +363,16 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
     goto done;
   }
 
-  data_size = confstr(_CS_RESOLVE, (char *)data, data_size);
+  {
+    size_t data_cap = data_size;
+
+    data_size = confstr(_CS_RESOLVE, (char *)data, data_size);
+    /* confstr() returns the size needed, which may exceed the buffer
+     * when the value was truncated; never record more than was stored. */
+    if (data_size > data_cap) {
+      data_size = data_cap;
+    }
+  }
   if (data_size > 1) {
     /* confstr returns byte for NULL terminator, strip */
     data_size--;
