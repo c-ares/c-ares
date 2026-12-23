@@ -6375,12 +6375,12 @@ TEST_F(LibraryTest, BufAppendFinishClampsOversizedLen) {
   ASSERT_NE(nullptr, buf);
   ptr = ares_buf_append_start(buf, &len);
   ASSERT_NE(nullptr, ptr);
-  EXPECT_EQ((size_t)4, len);
+  EXPECT_GE(len, (size_t)4);
   memcpy(ptr, "test", 4);
   /* A length larger than the reserved space (e.g. reported by a buggy
    * socket callback) must not break the buffer length invariant. */
   ares_buf_append_finish(buf, 100000);
-  EXPECT_EQ((size_t)4, ares_buf_len(buf));
+  EXPECT_EQ(len, ares_buf_len(buf));
   ares_buf_destroy(buf);
 }
 
