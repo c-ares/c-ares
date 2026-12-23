@@ -829,8 +829,10 @@ TEST_F(LibraryTest, SearchNameListOrder)
     const char              *name;
     std::vector<std::string> expected;
   } escaped_cases[] = {
-    { "a\\.b", { "a\\.b.first.example", "a\\.b.", "a\\.b" } },
-    { "a\\.",  { "a\\..first.example", "a\\..", "a\\." }    },
+    { "a\\.b",   { "a\\.b.first.example", "a\\.b.", "a\\.b" }       },
+    { "a\\.",    { "a\\..first.example", "a\\..", "a\\." }          },
+    { "a\\\\.",  { "a\\\\." }                                       },
+    { "a\\046b", { "a\\046b.first.example", "a\\046b.", "a\\046b" } },
   };
 
   for (const auto &tc : escaped_cases) {
