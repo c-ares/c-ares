@@ -1379,6 +1379,117 @@ CONTAINED_TEST_P(ContainedMockChannelAISysConfig, v6OnlyLocalHostUnspec,
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, ContainedMockChannelAISysConfig, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 #endif
 
+// A getaddrinfo lookup is one request.  Cancelling it ends it exactly once,
+// even while it is part-way through starting its queries or has an answer for
+// one address family and not the other.
+struct AICancelResult {
+  ares_channel_t *channel;
+  int             calls;
+  int             status;
+  bool            got_addresses;
+  bool            cancelled; /* ares_cancel() already called */
+};
+
+static void AICancelCallback(void *arg, int status, int timeouts,
+                             struct ares_addrinfo *ai)
+{
+  AICancelResult *result = static_cast<AICancelResult *>(arg);
+  (void)timeouts;
+  result->calls++;
+  result->status        = status;
+  result->got_addresses = (ai != nullptr);
+  ares_freeaddrinfo(ai);
+}
+
+static int AICancelOnSocket(ares_socket_t fd, int type, void *arg)
+{
+  AICancelResult *result = static_cast<AICancelResult *>(arg);
+  (void)fd;
+  (void)type;
+  if (!result->cancelled) {
+    result->cancelled = true;
+    ares_cancel(result->channel);
+  }
+  return ARES_SUCCESS;
+}
+
+// The socket the first query opens runs application code, which cancels.  The
+// lookup ends there, and its second query is never sent.
+TEST_P(MockChannelTestAI, CancelFromSocketCallbackWhileStartingQueries)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  AICancelResult result = { channel_, 0, -1, false, false };
+  ares_set_socket_callback(channel_, AICancelOnSocket, &result);
+
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_UNSPEC;
+  ares_getaddrinfo(channel_, "www.example.com.", NULL, &hints, AICancelCallback,
+                   &result);
+  EXPECT_TRUE(result.cancelled);
+  EXPECT_EQ(1, result.calls);
+  EXPECT_EQ(ARES_ECANCELLED, result.status);
+  EXPECT_FALSE(result.got_addresses);
+
+  Process();
+  EXPECT_EQ(1, result.calls);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
+static void AICancellingQueryCallback(void *arg, ares_status_t status,
+                                      size_t                   timeouts,
+                                      const ares_dns_record_t *dnsrec)
+{
+  AICancelResult *result = static_cast<AICancelResult *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS, status);
+  result->cancelled = true;
+  ares_cancel(result->channel);
+}
+
+ACTION_P(AIStartCancellingQuery, result)
+{
+  ares_query_dnsrec(result->channel, "cancel.example.com.", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, AICancellingQueryCallback, result, NULL);
+}
+
+// A is answered, AAAA is still outstanding, and another lookup's callback
+// cancels.  The lookup ends once, with no partial result.
+TEST_P(MockChannelTestAI, CancelFromCallbackWithOneFamilyAnswered)
+{
+  AICancelResult result = { channel_, 0, -1, false, false };
+
+  DNSPacket      rsp4;
+  rsp4.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp4));
+  ON_CALL(server_, OnRequest("www.example.com", T_AAAA))
+    .WillByDefault(AIStartCancellingQuery(&result));
+  DNSPacket rspc;
+  rspc.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("cancel.example.com", T_A))
+    .add_answer(new DNSARR("cancel.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("cancel.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rspc));
+
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_UNSPEC;
+  ares_getaddrinfo(channel_, "www.example.com.", NULL, &hints, AICancelCallback,
+                   &result);
+  Process();
+
+  EXPECT_TRUE(result.cancelled);
+  EXPECT_EQ(1, result.calls);
+  EXPECT_EQ(ARES_ECANCELLED, result.status);
+  EXPECT_FALSE(result.got_addresses);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockChannelTestAI,
                        ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 

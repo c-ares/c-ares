@@ -410,8 +410,7 @@ ares_bool_t ares_cookie_expected(const ares_query_t *query,
 
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
-                                   ares_conn_t *conn, const ares_timeval_t *now,
-                                   ares_array_t **requeue)
+                                   ares_conn_t *conn, const ares_timeval_t *now)
 {
   ares_server_t           *server = conn->server;
   ares_cookie_t           *cookie = &server->cookie;
@@ -469,10 +468,10 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     }
 
     /* Resend the request, hopefully it will work the next time as we should
-     * have recorded a server cookie */
-    ares_requeue_query(query, now, ARES_SUCCESS,
-                       ARES_FALSE /* Don't increment try count */, NULL,
-                       requeue);
+     * have recorded a server cookie.  This records the retry; the query is
+     * sent once processing has unwound. */
+    ares_requeue_query(query, ARES_SUCCESS,
+                       ARES_FALSE /* Don't increment try count */, NULL);
 
     /* Parent needs to drop this response */
     return ARES_EBADRESP;

@@ -28,16 +28,16 @@
 #include "ares_private.h"
 #include <assert.h>
 
+/* Record a retry, or the end, of every query on the connection.  Nothing is
+ * sent from here: ares_request_dispatch() sends the retries once the caller
+ * has unwound, and by then this connection is closed. */
 static void ares_requeue_queries(ares_conn_t  *conn,
                                  ares_status_t requeue_status)
 {
-  ares_query_t  *query;
-  ares_timeval_t now;
-
-  ares_tvnow(&now);
+  ares_query_t *query;
 
   while ((query = ares_llist_first_val(conn->queries_to_conn)) != NULL) {
-    ares_requeue_query(query, &now, requeue_status, ARES_TRUE, NULL, NULL);
+    ares_requeue_query(query, requeue_status, ARES_TRUE, NULL);
   }
 }
 
@@ -92,17 +92,17 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
   }
 
   /* Marked dead as soon as it is unlinked, before anything below can run
-   * application code.  ares_requeue_queries() ends queries terminally once
-   * their retries are exhausted, which invokes the application's callback; if
-   * the flag were set after that, a second ares_close_connection() reaching
-   * this connection in the meantime would run the body again -- closing the
-   * descriptor twice and listing the connection for reclamation twice, which
-   * is a double free.  It also gives ares_close_sockets() its termination
-   * condition: dead implies unlinked, so its re-read-the-head loop cannot see
-   * a dead connection and spin. */
+   * application code.  Closing the descriptor runs the application's close
+   * function; if the flag were set after that, a second
+   * ares_close_connection() reaching this connection in the meantime would
+   * run the body again -- closing the descriptor twice and listing the
+   * connection for reclamation twice, which is a double free.  It also gives
+   * ares_close_sockets() its termination condition: dead implies unlinked, so
+   * its re-read-the-head loop cannot see a dead connection and spin. */
   conn->flags |= ARES_CONN_FLAG_DEAD;
 
-  /* Requeue queries to other connections */
+  /* Its queries are sent again on other connections, once this one is
+   * closed */
   ares_requeue_queries(conn, requeue_status);
 
   /* Hands the descriptor to the queued notification when one is due, so the

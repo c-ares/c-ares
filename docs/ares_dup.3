@@ -17,6 +17,9 @@ for name service lookups.  If it returns successfully, \fBares_dup(3)\fP will
 set the variable pointed to by \fIdest\fP to a handle used to identify the
 name service channel.  The caller should invoke \fIares_destroy(3)\fP on the
 handle when the channel is no longer needed.
+The new channel gets the queue options that
+\fIares_set_query_queue_options(3)\fP sets, but not the lookups that are
+outstanding.
 .SH SEE ALSO
 .BR ares_destroy (3),
 .BR ares_init (3),

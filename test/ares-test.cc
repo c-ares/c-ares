@@ -998,7 +998,12 @@ void MockEventThreadOptsTest::Process(unsigned int cancel_ms) {
     tv_cancel += std::chrono::milliseconds(cancel_ms);
   }
 
-  while (ares_queue_active_queries(channel_)) {
+  /* Recovery probes are not counted as outstanding lookups, but a test
+   * expects their answers to be read before the next step, as when a lookup
+   * is processed with ares_process().  A probe on the wire has a timeout. */
+  struct timeval probe_tv;
+  while (ares_queue_active_queries(channel_) != 0 ||
+         ares_timeout(channel_, NULL, &probe_tv) != NULL) {
     //if (verbose) std::cerr << "pending queries: " << ares_queue_active_queries(channel_) << std::endl;
 
     int nfds = 0;
