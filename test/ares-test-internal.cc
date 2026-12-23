@@ -1360,6 +1360,27 @@ TEST_F(LibraryTest, URISafeBuffersAndBounds)
     }
   }
 
+  /* Linear-time path normalization with many dot segments */
+  {
+    std::string long_dots = "https://www.example.com/a";
+    std::string long_up   = "https://www.example.com/a";
+    ares_uri_t *parsed    = nullptr;
+    for (int k = 0; k < 20000; k++) {
+      long_dots += "/.";
+      long_up   += "/b/..";
+    }
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&parsed, long_dots.c_str()));
+    ASSERT_NE(nullptr, parsed);
+    EXPECT_STREQ("/a/", ares_uri_get_path(parsed));
+    ares_uri_destroy(parsed);
+    parsed = nullptr;
+
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&parsed, long_up.c_str()));
+    ASSERT_NE(nullptr, parsed);
+    EXPECT_STREQ("/a/", ares_uri_get_path(parsed));
+    ares_uri_destroy(parsed);
+  }
+
   /* Empty query value encoding and multi-key query write */
   EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "https"));
   EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "www.example.com"));

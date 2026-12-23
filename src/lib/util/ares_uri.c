@@ -570,10 +570,10 @@ static char *ares_uri_path_normalize(const char *path)
 {
   ares_status_t status;
   ares_array_t *arr     = NULL;
+  ares_array_t *out     = NULL;
   ares_buf_t   *outpath = NULL;
   ares_buf_t   *inpath  = NULL;
-  ares_ssize_t  i;
-  size_t        j;
+  size_t        i;
   size_t        len;
   size_t        path_len;
   unsigned char last_byte      = 0;
@@ -606,26 +606,36 @@ static char *ares_uri_path_normalize(const char *path)
     goto done;
   }
 
-  for (i = 0; i < (ares_ssize_t)ares_array_len(arr); i++) {
-    const char **strptr = ares_array_at(arr, (size_t)i);
+  out = ares_array_create(sizeof(const char *), NULL);
+  if (out == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  len = ares_array_len(arr);
+  for (i = 0; i < len; i++) {
+    const char **strptr = ares_array_at(arr, i);
     const char  *str    = *strptr;
 
     /* RFC 3986 section 5.2.4 preserves '/' for terminal '/.' and '/..'. */
-    if ((size_t)i == ares_array_len(arr) - 1 &&
-        (ares_streq(str, ".") || ares_streq(str, ".."))) {
+    if (i == len - 1 && (ares_streq(str, ".") || ares_streq(str, ".."))) {
       trailing_slash = ARES_TRUE;
     }
 
     if (ares_streq(str, ".")) {
-      ares_array_remove_at(arr, (size_t)i);
-      i--;
-    } else if (ares_streq(str, "..")) {
-      if (i != 0) {
-        ares_array_remove_at(arr, (size_t)i - 1);
-        i--;
+      continue;
+    }
+
+    if (ares_streq(str, "..")) {
+      if (ares_array_len(out) > 0) {
+        ares_array_remove_last(out);
       }
-      ares_array_remove_at(arr, (size_t)i);
-      i--;
+      continue;
+    }
+
+    status = ares_array_insertdata_last(out, &str);
+    if (status != ARES_SUCCESS) {
+      goto done;
     }
   }
 
@@ -634,9 +644,9 @@ static char *ares_uri_path_normalize(const char *path)
     goto done;
   }
 
-  len = ares_array_len(arr);
-  for (j = 0; j < len; j++) {
-    const char **strptr = ares_array_at(arr, j);
+  len = ares_array_len(out);
+  for (i = 0; i < len; i++) {
+    const char **strptr = ares_array_at(out, i);
     const char  *str    = *strptr;
     status              = ares_buf_append_str(outpath, str);
     if (status != ARES_SUCCESS) {
@@ -645,7 +655,7 @@ static char *ares_uri_path_normalize(const char *path)
 
     /* Path separator, but on the last entry, we need to check if it was
      * originally terminated or not because they have different meanings */
-    if (j != len - 1 || trailing_slash) {
+    if (i != len - 1 || trailing_slash) {
       status = ares_buf_append_byte(outpath, '/');
       if (status != ARES_SUCCESS) {
         goto done;
@@ -654,6 +664,7 @@ static char *ares_uri_path_normalize(const char *path)
   }
 
 done:
+  ares_array_destroy(out);
   ares_array_destroy(arr);
   ares_buf_destroy(inpath);
   if (status != ARES_SUCCESS) {
