@@ -8361,20 +8361,25 @@ TEST_P(MockUDPSurplusAnswersTest, ForgedAnswersRetireConnection)
     .WillOnce(SetReply(&server_, &reply));
 
   Lookup("waiting.example", [&](unsigned short qid) {
-    fd_set         readers;
-    fd_set         writers;
-    struct timeval tv = { 5, 0 };
-    int            nfds;
-
     server_.SendUnsolicited(&wrong_id, (unsigned short)(qid + 1));
     server_.SendUnsolicited(&wrong_question, qid);
 
-    // Have the client read both while its query is still waiting
-    FD_ZERO(&readers);
-    FD_ZERO(&writers);
-    nfds = ares_fds(channel_, &readers, &writers);
-    ASSERT_EQ(1, select(nfds, &readers, nullptr, nullptr, &tv));
-    ares_process(channel_, &readers, &writers);
+    // Have the client read both while its query is still waiting.  They may
+    // arrive one by one, so read until nothing more comes.
+    while (true) {
+      fd_set         readers;
+      fd_set         writers;
+      struct timeval tv = { 0, 250000 };
+      int            nfds;
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
+        break;
+      }
+      ares_process(channel_, &readers, &writers);
+    }
     EXPECT_EQ(1, sock_cb_count);
 
     // A new query does not reuse the source port
