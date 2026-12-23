@@ -30,29 +30,37 @@ void ares_strsplit_free(char **elms, size_t num_elm)
   ares_free_array(elms, num_elm, ares_free);
 }
 
-char **ares_strsplit_duplicate(char **elms, size_t num_elm)
+ares_status_t ares_str_array_append(ares_array_t **arr, const char *str)
 {
-  size_t i;
-  char **out;
+  ares_status_t status;
+  char         *copy;
+  ares_array_t *out;
 
-  if (elms == NULL || num_elm == 0) {
-    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  out = ares_malloc_zero(sizeof(*elms) * num_elm);
+  out = *arr;
   if (out == NULL) {
-    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  for (i = 0; i < num_elm; i++) {
-    out[i] = ares_strdup(elms[i]);
-    if (out[i] == NULL) {
-      ares_strsplit_free(out, num_elm); /* LCOV_EXCL_LINE: OutOfMemory */
-      return NULL;                      /* LCOV_EXCL_LINE: OutOfMemory */
+    out = ares_array_create(sizeof(char *), ares_free_str_member);
+    if (out == NULL) {
+      return ARES_ENOMEM;
     }
   }
 
-  return out;
+  copy   = ares_strdup(str);
+  status = copy == NULL ? ARES_ENOMEM : ares_array_insertdata_last(out, &copy);
+  if (status != ARES_SUCCESS) {
+    ares_free(copy);
+    if (*arr == NULL) {
+      ares_array_destroy(out);
+    }
+    return status;
+  }
+  *arr = out;
+  return ARES_SUCCESS;
+}
+
+const char *ares_str_array_at(const ares_array_t *arr, size_t idx)
+{
+  char * const *entry = ares_array_at_const(arr, idx);
+  return entry == NULL ? NULL : *entry;
 }
 
 ares_status_t ares_strsplit_array(const char *in, const char *delms,
@@ -101,43 +109,4 @@ ares_status_t ares_strsplit_array(const char *in, const char *delms,
   }
 
   return ARES_SUCCESS;
-}
-
-ares_status_t ares_strsplit_status(const char *in, const char *delms,
-                                   char ***elms, size_t *num_elm)
-{
-  ares_status_t status;
-  ares_array_t *arr = NULL;
-
-  if (elms != NULL) {
-    *elms = NULL;
-  }
-  if (num_elm != NULL) {
-    *num_elm = 0;
-  }
-
-  if (elms == NULL || num_elm == NULL) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  status = ares_strsplit_array(in, delms, &arr);
-  if (status != ARES_SUCCESS || arr == NULL) {
-    return status;
-  }
-
-  *elms = ares_array_finish(arr, num_elm);
-  return ARES_SUCCESS;
-}
-
-char **ares_strsplit(const char *in, const char *delms, size_t *num_elm)
-{
-  char        **out = NULL;
-  ares_status_t status;
-
-  status = ares_strsplit_status(in, delms, &out, num_elm);
-  if (status != ARES_SUCCESS) {
-    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  return out;
 }

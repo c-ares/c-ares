@@ -213,6 +213,7 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
   ares_buf_t   *buf      = NULL;
   char         *entry    = NULL;
   size_t        ndots    = 0;
+  size_t        ndomains;
   size_t        i;
 
   *names     = NULL;
@@ -260,10 +261,11 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
   /* Reserve space for the bare name and all suffixes. Only searches
    * with suffixes need a scratch buffer. */
-  if (channel->ndomains != 0) {
+  ndomains = ares_array_len(channel->domains);
+  if (ndomains != 0) {
     size_t count;
 
-    if (ares_size_t_add_overflow(channel->ndomains, 1, &count)) {
+    if (ares_size_t_add_overflow(ndomains, 1, &count)) {
       status = ARES_ENOMEM;
       goto done;
     }
@@ -293,12 +295,12 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
   }
 
   /* Append each search suffix to the name */
-  for (i = 0; i < channel->ndomains; i++) {
-    status = ares_cat_domain(buf, name, channel->domains[i]);
+  for (i = 0; i < ndomains; i++) {
+    status = ares_cat_domain(buf, name, ares_str_array_at(channel->domains, i));
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    if (i + 1 == channel->ndomains) {
+    if (i + 1 == ndomains) {
       /* The final entry can take the buffer's storage directly. */
       entry = ares_buf_finish_str(buf, NULL);
       buf   = NULL;

@@ -285,17 +285,10 @@ done:
 }
 
 static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
-                                   size_t max_domains)
+                                   ares_bool_t single_domain)
 {
   ares_status_t status;
   ares_array_t *domains = NULL;
-
-  if (sysconfig->domains && sysconfig->ndomains > 0) {
-    /* if we already have some domains present, free them first */
-    ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
-    sysconfig->domains  = NULL;
-    sysconfig->ndomains = 0;
-  }
 
   /* Tabs separate entries too: LOCALDOMAIN doesn't go through the resolv.conf
    * line handling that converts tabs, and glibc splits it on space or tab. */
@@ -304,14 +297,13 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
     return status;
   }
 
-  /* Truncate if necessary */
-  while (max_domains && ares_array_len(domains) > max_domains) {
+  /* A "domain" directive keeps only the first entry. */
+  while (single_domain && ares_array_len(domains) > 1) {
     ares_array_remove_last(domains);
   }
 
-  if (domains != NULL) {
-    sysconfig->domains = ares_array_finish(domains, &sysconfig->ndomains);
-  }
+  ares_array_destroy(sysconfig->domains);
+  sysconfig->domains = domains;
 
   return ARES_SUCCESS;
 }
@@ -579,7 +571,7 @@ ares_status_t ares_init_by_environment(ares_sysconfig_t *sysconfig)
     /* resolv.conf(5): LOCALDOMAIN is a space-separated list of search domains
      * that overrides the search keyword, so keep every entry (as glibc does)
      * rather than only the first. */
-    status = config_search(sysconfig, temp, 0);
+    status = config_search(sysconfig, temp, ARES_FALSE);
     ares_free(temp);
     if (status != ARES_SUCCESS) {
       return status;
@@ -699,7 +691,7 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
     /* resolv.conf(5): domain is an obsolete name for search that takes a
      * single entry.  The keywords are mutually exclusive and the last
      * instance of either one wins, as with glibc, musl and the BSDs. */
-    status = config_search(sysconfig, value, 1);
+    status = config_search(sysconfig, value, ARES_TRUE);
   } else if (ares_streq(option, "lookup") ||
              ares_streq(option, "hostresorder")) {
     ares_buf_t *value_buf =
@@ -710,7 +702,7 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
     status = config_lookup(sysconfig, value_buf, " \t");
     ares_buf_destroy(value_buf);
   } else if (ares_streq(option, "search")) {
-    status = config_search(sysconfig, value, 0);
+    status = config_search(sysconfig, value, ARES_FALSE);
   } else if (ares_streq(option, "nameserver")) {
     status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, value,
                                          ARES_TRUE);

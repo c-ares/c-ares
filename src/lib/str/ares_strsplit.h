@@ -32,11 +32,10 @@
 /*! Split a string on delms skipping empty or duplicate elements, returning
  *  the elements in an array object.
  *
- *  Follows the same rules as ares_strsplit_status(): duplicates are matched
- *  case-insensitively, tokens may contain validated UTF-8 in addition to
- *  printable ASCII, and input containing no usable entries (NULL, empty,
- *  delimiters only, or invalid UTF-8) succeeds with zero elements so callers
- *  can distinguish an empty or unusable value from an allocation failure.
+ *  Duplicate tokens are matched case-insensitively. Tokens may contain
+ *  validated UTF-8 in addition to printable ASCII. Input containing no usable
+ *  entries (NULL, empty, delimiters only, or invalid UTF-8) succeeds with zero
+ *  elements so callers can distinguish unusable input from allocation failure.
  *
  *  \param[in]  in    String to split. May be NULL or empty.
  *  \param[in]  delms String of characters to treat as a delimiter.
@@ -49,49 +48,24 @@
 ares_status_t ares_strsplit_array(const char *in, const char *delms,
                                   ares_array_t **arr);
 
-/*! Split a string on delms skipping empty or duplicate elements.
- *
- *  Tokens may contain validated UTF-8 in addition to printable ASCII (every
- *  current consumer splits search domain lists, which may be IDN); input
- *  containing no usable entries (NULL, empty, delimiters only, or invalid
- *  UTF-8) succeeds with zero elements so callers can distinguish an empty or
- *  unusable value from an allocation failure.
- *
- *  \param[in]  in      String to split. May be NULL or empty.
- *  \param[in]  delms   String of characters to treat as a delimiter.
- *  \param[out] elms    Allocated array of allocated string elements, or NULL
- *                      when num_elm is zero. Free with ares_strsplit_free().
- *  \param[out] num_elm Number of elements in elms.
- *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
- *          on invalid arguments.
+/*! Free an array of owned strings.
+ *  \param[in] elms     Array to free
+ *  \param[in] num_elm  Number of strings
  */
-ares_status_t ares_strsplit_status(const char *in, const char *delms,
-                                   char ***elms, size_t *num_elm);
-
-/* Split a string on delms skipping empty or duplicate elements.
- *
- * Tokens may contain validated UTF-8 in addition to printable ASCII (every
- * current consumer splits search domain lists, which may be IDN); input
- * containing invalid UTF-8 fails the entire split (returns NULL).
- *
- * param in String to split.
- * param delms String of characters to treat as a delimiter.
- *             Each character in the string is a delimiter so
- *             there can be multiple delimiters to split on.
- *             E.g. ", " will split on all comma's and spaces.
- *             Duplicate (case-insensitive) entries are removed.
- * param num_elm Return parameter of the number of elements
- *               in the result array.
- *
- * returns an allocated array of allocated string elements.
- *
- */
-char **ares_strsplit(const char *in, const char *delms, size_t *num_elm);
-
-/* Frees the result returned from ares_strsplit(). */
 void ares_strsplit_free(char **elms, size_t num_elm);
 
-/* Duplicate the array */
-char **ares_strsplit_duplicate(char **elms, size_t num_elm);
+/*! Append a copy to an array of owned strings. Create the array on demand.
+ *  \param[in,out] arr  String array or pointer to a NULL array
+ *  \param[in]     str  String to copy
+ *  \return ARES_SUCCESS or ARES_ENOMEM
+ */
+ares_status_t ares_str_array_append(ares_array_t **arr, const char *str);
+
+/*! Borrow a string until its owning array is modified or destroyed.
+ *  \param[in] arr  Array of owned strings
+ *  \param[in] idx  Zero-based index
+ *  \return The string, or NULL if the index is out of range
+ */
+const char *ares_str_array_at(const ares_array_t *arr, size_t idx);
 
 #endif /* HEADER_CARES_STRSPLIT_H */

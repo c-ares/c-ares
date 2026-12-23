@@ -209,8 +209,7 @@ struct ares_channeldata {
   unsigned short       tcp_port;                   /* stored in network order */
   int                  socket_send_buffer_size;    /* setsockopt takes int */
   int                  socket_receive_buffer_size; /* setsockopt takes int */
-  char               **domains;
-  size_t               ndomains;
+  ares_array_t        *domains;                    /* owns char * members */
   struct apattern     *sortlist;
   size_t               nsort;
   char                *lookups;
@@ -431,8 +430,7 @@ typedef struct {
   ares_llist_t    *sconfig;
   struct apattern *sortlist;
   size_t           nsortlist;
-  char           **domains;
-  size_t           ndomains;
+  ares_array_t    *domains; /* owns char * members */
   char            *lookups;
   size_t           ndots;
   size_t           tries;
@@ -447,7 +445,7 @@ ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,
 /*! Convert any unicode (IDN) search domains gathered from system
  *  configuration into their punycode form as needed on the wire.  Domains
  *  that cannot be converted are dropped so the remaining configuration
- *  still applies.
+ *  still applies. Keep the first ARES_MAX_SEARCH_DOMAINS usable entries.
  *
  *  \param[in,out] sysconfig  System configuration with gathered domains
  *  \return ARES_SUCCESS or ARES_ENOMEM
