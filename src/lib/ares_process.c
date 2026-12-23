@@ -1167,6 +1167,19 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     return ARES_SUCCESS;
   }
 
+  /* A server sends one answer per query, so more answers than queries means
+   * some are forged, or duplicated by the network.  Retire the connection so
+   * new queries use another source port; queries waiting on it are not
+   * disturbed (RFC 5452 section 9.3 would even allow re-issuing them via TCP).
+   * Late answers to cancelled queries can't trigger this, as those queries were
+   * counted when sent. */
+  if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+    conn->total_answers++;
+    if (conn->total_answers > conn->total_queries) {
+      conn->flags |= ARES_CONN_FLAG_NONEW;
+    }
+  }
+
   /* Parse the response */
   status = ares_dns_parse(abuf, alen, 0, &rdnsrec);
   if (status == ARES_ENOMEM) {

@@ -8187,8 +8187,8 @@ TEST_P(ReplyConnMultiMockTest, AnswerOnOtherServerConnectionDropped) {
 
   /* The query goes only to #1, which does not answer.  Meanwhile #0 answers
    * it on #0's own connection.  That answer must be dropped, so the query
-   * times out on #1 and is retried on #0, whose genuine answer is accepted on
-   * the same (still in sync, for TCP) connection. */
+   * times out on #1 and is retried on #0, whose genuine answer is accepted
+   * (for TCP, on the same, still in sync, connection). */
   EXPECT_CALL(*servers_[1], OnRequest("victim.example", T_A))
     .WillOnce(InvokeWithoutArgs([&]() {
       servers_[0]->SendUnsolicited(&forged, qid);
@@ -8282,6 +8282,196 @@ TEST_P(ReplyConnCookieMultiMockTest, CookielessAnswerOnOtherServerDropped) {
 INSTANTIATE_TEST_SUITE_P(TransportModes, ReplyConnMultiMockTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, ReplyConnCookieMultiMockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+
+// A UDP connection that received more answers than it sent queries is retired:
+// new queries get a new source port, waiting queries stay.  STAYOPEN keeps an
+// idle socket open, so a second socket is only opened when the first one was
+// retired.
+class MockUDPSurplusAnswersTest : public MockChannelOptsTest,
+                                  public ::testing::WithParamInterface<int> {
+public:
+  explicit MockUDPSurplusAnswersTest(bool force_tcp = false)
+    : MockChannelOptsTest(1, GetParam(), force_tcp, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS)
+  {
+    ares_set_socket_callback(channel_, SocketConnectCallback, &sock_cb_rc_);
+    sock_cb_count = 0;
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    /* No DNS 0x20, so the replies built here match the question exactly */
+    opts->flags = ARES_FLAG_STAYOPEN | ARES_FLAG_EDNS;
+    /* A timeout would also retire the connection, so avoid any on slow hosts */
+    opts->timeout = 5000;
+    return opts;
+  }
+
+  static void FillReply(DNSPacket *reply, const char *name)
+  {
+    reply->set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 1, 2, 3, 4 }));
+  }
+
+  // Look up a name.  The server calls before_reply with the query id, then
+  // sends the genuine answer, which must complete the query without a retry.
+  void Lookup(const char                                *name,
+              const std::function<void(unsigned short)> &before_reply)
+  {
+    DNSPacket      genuine;
+    unsigned short qid = 0;
+    QueryResult    result;
+
+    FillReply(&genuine, name);
+    EXPECT_CALL(server_, OnRequest(name, T_A))
+      .WillOnce(InvokeWithoutArgs([&]() {
+        before_reply(qid);
+        server_.SetReply(&genuine);
+      }));
+    ares_query_dnsrec(channel_, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &result, &qid);
+    Process();
+    ASSERT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("1.2.3.4", ReplyConnFirstA(result));
+    EXPECT_EQ(0, (int)result.timeouts_);
+  }
+
+private:
+  struct ares_options opts_;
+  int                 sock_cb_rc_ = ARES_SUCCESS;
+};
+
+// Forged answers retire the connection.  The query already waiting on it is
+// not resent and still accepts its genuine answer there.
+TEST_P(MockUDPSurplusAnswersTest, ForgedAnswersRetireConnection)
+{
+  DNSPacket   wrong_id;
+  DNSPacket   wrong_question;
+  DNSPacket   reply;
+  QueryResult other;
+
+  FillReply(&wrong_id, "waiting.example");
+  FillReply(&wrong_question, "forged.example");
+  FillReply(&reply, "other.example");
+  EXPECT_CALL(server_, OnRequest("other.example", T_A))
+    .WillOnce(SetReply(&server_, &reply));
+
+  Lookup("waiting.example", [&](unsigned short qid) {
+    fd_set         readers;
+    fd_set         writers;
+    struct timeval tv = { 5, 0 };
+    int            nfds;
+
+    server_.SendUnsolicited(&wrong_id, (unsigned short)(qid + 1));
+    server_.SendUnsolicited(&wrong_question, qid);
+
+    // Have the client read both while its query is still waiting
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds = ares_fds(channel_, &readers, &writers);
+    ASSERT_EQ(1, select(nfds, &readers, nullptr, nullptr, &tv));
+    ares_process(channel_, &readers, &writers);
+    EXPECT_EQ(1, sock_cb_count);
+
+    // A new query does not reuse the source port
+    ares_query_dnsrec(channel_, "other.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &other, NULL);
+    EXPECT_EQ(2, sock_cb_count);
+  });
+  EXPECT_TRUE(other.done_);
+  EXPECT_EQ(ARES_SUCCESS, other.status_);
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+// Answers that arrive after ares_cancel() match no query any more, but there
+// are never more of them than queries sent, so the connection stays in use.
+TEST_P(MockUDPSurplusAnswersTest, LateAnswersKeepConnection)
+{
+  const size_t   nqueries      = 4;
+  size_t         nrequests     = 0;
+  unsigned short qid[nqueries] = { 0 };
+  QueryResult    cancelled[nqueries];
+  DNSPacket      late;
+
+  FillReply(&late, "late.example");
+  EXPECT_CALL(server_, OnRequest("late.example", T_A))
+    .Times((int)nqueries)
+    .WillRepeatedly(InvokeWithoutArgs([&]() {
+      server_.SetReplyData(std::vector<byte>());
+      if (++nrequests == nqueries) {
+        ares_cancel(channel_);
+      }
+    }));
+  for (size_t i = 0; i < nqueries; i++) {
+    ares_query_dnsrec(channel_, "late.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &cancelled[i], &qid[i]);
+  }
+  Process();
+  for (size_t i = 0; i < nqueries; i++) {
+    EXPECT_TRUE(cancelled[i].done_);
+    EXPECT_EQ(ARES_ECANCELLED, cancelled[i].status_);
+  }
+
+  Lookup("next.example", [&](unsigned short) {
+    for (size_t i = 0; i < nqueries; i++) {
+      server_.SendUnsolicited(&late, qid[i]);
+    }
+  });
+  // Every query now has its one answer.  This one is one too many, which shows
+  // that the late answers above did arrive and were counted.
+  Lookup("extra.example",
+         [&](unsigned short) { server_.SendUnsolicited(&late, qid[0]); });
+  EXPECT_EQ(1, sock_cb_count);
+  Lookup("fresh.example", [](unsigned short) {});
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+// An answer duplicated by the network also counts as surplus.  That costs one
+// new socket: no query fails, is resent, or waits longer.
+TEST_P(MockUDPSurplusAnswersTest, DuplicatedAnswerIsHarmless)
+{
+  DNSPacket reply;
+
+  FillReply(&reply, "dup.example");
+  Lookup("dup.example",
+         [&](unsigned short qid) { server_.SendUnsolicited(&reply, qid); });
+  EXPECT_EQ(1, sock_cb_count);
+  Lookup("one.example", [](unsigned short) {});
+  Lookup("two.example", [](unsigned short) {});
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPSurplusAnswersTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+class MockTCPSurplusAnswersTest : public MockUDPSurplusAnswersTest {
+public:
+  MockTCPSurplusAnswersTest() : MockUDPSurplusAnswersTest(true)
+  {
+  }
+};
+
+// Answers are not counted on TCP, so a duplicate does not retire the connection
+TEST_P(MockTCPSurplusAnswersTest, DuplicatedAnswerKeepsConnection)
+{
+  DNSPacket reply;
+
+  FillReply(&reply, "dup.example");
+  Lookup("dup.example",
+         [&](unsigned short qid) { server_.SendUnsolicited(&reply, qid); });
+  Lookup("one.example", [](unsigned short) {});
+  Lookup("two.example", [](unsigned short) {});
+  EXPECT_EQ(1, sock_cb_count);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSurplusAnswersTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 }  // namespace test
 }  // namespace ares

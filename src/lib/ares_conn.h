@@ -46,9 +46,10 @@ typedef enum {
   ARES_CONN_FLAG_TFO_INITIAL = 1 << 2,
   /*! Connection has been retired: it must not be handed any NEW queries (e.g.
    *  it experienced a query timeout, suggesting packets are being dropped on
-   *  it).  Its in-flight queries continue to drain and it is cleaned up once
-   *  idle.  This is a per-connection signal so that a transient failure does
-   *  not evict otherwise-healthy connections to the same server. */
+   *  it, or it received more answers than queries were sent on it).  Its
+   *  in-flight queries continue to drain and it is cleaned up once idle.  This
+   *  is a per-connection signal so that a transient failure does not evict
+   *  otherwise-healthy connections to the same server. */
   ARES_CONN_FLAG_NONEW = 1 << 3,
   /*! Connection has been torn down: unlinked from every lookup structure, its
    *  descriptor closed or handed to a pending notification, and its queries
@@ -88,6 +89,10 @@ struct ares_conn {
 
   /* total number of queries run on this connection since it was established */
   size_t                  total_queries;
+
+  /* total number of datagrams received on this connection, whether or not they
+   * matched a query.  UDP only. */
+  size_t                  total_answers;
 
   /* list of outstanding queries to this connection */
   ares_llist_t           *queries_to_conn;
