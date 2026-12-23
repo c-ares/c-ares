@@ -166,27 +166,37 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
   end_squery(squery, mystatus, NULL);
 }
 
-/* Return true if name ends in an unescaped '.', meaning it is fully
- * qualified and must not be combined with search domains.  A backslash
- * escapes the character after it, so a dot preceded by an odd number of
- * backslashes is part of a label, not the root separator. */
-static ares_bool_t ares_search_name_is_absolute(const char *name)
+/* Walk a presentation-format name (RFC 1035 section 5.1) the way the query
+ * writer does.  A backslash escapes the next character, and the digits of a
+ * \DDD escape are never '.', so skipping one character after each backslash
+ * finds every label separator.  Returns the number of unescaped dots and, if
+ * is_absolute is not NULL, sets it to whether the name ends in an unescaped
+ * '.' (the root). */
+static size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
 {
-  size_t len = ares_strlen(name);
-  size_t idx;
-  size_t backslashes = 0;
+  const char *p;
+  size_t      ndots    = 0;
+  ares_bool_t absolute = ARES_FALSE;
 
-  if (len == 0 || name[len - 1] != '.') {
-    return ARES_FALSE;
+  for (p = name; p != NULL && *p != 0; p++) {
+    absolute = ARES_FALSE;
+    if (*p == '\\') {
+      p++;
+      if (*p == 0) {
+        break;
+      }
+      continue;
+    }
+    if (*p == '.') {
+      ndots++;
+      absolute = ARES_TRUE;
+    }
   }
 
-  idx = len - 1;
-  while (idx > 0 && name[idx - 1] == '\\') {
-    backslashes++;
-    idx--;
+  if (is_absolute != NULL) {
+    *is_absolute = absolute;
   }
-
-  return (backslashes % 2 == 0) ? ARES_TRUE : ARES_FALSE;
+  return ndots;
 }
 
 /* Determine if the domain should be looked up as-is, or if it is eligible
@@ -194,8 +204,11 @@ static ares_bool_t ares_search_name_is_absolute(const char *name)
 static ares_bool_t ares_search_eligible(const ares_channel_t *channel,
                                         const char           *name)
 {
+  ares_bool_t is_absolute = ARES_FALSE;
+
   /* Name ends in the root '.', cannot search */
-  if (ares_search_name_is_absolute(name)) {
+  ares_name_dot_cnt(name, &is_absolute);
+  if (is_absolute) {
     return ARES_FALSE;
   }
 
@@ -208,30 +221,12 @@ static ares_bool_t ares_search_eligible(const ares_channel_t *channel,
 
 size_t ares_name_label_cnt(const char *name)
 {
-  const char *p;
-  size_t      ndots = 0;
-
   if (name == NULL) {
     return 0;
   }
 
-  for (p = name; *p != 0; p++) {
-    /* A backslash escapes the following character (or starts a decimal
-     * escape), so a '.' following it is label data, not a separator. */
-    if (*p == '\\') {
-      p++;
-      if (*p == 0) {
-        break;
-      }
-      continue;
-    }
-    if (*p == '.') {
-      ndots++;
-    }
-  }
-
   /* Label count is 1 greater than ndots */
-  return ndots + 1;
+  return ares_name_dot_cnt(name, NULL) + 1;
 }
 
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
