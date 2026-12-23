@@ -53,7 +53,6 @@ int ares_parse_a_reply(const unsigned char *abuf, int alen,
   char                *question_hostname = NULL;
   ares_status_t        status;
   size_t               req_naddrttls = 0;
-  size_t               cnt           = 0;
   ares_dns_record_t   *dnsrec        = NULL;
 
   if (alen < 0) {
@@ -81,29 +80,20 @@ int ares_parse_a_reply(const unsigned char *abuf, int alen,
   }
 
   if (host != NULL) {
-    *host = NULL;
-  }
-
-  if (addrttls != NULL && req_naddrttls) {
-    ares_status_t ttl_status =
-      ares_addrinfo2addrttl(&ai, AF_INET, req_naddrttls, addrttls, NULL, &cnt);
-    if (ttl_status != ARES_SUCCESS) {
-      status = ttl_status; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto fail;           /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-  }
-
-  if (host != NULL) {
+    *host  = NULL;
     status = ares_addrinfo2hostent(&ai, AF_INET, host);
     if (status != ARES_SUCCESS && status != ARES_ENODATA) {
       goto fail; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
   }
 
-  /* Only report the addresses once nothing can fail anymore */
-  if (naddrttls != NULL) {
-    *naddrttls = (int)cnt;
+  if (addrttls != NULL && req_naddrttls) {
+    size_t temp_naddrttls = 0;
+    ares_addrinfo2addrttl(&ai, AF_INET, req_naddrttls, addrttls, NULL,
+                          &temp_naddrttls);
+    *naddrttls = (int)temp_naddrttls;
   }
+
 
 fail:
   ares_freeaddrinfo_cnames(ai.cnames);

@@ -584,10 +584,8 @@ ares_status_t ares_addrinfo2hostent(const struct ares_addrinfo *ai, int family,
  *  \param[in]  req_naddrttls Number of members the output array has room for
  *  \param[out] addrttls      Output array for AF_INET, otherwise unused
  *  \param[out] addr6ttls     Output array for AF_INET6, otherwise unused
- *  \param[out] naddrttls     Number of members written.  0 on failure, when the
- *                            output array is left unchanged.
- *  \return ARES_SUCCESS on success, ARES_EBADQUERY on misuse, ARES_ENOMEM on
- *          out of memory.
+ *  \param[out] naddrttls     Number of members written.
+ *  \return ARES_SUCCESS on success, ARES_EBADQUERY on misuse.
  */
 ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
                                     size_t                req_naddrttls,

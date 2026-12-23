@@ -247,14 +247,9 @@ ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
                                     struct ares_addr6ttl *addr6ttls,
                                     size_t               *naddrttls)
 {
-  const struct ares_addrinfo_node  *next;
-  const struct ares_addrinfo_cname *next_cname;
-  int                               cname_ttl = INT_MAX;
-  ares_array_t                     *arr       = NULL;
-  ares_status_t                     status    = ARES_SUCCESS;
-  void                             *dest;
-  size_t                            dest_size;
-  size_t                            cnt;
+  struct ares_addrinfo_node  *next;
+  struct ares_addrinfo_cname *next_cname;
+  int                         cname_ttl = INT_MAX;
 
   if (family != AF_INET && family != AF_INET6) {
     return ARES_EBADQUERY; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -278,19 +273,6 @@ ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
 
   *naddrttls = 0;
 
-  if (family == AF_INET6) {
-    dest      = addr6ttls;
-    dest_size = sizeof(*addr6ttls);
-  } else {
-    dest      = addrttls;
-    dest_size = sizeof(*addrttls);
-  }
-
-  arr = ares_array_create(dest_size, NULL);
-  if (arr == NULL) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
   next_cname = ai->cnames;
   while (next_cname) {
     if (next_cname->ttl < cname_ttl) {
@@ -300,44 +282,38 @@ ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
   }
 
   for (next = ai->nodes; next != NULL; next = next->ai_next) {
-    int ttl = next->ai_ttl > cname_ttl ? cname_ttl : next->ai_ttl;
-
     if (next->ai_family != family) {
       continue;
     }
 
-    if (ares_array_len(arr) >= req_naddrttls) {
+    if (*naddrttls >= req_naddrttls) {
       break;
     }
 
     if (family == AF_INET6) {
-      struct ares_addr6ttl elem;
+      if (next->ai_ttl > cname_ttl) {
+        addr6ttls[*naddrttls].ttl = cname_ttl;
+      } else {
+        addr6ttls[*naddrttls].ttl = next->ai_ttl;
+      }
 
-      memset(&elem, 0, sizeof(elem));
-      elem.ttl = ttl;
-      memcpy(&elem.ip6addr, ares_ai_node_addr(next), sizeof(elem.ip6addr));
-      status = ares_array_insertdata_last(arr, &elem);
+      memcpy(&addr6ttls[*naddrttls].ip6addr,
+             &(CARES_INADDR_CAST(const struct sockaddr_in6 *, next->ai_addr)
+                 ->sin6_addr),
+             sizeof(struct ares_in6_addr));
     } else {
-      struct ares_addrttl elem;
-
-      memset(&elem, 0, sizeof(elem));
-      elem.ttl = ttl;
-      memcpy(&elem.ipaddr, ares_ai_node_addr(next), sizeof(elem.ipaddr));
-      status = ares_array_insertdata_last(arr, &elem);
+      if (next->ai_ttl > cname_ttl) {
+        addrttls[*naddrttls].ttl = cname_ttl;
+      } else {
+        addrttls[*naddrttls].ttl = next->ai_ttl;
+      }
+      memcpy(&addrttls[*naddrttls].ipaddr,
+             &(CARES_INADDR_CAST(const struct sockaddr_in *, next->ai_addr)
+                 ->sin_addr),
+             sizeof(struct in_addr));
     }
-    if (status != ARES_SUCCESS) {
-      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
+    (*naddrttls)++;
   }
 
-  /* At most req_naddrttls members, which is what the caller has room for */
-  cnt = ares_array_len(arr);
-  if (cnt != 0) {
-    memcpy(dest, ares_array_first_const(arr), cnt * dest_size);
-  }
-  *naddrttls = cnt;
-
-done:
-  ares_array_destroy(arr);
-  return status;
+  return ARES_SUCCESS;
 }
