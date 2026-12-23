@@ -59,6 +59,13 @@ struct ares_addrinfo_hints {
 .TP
 .I ai_family
 Specifies desired address family. AF_UNSPEC means return both AF_INET and AF_INET6.
+An address literal given as
+.I name
+is not converted between families.  An IPv4 literal requested as AF_INET6
+completes with
+.BR ARES_ENODATA ,
+and an IPv6 literal requested as AF_INET completes with
+.BR ARES_EBADNAME .
 .TP
 .I ai_socktype
 Specifies desired socket type, for example SOCK_STREAM or SOCK_DGRAM.
@@ -147,6 +154,9 @@ The host lookup completed successfully.
 .B ARES_ENOTIMP
 The ares library does not know how to find addresses of type
 .IR family .
+.TP 19
+.B ARES_ENODATA
+There was no data returned to extract a result from.
 .TP 19
 .B ARES_ENOTFOUND
 The

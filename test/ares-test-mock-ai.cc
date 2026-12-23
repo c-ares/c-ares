@@ -635,6 +635,40 @@ TEST_P(MockChannelTestAI, FamilyV6IgnoresARecords) {
   EXPECT_EQ(ARES_ENODATA, result.status_);
 }
 
+// An IPv4 address literal is not an answer to a request for AF_INET6.  It used
+// to be accepted, handing back a struct sockaddr_in with ai_family AF_INET to
+// a caller that had excluded that family.
+TEST_P(MockChannelTestAI, FamilyV6RejectsIPv4Literal) {
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_flags = ARES_AI_NOSORT;
+
+  hints.ai_family = AF_INET6;
+  AddrInfoResult result6;
+  ares_getaddrinfo(channel_, "1.2.3.4", NULL, &hints, AddrInfoCallback,
+                   &result6);
+  EXPECT_TRUE(result6.done_);  // Immediate return, no lookup for a literal
+  EXPECT_EQ(ARES_ENODATA, result6.status_);
+
+  // The families that do accept it are unchanged.
+  hints.ai_family = AF_INET;
+  AddrInfoResult result4;
+  ares_getaddrinfo(channel_, "1.2.3.4", NULL, &hints, AddrInfoCallback,
+                   &result4);
+  EXPECT_TRUE(result4.done_);
+  EXPECT_EQ(ARES_SUCCESS, result4.status_);
+  EXPECT_THAT(result4.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result4.ai_, IncludesV4Address("1.2.3.4"));
+
+  hints.ai_family = AF_UNSPEC;
+  AddrInfoResult resultu;
+  ares_getaddrinfo(channel_, "1.2.3.4", NULL, &hints, AddrInfoCallback,
+                   &resultu);
+  EXPECT_TRUE(resultu.done_);
+  EXPECT_EQ(ARES_SUCCESS, resultu.status_);
+  EXPECT_THAT(resultu.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(resultu.ai_, IncludesV4Address("1.2.3.4"));
+}
+
 // A numeric host with a "/bits" prefix length is a network, not an address.
 // It used to be accepted, returning uninitialized stack memory as the address.
 TEST_P(MockChannelTestAI, NumericHostRejectsPrefixLength) {
