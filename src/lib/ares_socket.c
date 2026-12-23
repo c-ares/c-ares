@@ -170,6 +170,12 @@ ares_conn_err_t ares_socket_write(ares_channel_t *channel, ares_socket_t fd,
 
   rv = channel->sock_funcs.asendto(fd, data, len, flags, sa, salen,
                                    channel->sock_func_cb_data);
+  if (rv > 0 && (size_t)rv > len) {
+    /* The send callback is application code; a return value larger than
+     * the buffer it was given cannot be trusted as a byte count. */
+    *written = 0;
+    return ARES_CONN_ERR_FAILURE;
+  }
   if (rv <= 0) {
     err = ares_socket_deref_error(SOCKERRNO);
   } else {
@@ -190,6 +196,12 @@ ares_conn_err_t ares_socket_recv(ares_channel_t *channel, ares_socket_t s,
                                      channel->sock_func_cb_data);
 
   if (rv > 0) {
+    if ((size_t)rv > data_len) {
+      /* The receive callback is application code; a return value larger
+       * than the buffer it was given cannot be trusted as a byte count,
+       * as callers record it as the amount of buffered data. */
+      return ARES_CONN_ERR_FAILURE;
+    }
     *read_bytes = (size_t)rv;
     return ARES_CONN_ERR_SUCCESS;
   }
@@ -222,6 +234,12 @@ ares_conn_err_t ares_socket_recvfrom(ares_channel_t *channel, ares_socket_t s,
                                      channel->sock_func_cb_data);
 
   if (rv > 0) {
+    if ((size_t)rv > data_len) {
+      /* The receive callback is application code; a return value larger
+       * than the buffer it was given cannot be trusted as a byte count,
+       * as callers record it as the amount of buffered data. */
+      return ARES_CONN_ERR_FAILURE;
+    }
     *read_bytes = (size_t)rv;
     return ARES_CONN_ERR_SUCCESS;
   }
