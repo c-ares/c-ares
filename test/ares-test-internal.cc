@@ -693,6 +693,10 @@ TEST(Misc, OnionDomainEscaped)
   EXPECT_FALSE(IsOnion("\\111nion"));
   /* Label is "onio." */
   EXPECT_FALSE(IsOnion("x.onio\\."));
+  /* Single label "x.onion", sent as is: not within ".onion" */
+  EXPECT_FALSE(IsOnion("x\\.onion"));
+  EXPECT_FALSE(IsOnion("x\\.onion."));
+  EXPECT_FALSE(IsOnion("x.y\\.onion"));
   /* Names that can't be encoded never match (and are refused when written) */
   EXPECT_FALSE(IsOnion("x..\\111nion"));
   EXPECT_FALSE(IsOnion("x.\\111nio\\"));
@@ -3877,6 +3881,10 @@ TEST_F(LibraryTest, IsLocalhostEscaped)
   EXPECT_FALSE(IsLocalhost("x\\108ocalhost"));
   EXPECT_FALSE(IsLocalhost("localhost\\."));
   EXPECT_FALSE(IsLocalhost("\\108ocalhost.."));
+  /* Single label "x.localhost", sent as is: not a localhost name */
+  EXPECT_FALSE(IsLocalhost("x\\.localhost"));
+  EXPECT_FALSE(IsLocalhost("x\\.localhost."));
+  EXPECT_FALSE(IsLocalhost("app.x\\.localhost"));
 }
 
 TEST_F(LibraryTest, IsLocalhostEscapedAllocFail)
@@ -3885,6 +3893,10 @@ TEST_F(LibraryTest, IsLocalhostEscapedAllocFail)
   SetAllocFail(1);
   EXPECT_EQ(ARES_ENOMEM, ares_is_localhost("\\108ocalhost", &is_localhost));
   EXPECT_EQ(ARES_FALSE, is_localhost);
+  /* Names without escapes never allocate */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_is_localhost("localhost", &is_localhost));
+  EXPECT_EQ(ARES_TRUE, is_localhost);
   ClearFails();
 }
 #endif /* !CARES_SYMBOL_HIDING */

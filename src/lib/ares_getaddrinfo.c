@@ -404,26 +404,30 @@ ares_status_t ares_is_localhost(const char *name, ares_bool_t *is_localhost)
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
+  *is_localhost = ARES_FALSE;
+
+  if (name == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  /* An escape can change how the name splits into labels, e.g. "\108ocalhost"
+   * is sent as "localhost" while "x\.localhost" is the single label
+   * "x.localhost".  So a name with an escape is judged only by its decoded
+   * form. */
+  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
+                  (const unsigned char *)"\\", 1) != NULL) {
+    return ares_dns_name_in_tld(name, "localhost", ARES_TRUE, is_localhost);
+  }
+
   /* RFC 6761 section 6.3: "localhost." and names within ".localhost." are
    * localhost names.  Accept them with or without the trailing root dot. */
   if (ares_strcaseeq(name, "localhost") || ares_strcaseeq(name, "localhost.") ||
       ares_str_caseendswith(name, ".localhost") ||
       ares_str_caseendswith(name, ".localhost.")) {
     *is_localhost = ARES_TRUE;
-    return ARES_SUCCESS;
   }
 
-  *is_localhost = ARES_FALSE;
-
-  /* Only a name with an escape can decode to something other than its
-   * presentation form, e.g. "\108ocalhost" is sent as "localhost" */
-  if (name == NULL ||
-      ares_memmem((const unsigned char *)name, ares_strlen(name),
-                  (const unsigned char *)"\\", 1) == NULL) {
-    return ARES_SUCCESS;
-  }
-
-  return ares_dns_name_in_tld(name, "localhost", ARES_TRUE, is_localhost);
+  return ARES_SUCCESS;
 }
 
 static ares_status_t file_lookup(struct host_query *hquery)

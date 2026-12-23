@@ -479,15 +479,30 @@ TEST_F(DefaultChannelTest, HostByNameOnionDomainEscaped)
   }
 }
 
-TEST_F(DefaultChannelTest, HostByNameFileOnionDomainEscaped)
+// The hosts file has an entry for dontleak.onion, which every escaped name
+// decodes to: none of them may resolve to it.  Hosts lookups compare names
+// literally today, so this also guards against a lookup that decodes
+// escapes picking up the entry.
+TEST_F(LibraryTest, HostByNameFileOnionDomainEscaped)
 {
+  TempFile            hostsfile("1.2.3.4 dontleak.onion\n");
+  struct ares_options opts;
+  ares_channel_t     *channel = nullptr;
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = (char *)hostsfile.filename();
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
   for (const char *name : escaped_onion_names) {
     struct hostent *h = nullptr;
     EXPECT_EQ(ARES_ENOTFOUND,
-              ares_gethostbyname_file(channel_, name, AF_INET, &h))
+              ares_gethostbyname_file(channel, name, AF_INET, &h))
       << name;
     EXPECT_EQ(nullptr, h);
+    if (h != nullptr) {
+      ares_free_hostent(h);
+    }
   }
+  ares_destroy(channel);
 }
 
 TEST_F(DefaultChannelTest, GetAddrinfoOnionDomainEscaped)

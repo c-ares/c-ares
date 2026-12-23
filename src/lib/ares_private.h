@@ -361,10 +361,11 @@ struct ares_channeldata {
 
 /*! Determine whether a name is within the ".onion" special-use domain
  *  (RFC 7686), which must never be resolved via DNS.  The comparison is
- *  case-insensitive and a trailing root "." is ignored.  Escape sequences
- *  (RFC 1035 5.1) are decoded before comparing, as the query writer decodes
- *  them too: "x.\111nion" is sent as "x.onion".  Only names containing an
- *  escape are decoded, which allocates; all others are compared in place.
+ *  case-insensitive and a trailing root "." is ignored.  A name containing
+ *  an escape sequence (RFC 1035 5.1) is judged only after decoding it as the
+ *  query writer does, which allocates: "x.\111nion" is sent as "x.onion" and
+ *  matches, while "x\.onion" is the single label "x.onion" and does not.
+ *  Names without an escape are compared in place without allocating.
  *
  *  \param[in]  name      Name in presentation format, may be NULL (never an
  *                        onion name).
@@ -530,10 +531,12 @@ ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
 void ares_freeaddrinfo_nodes(struct ares_addrinfo_node *head);
 /*! Determine whether a name is a localhost name: "localhost" or a name
  *  within "localhost" (RFC 6761 section 6.3).  The comparison is
- *  case-insensitive and a trailing root "." is ignored.  Escape sequences
- *  (RFC 1035 5.1) are decoded before comparing, as the query writer decodes
- *  them too: "\108ocalhost" is sent as "localhost".  Only names containing
- *  an escape are decoded, which allocates; all others are compared in place.
+ *  case-insensitive and a trailing root "." is ignored.  A name containing
+ *  an escape sequence (RFC 1035 5.1) is judged only after decoding it as the
+ *  query writer does, which allocates: "\108ocalhost" is sent as "localhost"
+ *  and matches, while "x\.localhost" is the single label "x.localhost" and
+ *  does not.  Names without an escape are compared in place without
+ *  allocating.
  *
  *  \param[in]  name          Name in presentation format, may be NULL (never
  *                            a localhost name).

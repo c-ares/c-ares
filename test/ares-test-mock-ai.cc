@@ -728,7 +728,7 @@ TEST_P(MockChannelTestAI, LocalhostEscapedNotSent)
   EXPECT_THAT(result.ai_, testing::Not(IncludesV4Address("192.0.2.1")));
 }
 
-// Names without escapes are unaffected: the server is still asked
+// Escaped names outside .onion and localhost are still sent.
 TEST_P(MockChannelTestAI, EscapedNonSpecialNameStillSent)
 {
   DNSPacket rsp4;
@@ -747,6 +747,33 @@ TEST_P(MockChannelTestAI, EscapedNonSpecialNameStillSent)
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_THAT(result.ai_, IncludesV4Address("2.3.4.5"));
+}
+
+// "x\\.onion" and "x\\.localhost" are single labels on the wire, outside
+// .onion and localhost, so they are sent like any other name.
+TEST_P(MockChannelTestAI, EscapedDotSingleLabelStillSent)
+{
+  static const char * const names[] = { "x\\.onion", "x\\.localhost" };
+  for (const char *name : names) {
+    DNSPacket rsp4;
+    rsp4.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 2, 3, 4, 5 }));
+    EXPECT_CALL(server_, OnRequest(name, T_A))
+      .WillOnce(SetReply(&server_, &rsp4));
+    AddrInfoResult             result = {};
+    struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+    hints.ai_family                   = AF_INET;
+    hints.ai_flags                    = ARES_AI_NOSORT;
+    ares_getaddrinfo(channel_, (std::string(name) + ".").c_str(), NULL, &hints,
+                     AddrInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_SUCCESS, result.status_) << name;
+    EXPECT_THAT(result.ai_, IncludesV4Address("2.3.4.5")) << name;
+    testing::Mock::VerifyAndClearExpectations(&server_);
+  }
 }
 
 TEST_P(MockChannelTestAI, FamilyV4) {
