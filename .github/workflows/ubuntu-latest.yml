@@ -47,6 +47,7 @@ jobs:
           CC=clang CXX=clang++ ./ci/build.sh
           grep -qF 'libcares_la_CFLAGS_EXTRA = -fstack-protector-strong' atoolsbld/src/lib/Makefile
           nm -D atoolsbld/src/lib/.libs/libcares.so | grep __stack_chk_fail
+          readelf -n atoolsbld/src/lib/.libs/libcares.so | grep 'IBT, SHSTK'
           ./ci/test.sh
           ./ci/distcheck.sh
       - name: "CMake: (no threads) build and test c-ares"
@@ -81,6 +82,7 @@ jobs:
           ./ci/build.sh
           grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
           nm -D cmakebld/lib/libcares.so | grep __stack_chk_fail
+          readelf -n cmakebld/lib/libcares.so | grep 'IBT, SHSTK'
           sudo ./ci/test.sh
       - name: "CMake: ASAN: build and test c-ares"
         env:

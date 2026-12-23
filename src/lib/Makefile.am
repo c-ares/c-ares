@@ -42,6 +42,8 @@ libcares_la_CFLAGS_EXTRA += @CARES_SYMBOL_HIDING_CFLAG@
 libcares_la_CPPFLAGS_EXTRA += -DCARES_SYMBOL_HIDING
 endif
 
+libcares_la_CFLAGS_EXTRA += @CARES_BRANCH_PROTECTION_CFLAG@
+
 include $(top_srcdir)/aminclude_static.am
 libcares_la_LIBS = $(CODE_COVERAGE_LIBS)
 libcares_la_CFLAGS_EXTRA += $(CODE_COVERAGE_CFLAGS)
