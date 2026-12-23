@@ -5417,30 +5417,64 @@ TEST_F(LibraryTest, SocketFunctionsSwapFreshChannelAndRefuseInUse)
 
   memset(&a, 0, sizeof(a));
   memset(&b, 0, sizeof(b));
-  b.next_fd = 100;
   FakeSockInit(&chan, &a, 0, 0);
+  b.channel = chan;
+  b.next_fd = 200;
 
-  /* Swapping on a fresh channel works. */
+  /* Swapping on a fresh channel works, and the new functions are used. */
   FakeSockMakeFuncs(&funcs, 0);
   EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &b));
-  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &a));
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &b, NULL);
+  EXPECT_FALSE(b.done);
+  EXPECT_GT(ares_queue_active_queries(chan), (size_t)0);
+  EXPECT_GT(b.next_fd, (ares_socket_t)200);
+  EXPECT_GT(b.send_calls, (size_t)0);
+
+  /* Swapping while a query is outstanding is refused. */
+  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &a));
+
+  ares_cancel(chan);
+  EXPECT_TRUE(b.done);
+  EXPECT_EQ(ARES_ECANCELLED, b.status);
+  ares_destroy(chan);
+
+  EXPECT_GT(b.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, a.close_calls);
+  EXPECT_EQ((size_t)0, a.send_calls);
+  EXPECT_EQ((ares_socket_t)100, a.next_fd);
+}
+
+TEST_F(LibraryTest, SocketFunctionsRefusedWithIdleConnection)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  FakeSockInit(&chan, &a, ARES_FLAG_STAYOPEN, 0);
+  b.channel = chan;
+  b.next_fd = 200;
 
   ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
                     FakeSockQueryCallback, &a, NULL);
-  EXPECT_FALSE(a.done);
-  EXPECT_GT(ares_queue_active_queries(chan), (size_t)0);
-
-  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &b));
-
   ares_cancel(chan);
   EXPECT_TRUE(a.done);
-  EXPECT_EQ(ARES_ECANCELLED, a.status);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
+
+  /* No query is left, but STAYOPEN keeps the connection, and its
+   * descriptor came from a's asocket, so the swap is still refused. */
+  EXPECT_EQ((size_t)0, a.close_calls);
+  FakeSockMakeFuncs(&funcs, 0);
+  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &b));
+
   ares_destroy(chan);
 
   EXPECT_GT(a.close_calls, (size_t)0);
   EXPECT_EQ((size_t)0, b.close_calls);
-  EXPECT_EQ((size_t)0, b.send_calls);
-  EXPECT_EQ((ares_socket_t)100, b.next_fd);
 }
 
 struct LegacySockCounts {
