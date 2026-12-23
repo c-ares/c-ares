@@ -87,13 +87,26 @@ struct iovec {
 };
 #endif
 
+/* Sockets the channel already opened came from the installed asocket and
+ * must go through the matching callbacks, so the functions cannot change once
+ * the channel has connections, queries, or a pending reinit. */
+static ares_bool_t ares_sock_funcs_in_use(const ares_channel_t *channel)
+{
+  if (ares_htable_asvp_num_keys(channel->connnode_by_socket) != 0 ||
+      ares_llist_len(channel->all_queries) != 0 || channel->reinit_pending) {
+    return ARES_TRUE;
+  }
+  return ARES_FALSE;
+}
+
 ares_status_t
   ares_set_socket_functions_ex(ares_channel_t                        *channel,
                                const struct ares_socket_functions_ex *funcs,
                                void                                  *user_data)
 {
-  unsigned int known_versions[] = { 1 };
-  size_t       i;
+  unsigned int  known_versions[] = { 1 };
+  size_t        i;
+  ares_status_t status = ARES_EFORMERR;
 
   if (channel == NULL || funcs == NULL) {
     return ARES_EFORMERR;
@@ -109,16 +122,25 @@ ares_status_t
     return ARES_EFORMERR;
   }
 
-  memset(&channel->sock_funcs, 0, sizeof(channel->sock_funcs));
-
-  /* Copy individually for ABI compliance.  memcpy() with a sizeof would do
-   * invalid reads */
+  /* Validate the callbacks before changing channel state */
   if (funcs->version >= 1) {
     if (funcs->asocket == NULL || funcs->aclose == NULL ||
         funcs->asetsockopt == NULL || funcs->aconnect == NULL ||
         funcs->arecvfrom == NULL || funcs->asendto == NULL) {
       return ARES_EFORMERR;
     }
+  }
+
+  ares_channel_lock(channel);
+  if (ares_sock_funcs_in_use(channel)) {
+    goto done;
+  }
+
+  memset(&channel->sock_funcs, 0, sizeof(channel->sock_funcs));
+
+  /* Copy individually for ABI compliance.  memcpy() with a sizeof would do
+   * invalid reads */
+  if (funcs->version >= 1) {
     channel->sock_funcs.version         = funcs->version;
     channel->sock_funcs.flags           = funcs->flags;
     channel->sock_funcs.asocket         = funcs->asocket;
@@ -137,8 +159,11 @@ ares_status_t
 
 
   channel->sock_func_cb_data = user_data;
+  status                     = ARES_SUCCESS;
 
-  return ARES_SUCCESS;
+done:
+  ares_channel_unlock(channel);
+  return status;
 }
 
 static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
@@ -614,7 +639,11 @@ void ares_set_socket_functions(ares_channel_t                     *channel,
     return;
   }
 
-  channel->legacy_sock_funcs         = funcs;
-  channel->legacy_sock_funcs_cb_data = data;
-  ares_set_socket_functions_ex(channel, &legacy_socket_functions, channel);
+  ares_channel_lock(channel);
+  if (!ares_sock_funcs_in_use(channel)) {
+    channel->legacy_sock_funcs         = funcs;
+    channel->legacy_sock_funcs_cb_data = data;
+    ares_set_socket_functions_ex(channel, &legacy_socket_functions, channel);
+  }
+  ares_channel_unlock(channel);
 }
