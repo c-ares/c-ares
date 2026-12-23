@@ -390,6 +390,20 @@ void ares_buf_append_finish(ares_buf_t *buf, size_t len)
     return;
   }
 
+  /* Preserve the invariant data_len <= alloc_buf_len even if a caller
+   * passes a length obtained from an external function (a socket
+   * callback, confstr(), ...) that exceeds the space that was reserved
+   * by ares_buf_append_start(). */
+  /* Keep the spare byte ares_buf_ensure_space() reserves for the NUL
+   * terminator ares_buf_finish_str() writes at data_len. */
+  if (buf->alloc_buf == NULL || buf->alloc_buf_len == 0 ||
+      buf->data_len >= buf->alloc_buf_len - 1) {
+    return;
+  }
+  if (len > buf->alloc_buf_len - 1 - buf->data_len) {
+    len = buf->alloc_buf_len - 1 - buf->data_len;
+  }
+
   buf->data_len += len;
 }
 
