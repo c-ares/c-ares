@@ -46,6 +46,7 @@ jobs:
         run: |
           CC=clang CXX=clang++ ./ci/build.sh
           grep -qF 'libcares_la_CFLAGS_EXTRA = -fstack-protector-strong' atoolsbld/src/lib/Makefile
+          grep -A1 '^libcares_la_CFLAGS_EXTRA = ' atoolsbld/src/lib/Makefile | grep -qF -- '-ftrivial-auto-var-init=zero'
           nm -D atoolsbld/src/lib/.libs/libcares.so | grep __stack_chk_fail
           ./ci/test.sh
           ./ci/distcheck.sh
@@ -80,6 +81,7 @@ jobs:
         run: |
           ./ci/build.sh
           grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
+          grep -qF -- '-ftrivial-auto-var-init=zero' cmakebld/build.ninja
           nm -D cmakebld/lib/libcares.so | grep __stack_chk_fail
           sudo ./ci/test.sh
       - name: "CMake: ASAN: build and test c-ares"
@@ -111,7 +113,7 @@ jobs:
           BUILD_TYPE: "valgrind"
           TEST_WRAP: "valgrind --leak-check=full"
           TEST_FILTER: "--gtest_filter=-*Container*:*LiveSearchANY*:*LiveSearchTXT*"
-          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON -DCARES_AUTO_VAR_INIT=OFF"
           TEST_DEBUGGER: none
         run: |
           sudo sysctl -w net.ipv4.tcp_fastopen=0

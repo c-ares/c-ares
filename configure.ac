@@ -107,6 +107,10 @@ AC_ARG_ENABLE(stack-protector,
   AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
   [], [enable_stack_protector=yes])
 
+AC_ARG_ENABLE(auto-var-init,
+  AS_HELP_STRING([--disable-auto-var-init], [Disable zeroing of uninitialized local variables in the library on Linux]),
+  [], [enable_auto_var_init=yes])
+
 AC_ARG_ENABLE(tests,
   AS_HELP_STRING([--disable-tests], [disable building of test suite. Built by default if GoogleTest is found.]),
   [ build_tests="$enableval" ],
@@ -256,6 +260,23 @@ case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in
     ;;
 esac
 AC_SUBST(CARES_STACK_PROTECTOR_CFLAG)
+
+CARES_AUTO_VAR_INIT_CFLAG=""
+case "$enable_auto_var_init:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl MemorySanitizer can't report variables which the compiler has initialized.
+    AX_CHECK_COMPILE_FLAG([-ftrivial-auto-var-init=zero],
+      [CARES_AUTO_VAR_INIT_CFLAG="-ftrivial-auto-var-init=zero"], [], [],
+      [AC_LANG_PROGRAM([[
+#if defined(__has_feature)
+#  if __has_feature(memory_sanitizer)
+#    error MemorySanitizer
+#  endif
+#endif
+      ]], [])])
+    ;;
+esac
+AC_SUBST(CARES_AUTO_VAR_INIT_CFLAG)
 
 if test "$enable_warnings" = "yes"; then
   AX_APPEND_COMPILE_FLAGS([-Wall -Wextra -Waggregate-return -Wcast-align -Wcast-qual -Wconversion -Wdeclaration-after-statement -Wdouble-promotion -Wfloat-equal -Wformat-security -Winit-self -Wjump-misses-init -Wlogical-op -Wmissing-braces -Wmissing-declarations -Wmissing-format-attribute -Wmissing-include-dirs -Wmissing-prototypes -Wnested-externs -Wno-coverage-mismatch -Wold-style-definition -Wpacked -Wpedantic -Wpointer-arith -Wredundant-decls -Wshadow -Wsign-conversion -Wstrict-overflow -Wstrict-prototypes -Wtrampolines -Wundef -Wunreachable-code -Wunused -Wvariadic-macros -Wvla -Wwrite-strings -Werror=implicit-int -Werror=implicit-function-declaration -Werror=partial-availability -Wno-long-long ],
