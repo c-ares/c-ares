@@ -8,6 +8,19 @@ include(${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake)
 # Write ares_config.h configuration file.  This is used only for the build.
 CONFIGURE_FILE (ares_config.h.cmake ${PROJECT_BINARY_DIR}/ares_config.h)
 
+IF (CARES_STACK_PROTECTOR AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_FLAGS "-fstack-protector-strong")
+	CHECK_C_SOURCE_COMPILES ("int main(void) { char buf[16]; char *volatile p = buf; return !p; }"
+	                         CARES_HAVE_STACK_PROTECTOR_STRONG)
+	CMAKE_POP_CHECK_STATE ()
+	IF (CARES_HAVE_STACK_PROTECTOR_STRONG)
+		# Keep explicit toolchain and per-configuration flags last.
+		SET (CMAKE_C_FLAGS "-fstack-protector-strong ${CMAKE_C_FLAGS}")
+	ENDIF ()
+ENDIF ()
+
 # Build the dynamic/shared library
 IF (CARES_SHARED)
 	ADD_LIBRARY (${PROJECT_NAME} SHARED ${CSOURCES})

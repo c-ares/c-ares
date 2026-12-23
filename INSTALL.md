@@ -75,6 +75,10 @@ by running configure like:
 
     ./configure --disable-shared
 
+On Linux with GCC or Clang, configure adds `-fstack-protector-strong` to
+the library by default if the link check succeeds. Use
+`--disable-stack-protector` to skip adding the flag.
+
 If you're a c-ares developer and use gcc, you might want to enable more
 debug options with the `--enable-debug` option.
 
@@ -242,6 +246,7 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_BUILD_TOOLS           | Build tools                                                           | On             |
 | CARES_SYMBOL_HIDING         | Hide private symbols in shared libraries                              | Off            |
 | CARES_THREADS               | Build with thread-safety support                                      | On             |
+| CARES_STACK_PROTECTOR       | Enable `-fstack-protector-strong` for the library on Linux (GCC/Clang) | On             |
 | CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |
 
 With the Microsoft C compiler from Visual Studio 2015 or newer, CMake
