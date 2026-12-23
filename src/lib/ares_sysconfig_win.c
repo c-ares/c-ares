@@ -76,6 +76,8 @@
  * value and return a pointer in *outptr to a newly allocated memory area
  * holding it as a null-terminated string.
  *
+ * Only REG_SZ and REG_EXPAND_SZ values are returned.
+ *
  * Returns 0 and nullifies *outptr upon inability to return a string value.
  *
  * Returns 1 and sets *outptr when returning a dynamically allocated string.
@@ -85,8 +87,10 @@
 static ares_bool_t get_REG_SZ(HKEY hKey, const WCHAR *leafKeyName,
                               char **outptr)
 {
+  DWORD  type = REG_NONE;
   DWORD  size = 0;
   int    res;
+  int    val_len;
   int    len;
   WCHAR *val = NULL;
 
@@ -98,22 +102,27 @@ static ares_bool_t get_REG_SZ(HKEY hKey, const WCHAR *leafKeyName,
     return ARES_FALSE;
   }
 
-  /* Allocate buffer of indicated size plus one given that string
-     might have been stored without null termination */
-  val = ares_malloc_zero(size + sizeof(WCHAR));
+  val = ares_malloc_zero(size);
   if (val == NULL) {
     return ARES_FALSE;
   }
 
   /* Get the value for real */
-  res = RegQueryValueExW(hKey, leafKeyName, 0, NULL, (BYTE *)val, &size);
-  if (res != ERROR_SUCCESS || size == sizeof(WCHAR)) {
+  res = RegQueryValueExW(hKey, leafKeyName, 0, &type, (BYTE *)val, &size);
+  if (res != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+      size == sizeof(WCHAR)) {
     ares_free(val);
     return ARES_FALSE;
   }
 
+  /* The registry stores any number of bytes under a string type, so the value
+   * may lack a terminator, or end in half a character which can leave no
+   * terminator at a character boundary.  Convert the complete characters by
+   * length rather than searching for the end of the string. */
+  val_len = (int)(size / sizeof(WCHAR));
+
   /* Convert to UTF8 */
-  len = WideCharToMultiByte(CP_UTF8, 0, val, -1, NULL, 0, NULL, NULL);
+  len = WideCharToMultiByte(CP_UTF8, 0, val, val_len, NULL, 0, NULL, NULL);
   if (len == 0) {
     ares_free(val);
     return ARES_FALSE;
@@ -123,7 +132,8 @@ static ares_bool_t get_REG_SZ(HKEY hKey, const WCHAR *leafKeyName,
     ares_free(val);
     return ARES_FALSE;
   }
-  if (WideCharToMultiByte(CP_UTF8, 0, val, -1, *outptr, len, NULL, NULL) == 0) {
+  if (WideCharToMultiByte(CP_UTF8, 0, val, val_len, *outptr, len, NULL, NULL) ==
+      0) {
     ares_free(*outptr);
     *outptr = NULL;
     ares_free(val);
