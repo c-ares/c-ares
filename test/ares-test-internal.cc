@@ -1993,6 +1993,137 @@ TEST_F(LibraryTest, SysConfigDomainsIDNAAllocFail)
   FAIL() << "IDNA conversion never succeeded";
 }
 
+#  ifdef USE_WINSOCK
+/* Redirects HKEY_LOCAL_MACHINE for this process to an empty volatile key, so
+ * a test controls the registry configuration the library reads without
+ * needing administrator rights or touching the machine configuration. */
+class RegistryOverride {
+public:
+  RegistryOverride()
+    : root_(NULL), params_(NULL),
+      path_("Software\\c-ares-test-" + std::to_string(GetCurrentProcessId()))
+  {
+    EXPECT_EQ(ERROR_SUCCESS,
+              RegCreateKeyExA(HKEY_CURRENT_USER, path_.c_str(), 0, NULL,
+                              REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &root_,
+                              NULL));
+    EXPECT_EQ(ERROR_SUCCESS,
+              RegCreateKeyExA(root_, WIN_NS_NT_KEY, 0, NULL,
+                              REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL,
+                              &params_, NULL));
+    EXPECT_EQ(ERROR_SUCCESS, RegOverridePredefKey(HKEY_LOCAL_MACHINE, root_));
+  }
+
+  ~RegistryOverride()
+  {
+    EXPECT_EQ(ERROR_SUCCESS, RegOverridePredefKey(HKEY_LOCAL_MACHINE, NULL));
+    RegCloseKey(params_);
+    RegCloseKey(root_);
+
+    /* RegDeleteTreeA() needs Windows Vista, so delete each level in turn */
+    std::string key = path_ + "\\" + WIN_NS_NT_KEY;
+    while (key.size() >= path_.size()) {
+      EXPECT_EQ(ERROR_SUCCESS, RegDeleteKeyA(HKEY_CURRENT_USER, key.c_str()));
+      key.resize(key.rfind('\\'));
+    }
+  }
+
+  /* Store the first size bytes of data as the search list. */
+  void SetSearchList(DWORD type, const void *data, size_t size)
+  {
+    EXPECT_EQ(ERROR_SUCCESS, RegSetValueExW(params_, L"SearchList", 0, type,
+                                            (const BYTE *)data, (DWORD)size));
+  }
+
+private:
+  HKEY        root_;
+  HKEY        params_;
+  std::string path_;
+};
+
+class SysConfigWindowsTest : public DefaultChannelTest {
+public:
+  /* The search domains the library reads from the registry, comma joined. */
+  std::string SearchDomains()
+  {
+    ares_sysconfig_t sysconfig;
+    std::string      out;
+    size_t           i;
+
+    memset(&sysconfig, 0, sizeof(sysconfig));
+    EXPECT_EQ(ARES_SUCCESS, ares_init_sysconfig_windows(channel_, &sysconfig));
+    for (i = 0; i < ares_array_len(sysconfig.domains); i++) {
+      if (i != 0) {
+        out += ",";
+      }
+      out += ares_str_array_at(sysconfig.domains, i);
+    }
+    ares_llist_destroy(sysconfig.sconfig);
+    ares_array_destroy(sysconfig.domains);
+    return out;
+  }
+};
+
+TEST_F(SysConfigWindowsTest, SearchListString)
+{
+  static const WCHAR list[] = L"first.com,second.com";
+  RegistryOverride   registry;
+
+  EXPECT_EQ("", SearchDomains());
+
+  registry.SetSearchList(REG_SZ, list, sizeof(list));
+  EXPECT_EQ("first.com,second.com", SearchDomains());
+
+  registry.SetSearchList(REG_EXPAND_SZ, list, sizeof(list));
+  EXPECT_EQ("first.com,second.com", SearchDomains());
+
+  /* The registry does not require the terminator to be stored.
+   * RegSetValueExW() adds it when it directly follows the data, so pass data
+   * that something else follows. */
+  registry.SetSearchList(REG_SZ, L"first.com,second.comX",
+                         sizeof(list) - sizeof(WCHAR));
+  EXPECT_EQ("first.com,second.com", SearchDomains());
+
+  /* Only a terminator is an empty string. */
+  registry.SetSearchList(REG_SZ, L"", sizeof(WCHAR));
+  EXPECT_EQ("", SearchDomains());
+
+  /* One character without a terminator has the same size, but is a string. */
+  registry.SetSearchList(REG_SZ, L"xy", sizeof(WCHAR));
+  EXPECT_EQ("x", SearchDomains());
+}
+
+TEST_F(SysConfigWindowsTest, SearchListPartialCharacter)
+{
+  /* A string value may hold any number of bytes.  When half a character is
+   * left at the end there may be no terminator at a character boundary, so the
+   * value must be converted by length: the characters that are complete, and
+   * nothing past them. */
+  static const WCHAR list[] = L"first.comX";
+  RegistryOverride   registry;
+
+  registry.SetSearchList(REG_SZ, list, 9 * sizeof(WCHAR) + 1);
+  EXPECT_EQ("first.com", SearchDomains());
+
+  registry.SetSearchList(REG_SZ, list, 1);
+  EXPECT_EQ("", SearchDomains());
+}
+
+TEST_F(SysConfigWindowsTest, SearchListNotAString)
+{
+  static const WCHAR list[]  = L"first.com";
+  static const DWORD types[] = { REG_NONE, REG_BINARY, REG_DWORD, REG_MULTI_SZ,
+                                 REG_QWORD };
+  RegistryOverride   registry;
+
+  for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++) {
+    SCOPED_TRACE(types[i]);
+    registry.SetSearchList(types[i], list, sizeof(list));
+    EXPECT_EQ("", SearchDomains());
+  }
+}
+#  endif
+
 TEST_F(LibraryTest, SysConfigEmptySearchValue)
 {
   /* An empty, delimiter only or invalid search value holds no domain.  That is
