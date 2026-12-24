@@ -8283,7 +8283,7 @@ INSTANTIATE_TEST_SUITE_P(TransportModes, ReplyConnMultiMockTest, ::testing::Valu
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, ReplyConnCookieMultiMockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 
-// A UDP connection that received more answers than it sent queries is retired:
+// A UDP connection that received more datagrams than queries sent is retired:
 // new queries get a new source port, waiting queries stay.  STAYOPEN keeps an
 // idle socket open, so a second socket is only opened when the first one was
 // retired.
@@ -8447,6 +8447,17 @@ TEST_P(MockUDPSurplusAnswersTest, DuplicatedAnswerIsHarmless)
   EXPECT_EQ(1, sock_cb_count);
   Lookup("one.example", [](unsigned short) {});
   Lookup("two.example", [](unsigned short) {});
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+// An empty datagram is dropped, but it counts.  Otherwise empty probes could
+// find the source port without retiring the connection.
+TEST_P(MockUDPSurplusAnswersTest, EmptyDatagramRetiresConnection)
+{
+  Lookup("probed.example",
+         [&](unsigned short) { server_.SendEmptyDatagram(); });
+  EXPECT_EQ(1, sock_cb_count);
+  Lookup("next.example", [](unsigned short) {});
   EXPECT_EQ(2, sock_cb_count);
 }
 
