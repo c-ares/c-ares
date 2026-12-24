@@ -100,9 +100,6 @@
  *    documentation below.
  * - `query.cookie_try_count`: Number of tries to send a cookie but receive
  *   `BAD_COOKIE` responses.  Used to know when we need to switch to TCP.
- * - `query.cookie_tcp`: The query was switched to TCP due to a reply missing
- *   the expected cookie.  If that attempt fails, any remaining tries go back to
- *   UDP.
  *
  * ### Procedure:
  * **NOTE**: These steps will all be done after obtaining a connection handle as
@@ -190,9 +187,10 @@
  *        only contains the client cookie (8 bytes, no server cookie):
  *         - If `cookie.state == SUPPORTED`
  *           - if `cookie.unsupported_ts` is zero, set to the current timestamp.
- *           - Drop the response, set `query.using_tcp` and `query.cookie_tcp`
- *             and **requeue the query** to the same server.  TCP provides the
- *             spoofing protection the missing cookie didn't.
+ *           - Drop the response, set `query.using_tcp` and **requeue the
+ *             query** to the same server.  TCP provides the spoofing protection
+ *             the missing cookie didn't.  The query stays on TCP for any
+ *             remaining tries.
  *         - if `cookie.state == GENERATED`
  *           - clear all cookie settings
  *           - set `cookie.state = UNSUPPORTED`
@@ -502,8 +500,7 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
      * UDP retry, so ask the same server over TCP, which doesn't rely on
      * cookies.  Don't use ares_requeue_query(), this isn't a retry due to
      * failure so must not be subject to query->no_retries. */
-    query->using_tcp  = ARES_TRUE;
-    query->cookie_tcp = ARES_TRUE;
+    query->using_tcp = ARES_TRUE;
     if (ares_append_requeue(requeue, query, server) != ARES_SUCCESS) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }

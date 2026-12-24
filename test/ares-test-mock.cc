@@ -7376,11 +7376,11 @@ TEST_P(MockUDPChannelTest, DNSCookieMissingTCPFails) {
     .WillOnce(SetReply(&server_, &reply_nocookie))
     .WillOnce(DoAll(InvokeWithoutArgs([&]() { tcp_attempted = server_.LastRequestTCP(); }),
                     Disconnect(&server_)))
-    .WillOnce(SetReply(&server_, &reply));
+    .WillOnce(SetReply(&server_, &reply_nocookie));
 
   /* Same as DNSCookieMissingAfterGood, but the server drops the connection when
-   * the query is retried over TCP.  The next try must go back to UDP, where the
-   * cookie is present again. */
+   * the query is retried over TCP.  The next try must stay on TCP, where the
+   * reply is accepted without a cookie. */
   QueryResult result1;
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
   Process();
@@ -7393,7 +7393,7 @@ TEST_P(MockUDPChannelTest, DNSCookieMissingTCPFails) {
   EXPECT_EQ(ARES_SUCCESS, result2.status_);
   EXPECT_EQ(0, result2.timeouts_);
   EXPECT_TRUE(tcp_attempted);
-  EXPECT_FALSE(server_.LastRequestTCP());
+  EXPECT_TRUE(server_.LastRequestTCP());
 }
 
 TEST_P(MockUDPChannelTest, DNSCookieResetAfterRestore) {
@@ -8110,14 +8110,19 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeTimeout) {
   EXPECT_TRUE(result3.done_);
 }
 
+// Refuses the next TCP connection if the bool passed as data is set, clears it
 static int RefuseTCPConfigureCallback(ares_socket_t fd, int type, void *data) {
+  bool *refuse_tcp = reinterpret_cast<bool *>(data);
   (void)fd;
-  (void)data;
-  return type == SOCK_STREAM ? -1 : 0;
+  if (type != SOCK_STREAM || !*refuse_tcp) {
+    return 0;
+  }
+  *refuse_tcp = false;
+  return -1;
 }
 
 // Same as ProbeAfterProbeTimeout, but the reply to the probe is missing the DNS
-// Cookie the server is known to support, and it can't be retried over TCP.
+// Cookie the server is known to support, and connecting to it over TCP fails.
 TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeMissingDNSCookie) {
   if (GetParam().second) {
     return; /* DNS Cookies are only used over UDP */
@@ -8134,9 +8139,11 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeMissingDNSCookie) {
     .add_answer(new DNSARR("www.example.com", 100, {2,3,4,5}));
   unsigned int delay_ms = SERVER_FAILOVER_RETRY_DELAY + (SERVER_FAILOVER_RETRY_DELAY / 10);
 
-  ares_set_socket_configure_callback(channel_, RefuseTCPConfigureCallback, NULL);
+  bool refuse_tcp = true;
+  ares_set_socket_configure_callback(channel_, RefuseTCPConfigureCallback, &refuse_tcp);
 
-  // Server #0 supports cookies, then fails as it doesn't return one
+  // Server #0 supports cookies, then fails as it doesn't return one.  The query
+  // stays on TCP when it moves on to server #1.
   EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
     .WillOnce(SetReply(servers_[0].get(), &cookiersp))
     .WillOnce(SetReply(servers_[0].get(), &nocookiersp));
@@ -8144,14 +8151,18 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeMissingDNSCookie) {
     .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
   CheckExample();
   CheckExample();
+  EXPECT_FALSE(refuse_tcp);
+  EXPECT_TRUE(servers_[1]->LastRequestTCP());
 
   // Past the retry delay server #0 is probed, which fails the same way
+  refuse_tcp = true;
   ares_sleep_time(delay_ms);
   EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
     .WillOnce(SetReply(servers_[0].get(), &nocookiersp));
   EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
     .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
   CheckExample();
+  EXPECT_FALSE(refuse_tcp);
 
   // Past the retry delay again, server #0 must be probed again and recover
   ares_sleep_time(delay_ms);

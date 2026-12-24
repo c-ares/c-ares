@@ -1378,14 +1378,6 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
     query->try_count++;
   }
 
-  /* The attempt over TCP due to a missing cookie failed, go back to UDP.  The
-   * server may not support TCP, and another try or server may well return a
-   * cookie. */
-  if (query->cookie_tcp) {
-    query->cookie_tcp = ARES_FALSE;
-    query->using_tcp  = ARES_FALSE;
-  }
-
   if (query->try_count < max_tries && !query->no_retries) {
     ares_dns_record_destroy(dnsrec);
     if (requeue != NULL) {

@@ -147,7 +147,7 @@ feature and will automatically adjust based on the upstream server state.  If a
 server has once supported DNS Cookies then replies without one, such as a
 forwarder that relays them from only some of its upstream servers, the reply is
 discarded and the query is retried over TCP.  If that attempt fails, the
-remaining tries go back to UDP.  If the server no longer returns cookies at all,
+remaining tries stay on TCP.  If the server no longer returns cookies at all,
 UDP responses without cookies are accepted again after a regression timeout of 2
 minutes.
 

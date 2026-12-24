@@ -180,8 +180,6 @@ struct ares_query {
   size_t        try_count; /* Number of times we tried this query already. */
   size_t        cookie_try_count; /* Attempt count for cookie resends */
   ares_bool_t   using_tcp;
-  ares_bool_t   cookie_tcp; /* using_tcp was only set as a reply was missing the
-                             * expected cookie, cleared if that attempt fails */
   ares_status_t error_status;
   size_t        timeouts;   /* number of timeouts we saw for this request */
   ares_bool_t   no_retries; /* do not perform any additional retries, this is
