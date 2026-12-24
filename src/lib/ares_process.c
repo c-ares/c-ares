@@ -1227,10 +1227,12 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* Validate DNS cookie in response. This function may need to requeue the
    * query. */
-  if (ares_cookie_validate(query, rdnsrec, conn, now, requeue) !=
-      ARES_SUCCESS) {
+  status = ares_cookie_validate(query, rdnsrec, conn, now, requeue);
+  if (status != ARES_SUCCESS) {
     /* Drop response and return */
-    status = ARES_SUCCESS;
+    if (status != ARES_ENOMEM) {
+      status = ARES_SUCCESS;
+    }
     goto cleanup;
   }
 

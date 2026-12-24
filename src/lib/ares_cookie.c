@@ -68,7 +68,7 @@
  *       returning cookies (but the reply is otherwise valid), this is how long
  *       to continue to attempt to use cookies before giving up and resetting.
  *       Replies without cookies are not accepted over UDP for this duration as
- *       they may be a cache poisoning attack rather than a server regression,
+ *       they may be a cache poisoning attack rather than a server regression;
  *       the affected queries are retried over TCP instead.
  *  - `COOKIE_RESEND_MAX`: 3
  *    - Maximum times to resend a query to a server due to the server responding
@@ -474,9 +474,11 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
     /* Resend the request, hopefully it will work the next time as we should
      * have recorded a server cookie */
-    ares_requeue_query(query, now, ARES_SUCCESS,
-                       ARES_FALSE /* Don't increment try count */, NULL,
-                       requeue);
+    if (ares_requeue_query(query, now, ARES_SUCCESS,
+                           ARES_FALSE /* Don't increment try count */, NULL,
+                           requeue) == ARES_ENOMEM) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
 
     /* Parent needs to drop this response */
     return ARES_EBADRESP;
@@ -493,15 +495,18 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     if (!timeval_is_set(&cookie->unsupported_ts)) {
       memcpy(&cookie->unsupported_ts, now, sizeof(cookie->unsupported_ts));
     }
-    /* RFC 7873 section 5.3: discard it since we expected a cookie.  It may be
-     * spoofed, but a forwarder relaying cookies from only some of its upstreams
-     * also looks like this and would do the same on every UDP retry, so ask the
-     * same server over TCP, which doesn't rely on cookies.  Don't use
-     * ares_requeue_query(), this isn't a retry due to failure so must not be
-     * subject to query->no_retries. */
+    /* RFC 7873 section 5.3: discard it since we expected a cookie.  RFC 7873
+     * section 1: falling back to TCP is reasonable where cookies are not
+     * available.  It may be spoofed, but a forwarder relaying cookies from only
+     * some of its upstreams also looks like this and would do the same on every
+     * UDP retry, so ask the same server over TCP, which doesn't rely on
+     * cookies.  Don't use ares_requeue_query(), this isn't a retry due to
+     * failure so must not be subject to query->no_retries. */
     query->using_tcp  = ARES_TRUE;
     query->cookie_tcp = ARES_TRUE;
-    ares_append_requeue(requeue, query, server);
+    if (ares_append_requeue(requeue, query, server) != ARES_SUCCESS) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
     return ARES_EBADRESP;
   }
 
