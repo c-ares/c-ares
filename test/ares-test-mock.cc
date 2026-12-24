@@ -5247,6 +5247,11 @@ struct FakeSockData {
   bool               reuse_closed_fd;
   size_t             bad_fd_calls;
   size_t             sock_state_bad;
+  bool               swap_on_close;
+  bool               swap_done;
+  const void        *swap_funcs;
+  void              *swap_data;
+  int                swap_status;
   bool               done;
   int                status;
   FakeSockStream    *stream; /* set: stream mode, see above */
@@ -5517,10 +5522,15 @@ static void FakeSockStateCallback(void *data, ares_socket_t socket_fd,
                                   int readable, int writable)
 {
   FakeSockData *d = static_cast<FakeSockData *>(data);
-  (void)readable;
-  (void)writable;
   if (socket_fd == ARES_SOCKET_BAD) {
     d->sock_state_bad++;
+  }
+  if (!readable && !writable && d->swap_on_close && !d->swap_done) {
+    d->swap_done = true;
+    d->swap_status = ares_set_socket_functions_ex(
+      d->channel,
+      static_cast<const struct ares_socket_functions_ex *>(d->swap_funcs),
+      d->swap_data);
   }
 }
 
@@ -5665,6 +5675,42 @@ TEST_F(LibraryTest, SocketFunctionsRefusedWithIdleConnection)
   ares_destroy(chan);
 
   EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
+}
+
+TEST_F(LibraryTest, SocketFunctionsRefusedUntilDeferredClose)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  FakeSockInit(&chan, &a, 0, 0);
+  b.channel = chan;
+  b.next_fd = 200;
+  FakeSockMakeFuncs(&funcs, 0);
+  a.swap_on_close = true;
+  a.swap_funcs    = &funcs;
+  a.swap_data     = &b;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  EXPECT_FALSE(a.done);
+
+  // Cancelling closes the idle connection.  Its close notification runs while
+  // the descriptor is still open, so a swap requested from it must be refused
+  // and the old implementation must close its own descriptor.
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  EXPECT_EQ(ARES_ECANCELLED, a.status);
+  EXPECT_TRUE(a.swap_done);
+  EXPECT_EQ(ARES_EFORMERR, a.swap_status);
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
+
+  ares_destroy(chan);
   EXPECT_EQ((size_t)0, b.close_calls);
 }
 
