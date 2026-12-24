@@ -91,7 +91,7 @@ static int ares_query_timeout_cmp_cb(const void *arg1, const void *arg2)
   return 0;
 }
 
-static int server_sort_cb(const void *data1, const void *data2)
+int ares_server_sort_cb(const void *data1, const void *data2)
 {
   const ares_server_t *s1 = data1;
   const ares_server_t *s2 = data2;
@@ -125,7 +125,7 @@ static int server_sort_cb(const void *data1, const void *data2)
   return 0;
 }
 
-static void server_destroy_cb(void *data)
+void ares_server_destroy_cb(void *data)
 {
   if (data == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -279,8 +279,8 @@ int ares_init_options(ares_channel_t           **channelptr,
   ares_set_socket_functions_def(channel);
 
   /* Initialize Server List */
-  channel->servers =
-    ares_slist_create(channel->rand_state, server_sort_cb, server_destroy_cb);
+  channel->servers = ares_slist_create(channel->rand_state, ares_server_sort_cb,
+                                       ares_server_destroy_cb);
   if (channel->servers == NULL) {
     status = ARES_ENOMEM;
     goto done;

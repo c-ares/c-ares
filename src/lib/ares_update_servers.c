@@ -729,15 +729,14 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
   return ARES_FALSE;
 }
 
-static ares_status_t ares_server_create(ares_channel_t       *channel,
+static ares_server_t *ares_server_alloc(ares_channel_t       *channel,
                                         const ares_sconfig_t *sconfig,
                                         size_t                idx)
 {
-  ares_status_t  status;
   ares_server_t *server = ares_malloc_zero(sizeof(*server));
 
   if (server == NULL) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   server->idx         = idx;
@@ -764,94 +763,11 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
 
   server->connections = ares_llist_create(NULL);
   if (server->connections == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    ares_free(server);
+    return NULL;
   }
 
-  if (ares_slist_insert(channel->servers, server) == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  status = ARES_SUCCESS;
-
-done:
-  if (status != ARES_SUCCESS) {
-    ares_destroy_server(server); /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  return status;
-}
-
-static ares_bool_t ares_server_in_newconfig(const ares_server_t *server,
-                                            ares_llist_t        *srvlist)
-{
-  ares_llist_node_t    *node;
-  const ares_channel_t *channel = server->channel;
-
-  for (node = ares_llist_node_first(srvlist); node != NULL;
-       node = ares_llist_node_next(node)) {
-    const ares_sconfig_t *s = ares_llist_node_val(node);
-
-    if (!ares_addr_match(&server->addr, &s->addr)) {
-      continue;
-    }
-
-    if (server->tcp_port != ares_sconfig_get_port(channel, s, ARES_TRUE)) {
-      continue;
-    }
-
-    if (server->udp_port != ares_sconfig_get_port(channel, s, ARES_FALSE)) {
-      continue;
-    }
-
-    if (!ares_streq(server->ll_iface, s->ll_iface)) {
-      continue;
-    }
-
-    return ARES_TRUE;
-  }
-
-  return ARES_FALSE;
-}
-
-static ares_bool_t ares_servers_remove_stale(ares_channel_t *channel,
-                                             ares_llist_t   *srvlist)
-{
-  ares_bool_t        stale_removed = ARES_FALSE;
-  ares_slist_node_t *snode         = ares_slist_node_first(channel->servers);
-  size_t             generation    = channel->servers_generation;
-
-  /* Re-read from the head each pass rather than caching the next node.
-   * ares_slist_node_destroy() below reaches application callbacks, by way of
-   * ares_destroy_server() -> ares_close_sockets() -> ares_requeue_queries(),
-   * and a nested reconfiguration from one of those destroys the remaining
-   * stale servers -- including whichever one a cached pointer referred to. */
-  while (snode != NULL) {
-    const ares_server_t *server = ares_slist_node_val(snode);
-
-    if (ares_server_in_newconfig(server, srvlist)) {
-      snode = ares_slist_node_next(snode);
-      continue;
-    }
-
-    /* This will clean up all server state via the destruction callback and
-     * move any queries to new servers */
-    ares_slist_node_destroy(snode);
-    stale_removed = ARES_TRUE;
-
-    /* A callback reached from the destroy above may have reconfigured the
-     * server list against a newer configuration.  That call has already
-     * reconciled the whole list, so whatever remains belongs to it and not to
-     * srvlist -- stop rather than deleting its servers. */
-    if (channel->servers_generation != generation) {
-      break;
-    }
-
-    /* The callbacks above may have removed further servers, so restart. */
-    snode = ares_slist_node_first(channel->servers);
-  }
-  return stale_removed;
+  return server;
 }
 
 static void ares_servers_trim_single(ares_channel_t *channel)
@@ -861,22 +777,29 @@ static void ares_servers_trim_single(ares_channel_t *channel)
   }
 }
 
+typedef struct {
+  ares_slist_node_t *new_node;
+  ares_slist_node_t *old_node;
+  unsigned int       ll_scope;
+} ares_server_update_t;
+
 ares_status_t ares_servers_update(ares_channel_t *channel,
                                   ares_llist_t   *server_list,
                                   ares_bool_t     user_specified)
 {
-  ares_llist_node_t *node;
-  size_t             idx = 0;
-  ares_status_t      status;
-  ares_bool_t        list_changed = ARES_FALSE;
+  ares_llist_node_t    *node;
+  ares_slist_t         *new_servers  = NULL;
+  ares_slist_t         *old_servers  = NULL;
+  ares_server_update_t *updates      = NULL;
+  ares_bool_t           list_changed = ARES_FALSE;
+  ares_status_t         status       = ARES_SUCCESS;
+  size_t                cnt;
+  size_t                used = 0;
+  size_t                i;
 
   if (channel == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
-
-  /* Removing servers closes their connections, which notifies.  Deliver
-   * once this call is done rather than from inside the teardown. */
-  ares_deferred_cb_enter(channel);
 
   /* Bumped before anything below can reach an application callback, so a
    * nested reconfiguration is distinguishable from our own work. */
@@ -886,49 +809,93 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
    *       real-world people needing support for this for their test harnesses
    */
 
-  /* Add new entries */
+  /* Build the full replacement list before touching channel->servers so an
+   * allocation failure leaves the current server configuration unchanged. */
+  cnt     = ares_llist_len(server_list);
+  updates = ares_malloc_zero_array(cnt ? cnt : 1, sizeof(*updates));
+  if (updates == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  new_servers =
+    ares_slist_create(channel->rand_state, ares_server_sort_cb, NULL);
+  if (new_servers == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
   for (node = ares_llist_node_first(server_list); node != NULL;
        node = ares_llist_node_next(node)) {
     const ares_sconfig_t *sconfig = ares_llist_node_val(node);
-    ares_slist_node_t    *snode;
+    ares_slist_node_t    *snode_new, *snode_old;
+    ares_server_t        *server;
 
     /* If a server has already appeared in the list of new servers, skip it. */
     if (ares_server_isdup(channel, node)) {
       continue;
     }
 
-    snode = ares_server_find(channel, sconfig);
-    if (snode != NULL) {
-      ares_server_t *server = ares_slist_node_val(snode);
-
-      /* The interface name is part of the match, but its index may have
-       * changed if the interface was recreated under the same name. */
-      if (ares_strlen(sconfig->ll_iface)) {
-        server->ll_scope = sconfig->ll_scope;
-      }
-
-      if (server->idx != idx) {
-        server->idx = idx;
-        /* Index changed, reinsert node, doesn't require any memory
-         * allocations so can't fail. */
-        ares_slist_node_reinsert(snode);
-      }
-    } else {
-      status = ares_server_create(channel, sconfig, idx);
-      if (status != ARES_SUCCESS) {
+    snode_old = ares_server_find(channel, sconfig);
+    if (snode_old != NULL) {
+      server    = ares_slist_node_val(snode_old);
+      snode_new = ares_slist_insert(new_servers, server);
+      if (snode_new == NULL) {
+        status = ARES_ENOMEM;
         goto done;
       }
-
+    } else {
+      server = ares_server_alloc(channel, sconfig, used);
+      if (server == NULL) {
+        status = ARES_ENOMEM;
+        goto done;
+      }
+      snode_new = ares_slist_insert(new_servers, server);
+      if (snode_new == NULL) {
+        ares_destroy_server(server);
+        status = ARES_ENOMEM;
+        goto done;
+      }
       list_changed = ARES_TRUE;
     }
 
-    idx++;
+    updates[used].new_node = snode_new;
+    updates[used].old_node = snode_old;
+    updates[used].ll_scope = sconfig->ll_scope;
+    used++;
   }
 
-  /* Remove any servers that don't exist in the current configuration */
-  if (ares_servers_remove_stale(channel, server_list)) {
+  /* All allocations are complete.  Commit without allocating. */
+  for (i = 0; i < used; i++) {
+    ares_server_t *server = ares_slist_node_val(updates[i].new_node);
+
+    server->idx = i;
+    if (ares_strlen(server->ll_iface)) {
+      server->ll_scope = updates[i].ll_scope;
+    }
+    ares_slist_node_reinsert(updates[i].new_node);
+  }
+
+  /* Removing servers closes their connections, which notifies.  Deliver
+   * once this call is done rather than from inside the teardown. */
+  ares_deferred_cb_enter(channel);
+
+  /* Unlink reused servers from the old list; only stale servers remain in
+   * old_servers after this pass. */
+  for (i = 0; i < used; i++) {
+    if (updates[i].old_node != NULL) {
+      ares_slist_node_claim(updates[i].old_node);
+    }
+  }
+
+  old_servers = channel->servers;
+  if (ares_slist_len(old_servers) > 0) {
     list_changed = ARES_TRUE;
   }
+
+  ares_slist_replace_destructor(new_servers, ares_server_destroy_cb);
+  channel->servers = new_servers;
+  new_servers      = NULL; /* now owned by channel */
 
   /* Trim to one server if ARES_FLAG_PRIMARY is set. */
   if (channel->flags & ARES_FLAG_PRIMARY) {
@@ -945,10 +912,26 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
     ares_qcache_flush(channel->qcache);
   }
 
+  /* old_servers holds only stale servers and is no longer reachable through
+   * channel->servers, so a nested reconfiguration triggered by teardown
+   * callbacks cannot alter the list being destroyed. */
+  ares_slist_destroy(old_servers);
+  ares_deferred_cb_leave(channel);
+
   status = ARES_SUCCESS;
 
 done:
-  ares_deferred_cb_leave(channel);
+  if (status != ARES_SUCCESS) {
+    /* new_servers has no destructor installed; release any newly created
+     * server objects and then the skip list nodes holding reused pointers. */
+    for (i = 0; i < used; i++) {
+      if (updates[i].old_node == NULL) {
+        ares_destroy_server(ares_slist_node_val(updates[i].new_node));
+      }
+    }
+  }
+  ares_slist_destroy(new_servers);
+  ares_free(updates);
   return status;
 }
 
