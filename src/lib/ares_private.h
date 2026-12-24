@@ -562,10 +562,10 @@ void ares_freeaddrinfo_cnames(struct ares_addrinfo_cname *head);
 
 /*! Allocate a zeroed addrinfo cname entry and append it to a list in O(1).
  *
- *  \param[in,out] head  Head of the list; set to the new entry if it was NULL.
- *  \param[in,out] tail  Must point at the last entry of \p *head whenever
- *                       \p *head is non-NULL (ignored when it is NULL); set
- *                       to the new entry on success.
+ *  \param[in,out] head  Head of the list; set to the new entry if it was empty.
+ *  \param[in,out] tail  Must point at the last entry of \p *head, or be NULL
+ *                       when the list is empty; set to the new entry on
+ *                       success.
  *  \return The new entry, or NULL on allocation failure.
  */
 struct ares_addrinfo_cname *

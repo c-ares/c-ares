@@ -100,8 +100,8 @@ static const struct ares_addrinfo_hints default_hints = {
 static ares_bool_t next_dns_lookup(struct host_query *hquery);
 
 /* Allocate a new cname entry and append it to the list.  *tail must point at
- * the last entry of *head whenever *head is non-NULL; it is updated to the new
- * entry, so each append is O(1). */
+ * the last entry of *head, or be NULL when the list is empty; it is updated to
+ * the new entry, so each append is O(1). */
 struct ares_addrinfo_cname *
   ares_append_addrinfo_cname(struct ares_addrinfo_cname **head,
                              struct ares_addrinfo_cname **tail)
@@ -112,7 +112,7 @@ struct ares_addrinfo_cname *
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (*head == NULL) {
+  if (*tail == NULL) {
     *head = cname;
   } else {
     (*tail)->next = cname;
