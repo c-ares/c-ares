@@ -563,10 +563,30 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
                                           const void *addr, int addrlen,
                                           int family, struct hostent **host);
 
-/* host address must be valid or NULL as will create or append */
+/*! Convert the addrinfo result to a newly allocated hostent
+ *
+ *  \param[in]  ai     addrinfo to convert
+ *  \param[in]  family Address family to return, AF_UNSPEC for the family of the
+ *                     first address.
+ *  \param[out] host   Resulting hostent, must be free'd with
+ *                     ares_free_hostent().  Set to NULL on failure.
+ *  \return ARES_SUCCESS on success, ARES_ENODATA if there is neither an address
+ *          of the family nor a cname, ARES_EBADQUERY if there is no usable
+ *          family, ARES_ENOMEM on out of memory.
+ */
 ares_status_t ares_addrinfo2hostent(const struct ares_addrinfo *ai, int family,
                                     struct hostent **host);
 
+/*! Copy the addresses and TTLs of the addrinfo result to the caller's array
+ *
+ *  \param[in]  ai            addrinfo to convert
+ *  \param[in]  family        AF_INET or AF_INET6
+ *  \param[in]  req_naddrttls Number of members the output array has room for
+ *  \param[out] addrttls      Output array for AF_INET, otherwise unused
+ *  \param[out] addr6ttls     Output array for AF_INET6, otherwise unused
+ *  \param[out] naddrttls     Number of members written.
+ *  \return ARES_SUCCESS on success, ARES_EBADQUERY on misuse.
+ */
 ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
                                     size_t                req_naddrttls,
                                     struct ares_addrttl  *addrttls,

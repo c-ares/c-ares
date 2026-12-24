@@ -275,5 +275,103 @@ TEST_F(LibraryTest, ParseAaaaReplyAllocFail) {
   }
 }
 
+// Six addresses and five aliases make both hostent lists grow, and only three
+// of the addresses fit into the caller's array.
+TEST_F(LibraryTest, ParseAaaaReplyMany) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_AAAA))
+    .add_answer(new DNSCnameRR("example.com", 300, "c1.example.com"))
+    .add_answer(new DNSCnameRR("c1.example.com", 300, "c2.example.com"))
+    .add_answer(new DNSCnameRR("c2.example.com", 300, "c3.example.com"))
+    .add_answer(new DNSCnameRR("c3.example.com", 300, "c4.example.com"))
+    .add_answer(new DNSCnameRR("c4.example.com", 200, "c5.example.com"));
+  for (byte ii = 1; ii <= 6; ii++) {
+    pkt.add_answer(new DNSAaaaRR("c5.example.com", ii == 2 ? 500 : 100,
+                                 {0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+                                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, ii}));
+  }
+  std::vector<byte> data = pkt.data();
+  struct hostent *host = nullptr;
+  struct ares_addr6ttl info[4];
+  int count = 3;
+
+  memset(info, 0xff, sizeof(info));
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_aaaa_reply(data.data(), (int)data.size(),
+                                                &host, info, &count));
+  ASSERT_NE(nullptr, host);
+  std::stringstream ss;
+  ss << HostEnt(host);
+  EXPECT_EQ("{'c5.example.com' aliases=[example.com, c1.example.com, "
+            "c2.example.com, c3.example.com, c4.example.com] "
+            "addrs=[2001:0db8:0000:0000:0000:0000:0000:0001, "
+            "2001:0db8:0000:0000:0000:0000:0000:0002, "
+            "2001:0db8:0000:0000:0000:0000:0000:0003, "
+            "2001:0db8:0000:0000:0000:0000:0000:0004, "
+            "2001:0db8:0000:0000:0000:0000:0000:0005, "
+            "2001:0db8:0000:0000:0000:0000:0000:0006]}",
+            ss.str());
+  ASSERT_EQ(3, count);
+  EXPECT_EQ("2001:0db8:0000:0000:0000:0000:0000:0001",
+            AddressToString(&info[0].ip6addr, 16));
+  EXPECT_EQ(100, info[0].ttl);
+  EXPECT_EQ("2001:0db8:0000:0000:0000:0000:0000:0002",
+            AddressToString(&info[1].ip6addr, 16));
+  EXPECT_EQ(200, info[1].ttl);  // Limited by the CNAME
+  EXPECT_EQ("2001:0db8:0000:0000:0000:0000:0000:0003",
+            AddressToString(&info[2].ip6addr, 16));
+  EXPECT_EQ(100, info[2].ttl);
+  // Past the requested count
+  EXPECT_EQ(-1, info[3].ttl);
+  EXPECT_EQ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            AddressToString(&info[3].ip6addr, 16));
+  ares_free_hostent(host);
+}
+
+TEST_F(LibraryTest, ParseAaaaReplyAllocFailMany) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_AAAA))
+    .add_answer(new DNSCnameRR("example.com", 300, "c.example.com"));
+  for (byte ii = 1; ii <= 5; ii++) {
+    pkt.add_answer(new DNSAaaaRR("c.example.com", 100,
+                                 {0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+                                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, ii}));
+  }
+  std::vector<byte> data = pkt.data();
+  bool succeeded = false;
+
+  for (int ii = 1; ii <= 64; ii++) {
+    struct hostent *host = nullptr;
+    struct ares_addr6ttl info[5];
+    int count = 5;
+
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_parse_aaaa_reply(data.data(), (int)data.size(), &host, info,
+                                   &count);
+    if (rc == ARES_ENOMEM) {
+      EXPECT_EQ(nullptr, host) << ii;
+      EXPECT_EQ(0, count) << ii;
+      continue;
+    }
+    EXPECT_EQ(ARES_SUCCESS, rc) << ii;
+    ASSERT_NE(nullptr, host) << ii;
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'c.example.com' aliases=[example.com] "
+              "addrs=[2001:0db8:0000:0000:0000:0000:0000:0001, "
+              "2001:0db8:0000:0000:0000:0000:0000:0002, "
+              "2001:0db8:0000:0000:0000:0000:0000:0003, "
+              "2001:0db8:0000:0000:0000:0000:0000:0004, "
+              "2001:0db8:0000:0000:0000:0000:0000:0005]}",
+              ss.str()) << ii;
+    EXPECT_EQ(5, count) << ii;
+    ares_free_hostent(host);
+    succeeded = true;
+  }
+  EXPECT_TRUE(succeeded);
+}
+
 }  // namespace test
 }  // namespace ares
