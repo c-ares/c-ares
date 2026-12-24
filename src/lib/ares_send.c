@@ -284,12 +284,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
     /* LCOV_EXCL_START: OutOfMemory */
     /* The query is already chained into all_queries, so a reentrant
      * ares_cancel() from the callback below would find it, run the
-     * application callback a second time for one lookup, and free it -- and
-     * the ares_free_query() here would then double-free.  Same ordering as
-     * ares_cancel() and ares_destroy(): unlink first, notify second. */
-    ares_detach_query(query);
-    callback(arg, ARES_ENOMEM, 0, NULL);
-    ares_free_query(query);
+     * application callback a second time for one lookup, and free it.  End it
+     * like any other query: unlink first, notify second. */
+    ares_finish_query(query, ARES_ENOMEM, 0, NULL);
     return ARES_ENOMEM;
     /* LCOV_EXCL_STOP */
   }
