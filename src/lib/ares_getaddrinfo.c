@@ -99,27 +99,27 @@ static const struct ares_addrinfo_hints default_hints = {
 /* forward declarations */
 static ares_bool_t next_dns_lookup(struct host_query *hquery);
 
+/* Allocate a new cname entry and append it to the list.  *tail must point at
+ * the last entry of *head whenever *head is non-NULL; it is updated to the new
+ * entry, so each append is O(1). */
 struct ares_addrinfo_cname *
-  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head)
+  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head,
+                             struct ares_addrinfo_cname **tail)
 {
-  struct ares_addrinfo_cname *tail = ares_malloc_zero(sizeof(*tail));
-  struct ares_addrinfo_cname *last = *head;
+  struct ares_addrinfo_cname *cname = ares_malloc_zero(sizeof(*cname));
 
-  if (tail == NULL) {
+  if (cname == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (!last) {
-    *head = tail;
-    return tail;
+  if (*head == NULL) {
+    *head = cname;
+  } else {
+    (*tail)->next = cname;
   }
 
-  while (last->next) {
-    last = last->next;
-  }
-
-  last->next = tail;
-  return tail;
+  *tail = cname;
+  return cname;
 }
 
 void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
@@ -270,10 +270,11 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
                                  ares_addrinfo_callback callback, void *arg)
 {
   struct ares_addrinfo_cname *cname;
-  ares_status_t               status = ARES_SUCCESS;
-  ares_bool_t                 result = ARES_FALSE;
-  int                         family = hints->ai_family;
-  struct ares_addrinfo_node  *tail   = NULL;
+  struct ares_addrinfo_cname *cnametail = NULL;
+  ares_status_t               status    = ARES_SUCCESS;
+  ares_bool_t                 result    = ARES_FALSE;
+  int                         family    = hints->ai_family;
+  struct ares_addrinfo_node  *tail      = NULL;
 
   if (name == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -347,7 +348,7 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   }
 
   if (hints->ai_flags & ARES_AI_CANONNAME) {
-    cname = ares_append_addrinfo_cname(&ai->cnames);
+    cname = ares_append_addrinfo_cname(&ai->cnames, &cnametail);
     if (!cname) {
       /* LCOV_EXCL_START: OutOfMemory */
       ares_freeaddrinfo(ai);
