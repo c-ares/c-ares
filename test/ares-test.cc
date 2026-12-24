@@ -779,6 +779,12 @@ void MockServer::SendUnsolicited(const DNSPacket *reply, unsigned short qid) {
   SendData(last_fd_, &last_addr_, last_addrlen_, qid, reply->data());
 }
 
+void MockServer::SendEmptyDatagram() {
+  ASSERT_NE(ARES_SOCKET_BAD, last_fd_);
+  ASSERT_EQ(udpfd_, last_fd_);
+  SendData(last_fd_, &last_addr_, last_addrlen_, 0, std::vector<byte>());
+}
+
 void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,
                                 ares_socklen_t addrlen, const std::vector<byte> &req,
                                 const std::string &reqstr,
