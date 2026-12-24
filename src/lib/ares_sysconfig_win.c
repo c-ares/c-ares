@@ -661,7 +661,7 @@ ares_status_t ares_init_sysconfig_windows(const ares_channel_t *channel,
   }
 
   if (get_SuffixList_Windows(&line)) {
-    status = ares_strsplit_array(line, ", ", &sysconfig->domains);
+    status = ares_array_strsplit(line, ", ", &sysconfig->domains);
     ares_free(line);
     if (status != ARES_SUCCESS) {
       goto done;

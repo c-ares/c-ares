@@ -79,7 +79,7 @@ ninja -C build
 | Need | Use | Never |
 |---|---|---|
 | Parse/build wire or text data | `ares_buf` (fetch/consume/tag/split/append) | pointer-walking, manual length checks |
-| Strings | `ares_str.h`, `ares_strsplit` | libc `str*`/`strtok`/`atoi` |
+| Strings | `ares_str.h`, `ares_array_strsplit` | libc `str*`/`strtok`/`atoi` |
 | Dynamic array | `ares_array` | `realloc`-grown arrays |
 | List/queue | `ares_llist` | hand-rolled lists |
 | Sorted collection | `ares_slist` (skip list) | sorted-insert loops |

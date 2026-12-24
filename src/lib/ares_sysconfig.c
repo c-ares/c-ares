@@ -295,7 +295,7 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
   }
 
   domains    = ares_get_android_search_domains_list();
-  dom_status = ares_strsplit_array(domains, ", ", &sysconfig->domains);
+  dom_status = ares_array_strsplit(domains, ", ", &sysconfig->domains);
   ares_free(domains);
   if (dom_status != ARES_SUCCESS) {
     return dom_status;
@@ -402,7 +402,7 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
     domain_len = confstr(_CS_DOMAIN, domain, sizeof(domain));
     if (domain_len != 0) {
       ares_array_destroy(sysconfig->domains);
-      status = ares_strsplit_array(domain, ", ", &sysconfig->domains);
+      status = ares_array_strsplit(domain, ", ", &sysconfig->domains);
       if (status != ARES_SUCCESS) {
         goto done;
       }
@@ -516,7 +516,7 @@ static ares_status_t
   }
 
   for (i = 0; i < MAXDNSRCH && res.dnsrch[i] != NULL; i++) {
-    status = ares_str_array_append(&sysconfig->domains, res.dnsrch[i]);
+    status = ares_array_append_str(&sysconfig->domains, res.dnsrch[i]);
     if (status != ARES_SUCCESS) {
       goto done;
     }

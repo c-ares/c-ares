@@ -407,3 +407,84 @@ ares_status_t ares_array_remove_last(ares_array_t *arr)
   }
   return ares_array_remove_at(arr, cnt - 1);
 }
+
+ares_status_t ares_array_append_str(ares_array_t **arr, const char *str)
+{
+  ares_status_t status;
+  char         *copy;
+  ares_array_t *out;
+
+  out = *arr;
+  if (out == NULL) {
+    out = ares_array_create(sizeof(char *), ares_free_str_member);
+    if (out == NULL) {
+      return ARES_ENOMEM;
+    }
+  }
+
+  copy   = ares_strdup(str);
+  status = copy == NULL ? ARES_ENOMEM : ares_array_insertdata_last(out, &copy);
+  if (status != ARES_SUCCESS) {
+    ares_free(copy);
+    if (*arr == NULL) {
+      ares_array_destroy(out);
+    }
+    return status;
+  }
+  *arr = out;
+  return ARES_SUCCESS;
+}
+
+const char *ares_array_at_str(const ares_array_t *arr, size_t idx)
+{
+  char * const *entry = ares_array_at_const(arr, idx);
+  return entry == NULL ? NULL : *entry;
+}
+
+ares_status_t ares_array_strsplit(const char *in, const char *delms,
+                                  ares_array_t **arr)
+{
+  ares_status_t status;
+  ares_buf_t   *buf = NULL;
+
+  if (arr != NULL) {
+    *arr = NULL;
+  }
+
+  if (delms == NULL || *delms == 0 || arr == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* A zero-length buffer cannot be created, and NULL/empty holds no entries */
+  if (in == NULL || *in == 0) {
+    return ARES_SUCCESS;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)in, ares_strlen(in));
+  if (buf == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  /* UTF8 is permitted since every current consumer splits search domain
+   * lists, which may contain unicode (IDN) entries that are converted to
+   * their punycode form after splitting */
+  status = ares_buf_split_str_array(
+    buf, (const unsigned char *)delms, ares_strlen(delms),
+    ARES_BUF_SPLIT_NO_DUPLICATES | ARES_BUF_SPLIT_CASE_INSENSITIVE |
+      ARES_BUF_SPLIT_UTF8,
+    0, arr);
+  ares_buf_destroy(buf);
+
+  if (status == ARES_ENOMEM) {
+    return ARES_ENOMEM;
+  }
+
+  /* Input with no usable entries (delimiters only, or invalid UTF-8) yields
+   * zero elements without failing configuration loading. */
+  if (status != ARES_SUCCESS || ares_array_len(*arr) == 0) {
+    ares_array_destroy(*arr);
+    *arr = NULL;
+  }
+
+  return ARES_SUCCESS;
+}

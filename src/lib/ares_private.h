@@ -62,7 +62,6 @@
 #include "ares_socket.h"
 #include "ares_conn.h"
 #include "ares_str.h"
-#include "str/ares_strsplit.h"
 #include "ares_punycode.h"
 #include "util/ares_uri.h"
 
@@ -387,19 +386,17 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 size_t ares_name_label_cnt(const char *name);
 
 /*! Retrieve a list of names to use for searching.  The first successful
- *  query in the list wins.  This function also uses the HOSTSALIASES file
+ *  query in the list wins.  This function also uses the HOSTALIASES file
  *  as well as uses channel configuration to determine the search order.
  *
- *  \param[in]  channel   initialized ares channel
- *  \param[in]  name      initial name being searched
- *  \param[out] names     array of names to attempt, use ares_strsplit_free()
- *                        when no longer needed. NULL on failure.
- *  \param[out] names_len number of names in array, zero on failure
+ *  \param[in]  channel initialized ares channel
+ *  \param[in]  name    initial name being searched
+ *  \param[out] names   array of owned C strings (char * members) to attempt;
+ *                      free with ares_array_destroy(). NULL on failure.
  *  \return ARES_SUCCESS on success, otherwise one of the other error codes.
  */
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
-                                    const char *name, char ***names,
-                                    size_t *names_len);
+                                    const char *name, ares_array_t **names);
 
 /*! Function to create callback arg for converting from ares_callback_dnsrec
  *  to ares_calback */

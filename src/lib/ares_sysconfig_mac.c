@@ -154,7 +154,7 @@ static ares_bool_t search_is_duplicate(const ares_sysconfig_t *sysconfig,
 {
   size_t i;
   for (i = 0; i < ares_array_len(sysconfig->domains); i++) {
-    if (ares_strcaseeq(ares_str_array_at(sysconfig->domains, i), name)) {
+    if (ares_strcaseeq(ares_array_at_str(sysconfig->domains, i), name)) {
       return ARES_TRUE;
     }
   }
@@ -211,7 +211,7 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
     if (search_is_duplicate(sysconfig, search)) {
       continue;
     }
-    status = ares_str_array_append(&sysconfig->domains, search);
+    status = ares_array_append_str(&sysconfig->domains, search);
     if (status != ARES_SUCCESS) {
       return status;
     }

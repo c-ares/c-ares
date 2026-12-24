@@ -72,9 +72,8 @@ struct host_query {
                                     default, file and dns respectively) */
 
   /* Search order for names */
-  char      **names;
-  size_t      names_cnt;
-  size_t      next_name_idx;       /* next name index being attempted */
+  ares_array_t *names;
+  size_t        next_name_idx;     /* next name index being attempted */
 
   struct ares_addrinfo *ai;        /* store results between lookups */
   unsigned short        qid_a;     /* qid for A request */
@@ -377,7 +376,7 @@ static void hquery_free(struct host_query *hquery, ares_bool_t cleanup_ai)
   if (cleanup_ai) {
     ares_freeaddrinfo(hquery->ai);
   }
-  ares_strsplit_free(hquery->names, hquery->names_cnt);
+  ares_array_destroy(hquery->names);
   ares_free(hquery->name);
   ares_free(hquery->lookups);
   ares_free(hquery);
@@ -610,8 +609,8 @@ static void host_callback(void *arg, ares_status_t status, size_t timeouts,
       }
       next_lookup(hquery, hquery->nodata_cnt ? ARES_ENODATA : status);
     } else if ((status == ARES_ESERVFAIL || status == ARES_EREFUSED) &&
-               ares_name_label_cnt(hquery->names[hquery->next_name_idx - 1]) ==
-                 1) {
+               ares_name_label_cnt(ares_array_at_str(
+                 hquery->names, hquery->next_name_idx - 1)) == 1) {
       /* Issue #852, systemd-resolved may return SERVFAIL or REFUSED on a
        * single label domain name. */
       next_lookup(hquery, hquery->nodata_cnt ? ARES_ENODATA : status);
@@ -792,8 +791,7 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;                              /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  status =
-    ares_search_name_list(channel, name, &hquery->names, &hquery->names_cnt);
+  status = ares_search_name_list(channel, name, &hquery->names);
   if (status != ARES_SUCCESS) {
     hquery_free(hquery, ARES_TRUE);
     callback(arg, (int)status, 0, NULL);
@@ -836,11 +834,11 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
 {
   const char *name = NULL;
 
-  if (hquery->next_name_idx >= hquery->names_cnt) {
+  if (hquery->next_name_idx >= ares_array_len(hquery->names)) {
     return ARES_FALSE;
   }
 
-  name = hquery->names[hquery->next_name_idx++];
+  name = ares_array_at_str(hquery->names, hquery->next_name_idx++);
 
   /* NOTE: hquery may be invalidated during the call to ares_query_qid(),
    *       so should not be referenced after this point */
