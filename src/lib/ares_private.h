@@ -358,8 +358,21 @@ struct ares_channeldata {
   ares_bool_t                         in_shutdown_refusal;
 };
 
-/* Does the domain end in ".onion" or ".onion."? Case-insensitive. */
-ares_bool_t ares_is_onion_domain(const char *name);
+/*! Determine whether a name is within the ".onion" special-use domain
+ *  (RFC 7686), which must never be resolved via DNS.  The comparison is
+ *  case-insensitive and a trailing root "." is ignored.  A name containing
+ *  an escape sequence (RFC 1035 5.1) is judged only after decoding it as the
+ *  query writer does, which allocates: "x.\111nion" is sent as "x.onion" and
+ *  matches, while "x\.onion" is the single label "x.onion" and does not.
+ *  Names without an escape are compared in place without allocating.
+ *
+ *  \param[in]  name      Name in presentation format, may be NULL (never an
+ *                        onion name).
+ *  \param[out] is_onion  Set to ARES_TRUE if the name is within ".onion".
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          if is_onion is NULL.
+ */
+ares_status_t ares_is_onion_domain(const char *name, ares_bool_t *is_onion);
 
 /* Returns one of the normal ares status codes like ARES_SUCCESS */
 ares_status_t ares_send_query(ares_server_t *requested_server /* Optional */,
@@ -514,7 +527,22 @@ ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
                                 struct ares_addrinfo_node *list_sentinel);
 
 void ares_freeaddrinfo_nodes(struct ares_addrinfo_node *head);
-ares_bool_t ares_is_localhost(const char *name);
+/*! Determine whether a name is a localhost name: "localhost" or a name
+ *  within "localhost" (RFC 6761 section 6.3).  The comparison is
+ *  case-insensitive and a trailing root "." is ignored.  A name containing
+ *  an escape sequence (RFC 1035 5.1) is judged only after decoding it as the
+ *  query writer does, which allocates: "\108ocalhost" is sent as "localhost"
+ *  and matches, while "x\.localhost" is the single label "x.localhost" and
+ *  does not.  Names without an escape are compared in place without
+ *  allocating.
+ *
+ *  \param[in]  name          Name in presentation format, may be NULL (never
+ *                            a localhost name).
+ *  \param[out] is_localhost  Set to ARES_TRUE if the name is a localhost name.
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          if is_localhost is NULL.
+ */
+ares_status_t ares_is_localhost(const char *name, ares_bool_t *is_localhost);
 
 /*! Allocate a zeroed addrinfo node and append it to a list in O(1).
  *
@@ -730,6 +758,29 @@ ares_status_t ares_dns_name_parse(ares_buf_t *buf, char **name,
 ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
+
+/*! Determine whether a name in presentation format ends in the given
+ *  top-level label once its escape sequences (RFC 1035 5.1) are decoded
+ *  exactly as ares_dns_name_write() decodes them, so the result describes the
+ *  name that would actually be sent.  The label is compared
+ *  case-insensitively (ASCII letters only) and a trailing root "." on the
+ *  name is ignored.  The decoded name is built in a temporary buffer, so this
+ *  allocates; callers on hot paths should only use it for names that contain
+ *  an escape.
+ *
+ *  \param[in]  name        Name in presentation format, may contain escapes.
+ *  \param[in]  tld         Top-level label to look for, unescaped, without
+ *                          dots (e.g. "onion").
+ *  \param[in]  allow_bare  If ARES_TRUE, a name made up of only that label
+ *                          matches too; otherwise at least one label must
+ *                          precede it.
+ *  \param[out] match       Set to ARES_TRUE on a match.  Names that can't be
+ *                          encoded as a domain name never match.
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          on invalid parameters.
+ */
+ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
+                                   ares_bool_t allow_bare, ares_bool_t *match);
 
 /*! Check if the queue is empty, if so, wake any waiters.  This is only
  *  effective if built with threading support.

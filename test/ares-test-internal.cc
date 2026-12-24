@@ -612,15 +612,95 @@ TEST_F(LibraryTest, MallocDataFail) {
   EXPECT_EQ(nullptr, ares_malloc_data(ARES_DATATYPE_MX_REPLY));
 }
 
+static bool IsOnion(const char *name)
+{
+  ares_bool_t is_onion = ARES_TRUE;
+  EXPECT_EQ(ARES_SUCCESS, ares_is_onion_domain(name, &is_onion));
+  return is_onion == ARES_TRUE;
+}
+
 TEST(Misc, OnionDomain) {
-  EXPECT_EQ(0, ares_is_onion_domain("onion.no"));
-  EXPECT_EQ(0, ares_is_onion_domain(".onion.no"));
-  EXPECT_EQ(1, ares_is_onion_domain(".onion"));
-  EXPECT_EQ(1, ares_is_onion_domain(".onion."));
-  EXPECT_EQ(1, ares_is_onion_domain("yes.onion"));
-  EXPECT_EQ(1, ares_is_onion_domain("yes.onion."));
-  EXPECT_EQ(1, ares_is_onion_domain("YES.ONION"));
-  EXPECT_EQ(1, ares_is_onion_domain("YES.ONION."));
+  EXPECT_FALSE(IsOnion("onion.no"));
+  EXPECT_FALSE(IsOnion(".onion.no"));
+  EXPECT_TRUE(IsOnion(".onion"));
+  EXPECT_TRUE(IsOnion(".onion."));
+  EXPECT_TRUE(IsOnion("yes.onion"));
+  EXPECT_TRUE(IsOnion("yes.onion."));
+  EXPECT_TRUE(IsOnion("YES.ONION"));
+  EXPECT_TRUE(IsOnion("YES.ONION."));
+  EXPECT_FALSE(IsOnion("onion"));
+  EXPECT_FALSE(IsOnion(""));
+  EXPECT_FALSE(IsOnion(NULL));
+}
+
+// The query writer decodes escapes (RFC 1035 5.1), so the check must too
+TEST(Misc, OnionDomainEscaped)
+{
+  EXPECT_TRUE(IsOnion("x.\\111nion"));
+  EXPECT_TRUE(IsOnion("x.onio\\110"));
+  EXPECT_TRUE(IsOnion("x.onio\\110."));
+  EXPECT_TRUE(IsOnion("x.\\079NION"));
+  EXPECT_TRUE(IsOnion("x.\\onion"));
+  EXPECT_TRUE(IsOnion("x\\.y.\\111nion"));
+  EXPECT_TRUE(IsOnion("\\120.onion"));
+  /* Within "no", not "onion" */
+  EXPECT_FALSE(IsOnion("x.\\111nion.no"));
+  /* Bare "onion" is not within ".onion" */
+  EXPECT_FALSE(IsOnion("\\111nion"));
+  /* Label is "onio." */
+  EXPECT_FALSE(IsOnion("x.onio\\."));
+  /* Single label "x.onion", sent as is: not within ".onion" */
+  EXPECT_FALSE(IsOnion("x\\.onion"));
+  EXPECT_FALSE(IsOnion("x\\.onion."));
+  EXPECT_FALSE(IsOnion("x.y\\.onion"));
+  /* Names that can't be encoded never match (and are refused when written) */
+  EXPECT_FALSE(IsOnion("x..\\111nion"));
+  EXPECT_FALSE(IsOnion("x.\\111nio\\"));
+  EXPECT_FALSE(IsOnion("x.\\999nion"));
+  EXPECT_FALSE(IsOnion("x.\\11"));
+}
+
+TEST_F(LibraryTest, OnionDomainEscapedAllocFail)
+{
+  ares_bool_t is_onion = ARES_FALSE;
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_is_onion_domain("x.\\111nion", &is_onion));
+  EXPECT_EQ(ARES_FALSE, is_onion);
+  /* Names without escapes never allocate */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_is_onion_domain("x.onion", &is_onion));
+  EXPECT_EQ(ARES_TRUE, is_onion);
+  ClearFails();
+}
+
+TEST(Misc, DnsNameInTld)
+{
+  ares_bool_t match = ARES_FALSE;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_name_in_tld("Foo.Bar", "bar", ARES_FALSE, &match));
+  EXPECT_EQ(ARES_TRUE, match);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_name_in_tld("bar.", "BAR", ARES_FALSE, &match));
+  EXPECT_EQ(ARES_FALSE, match);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_name_in_tld("bar.", "BAR", ARES_TRUE, &match));
+  EXPECT_EQ(ARES_TRUE, match);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_name_in_tld("foo.barx", "bar", ARES_TRUE, &match));
+  EXPECT_EQ(ARES_FALSE, match);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_name_in_tld("foo.ba", "bar", ARES_TRUE, &match));
+  EXPECT_EQ(ARES_FALSE, match);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_name_in_tld("", "bar", ARES_TRUE, &match));
+  EXPECT_EQ(ARES_FALSE, match);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_name_in_tld(".", "bar", ARES_TRUE, &match));
+  EXPECT_EQ(ARES_FALSE, match);
+  /* Longer than any valid escaped name */
+  std::string longname(1100, 'a');
+  longname += ".bar";
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_name_in_tld(longname.c_str(), "bar", ARES_TRUE, &match));
+  EXPECT_EQ(ARES_FALSE, match);
 }
 
 TEST(Math, SizeTAddOverflow)
@@ -3742,21 +3822,60 @@ TEST_F(LibraryTest, GetHostByNameHostsFile)
 }
 
 #ifndef CARES_SYMBOL_HIDING
+static bool IsLocalhost(const char *name)
+{
+  ares_bool_t is_localhost = ARES_TRUE;
+  EXPECT_EQ(ARES_SUCCESS, ares_is_localhost(name, &is_localhost));
+  return is_localhost == ARES_TRUE;
+}
+
 TEST_F(LibraryTest, IsLocalhostTrailingDot)
 {
-  EXPECT_TRUE(ares_is_localhost("localhost"));
-  EXPECT_TRUE(ares_is_localhost("localhost."));
-  EXPECT_TRUE(ares_is_localhost("FOO.LOCALHOST."));
-  EXPECT_TRUE(ares_is_localhost("LOCALHOST."));
-  EXPECT_FALSE(ares_is_localhost("localhost.."));
-  EXPECT_FALSE(ares_is_localhost("foo.localhost.."));
-  EXPECT_FALSE(ares_is_localhost("notlocalhost."));
-  EXPECT_FALSE(ares_is_localhost("xlocalhost"));
-  EXPECT_FALSE(ares_is_localhost("localhost.com"));
-  EXPECT_FALSE(ares_is_localhost("localhost.example."));
-  EXPECT_FALSE(ares_is_localhost(""));
-  EXPECT_FALSE(ares_is_localhost("."));
-  EXPECT_FALSE(ares_is_localhost(NULL));
+  EXPECT_TRUE(IsLocalhost("localhost"));
+  EXPECT_TRUE(IsLocalhost("localhost."));
+  EXPECT_TRUE(IsLocalhost("FOO.LOCALHOST."));
+  EXPECT_TRUE(IsLocalhost("LOCALHOST."));
+  EXPECT_FALSE(IsLocalhost("localhost.."));
+  EXPECT_FALSE(IsLocalhost("foo.localhost.."));
+  EXPECT_FALSE(IsLocalhost("notlocalhost."));
+  EXPECT_FALSE(IsLocalhost("xlocalhost"));
+  EXPECT_FALSE(IsLocalhost("localhost.com"));
+  EXPECT_FALSE(IsLocalhost("localhost.example."));
+  EXPECT_FALSE(IsLocalhost(""));
+  EXPECT_FALSE(IsLocalhost("."));
+  EXPECT_FALSE(IsLocalhost(NULL));
+}
+
+// The query writer decodes escapes (RFC 1035 5.1), so the check must too
+TEST_F(LibraryTest, IsLocalhostEscaped)
+{
+  EXPECT_TRUE(IsLocalhost("\\108ocalhost"));
+  EXPECT_TRUE(IsLocalhost("\\108ocalhost."));
+  EXPECT_TRUE(IsLocalhost("localhos\\116"));
+  EXPECT_TRUE(IsLocalhost("\\LOCALHOST"));
+  EXPECT_TRUE(IsLocalhost("app.\\108ocalhost"));
+  EXPECT_TRUE(IsLocalhost("a\\.b.localhos\\116."));
+  EXPECT_FALSE(IsLocalhost("\\108ocalhost.com"));
+  EXPECT_FALSE(IsLocalhost("x\\108ocalhost"));
+  EXPECT_FALSE(IsLocalhost("localhost\\."));
+  EXPECT_FALSE(IsLocalhost("\\108ocalhost.."));
+  /* Single label "x.localhost", sent as is: not a localhost name */
+  EXPECT_FALSE(IsLocalhost("x\\.localhost"));
+  EXPECT_FALSE(IsLocalhost("x\\.localhost."));
+  EXPECT_FALSE(IsLocalhost("app.x\\.localhost"));
+}
+
+TEST_F(LibraryTest, IsLocalhostEscapedAllocFail)
+{
+  ares_bool_t is_localhost = ARES_FALSE;
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_is_localhost("\\108ocalhost", &is_localhost));
+  EXPECT_EQ(ARES_FALSE, is_localhost);
+  /* Names without escapes never allocate */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_is_localhost("localhost", &is_localhost));
+  EXPECT_EQ(ARES_TRUE, is_localhost);
+  ClearFails();
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
@@ -3910,6 +4029,20 @@ INSTANTIATE_TEST_SUITE_P(
                         AF_INET6,
                         "localhost",
                         { "::1" },
+                        false },
+    /* Escapes are decoded before the localhost check, as when writing a query
+     * (RFC 1035 5.1) */
+    LocalhostHostsCase{ "\\108ocalhost",
+                        nullptr,
+                        AF_INET,
+                        "\\108ocalhost",
+                        { "127.0.0.1" },
+                        false },
+    LocalhostHostsCase{ "app.localhos\\116",
+                        "",
+                        AF_UNSPEC,
+                        "app.localhos\\116",
+                        { "::1", "127.0.0.1" },
                         false },
     LocalhostHostsCase{ "localhost",
                         nullptr,

@@ -1825,7 +1825,8 @@ ares_status_t
                                ares_dns_flags_t flags, size_t max_udp_size)
 {
   ares_status_t  status;
-  ares_dns_rr_t *rr = NULL;
+  ares_dns_rr_t *rr       = NULL;
+  ares_bool_t    is_onion = ARES_FALSE;
 
   if (dnsrec == NULL) {
     return ARES_EFORMERR;
@@ -1834,7 +1835,11 @@ ares_status_t
   *dnsrec = NULL;
 
   /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN */
-  if (ares_is_onion_domain(name)) {
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     status = ARES_ENOTFOUND;
     goto done;
   }
