@@ -831,6 +831,43 @@ CARES_EXTERN ares_status_t ares_buf_set_position(ares_buf_t *buf, size_t idx);
  */
 CARES_EXTERN size_t ares_buf_get_position(const ares_buf_t *buf);
 
+/*! Restrict all read, peek, consume, and seek operations on the buffer to at
+ *  most \p max_read_len bytes starting from the current offset.  The previous
+ *  read limit is stored in \p saved_limit (must not be NULL) and must be
+ *  restored with ares_buf_read_limit_pop().  Read limits may be nested; an
+ *  inner limit cannot exceed the active outer limit or remaining buffer
+ *  length.
+ *
+ *  While a read limit is active, mutations (append, reclaim, replace,
+ *  set_length, finish) fail with ARES_EFORMERR (or NULL / no-op for void
+ *  helpers).  Backward seeks via ares_buf_set_position() within
+ *  [0, active_limit] remain allowed (for example, DNS name compression
+ *  pointers).
+ *
+ *  \param[in]  buf           Initialized buffer object
+ *  \param[in]  max_read_len  Maximum number of readable bytes from current
+ *                            offset
+ *  \param[out] saved_limit   Opaque token holding the prior limit for
+ *                            ares_buf_read_limit_pop()
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR on invalid arguments, or
+ *          ARES_EBADRESP if \p max_read_len exceeds the remaining readable
+ *          bytes.
+ */
+CARES_EXTERN ares_status_t ares_buf_read_limit_push(ares_buf_t *buf,
+                                                    size_t      max_read_len,
+                                                    size_t     *saved_limit);
+
+/*! Restore a read limit previously saved by ares_buf_read_limit_push().
+ *
+ *  \param[in] buf          Initialized buffer object
+ *  \param[in] saved_limit  Token previously populated by
+ *                          ares_buf_read_limit_push()
+ *  \return ARES_SUCCESS on success, or ARES_EFORMERR if no read limit is
+ *          active or \p saved_limit is invalid.
+ */
+CARES_EXTERN ares_status_t ares_buf_read_limit_pop(ares_buf_t *buf,
+                                                   size_t      saved_limit);
+
 /*! Parse a character-string as defined in RFC1035, as a null-terminated
  *  string.
  *

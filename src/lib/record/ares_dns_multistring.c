@@ -283,8 +283,8 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
                                              ares_bool_t validate_printable)
 {
   unsigned char len;
-  ares_status_t status   = ARES_EBADRESP;
-  size_t        orig_len = ares_buf_len(buf);
+  ares_status_t status      = ARES_EBADRESP;
+  size_t        saved_limit = SIZE_MAX;
 
   if (buf == NULL) {
     return ARES_EFORMERR;
@@ -294,19 +294,24 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
     return ARES_EBADRESP;
   }
 
+  status = ares_buf_read_limit_push(buf, remaining_len, &saved_limit);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
   if (strs != NULL) {
     *strs = ares_dns_multistring_create();
     if (*strs == NULL) {
-      return ARES_ENOMEM;
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
-  while (orig_len - ares_buf_len(buf) < remaining_len) {
+  while (ares_buf_len(buf) > 0) {
     status = ares_buf_fetch_bytes(buf, &len, 1);
     if (status != ARES_SUCCESS) {
       break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
-
 
     /* When used by the _str() parser, it really needs to be validated to
      * be a valid printable ascii string.  Do that here */
@@ -350,5 +355,7 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
     *strs = NULL;
   }
 
+done:
+  ares_buf_read_limit_pop(buf, saved_limit);
   return status;
 }

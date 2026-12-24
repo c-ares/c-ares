@@ -870,5 +870,339 @@ TEST_F(DefaultChannelTest, ParseNameserverUriLinkLocalUninitialized) {
   EXPECT_EQ("2.3.4.5:53", GetNameServers(channel_));
 }
 
+static void AppendDnsHeaderAndQuestion(std::vector<unsigned char> &pkt,
+                                       unsigned short              ancount,
+                                       unsigned short              arcount)
+{
+  const unsigned char hdr[] = {
+    0x12, 0x34, /* ID */
+    0x81, 0x80, /* QR=1, RD=1, RA=1 */
+    0x00, 0x01, /* QDCOUNT=1 */
+    (unsigned char)(ancount >> 8), (unsigned char)(ancount & 0xFF), 0x00,
+    0x00,       /* NSCOUNT=0 */
+    (unsigned char)(arcount >> 8), (unsigned char)(arcount & 0xFF),
+    /* QNAME: example.com. (starts at offset 12) */
+    0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00, 0x00,
+    0x01,      /* QTYPE=A */
+    0x00, 0x01 /* QCLASS=IN */
+  };
+  pkt.insert(pkt.end(), hdr, hdr + sizeof(hdr));
+}
+
+static void AppendRrHeader(std::vector<unsigned char> &pkt, unsigned short type,
+                           unsigned short rrclass, unsigned int ttl,
+                           unsigned short rdlength)
+{
+  /* Owner name: compression pointer to offset 12 (example.com.) */
+  pkt.push_back(0xC0);
+  pkt.push_back(0x0C);
+  pkt.push_back((unsigned char)(type >> 8));
+  pkt.push_back((unsigned char)(type & 0xFF));
+  pkt.push_back((unsigned char)(rrclass >> 8));
+  pkt.push_back((unsigned char)(rrclass & 0xFF));
+  pkt.push_back((unsigned char)(ttl >> 24));
+  pkt.push_back((unsigned char)((ttl >> 16) & 0xFF));
+  pkt.push_back((unsigned char)((ttl >> 8) & 0xFF));
+  pkt.push_back((unsigned char)(ttl & 0xFF));
+  pkt.push_back((unsigned char)(rdlength >> 8));
+  pkt.push_back((unsigned char)(rdlength & 0xFF));
+}
+
+static void AppendTrailingDummyA(std::vector<unsigned char> &pkt, size_t pad)
+{
+  /* Append a valid A RR plus trailing padding bytes to give an unbounded RR
+   * parser plenty of foreign packet bytes to over-read if RDLENGTH is not
+   * enforced at the ares_buf_t layer. */
+  AppendRrHeader(pkt, ARES_REC_TYPE_A, ARES_CLASS_IN, 60, 4);
+  pkt.push_back(192);
+  pkt.push_back(0);
+  pkt.push_back(2);
+  pkt.push_back(1);
+  pkt.insert(pkt.end(), pad, 0x41);
+}
+
+TEST_F(LibraryTest, DNSParseRdataReadLimitAdversarial)
+{
+  ares_dns_record_t *dnsrec = NULL;
+
+  /* 1. OPT RR: option length (4000) exceeds RDLENGTH (4) with 4096 trailing
+   *    bytes in packet. Must fail immediately without over-reading. */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 0, 2);
+    /* OPT owner name must be root (0x00) */
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(ARES_REC_TYPE_OPT);
+    pkt.push_back(0x10);
+    pkt.push_back(0x00); /* UDP size 4096 */
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00); /* TTL */
+    pkt.push_back(0x00);
+    pkt.push_back(0x04); /* RDLENGTH=4 */
+    pkt.push_back(0x00);
+    pkt.push_back(0x0A); /* opt=10 (COOKIE) */
+    pkt.push_back(0x0F);
+    pkt.push_back(0xA0); /* opt len=4000 (> RDLENGTH remaining 0!) */
+    AppendTrailingDummyA(pkt, 4096);
+    SetAllocSizeFail(4001);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+    EXPECT_TRUE(AllocSizeFailPending(4001));
+  }
+
+  /* 2. OPT RR: truncated option header (RDLENGTH=2, only opt code) */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 0, 2);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(ARES_REC_TYPE_OPT);
+    pkt.push_back(0x10);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(0x00);
+    pkt.push_back(0x02); /* RDLENGTH=2 */
+    pkt.push_back(0x00);
+    pkt.push_back(0x0A); /* opt=10, length missing */
+    AppendTrailingDummyA(pkt, 64);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+  }
+
+  /* 3. SVCB & HTTPS RRs: param len (4000) exceeds RDLENGTH (7) */
+  for (unsigned short rrtype : { (unsigned short)ARES_REC_TYPE_SVCB,
+                                 (unsigned short)ARES_REC_TYPE_HTTPS }) {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, rrtype, ARES_CLASS_IN, 60, 7);
+    pkt.push_back(0x00);
+    pkt.push_back(0x01); /* priority=1 */
+    pkt.push_back(0x00); /* target="." */
+    pkt.push_back(0x00);
+    pkt.push_back(0x01); /* key=ALPN */
+    pkt.push_back(0x0F);
+    pkt.push_back(0xA0); /* len=4000 */
+    AppendTrailingDummyA(pkt, 4096);
+    SetAllocSizeFail(4001);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+    EXPECT_TRUE(AllocSizeFailPending(4001));
+  }
+
+  /* 4. TXT RR: character-string length (255) extends past RDLENGTH (5) */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, ARES_REC_TYPE_TXT, ARES_CLASS_IN, 60, 5);
+    pkt.push_back(0x03);
+    pkt.push_back('a');
+    pkt.push_back('b');
+    pkt.push_back('c');
+    pkt.push_back(0xFF); /* 255-byte string overrunning RDLENGTH */
+    AppendTrailingDummyA(pkt, 300);
+    SetAllocSizeFail(256);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+    EXPECT_TRUE(AllocSizeFailPending(256));
+  }
+
+  /* 5. NSEC3 & NSEC3PARAM RRs: salt_length (200) exceeds RDLENGTH (5) */
+  for (unsigned short rrtype : { (unsigned short)ARES_REC_TYPE_NSEC3,
+                                 (unsigned short)ARES_REC_TYPE_NSEC3PARAM }) {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, rrtype, ARES_CLASS_IN, 60, 5);
+    pkt.push_back(0x01); /* hash alg */
+    pkt.push_back(0x00); /* flags */
+    pkt.push_back(0x00);
+    pkt.push_back(0x01); /* iterations */
+    pkt.push_back(0xC8); /* salt_length=200 (> 0 remaining) */
+    AppendTrailingDummyA(pkt, 300);
+    SetAllocSizeFail(200);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+    EXPECT_TRUE(AllocSizeFailPending(200));
+  }
+
+  /* 6. CNAME RR: truncated compression pointer (0xC0 alone) with RDLENGTH=1 */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, ARES_REC_TYPE_CNAME, ARES_CLASS_IN, 60, 1);
+    pkt.push_back(0xC0); /* second byte would come from next RR if unbounded */
+    AppendTrailingDummyA(pkt, 32);
+    /* Must fail inside ares_dns_name_parse() with ARES_EBADNAME rather than
+     * reading the next RR and failing post-hoc with ARES_EBADRESP. */
+    EXPECT_EQ(ARES_EBADNAME,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+  }
+
+  /* 7. NS RR: unterminated label extending past RDLENGTH (3) into next RR */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, ARES_REC_TYPE_NS, ARES_CLASS_IN, 60, 3);
+    pkt.push_back(0x05);
+    pkt.push_back('n');
+    pkt.push_back('s');
+    AppendTrailingDummyA(pkt, 32);
+    /* Must fail inside ares_dns_name_parse() with ARES_EBADNAME rather than
+     * reading labels from the next RR. */
+    EXPECT_EQ(ARES_EBADNAME,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+  }
+
+  /* 8. A RR: RDLENGTH=2 truncated IPv4 address followed by next RR */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, ARES_REC_TYPE_A, ARES_CLASS_IN, 60, 2);
+    pkt.push_back(127);
+    pkt.push_back(0);
+    AppendTrailingDummyA(pkt, 16);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+  }
+
+  /* 9. CAA RR: tag length extends past RDLENGTH (2) */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, ARES_REC_TYPE_CAA, ARES_CLASS_IN, 60, 2);
+    pkt.push_back(0x00); /* critical */
+    pkt.push_back(0x0A); /* tag len=10 (> 0 remaining) */
+    AppendTrailingDummyA(pkt, 32);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+  }
+
+  /* 10. URI RR: truncated fixed header (RDLENGTH=2) */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    AppendRrHeader(pkt, ARES_REC_TYPE_URI, ARES_CLASS_IN, 60, 2);
+    pkt.push_back(0x00);
+    pkt.push_back(0x01); /* priority only, weight missing */
+    AppendTrailingDummyA(pkt, 32);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+  }
+
+  /* 11. Valid multi-RR packet with backward compression pointer inside CNAME
+   *     RDATA followed by an A RR: must continue to parse cleanly. */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    /* CNAME RDATA: "www." + pointer to offset 12 ("example.com.") = 6 bytes */
+    AppendRrHeader(pkt, ARES_REC_TYPE_CNAME, ARES_CLASS_IN, 60, 6);
+    pkt.push_back(0x03);
+    pkt.push_back('w');
+    pkt.push_back('w');
+    pkt.push_back('w');
+    pkt.push_back(0xC0);
+    pkt.push_back(0x0C);
+    /* Second RR: valid A record 192.0.2.1 */
+    AppendRrHeader(pkt, ARES_REC_TYPE_A, ARES_CLASS_IN, 60, 4);
+    pkt.push_back(192);
+    pkt.push_back(0);
+    pkt.push_back(2);
+    pkt.push_back(1);
+
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    ASSERT_NE(nullptr, dnsrec);
+    EXPECT_EQ((size_t)2, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+    const ares_dns_rr_t *rr0 =
+      ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 0);
+    ASSERT_NE(nullptr, rr0);
+    EXPECT_STREQ("www.example.com",
+                 ares_dns_rr_get_str(rr0, ARES_RR_CNAME_CNAME));
+    ares_dns_record_destroy(dnsrec);
+    dnsrec = NULL;
+  }
+
+  /* 12. Cross-RR backward compression pointer smuggling:
+   *     RR1 is a RAW_RR whose last byte is 0x12 (length 18), followed by RR2
+   *     (CNAME, RDLENGTH=2) whose RDATA is a backward pointer to that 0x12
+   *     byte.  The 18-byte label spans through RR2's header and RDATA right
+   *     past RR2's RDLENGTH into RR3's bytes (where a 0x00 terminates it).
+   *     Without a read_limit, ares_dns_name_parse() restores save_offset to
+   *     rr2_start + 2 so processed_len == rdlength and unpatched code returns
+   *     ARES_SUCCESS while smuggling RR3 bytes into RR2's CNAME. */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 3, 0);
+    /* RR1: unknown/RAW_RR type 0xFF00, RDLENGTH=1 containing 0x12 (18) */
+    AppendRrHeader(pkt, 0xFF00, ARES_CLASS_IN, 60, 1);
+    size_t smuggle_off = pkt.size();
+    pkt.push_back(0x12);
+    /* RR2: CNAME (12-byte header + 2-byte RDATA = 14 bytes after smuggle_off).
+     * 18-byte label at smuggle_off consumes 14 bytes of RR2 + 4 bytes of RR3!
+     */
+    AppendRrHeader(pkt, ARES_REC_TYPE_CNAME, ARES_CLASS_IN, 60, 2);
+    pkt.push_back((unsigned char)(0xC0 | ((smuggle_off >> 8) & 0x3F)));
+    pkt.push_back((unsigned char)(smuggle_off & 0xFF));
+    /* RR3: 4 bytes of label data + NUL terminator + valid A RR tail */
+    pkt.push_back('e');
+    pkt.push_back('v');
+    pkt.push_back('i');
+    pkt.push_back('l');
+    pkt.push_back(0x00);
+    AppendTrailingDummyA(pkt, 8);
+
+    EXPECT_EQ(ARES_EBADNAME,
+              ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    EXPECT_EQ(nullptr, dnsrec);
+  }
+
+  /* 13. Trailing unconsumed RDATA bytes in RR1 must be skipped cleanly within
+   *     RR1's read limit so RR2 parses accurately. */
+  {
+    std::vector<unsigned char> pkt;
+    AppendDnsHeaderAndQuestion(pkt, 2, 0);
+    /* RR1: A record with RDLENGTH=6 (4 IPv4 bytes + 2 trailing pad bytes) */
+    AppendRrHeader(pkt, ARES_REC_TYPE_A, ARES_CLASS_IN, 60, 6);
+    pkt.push_back(192);
+    pkt.push_back(0);
+    pkt.push_back(2);
+    pkt.push_back(10);
+    pkt.push_back(0xDE);
+    pkt.push_back(0xAD);
+    /* RR2: valid A record 192.0.2.20 */
+    AppendRrHeader(pkt, ARES_REC_TYPE_A, ARES_CLASS_IN, 60, 4);
+    pkt.push_back(192);
+    pkt.push_back(0);
+    pkt.push_back(2);
+    pkt.push_back(20);
+
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(pkt.data(), pkt.size(), 0, &dnsrec));
+    ASSERT_NE(nullptr, dnsrec);
+    EXPECT_EQ((size_t)2, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+    const ares_dns_rr_t *rr1 =
+      ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 1);
+    ASSERT_NE(nullptr, rr1);
+    const struct in_addr *addr = ares_dns_rr_get_addr(rr1, ARES_RR_A_ADDR);
+    ASSERT_NE(nullptr, addr);
+    EXPECT_EQ((unsigned char)20, ((const unsigned char *)addr)[3]);
+    ares_dns_record_destroy(dnsrec);
+    dnsrec = NULL;
+  }
+}
+
 }  // namespace test
 }  // namespace ares

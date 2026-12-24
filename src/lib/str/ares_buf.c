@@ -41,7 +41,17 @@ struct ares_buf {
   size_t               offset;        /*!< Current working offset in buffer */
   size_t               tag_offset;    /*!< Tagged offset in buffer. Uses
                                        *   SIZE_MAX if not set. */
+  size_t               read_limit;    /*!< Effective read end offset. Uses
+                                       *   SIZE_MAX when unbounded. */
 };
+
+static size_t ares_buf_end_offset(const ares_buf_t *buf)
+{
+  if (buf->read_limit != SIZE_MAX && buf->read_limit < buf->data_len) {
+    return buf->read_limit;
+  }
+  return buf->data_len;
+}
 
 ares_buf_t *ares_buf_create(void)
 {
@@ -51,6 +61,7 @@ ares_buf_t *ares_buf_create(void)
   }
 
   buf->tag_offset = SIZE_MAX;
+  buf->read_limit = SIZE_MAX;
   return buf;
 }
 
@@ -104,8 +115,8 @@ void ares_buf_reclaim(ares_buf_t *buf)
     return;
   }
 
-  if (ares_buf_is_const(buf)) {
-    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (ares_buf_is_const(buf) || buf->read_limit != SIZE_MAX) {
+    return;
   }
 
   /* Silence coverity.  All lengths are zero so would bail out later but
@@ -146,8 +157,8 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
     return ARES_EFORMERR;
   }
 
-  if (ares_buf_is_const(buf)) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (ares_buf_is_const(buf) || buf->read_limit != SIZE_MAX) {
+    return ARES_EFORMERR;
   }
 
   /* When calling ares_buf_finish_str() we end up adding a null terminator,
@@ -209,8 +220,8 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
 
 ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len)
 {
-  if (buf == NULL || ares_buf_is_const(buf)) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (buf == NULL || ares_buf_is_const(buf) || buf->read_limit != SIZE_MAX) {
+    return ARES_EFORMERR;
   }
 
   if (len >= buf->alloc_buf_len - buf->offset) {
@@ -386,7 +397,7 @@ unsigned char *ares_buf_append_start(ares_buf_t *buf, size_t *len)
 
 void ares_buf_append_finish(ares_buf_t *buf, size_t len)
 {
-  if (buf == NULL) {
+  if (buf == NULL || buf->read_limit != SIZE_MAX) {
     return;
   }
 
@@ -396,7 +407,8 @@ void ares_buf_append_finish(ares_buf_t *buf, size_t len)
 unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len)
 {
   unsigned char *ptr = NULL;
-  if (buf == NULL || len == NULL || ares_buf_is_const(buf)) {
+  if (buf == NULL || len == NULL || ares_buf_is_const(buf) ||
+      buf->read_limit != SIZE_MAX) {
     return NULL;
   }
 
@@ -445,6 +457,10 @@ void ares_buf_tag(ares_buf_t *buf)
 ares_status_t ares_buf_tag_rollback(ares_buf_t *buf)
 {
   if (buf == NULL || buf->tag_offset == SIZE_MAX) {
+    return ARES_EFORMERR;
+  }
+
+  if (buf->tag_offset > ares_buf_end_offset(buf)) {
     return ARES_EFORMERR;
   }
 
@@ -620,7 +636,7 @@ static const unsigned char *ares_buf_fetch(const ares_buf_t *buf, size_t *len)
     return NULL;
   }
 
-  *len = buf->data_len - buf->offset;
+  *len = ares_buf_end_offset(buf) - buf->offset;
   if (*len == 0) {
     return NULL;
   }
@@ -1455,7 +1471,7 @@ size_t ares_buf_len(const ares_buf_t *buf)
     return 0;
   }
 
-  return buf->data_len - buf->offset;
+  return ares_buf_end_offset(buf) - buf->offset;
 }
 
 ares_status_t ares_buf_len_utf8(const ares_buf_t *buf, size_t *len)
@@ -1498,8 +1514,8 @@ ares_status_t ares_buf_replace(ares_buf_t *buf, const unsigned char *srch,
   size_t        processed_len = 0;
   ares_status_t status;
 
-  if (buf == NULL || buf->alloc_buf == NULL || srch == NULL || srch_size == 0 ||
-      (rplc == NULL && rplc_size != 0)) {
+  if (buf == NULL || buf->alloc_buf == NULL || buf->read_limit != SIZE_MAX ||
+      srch == NULL || srch_size == 0 || (rplc == NULL && rplc_size != 0)) {
     return ARES_EFORMERR;
   }
 
@@ -1585,11 +1601,45 @@ ares_status_t ares_buf_set_position(ares_buf_t *buf, size_t idx)
     return ARES_EFORMERR;
   }
 
-  if (idx > buf->data_len) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (idx > ares_buf_end_offset(buf)) {
+    return ARES_EFORMERR;
   }
 
   buf->offset = idx;
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_buf_read_limit_push(ares_buf_t *buf, size_t max_read_len,
+                                       size_t *saved_limit)
+{
+  size_t avail;
+
+  if (buf == NULL || saved_limit == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  avail = ares_buf_len(buf);
+  if (max_read_len > avail) {
+    return ARES_EBADRESP;
+  }
+
+  *saved_limit    = buf->read_limit;
+  buf->read_limit = buf->offset + max_read_len;
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_buf_read_limit_pop(ares_buf_t *buf, size_t saved_limit)
+{
+  if (buf == NULL || buf->read_limit == SIZE_MAX) {
+    return ARES_EFORMERR;
+  }
+
+  if (saved_limit != SIZE_MAX &&
+      (saved_limit < buf->read_limit || saved_limit > buf->data_len)) {
+    return ARES_EFORMERR;
+  }
+
+  buf->read_limit = saved_limit;
   return ARES_SUCCESS;
 }
 

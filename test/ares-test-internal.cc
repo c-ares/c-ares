@@ -3078,6 +3078,142 @@ TEST_F(LibraryTest, BufAppendHexBytes)
   ares_buf_destroy(buf);
 }
 
+TEST_F(LibraryTest, BufReadLimit)
+{
+  const unsigned char data[] = {
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
+  };
+  ares_buf_t          *buf    = ares_buf_create_const(data, sizeof(data));
+  size_t               saved1 = 0;
+  size_t               saved2 = 0;
+  unsigned char        out[8];
+  unsigned char       *dup      = NULL;
+  const unsigned char *peek     = NULL;
+  size_t               peek_len = 0;
+
+  ASSERT_NE(nullptr, buf);
+
+  /* Invalid arguments and unmatched pop */
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_read_limit_push(NULL, 1, &saved1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_read_limit_push(buf, 1, NULL));
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_buf_read_limit_push(buf, sizeof(data) + 1, &saved1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_read_limit_pop(NULL, SIZE_MAX));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_read_limit_pop(buf, SIZE_MAX));
+
+  /* Consume 2 bytes, then push a 3-byte window covering offsets [2, 5) */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 2));
+  EXPECT_EQ((size_t)6, ares_buf_len(buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_push(buf, 3, &saved1));
+  EXPECT_EQ(SIZE_MAX, saved1);
+  EXPECT_EQ((size_t)3, ares_buf_len(buf));
+
+  peek = ares_buf_peek(buf, &peek_len);
+  ASSERT_NE(nullptr, peek);
+  EXPECT_EQ((size_t)3, peek_len);
+  EXPECT_EQ(0x03, peek[0]);
+
+  /* Reads and seeks past the active read limit must fail */
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_fetch_bytes(buf, out, 4));
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_fetch_bytes_dup(buf, 4, ARES_FALSE, &dup));
+  EXPECT_EQ(nullptr, dup);
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_consume(buf, 4));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_position(buf, 6));
+
+  /* Backward seeks inside [0, active_limit] remain allowed (DNS compression) */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_position(buf, 0));
+  EXPECT_EQ((size_t)5, ares_buf_len(buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(buf, out, 2));
+  EXPECT_EQ(0x01, out[0]);
+  EXPECT_EQ(0x02, out[1]);
+  EXPECT_EQ((size_t)3, ares_buf_len(buf));
+
+  /* Nested limit: shrink to 2 bytes covering [2, 4) */
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_read_limit_push(buf, 4, &saved2));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_push(buf, 2, &saved2));
+  EXPECT_EQ((size_t)5, saved2);
+  EXPECT_EQ((size_t)2, ares_buf_len(buf));
+  EXPECT_EQ(ARES_EBADRESP, ares_buf_fetch_bytes(buf, out, 3));
+
+  /* Invalid pop tokens must be rejected */
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_read_limit_pop(buf, 3));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_read_limit_pop(buf, sizeof(data) + 1));
+
+  /* Zero-length nested window */
+  {
+    size_t saved3 = 0;
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_push(buf, 0, &saved3));
+    EXPECT_EQ((size_t)0, ares_buf_len(buf));
+    EXPECT_EQ(ARES_EBADRESP, ares_buf_fetch_bytes(buf, out, 1));
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_pop(buf, saved3));
+  }
+
+  /* Pop inner and outer limits cleanly */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(buf, out, 2));
+  EXPECT_EQ(0x03, out[0]);
+  EXPECT_EQ(0x04, out[1]);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_pop(buf, saved2));
+  EXPECT_EQ((size_t)1, ares_buf_len(buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_pop(buf, saved1));
+  EXPECT_EQ((size_t)4, ares_buf_len(buf));
+
+  /* Tag rollback cannot jump past an active read limit */
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_position(buf, 6));
+  ares_buf_tag(buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_set_position(buf, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_push(buf, 3, &saved1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_tag_rollback(buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_pop(buf, saved1));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_rollback(buf));
+  EXPECT_EQ((size_t)6, ares_buf_get_position(buf));
+
+  ares_buf_destroy(buf);
+
+  /* Mutators must fail cleanly while a read limit is active on a dynamic buf */
+  buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append(buf, data, sizeof(data)));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 2));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_push(buf, 3, &saved1));
+
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_append(buf, data, 1));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_set_length(buf, 1));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_buf_replace(buf, (const unsigned char *)"\x03", 1,
+                             (const unsigned char *)"\xFF", 1));
+  EXPECT_EQ(nullptr, ares_buf_finish_bin(buf, &peek_len));
+  ares_buf_reclaim(buf);
+  EXPECT_EQ((size_t)2, ares_buf_get_position(buf));
+  ares_buf_append_finish(buf, 1);
+  EXPECT_EQ((size_t)3, ares_buf_len(buf));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_read_limit_pop(buf, saved1));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append(buf, data, 1));
+  ares_buf_destroy(buf);
+
+  /* Direct ares_dns_multistring_parse_buf() read-limit enforcement */
+  {
+    const unsigned char ms_data[] = {
+      0x03, 'a', 'b', 'c', 0x05, 'x', 'y', 'z'
+    };
+    ares_dns_multistring_t *strs = NULL;
+
+    buf = ares_buf_create_const(ms_data, sizeof(ms_data));
+    ASSERT_NE(nullptr, buf);
+    /* remaining_len exceeding buffer length must fail before allocating */
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_multistring_parse_buf(
+                               buf, sizeof(ms_data) + 1, &strs, ARES_FALSE));
+    EXPECT_EQ(nullptr, strs);
+
+    /* Character-string overrunning remaining_len (5) must fail without reading
+     * trailing bytes */
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_multistring_parse_buf(buf, 5, &strs, ARES_FALSE));
+    EXPECT_EQ(nullptr, strs);
+    ares_buf_destroy(buf);
+  }
+}
+
 #endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, InetPtoN) {
