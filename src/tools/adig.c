@@ -90,7 +90,7 @@ typedef struct {
   ares_bool_t    rd_flag;
   /* ares_bool_t do_flag; */
   ares_bool_t    edns;
-  size_t         udp_size;
+  unsigned short udp_size;
   ares_bool_t    primary;
   ares_bool_t    aliases;
   ares_bool_t    stayopen;
@@ -888,7 +888,7 @@ static ares_status_t enqueue_query(ares_channel_t *channel)
       goto done;
     }
     ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE,
-                        (unsigned short)global_config.opts.udp_size);
+                        global_config.opts.udp_size);
     ares_dns_rr_set_u8(rr, ARES_RR_OPT_VERSION, 0);
   }
 
@@ -1154,7 +1154,7 @@ static const struct {
   { '+', "answer",     0,   OPT_TYPE_BOOL,   &global_config.opts.display_answer,     NULL            },
   { '+', "authority",  0,   OPT_TYPE_BOOL,   &global_config.opts.display_authority,
    NULL                                                                                              },
-  { '+', "bufsize",    '=', OPT_TYPE_SIZE_T, &global_config.opts.udp_size,           NULL            },
+  { '+', "bufsize",    '=', OPT_TYPE_U16,    &global_config.opts.udp_size,           NULL            },
   { '+', "cdflag",     0,   OPT_TYPE_BOOL,   &global_config.opts.cd_flag,            NULL            },
   { '+', "class",      0,   OPT_TYPE_BOOL,   &global_config.opts.display_class,      NULL            },
   { '+', "cmd",        0,   OPT_TYPE_BOOL,   &global_config.opts.display_command,    NULL            },
@@ -1325,8 +1325,8 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
               if (!ares_str_parse_uint(value, (unsigned long)INT_MAX,
                                        &parsed)) {
                 snprintf(global_config.error, sizeof(global_config.error),
-                         "%c%s is not a numeric value",
-                         dig_options[opt].prefix, dig_options[opt].name);
+                         "%c%s is not a valid value", dig_options[opt].prefix,
+                         dig_options[opt].name);
                 return ARES_FALSE;
               }
               *s = (size_t)parsed;
@@ -1353,8 +1353,8 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
 
               if (!ares_str_parse_uint(value, 65535UL, &parsed)) {
                 snprintf(global_config.error, sizeof(global_config.error),
-                         "%c%s is not a numeric value",
-                         dig_options[opt].prefix, dig_options[opt].name);
+                         "%c%s is not a valid value", dig_options[opt].prefix,
+                         dig_options[opt].name);
                 return ARES_FALSE;
               }
               *s = (unsigned short)parsed;
