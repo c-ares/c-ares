@@ -158,6 +158,12 @@ TEST_F(LibraryTest, StrParseUint) {
   EXPECT_EQ(42u, v);
   EXPECT_FALSE(ares_str_parse_uint("129", 128, &v));
   EXPECT_EQ(42u, v);
+  // Port-sized maximum, as used by adig's -p and +bufsize options.
+  EXPECT_TRUE(ares_str_parse_uint("65535", 65535, &v));
+  EXPECT_EQ(65535u, v);
+  v = 42;
+  EXPECT_FALSE(ares_str_parse_uint("65536", 65535, &v));
+  EXPECT_EQ(42u, v);
 
   EXPECT_FALSE(ares_str_parse_uint("4294967296", UINT_MAX, &v)); // over on LP64
   EXPECT_FALSE(ares_str_parse_uint("12x", UINT_MAX, &v));        // trailing
