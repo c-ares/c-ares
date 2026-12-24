@@ -239,6 +239,15 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
   if (s == ARES_SOCKET_BAD && SOCKERRNO == EINVAL) {
     s = socket(domain, type, protocol); /* LCOV_EXCL_LINE: FallbackCode */
   }
+#elif defined(USE_WINSOCK) && defined(WSA_FLAG_NO_HANDLE_INHERIT)
+  /* socket() returns a handle that child processes can inherit.  Windows
+   * versions before 7 SP1 reject the flag. */
+  s = WSASocketW(domain, type, protocol, NULL, 0,
+                 WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  if (s == ARES_SOCKET_BAD &&
+      (SOCKERRNO == WSAEINVAL || SOCKERRNO == WSAEPROTOTYPE)) {
+    s = socket(domain, type, protocol); /* LCOV_EXCL_LINE: FallbackCode */
+  }
 #else
   s = socket(domain, type, protocol);
 #endif
