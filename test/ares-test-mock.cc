@@ -612,6 +612,41 @@ TEST_P(MockUDPChannelTest, UDPSocketsGetRecvErr)
 }
 #endif
 
+#if defined(USE_WINSOCK) && defined(WSA_FLAG_NO_HANDLE_INHERIT)
+static int SocketInheritCallback(ares_socket_t fd, int type, void *data)
+{
+  std::vector<DWORD> *inherit = (std::vector<DWORD> *)data;
+  DWORD               flags   = HANDLE_FLAG_INHERIT;
+  (void)type;
+  EXPECT_NE(0, GetHandleInformation((HANDLE)fd, &flags));
+  inherit->push_back(flags & HANDLE_FLAG_INHERIT);
+  return ARES_SUCCESS;
+}
+
+// A child process started with handle inheritance does not get the sockets.
+TEST_P(MockChannelTest, SocketsNotInherited)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &rsp));
+
+  std::vector<DWORD> inherit;
+  ares_set_socket_callback(channel_, SocketInheritCallback, &inherit);
+
+  HostResult result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(std::vector<DWORD>({ 0 }), inherit);
+}
+#endif
+
 static int nobufs_send = 0;
 
 // Fails the n-th send with ENOBUFS, as Linux does for a UDP socket with
