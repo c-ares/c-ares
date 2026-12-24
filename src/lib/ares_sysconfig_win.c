@@ -109,8 +109,7 @@ static ares_bool_t get_REG_SZ(HKEY hKey, const WCHAR *leafKeyName,
 
   /* Get the value for real */
   res = RegQueryValueExW(hKey, leafKeyName, 0, &type, (BYTE *)val, &size);
-  if (res != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
-      size == sizeof(WCHAR)) {
+  if (res != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
     ares_free(val);
     return ARES_FALSE;
   }
