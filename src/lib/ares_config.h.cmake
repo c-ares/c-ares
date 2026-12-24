@@ -497,3 +497,7 @@
 /* Define to 1 if pthread_init() exists */
 #cmakedefine HAVE_PTHREAD_INIT 1
 
+/* Value of _FORTIFY_SOURCE for optimized builds, not defined to leave it alone
+ */
+#cmakedefine CARES_FORTIFY_SOURCE_LEVEL @CARES_FORTIFY_SOURCE_LEVEL@
+

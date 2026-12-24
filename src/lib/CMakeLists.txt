@@ -5,6 +5,34 @@
 transform_makefile_inc("Makefile.inc" "${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake")
 include(${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake)
 
+# Level 3 needs GCC 12 or Clang 9, and a glibc that knows it.  glibc warns if it
+# can't use the level, and if there is no optimization.  Sanitizers don't see the
+# memory accesses of the checked functions.
+IF (CARES_FORTIFY_SOURCE AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	FOREACH (level 3 2)
+		CMAKE_PUSH_CHECK_STATE (RESET)
+		SET (CMAKE_REQUIRED_FLAGS "-O2 -Werror -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=${level}")
+		CHECK_C_SOURCE_COMPILES ("
+			#include <string.h>
+			#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+			#  error sanitizer
+			#endif
+			#if defined(__has_feature)
+			#  if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+			#    error sanitizer
+			#  endif
+			#endif
+			int main(void) { return 0; }"
+		                         CARES_HAVE_FORTIFY_SOURCE_${level})
+		CMAKE_POP_CHECK_STATE ()
+		IF (CARES_HAVE_FORTIFY_SOURCE_${level})
+			SET (CARES_FORTIFY_SOURCE_LEVEL ${level})
+			BREAK ()
+		ENDIF ()
+	ENDFOREACH ()
+ENDIF ()
+
 # Write ares_config.h configuration file.  This is used only for the build.
 CONFIGURE_FILE (ares_config.h.cmake ${PROJECT_BINARY_DIR}/ares_config.h)
 

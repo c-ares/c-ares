@@ -48,6 +48,7 @@ jobs:
           grep -qF 'libcares_la_CFLAGS_EXTRA = -fstack-protector-strong' atoolsbld/src/lib/Makefile
           grep -A1 '^libcares_la_CFLAGS_EXTRA = ' atoolsbld/src/lib/Makefile | grep -qF -- '-ftrivial-auto-var-init=zero'
           nm -D atoolsbld/src/lib/.libs/libcares.so | grep __stack_chk_fail
+          grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' atoolsbld/src/lib/ares_config.h
           readelf -n atoolsbld/src/lib/.libs/libcares.so | grep 'IBT, SHSTK'
           ./ci/test.sh
           ./ci/distcheck.sh
@@ -84,6 +85,7 @@ jobs:
           grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
           grep -qF -- '-ftrivial-auto-var-init=zero' cmakebld/build.ninja
           nm -D cmakebld/lib/libcares.so | grep __stack_chk_fail
+          grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' cmakebld/ares_config.h
           readelf -n cmakebld/lib/libcares.so | grep 'IBT, SHSTK'
           sudo ./ci/test.sh
       - name: "CMake: ASAN: build and test c-ares"
