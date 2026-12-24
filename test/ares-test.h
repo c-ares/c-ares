@@ -312,6 +312,9 @@ public:
   // a server answering a query that was only sent to some other server.
   void SendUnsolicited(const DNSPacket *reply, unsigned short qid);
 
+  // Send an empty datagram to the most recent requester.  UDP only.
+  void SendEmptyDatagram();
+
   // The set of file descriptors that the server handles.
   std::set<ares_socket_t> fds() const;
 

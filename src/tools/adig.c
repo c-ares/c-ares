@@ -90,7 +90,7 @@ typedef struct {
   ares_bool_t    rd_flag;
   /* ares_bool_t do_flag; */
   ares_bool_t    edns;
-  size_t         udp_size;
+  unsigned short udp_size;
   ares_bool_t    primary;
   ares_bool_t    aliases;
   ares_bool_t    stayopen;
@@ -887,8 +887,7 @@ static ares_status_t enqueue_query(ares_channel_t *channel)
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE,
-                        (unsigned short)global_config.opts.udp_size);
+    ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE, global_config.opts.udp_size);
     ares_dns_rr_set_u8(rr, ARES_RR_OPT_VERSION, 0);
   }
 
@@ -1029,11 +1028,15 @@ static ares_bool_t opt_all_cb(char prefix, const char *name,
 static ares_bool_t opt_edns_cb(char prefix, const char *name,
                                ares_bool_t is_true, const char *value)
 {
+  unsigned int edns_version = 0;
+
   (void)prefix;
   (void)name;
 
   global_config.opts.edns = is_true;
-  if (is_true && value != NULL && atoi(value) > 0) {
+  if (is_true && value != NULL &&
+      (!ares_str_parse_uint(value, UINT_MAX, &edns_version) ||
+       edns_version > 0)) {
     snprintf(global_config.error, sizeof(global_config.error),
              "edns 0 only supported");
     return ARES_FALSE;
@@ -1044,17 +1047,20 @@ static ares_bool_t opt_edns_cb(char prefix, const char *name,
 static ares_bool_t opt_retry_cb(char prefix, const char *name,
                                 ares_bool_t is_true, const char *value)
 {
+  unsigned int retry = 0;
+
   (void)prefix;
   (void)name;
   (void)is_true;
 
-  if (!ares_str_isnum(value)) {
+  /* tries is later cast to int, so cap retry at INT_MAX - 1. */
+  if (!ares_str_parse_uint(value, (unsigned long)INT_MAX - 1, &retry)) {
     snprintf(global_config.error, sizeof(global_config.error),
              "value not numeric");
     return ARES_FALSE;
   }
 
-  global_config.opts.tries = strtoul(value, NULL, 10) + 1;
+  global_config.opts.tries = (size_t)retry + 1;
   return ARES_TRUE;
 }
 
@@ -1147,7 +1153,7 @@ static const struct {
   { '+', "answer",     0,   OPT_TYPE_BOOL,   &global_config.opts.display_answer,     NULL            },
   { '+', "authority",  0,   OPT_TYPE_BOOL,   &global_config.opts.display_authority,
    NULL                                                                                              },
-  { '+', "bufsize",    '=', OPT_TYPE_SIZE_T, &global_config.opts.udp_size,           NULL            },
+  { '+', "bufsize",    '=', OPT_TYPE_U16,    &global_config.opts.udp_size,           NULL            },
   { '+', "cdflag",     0,   OPT_TYPE_BOOL,   &global_config.opts.cd_flag,            NULL            },
   { '+', "class",      0,   OPT_TYPE_BOOL,   &global_config.opts.display_class,      NULL            },
   { '+', "cmd",        0,   OPT_TYPE_BOOL,   &global_config.opts.display_command,    NULL            },
@@ -1311,13 +1317,19 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
                        dig_options[opt].name);
               return ARES_FALSE;
             }
-            if (!ares_str_isnum(value)) {
-              snprintf(global_config.error, sizeof(global_config.error),
-                       "%c%s is not a numeric value", dig_options[opt].prefix,
-                       dig_options[opt].name);
-              return ARES_FALSE;
+            {
+              unsigned int parsed = 0;
+
+              /* All OPT_TYPE_SIZE_T options are later cast to int. */
+              if (!ares_str_parse_uint(value, (unsigned long)INT_MAX,
+                                       &parsed)) {
+                snprintf(global_config.error, sizeof(global_config.error),
+                         "%c%s is not a valid value", dig_options[opt].prefix,
+                         dig_options[opt].name);
+                return ARES_FALSE;
+              }
+              *s = (size_t)parsed;
             }
-            *s = strtoul(value, NULL, 10);
             break;
           }
         case OPT_TYPE_U16:
@@ -1335,13 +1347,17 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
                        dig_options[opt].name);
               return ARES_FALSE;
             }
-            if (!ares_str_isnum(value)) {
-              snprintf(global_config.error, sizeof(global_config.error),
-                       "%c%s is not a numeric value", dig_options[opt].prefix,
-                       dig_options[opt].name);
-              return ARES_FALSE;
+            {
+              unsigned int parsed = 0;
+
+              if (!ares_str_parse_uint(value, 65535UL, &parsed)) {
+                snprintf(global_config.error, sizeof(global_config.error),
+                         "%c%s is not a valid value", dig_options[opt].prefix,
+                         dig_options[opt].name);
+                return ARES_FALSE;
+              }
+              *s = (unsigned short)parsed;
             }
-            *s = (unsigned short)strtoul(value, NULL, 10);
             break;
           }
         case OPT_TYPE_FUNC:
