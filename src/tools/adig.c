@@ -887,8 +887,7 @@ static ares_status_t enqueue_query(ares_channel_t *channel)
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE,
-                        global_config.opts.udp_size);
+    ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE, global_config.opts.udp_size);
     ares_dns_rr_set_u8(rr, ARES_RR_OPT_VERSION, 0);
   }
 
