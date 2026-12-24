@@ -14,7 +14,8 @@ void ares_destroy_options(struct ares_options *\fIoptions\fP)
 .SH DESCRIPTION
 The \fBares_destroy_options(3)\fP function destroys the options struct
 identified by \Ioptions\fP, freeing all memory allocated by
-\fBares_save_options(3)\fP.
+\fBares_save_options(3)\fP.  If \fIoptions\fP is NULL, this function is a
+no-op.
 .SH SEE ALSO
 .BR ares_save_options (3),
 .BR ares_init_options (3)

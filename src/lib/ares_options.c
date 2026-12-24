@@ -36,39 +36,39 @@
 
 void ares_destroy_options(struct ares_options *options)
 {
-  int i;
+  if (options == NULL) {
+    return;
+  }
 
   ares_free(options->servers);
 
-  for (i = 0; options->domains && i < options->ndomains; i++) {
-    ares_free(options->domains[i]);
+  if (options->domains != NULL) {
+    if (options->ndomains > 0) {
+      ares_free_array(options->domains, (size_t)options->ndomains, ares_free);
+    } else {
+      ares_free(options->domains);
+    }
   }
 
-  ares_free(options->domains);
   ares_free(options->sortlist);
   ares_free(options->lookups);
   ares_free(options->resolvconf_path);
   ares_free(options->hosts_path);
 }
 
-static struct in_addr *ares_save_opt_servers(const ares_channel_t *channel,
-                                             int                  *nservers)
+static ares_status_t ares_save_opt_servers(const ares_channel_t *channel,
+                                           struct in_addr      **servers,
+                                           int                  *nservers)
 {
   ares_slist_node_t *snode;
-  size_t             cnt = ares_slist_len(channel->servers);
-  struct in_addr    *out = ares_malloc_zero_array(cnt, sizeof(*out));
+  ares_array_t      *arr    = NULL;
+  size_t             cnt    = 0;
+  ares_status_t      status = ARES_SUCCESS;
 
+  *servers  = NULL;
   *nservers = 0;
 
-  if (out == NULL) {
-    return NULL;
-  }
-
-  /* Never write more entries than were allocated.  The caller holds the
-   * channel lock so the server list cannot change underneath us; this is
-   * purely defensive. */
-  for (snode = ares_slist_node_first(channel->servers);
-       snode != NULL && (size_t)*nservers < cnt;
+  for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
     const ares_server_t *server = ares_slist_node_val(snode);
 
@@ -76,11 +76,101 @@ static struct in_addr *ares_save_opt_servers(const ares_channel_t *channel,
       continue;
     }
 
-    memcpy(&out[*nservers], &server->addr.addr.addr4, sizeof(*out));
-    (*nservers)++;
+    if (arr == NULL) {
+      arr = ares_array_create(sizeof(struct in_addr), NULL);
+      if (arr == NULL) {
+        return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+    }
+
+    status = ares_array_insertdata_last(arr, &server->addr.addr.addr4);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
 
-  return out;
+  if (arr == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  *servers = ares_array_finish(arr, &cnt);
+  arr      = NULL;
+  if (*servers == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: DefensiveCoding */
+    goto done;            /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  *nservers = (int)cnt;
+
+done:
+  ares_array_destroy(arr);
+  return status;
+}
+
+static ares_status_t ares_save_opt_domains(const ares_channel_t *channel,
+                                           char ***domains, int *ndomains)
+{
+  size_t        cnt = ares_array_len(channel->domains);
+  ares_array_t *arr = NULL;
+  size_t        i;
+  ares_status_t status = ARES_SUCCESS;
+
+  *domains  = NULL;
+  *ndomains = 0;
+
+  if (cnt == 0) {
+    return ARES_SUCCESS;
+  }
+
+  arr = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (arr == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_array_set_size(arr, cnt);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (i = 0; i < cnt; i++) {
+    status =
+      ares_str_array_append(&arr, ares_str_array_at(channel->domains, i));
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  *domains = ares_array_finish(arr, &cnt);
+  arr      = NULL;
+  if (*domains == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: DefensiveCoding */
+    goto done;            /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  *ndomains = (int)cnt;
+
+done:
+  ares_array_destroy(arr);
+  return status;
+}
+
+static ares_status_t ares_dup_sortlist(const struct apattern *src, size_t nsort,
+                                       struct apattern **dst)
+{
+  struct apattern *copy;
+
+  *dst = NULL;
+
+  if (nsort == 0) {
+    return ARES_SUCCESS;
+  }
+
+  copy = ares_malloc_array(nsort, sizeof(*copy));
+  if (copy == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  memcpy(copy, src, nsort * sizeof(*copy));
+  *dst = copy;
+  return ARES_SUCCESS;
 }
 
 /* Save options from initialized channel.  Caller must hold the channel lock
@@ -89,7 +179,7 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
                                               struct ares_options  *options,
                                               int                  *optmask)
 {
-  size_t i;
+  ares_status_t status;
 
   /* NOTE: We can't zero the whole thing out, this is because the size of the
    *       struct ares_options changes over time, so if someone compiled
@@ -147,31 +237,19 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
   }
 
   if (channel->optmask & ARES_OPT_SERVERS) {
-    options->servers = ares_save_opt_servers(channel, &options->nservers);
-    if (options->servers == NULL) {
-      return ARES_ENOMEM;
+    status =
+      ares_save_opt_servers(channel, &options->servers, &options->nservers);
+    if (status != ARES_SUCCESS) {
+      return status;
     }
   }
 
   if (channel->optmask & ARES_OPT_DOMAINS) {
-    size_t ndomains  = ares_array_len(channel->domains);
-    options->domains = NULL;
-    if (ndomains) {
-      options->domains = ares_malloc_zero_array(ndomains, sizeof(char *));
-      if (!options->domains) {
-        return ARES_ENOMEM;
-      }
-
-      for (i = 0; i < ndomains; i++) {
-        options->domains[i] =
-          ares_strdup(ares_str_array_at(channel->domains, i));
-        if (!options->domains[i]) {
-          options->ndomains = (int)i;
-          return ARES_ENOMEM;
-        }
-      }
+    status =
+      ares_save_opt_domains(channel, &options->domains, &options->ndomains);
+    if (status != ARES_SUCCESS) {
+      return status;
     }
-    options->ndomains = (int)ndomains;
   }
 
   if (channel->optmask & ARES_OPT_LOOKUPS) {
@@ -182,16 +260,10 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
   }
 
   if (channel->optmask & ARES_OPT_SORTLIST) {
-    options->sortlist = NULL;
-    if (channel->nsort) {
-      options->sortlist =
-        ares_malloc_zero_array(channel->nsort, sizeof(*options->sortlist));
-      if (!options->sortlist) {
-        return ARES_ENOMEM;
-      }
-      for (i = 0; i < channel->nsort; i++) {
-        options->sortlist[i] = channel->sortlist[i];
-      }
+    status =
+      ares_dup_sortlist(channel->sortlist, channel->nsort, &options->sortlist);
+    if (status != ARES_SUCCESS) {
+      return status;
     }
     options->nsort = (int)channel->nsort;
   }
@@ -446,15 +518,12 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
 
   /* copy sortlist */
   if (optmask & ARES_OPT_SORTLIST && options->nsort > 0) {
+    ares_status_t status = ares_dup_sortlist(
+      options->sortlist, (size_t)options->nsort, &channel->sortlist);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
     channel->nsort = (size_t)options->nsort;
-    channel->sortlist =
-      ares_malloc_array((size_t)options->nsort, sizeof(struct apattern));
-    if (!channel->sortlist) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-    for (i = 0; i < (size_t)options->nsort; i++) {
-      channel->sortlist[i] = options->sortlist[i];
-    }
   }
 
   /* Set path for resolv.conf file, if given. */

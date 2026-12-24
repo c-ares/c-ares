@@ -346,6 +346,197 @@ TEST_F(LibraryTest, OptionsChannelAllocFail) {
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, SaveOptionsIpv6OnlyAndMixedServers)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_NE(nullptr, channel);
+
+  /* Clearing all servers leaves the channel outside ARES_CONFIG_CHECK, so
+   * ares_save_options() returns ARES_ENODATA with nulled pointers. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, ""));
+  {
+    struct ares_options opts;
+    int                 optmask = 0;
+    memset(&opts, 0, sizeof(opts));
+    EXPECT_EQ(ARES_ENODATA, ares_save_options(channel, &opts, &optmask));
+    EXPECT_EQ(nullptr, opts.servers);
+    ares_destroy_options(&opts);
+  }
+
+  /* IPv6-only servers: ares_options can only hold IPv4 addresses, so saving
+   * must succeed with zero IPv4 servers and perform no allocation. */
+  ASSERT_EQ(
+    ARES_SUCCESS,
+    ares_set_servers_csv(channel, "2001:4860:4860::8888,2606:4700:4700::1111"));
+
+  struct ares_options opts;
+  int                 optmask = 0;
+  memset(&opts, 0, sizeof(opts));
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+  ClearFails();
+  EXPECT_NE(0, optmask & ARES_OPT_SERVERS);
+  EXPECT_EQ(0, opts.nservers);
+  EXPECT_EQ(nullptr, opts.servers);
+  ares_destroy_options(&opts);
+
+  ares_channel_t *dup = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+  ASSERT_NE(nullptr, dup);
+  char *csv = ares_get_servers_csv(dup);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_STREQ("[2001:4860:4860::8888]:53,[2606:4700:4700::1111]:53", csv);
+  ares_free_string(csv);
+  ares_destroy(dup);
+
+  /* Mixed IPv4 and IPv6 servers: only IPv4 entries are saved, in order. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(
+              channel, "2001:4860:4860::8888,1.2.3.4,2606:4700:4700::1111,"
+                       "5.6.7.8,9.10.11.12,13.14.15.16,17.18.19.20"));
+  optmask = 0;
+  memset(&opts, 0, sizeof(opts));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+  EXPECT_NE(0, optmask & ARES_OPT_SERVERS);
+  ASSERT_EQ(5, opts.nservers);
+  ASSERT_NE(nullptr, opts.servers);
+  EXPECT_EQ(htonl(0x01020304), opts.servers[0].s_addr);
+  EXPECT_EQ(htonl(0x05060708), opts.servers[1].s_addr);
+  EXPECT_EQ(htonl(0x090a0b0c), opts.servers[2].s_addr);
+  EXPECT_EQ(htonl(0x0d0e0f10), opts.servers[3].s_addr);
+  EXPECT_EQ(htonl(0x11121314), opts.servers[4].s_addr);
+  ares_destroy_options(&opts);
+
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, SaveOptionsDomainsAndSortlistRoundTripAndOom)
+{
+  ares_channel_t     *channel = nullptr;
+  ares_channel_t     *reinit  = nullptr;
+  struct ares_options opts;
+  struct ares_options saved;
+  struct ares_options saved2;
+  int                 optmask       = 0;
+  int                 saved_optmask = 0;
+  int                 saved2_mask   = 0;
+  const char *domain_names[] = { "d0.example", "d1.example", "d2.example",
+                                 "d3.example", "d4.example", "d5.example" };
+  char       *domains[6];
+
+  for (size_t i = 0; i < 6; i++) {
+    domains[i] = const_cast<char *>(domain_names[i]);
+  }
+
+  memset(&opts, 0, sizeof(opts));
+  opts.domains  = domains;
+  opts.ndomains = 6;
+  optmask       = ARES_OPT_DOMAINS;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  ASSERT_NE(nullptr, channel);
+  ASSERT_EQ(
+    ARES_SUCCESS,
+    ares_set_servers_csv(channel, "1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4,5.5.5.5"));
+  ASSERT_EQ(
+    ARES_SUCCESS,
+    ares_set_sortlist(
+      channel,
+      "10.0.0.0/8 192.168.0.0/16 172.16.0.0/12 127.0.0.0/8 2001:db8::/32"));
+
+  /* Save, re-initialize a fresh channel from the saved options, and save again
+   * to confirm servers, domains, and sortlist survive both directions. */
+  memset(&saved, 0, sizeof(saved));
+  ASSERT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_NE(0, saved_optmask & ARES_OPT_SERVERS);
+  EXPECT_NE(0, saved_optmask & ARES_OPT_DOMAINS);
+  EXPECT_NE(0, saved_optmask & ARES_OPT_SORTLIST);
+  EXPECT_EQ(5, saved.nservers);
+  EXPECT_EQ(6, saved.ndomains);
+  EXPECT_EQ(5, saved.nsort);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&reinit, &saved, saved_optmask));
+  ASSERT_NE(nullptr, reinit);
+  memset(&saved2, 0, sizeof(saved2));
+  ASSERT_EQ(ARES_SUCCESS, ares_save_options(reinit, &saved2, &saved2_mask));
+  ASSERT_EQ(saved.nservers, saved2.nservers);
+  ASSERT_EQ(saved.ndomains, saved2.ndomains);
+  ASSERT_EQ(saved.nsort, saved2.nsort);
+  for (int i = 0; i < saved.nservers; i++) {
+    EXPECT_EQ(saved.servers[i].s_addr, saved2.servers[i].s_addr);
+  }
+  for (int i = 0; i < saved.ndomains; i++) {
+    EXPECT_STREQ(saved.domains[i], saved2.domains[i]);
+  }
+  for (int i = 0; i < saved.nsort; i++) {
+    EXPECT_EQ(0, memcmp(&saved.sortlist[i], &saved2.sortlist[i],
+                        sizeof(struct apattern)));
+  }
+  ares_destroy_options(&saved);
+  ares_destroy_options(&saved2);
+  ares_destroy(reinit);
+
+  /* Exhaustively fail every allocation inside ares_save_options() and confirm
+   * clean ARES_ENOMEM handling and safe cleanup with ares_destroy_options(). */
+  bool succeeded = false;
+  for (int ii = 1; ii <= 63; ii++) {
+    struct ares_options oom_opts;
+    int                 oom_mask = 0;
+    memset(&oom_opts, 0, sizeof(oom_opts));
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_save_options(channel, &oom_opts, &oom_mask);
+    ares_destroy_options(&oom_opts);
+    if (rc == ARES_SUCCESS) {
+      succeeded = true;
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, rc) << ii;
+  }
+  ClearFails();
+  EXPECT_TRUE(succeeded);
+
+  /* Empty sortlist saves cleanly with a NULL pointer. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_sortlist(channel, ""));
+  memset(&saved, 0, sizeof(saved));
+  saved_optmask = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_NE(0, saved_optmask & ARES_OPT_SORTLIST);
+  EXPECT_EQ(0, saved.nsort);
+  EXPECT_EQ(nullptr, saved.sortlist);
+  ares_destroy_options(&saved);
+
+#ifndef CARES_SYMBOL_HIDING
+  /* Empty domain list saves cleanly with a NULL pointer. */
+  ares_array_destroy(channel->domains);
+  channel->domains = nullptr;
+  memset(&saved, 0, sizeof(saved));
+  saved_optmask = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_NE(0, saved_optmask & ARES_OPT_DOMAINS);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(nullptr, saved.domains);
+  ares_destroy_options(&saved);
+#endif
+
+  ares_destroy(channel);
+
+  /* ares_destroy_options() handles NULL, zero, and negative ndomains safely. */
+  ares_destroy_options(nullptr);
+  memset(&saved, 0, sizeof(saved));
+  saved.domains = (char **)malloc(sizeof(char *));
+  ASSERT_NE(nullptr, saved.domains);
+  saved.ndomains = 0;
+  ares_destroy_options(&saved);
+
+  memset(&saved, 0, sizeof(saved));
+  saved.domains = (char **)malloc(sizeof(char *));
+  ASSERT_NE(nullptr, saved.domains);
+  saved.ndomains = -1;
+  ares_destroy_options(&saved);
+}
+
 TEST_F(LibraryTest, FailChannelInit) {
   EXPECT_EQ(ARES_SUCCESS,
             ares_library_init_mem(ARES_LIB_INIT_ALL,
