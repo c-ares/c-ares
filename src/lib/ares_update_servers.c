@@ -618,12 +618,12 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
     ares_sconfig_t s;
 
     status = parse_nameserver_uri(entry, &s);
-    if (status != ARES_SUCCESS) {
+    if (status != ARES_SUCCESS && status != ARES_ENOMEM) {
       status = parse_nameserver(entry, &s);
     }
 
     if (status != ARES_SUCCESS) {
-      if (ignore_invalid) {
+      if (ignore_invalid && status != ARES_ENOMEM) {
         continue;
       } else {
         goto done;

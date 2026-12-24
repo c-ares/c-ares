@@ -3960,6 +3960,30 @@ static bool IsLocalhost(const char *name)
   return is_localhost == ARES_TRUE;
 }
 
+#  ifndef CARES_SYMBOL_HIDING
+TEST_F(LibraryTest, SconfigFromStrIgnoreInvalidOom)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, nullptr, 0));
+
+  for (int ii = 1; ii <= 30; ii++) {
+    ares_llist_t *slist = nullptr;
+    ClearFails();
+    SetAllocFail(ii);
+    ares_status_t status = ares_sconfig_append_fromstr(
+      channel, &slist, "dns://8.8.8.8:53?tcpport=5353", ARES_TRUE);
+    ClearFails();
+    EXPECT_TRUE(status == ARES_ENOMEM || status == ARES_SUCCESS) << ii;
+    if (status == ARES_SUCCESS) {
+      // Invalid servers may be ignored, but OOM must not drop a valid server.
+      EXPECT_EQ(1u, ares_llist_len(slist)) << ii;
+    }
+    ares_llist_destroy(slist);
+  }
+  ares_destroy(channel);
+}
+#  endif
+
 TEST_F(LibraryTest, IsLocalhostTrailingDot)
 {
   EXPECT_TRUE(IsLocalhost("localhost"));
