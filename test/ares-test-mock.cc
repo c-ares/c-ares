@@ -2636,6 +2636,52 @@ TEST_P(MockChannelTest, SearchNoDataThenFail) {
   EXPECT_EQ(ARES_ENODATA, result.status_);
 }
 
+// Issue #852, systemd-resolved answers a single label name with SERVFAIL or
+// REFUSED.  With the default of ndots:1 that name is tried last, so it must not
+// hide the ARES_ENODATA from a search domain that has the name.
+TEST_P(MockChannelTest, SearchNoDataThenSystemdFailBare)
+{
+  DNSPacket nofirst;
+  nofirst.set_response().set_aa().add_question(
+    new DNSQuestion("www.first.com", T_AAAA));
+  ON_CALL(server_, OnRequest("www.first.com", T_AAAA))
+    .WillByDefault(SetReply(&server_, &nofirst));
+  DNSPacket nosecond;
+  nosecond.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("www.second.org", T_AAAA));
+  ON_CALL(server_, OnRequest("www.second.org", T_AAAA))
+    .WillByDefault(SetReply(&server_, &nosecond));
+  DNSPacket nothird;
+  nothird.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("www.third.gov", T_AAAA));
+  ON_CALL(server_, OnRequest("www.third.gov", T_AAAA))
+    .WillByDefault(SetReply(&server_, &nothird));
+
+  const int rcodes[] = { SERVFAIL, REFUSED };
+  for (size_t i = 0; i < sizeof(rcodes) / sizeof(*rcodes); i++) {
+    DNSPacket nobare;
+    nobare.set_response().set_rcode(rcodes[i]).add_question(
+      new DNSQuestion("www", T_AAAA));
+    ON_CALL(server_, OnRequest("www", T_AAAA))
+      .WillByDefault(SetReply(&server_, &nobare));
+
+    SearchResult result;
+    ares_search(channel_, "www", C_IN, T_AAAA, SearchCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_ENODATA, result.status_);
+
+    // ares_getaddrinfo() reports the same for the same replies
+    AddrInfoResult             ai_result;
+    struct ares_addrinfo_hints hints = { 0, AF_INET6, 0, 0 };
+    ares_getaddrinfo(channel_, "www", NULL, &hints, AddrInfoCallback,
+                     &ai_result);
+    Process();
+    EXPECT_TRUE(ai_result.done_);
+    EXPECT_EQ(ARES_ENODATA, ai_result.status_);
+  }
+}
+
 TEST_P(MockChannelTest, SearchAllocFailure) {
   SearchResult result;
   SetAllocFail(1);

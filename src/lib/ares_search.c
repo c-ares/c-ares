@@ -157,8 +157,10 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
     return;
   }
 
-  /* We have no more domains to search, return an appropriate response. */
-  if (mystatus == ARES_ENOTFOUND && squery->ever_got_nodata) {
+  /* We have no more domains to search, return an appropriate response.  The
+   * last status may also be the SERVFAIL or REFUSED tolerated above for a
+   * single label name, which must not hide an earlier ARES_ENODATA either. */
+  if (squery->ever_got_nodata) {
     end_squery(squery, ARES_ENODATA, NULL);
     return;
   }
