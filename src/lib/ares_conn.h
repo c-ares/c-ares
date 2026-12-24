@@ -68,6 +68,12 @@ typedef enum {
   ARES_CONN_STATE_CBFLAGS   = ARES_CONN_STATE_READ | ARES_CONN_STATE_WRITE
 } ares_conn_state_flags_t;
 
+/*! Once this many retired UDP connections to a server are still open, no other
+ *  one is retired for surplus datagrams (timeouts still retire connections).
+ *  Bounds the sockets an attacker can make us hold open with forged datagrams.
+ */
+#define ARES_MAX_RETIRED_UDP_CONNS 2
+
 struct ares_conn {
   ares_server_t          *server;
   ares_socket_t           fd;

@@ -8461,6 +8461,83 @@ TEST_P(MockUDPSurplusAnswersTest, EmptyDatagramRetiresConnection)
   EXPECT_EQ(2, sock_cb_count);
 }
 
+// Forged datagrams for every query must not make each query hold its own
+// socket: only two retired connections may be waiting for answers, then the
+// current one stays in use.
+TEST_P(MockUDPSurplusAnswersTest, ForgedAnswersOpenFewSockets)
+{
+  const size_t             queries = 300;
+  std::vector<QueryResult> results(queries);
+
+  // Never answer, so every query stays in flight
+  EXPECT_CALL(server_, OnRequest(testing::_, T_A))
+    .Times((int)queries)
+    .WillRepeatedly(InvokeWithoutArgs([&]() {
+      server_.SendEmptyDatagram();
+      server_.SendEmptyDatagram();
+    }));
+
+  for (size_t i = 0; i < queries; i++) {
+    std::string    name = "q" + std::to_string(i) + ".example";
+    fd_set         readers;
+    fd_set         writers;
+    struct timeval tv   = { 5, 0 };
+    int            nfds = 0;
+
+    ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &results[i], NULL);
+
+    // Let the server receive the query and send its datagrams
+    FD_ZERO(&readers);
+    for (ares_socket_t fd : fds()) {
+      FD_SET(fd, &readers);
+      if ((int)fd >= nfds) {
+        nfds = (int)fd + 1;
+      }
+    }
+    EXPECT_LT(0, select(nfds, &readers, nullptr, nullptr, &tv));
+    if (HasFailure()) {
+      break;
+    }
+    for (ares_socket_t fd : fds()) {
+      if (FD_ISSET(fd, &readers)) {
+        ProcessFD(fd);
+      }
+    }
+
+    // Let the client read them.  Skip timeouts, as those retire connections
+    // too.
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds = ares_fds(channel_, &readers, &writers);
+    tv   = { 5, 0 };
+    EXPECT_LT(0, select(nfds, &readers, nullptr, nullptr, &tv));
+    if (HasFailure()) {
+      break;
+    }
+    for (ares_socket_t fd = 0; fd < (ares_socket_t)nfds; fd++) {
+      if (FD_ISSET(fd, &readers)) {
+        ares_fd_events_t event = { fd, ARES_FD_EVENT_READ };
+        ares_process_fds(channel_, &event, 1, ARES_PROCESS_FLAG_SKIP_NON_FD);
+      }
+    }
+  }
+
+  // No query has finished, so every socket opened is still open
+  for (const QueryResult &result : results) {
+    EXPECT_FALSE(result.done_);
+  }
+  EXPECT_EQ(3, sock_cb_count);
+
+  // The retired sockets are closed now, so the current one, which also got more
+  // datagrams than queries, is retired with the next answer
+  ares_cancel(channel_);
+  Lookup("next.example", [](unsigned short) {});
+  EXPECT_EQ(3, sock_cb_count);
+  Lookup("fresh.example", [](unsigned short) {});
+  EXPECT_EQ(4, sock_cb_count);
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPSurplusAnswersTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);

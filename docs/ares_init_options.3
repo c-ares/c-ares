@@ -327,8 +327,9 @@ or less will be considered unlimited, and is the default.
 .br
 Regardless of this option and of \fBARES_FLAG_STAYOPEN\fP, a UDP socket may be
 retired early: when a query sent on it times out, or when it receives more
-datagrams than queries were sent on it.  New queries and retries then use a new
-socket.  If the application binds a fixed source port, they can fail with
+datagrams than queries were sent on it (unless two retired sockets to the same
+server are still open).  New queries and retries then use a new socket.  If the
+application binds a fixed source port, they can fail with
 \fBARES_ECONNREFUSED\fP while the old socket is still open.
 .br
 .TP 18
