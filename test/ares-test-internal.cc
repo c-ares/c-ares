@@ -6384,6 +6384,37 @@ TEST_F(LibraryTest, ArrayAlloc) {
   ares_free(arr);
 }
 
+#if defined(__OPTIMIZE__) && __has_attribute(__alloc_size__)
+/* The compiler skips the bounds checks of _FORTIFY_SOURCE for a buffer whose
+ * size it doesn't know */
+TEST_F(LibraryTest, AllocSizeKnownToCompiler)
+{
+  void *ptr;
+
+  ptr = ares_malloc(10);
+  EXPECT_EQ((size_t)10, __builtin_object_size(ptr, 0));
+  ptr = ares_realloc(ptr, 20);
+  EXPECT_EQ((size_t)20, __builtin_object_size(ptr, 0));
+  ptr = ares_realloc_zero(ptr, 20, 30);
+  EXPECT_EQ((size_t)30, __builtin_object_size(ptr, 0));
+  ptr = ares_realloc_array(ptr, 5, 8);
+  EXPECT_EQ((size_t)40, __builtin_object_size(ptr, 0));
+  ptr = ares_realloc_zero_array(ptr, 5, 10, 8);
+  EXPECT_EQ((size_t)80, __builtin_object_size(ptr, 0));
+  ares_free(ptr);
+
+  ptr = ares_malloc_zero(10);
+  EXPECT_EQ((size_t)10, __builtin_object_size(ptr, 0));
+  ares_free(ptr);
+  ptr = ares_malloc_array(5, 8);
+  EXPECT_EQ((size_t)40, __builtin_object_size(ptr, 0));
+  ares_free(ptr);
+  ptr = ares_malloc_zero_array(5, 8);
+  EXPECT_EQ((size_t)40, __builtin_object_size(ptr, 0));
+  ares_free(ptr);
+}
+#endif
+
 /* Choose num so that num * sizeof(char *) wraps to exactly
  * 2 * sizeof(char *) on any size_t width, then arm an allocation failure for
  * that wrapped size.  An unchecked multiplication hands the wrapped size to
