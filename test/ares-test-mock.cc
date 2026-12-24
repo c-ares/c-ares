@@ -7316,13 +7316,14 @@ TEST_P(MockUDPChannelTest, DNSCookieMissingAfterGood) {
   EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
     .WillOnce(SetReply(&server_, &reply))
     .WillOnce(SetReply(&server_, &reply_nocookie))
+    .WillOnce(SetReply(&server_, &reply_nocookie))
     .WillOnce(SetReply(&server_, &reply_ensurecookie));
 
   /* This test will establish the server supports cookies, then the next reply
-   * will be missing the server cookie and therefore be rejected and timeout, then
-   * an internal retry will occur and the cookie will be present again and it
-   * will be verified a server cookie was actually present that matches the
-   * server cookie. */
+   * will be missing the server cookie and therefore be rejected.  The query is
+   * immediately retried over TCP, where the same reply is accepted.  The query
+   * after that goes over UDP again, and it will be verified a server cookie was
+   * actually present that matches the server cookie. */
   QueryResult result1;
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
   Process();
@@ -7333,18 +7334,67 @@ TEST_P(MockUDPChannelTest, DNSCookieMissingAfterGood) {
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result2, NULL);
   Process();
   EXPECT_TRUE(result2.done_);
-  EXPECT_EQ(1, result2.timeouts_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+
+  QueryResult result3;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result3, NULL);
+  Process();
+  EXPECT_TRUE(result3.done_);
+  EXPECT_EQ(ARES_SUCCESS, result3.status_);
+  EXPECT_EQ(0, result3.timeouts_);
+  EXPECT_FALSE(server_.LastRequestTCP());
 
   /* Client cookie should NOT have rotated */
   size_t len1;
   const unsigned char *client_cookie_1 = fetch_client_cookie(result1.dnsrec_.dnsrec_, &len1);
-  size_t len2;
-  const unsigned char *client_cookie_2 = fetch_client_cookie(result2.dnsrec_.dnsrec_, &len2);
+  size_t len3;
+  const unsigned char *client_cookie_3 = fetch_client_cookie(result3.dnsrec_.dnsrec_, &len3);
   EXPECT_EQ(len1, 8);
-  EXPECT_EQ(len1, len2);
-  EXPECT_TRUE(memcmp(client_cookie_1, client_cookie_2, len1) == 0);
+  EXPECT_EQ(len1, len3);
+  EXPECT_TRUE(memcmp(client_cookie_1, client_cookie_3, len1) == 0);
 }
 
+
+TEST_P(MockUDPChannelTest, DNSCookieMissingTCPFails) {
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+  DNSPacket reply_nocookie;
+  reply_nocookie.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, { }, false));
+
+  bool tcp_attempted = false;
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reply))
+    .WillOnce(SetReply(&server_, &reply_nocookie))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() { tcp_attempted = server_.LastRequestTCP(); }),
+                    Disconnect(&server_)))
+    .WillOnce(SetReply(&server_, &reply));
+
+  /* Same as DNSCookieMissingAfterGood, but the server drops the connection when
+   * the query is retried over TCP.  The next try must go back to UDP, where the
+   * cookie is present again. */
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+
+  QueryResult result2;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result2, NULL);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+  EXPECT_TRUE(tcp_attempted);
+  EXPECT_FALSE(server_.LastRequestTCP());
+}
 
 TEST_P(MockUDPChannelTest, DNSCookieResetAfterRestore) {
   std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -8058,6 +8108,58 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeTimeout) {
   ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback, &result3);
   Process();
   EXPECT_TRUE(result3.done_);
+}
+
+static int RefuseTCPConfigureCallback(ares_socket_t fd, int type, void *data) {
+  (void)fd;
+  (void)data;
+  return type == SOCK_STREAM ? -1 : 0;
+}
+
+// Same as ProbeAfterProbeTimeout, but the reply to the probe is missing the DNS
+// Cookie the server is known to support, and it can't be retried over TCP.
+TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeMissingDNSCookie) {
+  if (GetParam().second) {
+    return; /* DNS Cookies are only used over UDP */
+  }
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  DNSPacket cookiersp;
+  cookiersp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, {2,3,4,5}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+  DNSPacket nocookiersp;
+  nocookiersp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, {2,3,4,5}));
+  unsigned int delay_ms = SERVER_FAILOVER_RETRY_DELAY + (SERVER_FAILOVER_RETRY_DELAY / 10);
+
+  ares_set_socket_configure_callback(channel_, RefuseTCPConfigureCallback, NULL);
+
+  // Server #0 supports cookies, then fails as it doesn't return one
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &cookiersp))
+    .WillOnce(SetReply(servers_[0].get(), &nocookiersp));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
+  CheckExample();
+  CheckExample();
+
+  // Past the retry delay server #0 is probed, which fails the same way
+  ares_sleep_time(delay_ms);
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &nocookiersp));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
+  CheckExample();
+
+  // Past the retry delay again, server #0 must be probed again and recover
+  ares_sleep_time(delay_ms);
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &cookiersp));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
+  CheckExample();
 }
 
 class ServerRecoveryMultiMockTest

@@ -180,6 +180,8 @@ struct ares_query {
   size_t        try_count; /* Number of times we tried this query already. */
   size_t        cookie_try_count; /* Attempt count for cookie resends */
   ares_bool_t   using_tcp;
+  ares_bool_t   cookie_tcp; /* using_tcp was only set as a reply was missing the
+                             * expected cookie, cleared if that attempt fails */
   ares_status_t error_status;
   size_t        timeouts;   /* number of timeouts we saw for this request */
   ares_bool_t   no_retries; /* do not perform any additional retries, this is
@@ -382,6 +384,18 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_bool_t        inc_try_count,
                                  ares_dns_record_t *dnsrec,
                                  ares_array_t     **requeue);
+
+/*! Detach a query from its connection and queue it to be sent again.  Unlike
+ *  ares_requeue_query() this always resends, it is not limited by the number of
+ *  tries or query->no_retries.
+ *
+ *  \param[in,out] requeue Requeue list, created if it doesn't exist
+ *  \param[in]     query   Query to send again
+ *  \param[in]     server  Server to send to, or NULL to select one
+ *  \return ARES_SUCCESS or ARES_ENOMEM
+ */
+ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
+                                  ares_server_t *server);
 
 /*! Count the number of labels (dots+1) in a domain */
 size_t ares_name_label_cnt(const char *name);

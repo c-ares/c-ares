@@ -67,10 +67,9 @@
  *     - If a server was once known to return cookies, and all of a sudden stops
  *       returning cookies (but the reply is otherwise valid), this is how long
  *       to continue to attempt to use cookies before giving up and resetting.
- *       Such an event would cause an outage for this duration, but since a
- *       cache poisoning attack should be dropping invalid replies we should be
- *       able to still get the valid reply and not assume it is a server
- *       regression just because we received replies without cookies.
+ *       Replies without cookies are not accepted over UDP for this duration as
+ *       they may be a cache poisoning attack rather than a server regression,
+ *       the affected queries are retried over TCP instead.
  *  - `COOKIE_RESEND_MAX`: 3
  *    - Maximum times to resend a query to a server due to the server responding
  *      with `BAD_COOKIE`, after this, we switch to TCP.
@@ -101,6 +100,9 @@
  *    documentation below.
  * - `query.cookie_try_count`: Number of tries to send a cookie but receive
  *   `BAD_COOKIE` responses.  Used to know when we need to switch to TCP.
+ * - `query.cookie_tcp`: The query was switched to TCP due to a reply missing
+ *   the expected cookie.  If that attempt fails, any remaining tries go back to
+ *   UDP.
  *
  * ### Procedure:
  * **NOTE**: These steps will all be done after obtaining a connection handle as
@@ -188,7 +190,9 @@
  *        only contains the client cookie (8 bytes, no server cookie):
  *         - If `cookie.state == SUPPORTED`
  *           - if `cookie.unsupported_ts` is zero, set to the current timestamp.
- *           - Drop the response, wait for a valid response to be returned
+ *           - Drop the response, set `query.using_tcp` and `query.cookie_tcp`
+ *             and **requeue the query** to the same server.  TCP provides the
+ *             spoofing protection the missing cookie didn't.
  *         - if `cookie.state == GENERATED`
  *           - clear all cookie settings
  *           - set `cookie.state = UNSUPPORTED`
@@ -489,7 +493,15 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     if (!timeval_is_set(&cookie->unsupported_ts)) {
       memcpy(&cookie->unsupported_ts, now, sizeof(cookie->unsupported_ts));
     }
-    /* Drop it since we expected a cookie */
+    /* RFC 7873 section 5.3: discard it since we expected a cookie.  It may be
+     * spoofed, but a forwarder relaying cookies from only some of its upstreams
+     * also looks like this and would do the same on every UDP retry, so ask the
+     * same server over TCP, which doesn't rely on cookies.  Don't use
+     * ares_requeue_query(), this isn't a retry due to failure so must not be
+     * subject to query->no_retries. */
+    query->using_tcp  = ARES_TRUE;
+    query->cookie_tcp = ARES_TRUE;
+    ares_append_requeue(requeue, query, server);
     return ARES_EBADRESP;
   }
 

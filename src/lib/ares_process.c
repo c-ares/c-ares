@@ -208,6 +208,12 @@ static void server_increment_failures(ares_server_t *server,
   ares_timeval_add(&next_retry_time, channel->server_retry_delay);
   server->next_retry_time = next_retry_time;
 
+  /* If this was a probe, it failed.  end_query() isn't told the server if the
+   * query has no connection, as when a reply missing its DNS Cookie is retried
+   * over TCP and connecting fails.  A failure of another query also gets here,
+   * next_retry_time then still delays the next probe. */
+  server->probe_pending = ARES_FALSE;
+
   ares_slist_node_reinsert(node);
 
   invoke_server_state_cb(server, ARES_FALSE,
@@ -687,9 +693,8 @@ static ares_status_t
   return ares_array_insertdata_last(*requeue, &entry);
 }
 
-static ares_status_t ares_append_requeue(ares_array_t **requeue,
-                                         ares_query_t  *query,
-                                         ares_server_t *server)
+ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
+                                  ares_server_t *server)
 {
   return ares_append_requeue_int(requeue, REQUEUE_REQUEUE, query, server, 0,
                                  NULL);
@@ -1369,6 +1374,14 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 
   if (inc_try_count) {
     query->try_count++;
+  }
+
+  /* The attempt over TCP due to a missing cookie failed, go back to UDP.  The
+   * server may not support TCP, and another try or server may well return a
+   * cookie. */
+  if (query->cookie_tcp) {
+    query->cookie_tcp = ARES_FALSE;
+    query->using_tcp  = ARES_FALSE;
   }
 
   if (query->try_count < max_tries && !query->no_retries) {
