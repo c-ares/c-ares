@@ -103,6 +103,10 @@ AC_ARG_ENABLE(symbol-hiding,
   ]
 )
 
+AC_ARG_ENABLE(branch-protection,
+  AS_HELP_STRING([--disable-branch-protection], [Disable CET / PAC and BTI for the library on x86-64 and arm64 Linux]),
+  [], [enable_branch_protection=yes])
+
 AC_ARG_ENABLE(stack-protector,
   AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
   [], [enable_stack_protector=yes])
@@ -249,6 +253,29 @@ if test "$symbol_hiding" != "no" ; then
 fi
 AM_CONDITIONAL(CARES_SYMBOL_HIDING, test "x$symbol_hiding" = "xyes")
 AC_SUBST(CARES_SYMBOL_HIDING_CFLAG)
+
+CARES_BRANCH_PROTECTION_CFLAG=""
+case "$enable_branch_protection:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl GCC rejects -fcf-protection together with its retpoline options, so the
+    dnl checks need a function body and the user's own CFLAGS.
+    AX_CHECK_COMPILE_FLAG([-fcf-protection=full],
+      [CARES_BRANCH_PROTECTION_CFLAG="-fcf-protection=full"], [], [],
+      [AC_LANG_PROGRAM([[
+#ifndef __x86_64__
+#  error other architecture
+#endif
+      ]], [])])
+    AX_CHECK_COMPILE_FLAG([-mbranch-protection=standard],
+      [CARES_BRANCH_PROTECTION_CFLAG="-mbranch-protection=standard"], [], [],
+      [AC_LANG_PROGRAM([[
+#ifndef __aarch64__
+#  error other architecture
+#endif
+      ]], [])])
+    ;;
+esac
+AC_SUBST(CARES_BRANCH_PROTECTION_CFLAG)
 
 CARES_STACK_PROTECTOR_CFLAG=""
 case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in
