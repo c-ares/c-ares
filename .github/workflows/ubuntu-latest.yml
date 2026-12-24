@@ -70,6 +70,19 @@ jobs:
         run: |
           ./ci/build.sh
           sudo ./ci/test.sh
+      - name: "CMake: (optimized) build and test c-ares"
+        # Clang, because the GCC of Ubuntu already sets _FORTIFY_SOURCE itself.
+        env:
+          BUILD_TYPE: CMAKE
+          CC: "clang"
+          CXX: "clang++"
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -G Ninja"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
+          TEST_DEBUGGER: gdb
+        run: |
+          ./ci/build.sh
+          nm -D cmakebld/lib/libcares.so | grep '_chk@'
+          sudo ./ci/test.sh
       - name: "CMake: UBSAN: build and test c-ares"
         env:
           BUILD_TYPE: "ubsan"
