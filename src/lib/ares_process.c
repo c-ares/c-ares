@@ -591,7 +591,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     if (err != ARES_CONN_ERR_SUCCESS) {
       ares_buf_append_finish(conn->in_buf, 0);
       if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-        ares_buf_set_length(conn->in_buf, start_len);
+        ares_buf_truncate(conn->in_buf, start_len);
       }
       break;
     }
@@ -607,25 +607,16 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
       read_again = ARES_TRUE;
     }
 
-    /* If UDP, overwrite length */
-    if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-      /* The read buffer is grown in powers of two, so a single recvfrom() can
-       * return more than the 2-byte length prefix is able to represent.  A
-       * datagram that large can't be a valid DNS message, and writing the
-       * truncated (unsigned short)count would desync the framing of everything
-       * buffered after it, so discard it.  Standard UDP can't actually deliver
-       * a payload this large (max is 65507 IPv4 / 65527 IPv6); the only vector
-       * is IPv6 jumbograms (RFC 2675), which DNS never uses.  This is purely
-       * defense-in-depth. */
-      if (count > 65535) {
-        ares_buf_set_length(conn->in_buf, start_len);
-        break;
-      }
-      len = ares_buf_len(conn->in_buf);
-      ares_buf_set_length(conn->in_buf, start_len);
-      ares_buf_append_be16(conn->in_buf, (unsigned short)count);
-      ares_buf_set_length(conn->in_buf, len);
+    /* Queue UDP datagrams with the same length prefix as TCP.  A read can
+     * use all the available capacity, so discard an unrepresentable length
+     * without disturbing any previously queued messages. */
+    if (!(conn->flags & ARES_CONN_FLAG_TCP) &&
+        ares_buf_backfill_be16_length(conn->in_buf, start_len) !=
+          ARES_SUCCESS) {
+      ares_buf_truncate(conn->in_buf, start_len);
+      break;
     }
+
     /* Try to read again only if *we* set up the socket, otherwise it may be
      * a blocking socket and would cause recvfrom to hang. */
   } while (read_again);
@@ -1145,6 +1136,33 @@ done:
   return status;
 }
 
+/* Whether another UDP connection of this server may be retired for surplus
+ * datagrams.  Retired connections stay open until their queries finish, so
+ * without a limit someone who sprays forged datagrams could make us hold one
+ * socket per query in flight. */
+static ares_bool_t ares_udp_can_retire(const ares_server_t *server)
+{
+  ares_llist_node_t *node;
+  size_t             retired = 0;
+
+  for (node = ares_llist_node_first(server->connections); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_conn_t *conn = ares_llist_node_val(node);
+
+    if (conn->flags & ARES_CONN_FLAG_TCP ||
+        !(conn->flags & ARES_CONN_FLAG_NONEW)) {
+      continue;
+    }
+
+    retired++;
+    if (retired >= ARES_MAX_RETIRED_UDP_CONNS) {
+      return ARES_FALSE;
+    }
+  }
+
+  return ARES_TRUE;
+}
+
 /* Handle an answer from a server. This must NEVER cleanup the
  * server connection! Return something other than ARES_SUCCESS to cause
  * the connection to be terminated after this call. */
@@ -1161,6 +1179,22 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_dns_record_t *rdnsrec = NULL;
   ares_status_t      status;
   ares_bool_t        is_cached = ARES_FALSE;
+
+  /* A server sends one answer per query, so more datagrams than queries means
+   * some are forged, or duplicated by the network.  Retire the connection so
+   * new queries use another source port; queries waiting on it are not
+   * disturbed (RFC 5452 section 9.3 would even allow re-issuing them via TCP).
+   * Late answers to cancelled queries can't trigger this, as those queries were
+   * counted when sent.  Empty datagrams are never an honest answer, so count
+   * them too, before they are dropped below.  If too many retired connections
+   * are still draining, keep using this one. */
+  if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+    conn->total_udp_received++;
+    if (conn->total_udp_received > conn->total_queries &&
+        ares_udp_can_retire(server)) {
+      conn->flags |= ARES_CONN_FLAG_NONEW;
+    }
+  }
 
   /* UDP can have 0-byte messages, drop them to the ground */
   if (alen == 0) {
