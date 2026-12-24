@@ -1864,6 +1864,55 @@ TEST_F(LibraryTest, SysConfigDomainsIDNA) {
   }
 }
 
+TEST_F(LibraryTest, SysConfigDomainsIDNALimit)
+{
+  /* An invalid entry must not displace the 64th usable domain. */
+  ares_sysconfig_t sysconfig = {};
+  std::string      domains   = "\xF0\x9F\x98\x80.example";
+  for (int i = 0; i < 63; i++) {
+    domains += " d" + std::to_string(i) + ".example";
+  }
+  domains += " bücher.de extra.example";
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_strsplit_array(domains.c_str(), " ", &sysconfig.domains));
+  ASSERT_EQ(66U, ares_array_len(sysconfig.domains));
+  EXPECT_EQ(ARES_SUCCESS, ares_sysconfig_domains_idna(&sysconfig));
+  EXPECT_EQ(64U, ares_array_len(sysconfig.domains));
+  EXPECT_STREQ("d0.example", ares_str_array_at(sysconfig.domains, 0));
+  EXPECT_STREQ("d62.example", ares_str_array_at(sysconfig.domains, 62));
+  EXPECT_STREQ("xn--bcher-kva.de", ares_str_array_at(sysconfig.domains, 63));
+  EXPECT_EQ(nullptr, ares_str_array_at(sysconfig.domains, 64));
+  ares_array_destroy(sysconfig.domains);
+}
+
+TEST_F(LibraryTest, SysConfigDomainsIDNAAllocFail)
+{
+  /* Cleanup must also work after dropping and converting earlier entries. */
+  for (int i = 1; i <= 64; i++) {
+    SCOPED_TRACE(i);
+    ares_sysconfig_t sysconfig = {};
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_strsplit_array(
+                "\xF0\x9F\x98\x80.com bücher.de münchen.example last.com", " ",
+                &sysconfig.domains));
+    SetAllocFail(i);
+    ares_status_t status = ares_sysconfig_domains_idna(&sysconfig);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      EXPECT_GT(i, 1);
+      EXPECT_EQ(3U, ares_array_len(sysconfig.domains));
+      EXPECT_STREQ("last.com", ares_str_array_at(sysconfig.domains, 2));
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, status);
+    }
+    ares_array_destroy(sysconfig.domains);
+    if (status == ARES_SUCCESS) {
+      return;
+    }
+  }
+  FAIL() << "IDNA conversion never succeeded";
+}
+
 #  ifdef USE_WINSOCK
 /* Redirects HKEY_LOCAL_MACHINE for this process to an empty volatile key, so
  * a test controls the registry configuration the library reads without
@@ -1958,6 +2007,10 @@ TEST_F(SysConfigWindowsTest, SearchListString)
   /* Only a terminator is an empty string. */
   registry.SetSearchList(REG_SZ, L"", sizeof(WCHAR));
   EXPECT_EQ("", SearchDomains());
+
+  /* One character without a terminator has the same size, but is a string. */
+  registry.SetSearchList(REG_SZ, L"xy", sizeof(WCHAR));
+  EXPECT_EQ("x", SearchDomains());
 }
 
 TEST_F(SysConfigWindowsTest, SearchListPartialCharacter)
@@ -1990,55 +2043,6 @@ TEST_F(SysConfigWindowsTest, SearchListNotAString)
   }
 }
 #  endif
-
-TEST_F(LibraryTest, SysConfigDomainsIDNALimit)
-{
-  /* An invalid entry must not displace the 64th usable domain. */
-  ares_sysconfig_t sysconfig = {};
-  std::string      domains   = "\xF0\x9F\x98\x80.example";
-  for (int i = 0; i < 63; i++) {
-    domains += " d" + std::to_string(i) + ".example";
-  }
-  domains += " bücher.de extra.example";
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_strsplit_array(domains.c_str(), " ", &sysconfig.domains));
-  ASSERT_EQ(66U, ares_array_len(sysconfig.domains));
-  EXPECT_EQ(ARES_SUCCESS, ares_sysconfig_domains_idna(&sysconfig));
-  EXPECT_EQ(64U, ares_array_len(sysconfig.domains));
-  EXPECT_STREQ("d0.example", ares_str_array_at(sysconfig.domains, 0));
-  EXPECT_STREQ("d62.example", ares_str_array_at(sysconfig.domains, 62));
-  EXPECT_STREQ("xn--bcher-kva.de", ares_str_array_at(sysconfig.domains, 63));
-  EXPECT_EQ(nullptr, ares_str_array_at(sysconfig.domains, 64));
-  ares_array_destroy(sysconfig.domains);
-}
-
-TEST_F(LibraryTest, SysConfigDomainsIDNAAllocFail)
-{
-  /* Cleanup must also work after dropping and converting earlier entries. */
-  for (int i = 1; i <= 64; i++) {
-    SCOPED_TRACE(i);
-    ares_sysconfig_t sysconfig = {};
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_strsplit_array(
-                "\xF0\x9F\x98\x80.com bücher.de münchen.example last.com", " ",
-                &sysconfig.domains));
-    SetAllocFail(i);
-    ares_status_t status = ares_sysconfig_domains_idna(&sysconfig);
-    ClearFails();
-    if (status == ARES_SUCCESS) {
-      EXPECT_GT(i, 1);
-      EXPECT_EQ(3U, ares_array_len(sysconfig.domains));
-      EXPECT_STREQ("last.com", ares_str_array_at(sysconfig.domains, 2));
-    } else {
-      EXPECT_EQ(ARES_ENOMEM, status);
-    }
-    ares_array_destroy(sysconfig.domains);
-    if (status == ARES_SUCCESS) {
-      return;
-    }
-  }
-  FAIL() << "IDNA conversion never succeeded";
-}
 
 TEST_F(LibraryTest, SysConfigEmptySearchValue)
 {
