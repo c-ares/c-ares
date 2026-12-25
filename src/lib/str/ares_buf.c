@@ -152,9 +152,10 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
 
   /* When calling ares_buf_finish_str() we end up adding a null terminator,
    * so we want to ensure the size is always sufficient for this as we don't
-   * want an ARES_ENOMEM at that point.
+   * want an ARES_ENOMEM at that point.  needed_size == SIZE_MAX is rejected
+   * because the increment below would wrap it to zero, which always fits.
    */
-  if (buf->data_len >= SIZE_MAX - 1) {
+  if (needed_size == SIZE_MAX || buf->data_len >= SIZE_MAX - 1) {
     return ARES_ENOMEM;
   }
 
