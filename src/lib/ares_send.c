@@ -33,6 +33,7 @@
 #include "ares_nameser.h"
 
 static unsigned short generate_unique_qid(ares_channel_t *channel)
+  ARES_REQUIRES(*channel->lock)
 {
   unsigned short id;
 
@@ -119,6 +120,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                const ares_dns_record_t *dnsrec,
                                ares_callback_dnsrec callback, void *arg,
                                unsigned short *qid)
+  ARES_REQUIRES(*channel->lock)
 {
   ares_query_t      *query;
   ares_timeval_t     now;

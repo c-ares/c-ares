@@ -709,6 +709,7 @@ static ares_status_t ares_append_endqueue(ares_array_t     **requeue,
  *  never reused. */
 static ares_bool_t ares_query_is_live(const ares_channel_t *channel,
                                       unsigned short qid, size_t serial)
+  ARES_REQUIRES(*channel->lock)
 {
   const ares_query_t *query =
     ares_htable_szvp_get_direct(channel->queries_by_qid, qid);
@@ -764,6 +765,7 @@ ares_bool_t ares_server_in_channel(const ares_channel_t *channel,
 static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
                                         const ares_timeval_t *now,
                                         ares_array_t        **requeue)
+  ARES_REQUIRES(*channel->lock)
 {
   ares_status_t status = ARES_SUCCESS;
 
@@ -839,6 +841,7 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
 }
 
 static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
+  ARES_REQUIRES(*conn->server->channel->lock)
 {
   ares_status_t   status;
   ares_channel_t *channel = conn->server->channel;
@@ -912,6 +915,7 @@ cleanup:
 static ares_status_t process_read(ares_channel_t       *channel,
                                   ares_socket_t         read_fd,
                                   const ares_timeval_t *now)
+  ARES_REQUIRES(*channel->lock)
 {
   ares_conn_t  *conn = ares_conn_from_fd(channel, read_fd);
   ares_bool_t   conn_error;
@@ -953,6 +957,7 @@ static ares_status_t process_read(ares_channel_t       *channel,
 /* If any queries have timed out, note the timeout and move them on. */
 static ares_status_t process_timeouts(ares_channel_t       *channel,
                                       const ares_timeval_t *now)
+  ARES_REQUIRES(*channel->lock)
 {
   ares_slist_node_t *node;
   ares_status_t      status  = ARES_SUCCESS;
@@ -1082,11 +1087,11 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
  * does not parse cannot be checked, so drop it.  Anything else cannot be
  * attributed to a query and is dropped like an unknown query id: tearing the
  * connection down instead would end every other query in flight on it. */
-static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
-                                            const unsigned char *abuf,
-                                            size_t alen, ares_conn_t *conn,
-                                            const ares_timeval_t *now,
-                                            ares_array_t        **requeue)
+static ares_status_t
+  process_unparsable_udp(ares_channel_t *channel, const unsigned char *abuf,
+                         size_t alen, ares_conn_t *conn,
+                         const ares_timeval_t *now, ares_array_t **requeue)
+    ARES_REQUIRES(*channel->lock)
 {
   ares_dns_record_t *qrec = NULL;
   ares_query_t      *query;
@@ -1165,11 +1170,10 @@ static ares_bool_t ares_udp_can_retire(const ares_server_t *server)
 /* Handle an answer from a server. This must NEVER cleanup the
  * server connection! Return something other than ARES_SUCCESS to cause
  * the connection to be terminated after this call. */
-static ares_status_t process_answer(ares_channel_t      *channel,
-                                    const unsigned char *abuf, size_t alen,
-                                    ares_conn_t          *conn,
-                                    const ares_timeval_t *now,
-                                    ares_array_t        **requeue)
+static ares_status_t
+  process_answer(ares_channel_t *channel, const unsigned char *abuf,
+                 size_t alen, ares_conn_t *conn, const ares_timeval_t *now,
+                 ares_array_t **requeue) ARES_REQUIRES(*channel->lock)
 {
   ares_query_t      *query;
   /* Cache these as once ares_send_query() gets called, it may end up
@@ -1717,6 +1721,7 @@ static ares_status_t ares_conn_query_write(ares_conn_t          *conn,
  * stack is exhausted (#1043). */
 ares_status_t ares_send_query(ares_server_t *requested_server,
                               ares_query_t *query, const ares_timeval_t *now)
+  ARES_REQUIRES(*query->channel->lock)
 {
   ares_channel_t *channel = query->channel;
   ares_array_t   *requeue = NULL;
@@ -1745,10 +1750,10 @@ ares_status_t ares_send_query(ares_server_t *requested_server,
   return status;
 }
 
-static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
-                                         ares_query_t         *query,
-                                         const ares_timeval_t *now,
-                                         ares_array_t        **requeue)
+static ares_status_t
+  ares_send_query_int(ares_server_t *requested_server, ares_query_t *query,
+                      const ares_timeval_t *now, ares_array_t **requeue)
+    ARES_REQUIRES(*query->channel->lock)
 {
   ares_channel_t *channel = query->channel;
   ares_server_t  *server;
@@ -1997,6 +2002,7 @@ done:
 /*! Unlink a query from every list and table that tracks it.  Safe to call more
  *  than once on the same query. */
 static void ares_detach_query(ares_query_t *query)
+  ARES_REQUIRES(*query->channel->lock)
 {
   /* Remove the query from all the lists in which it is linked */
   ares_query_remove_from_conn(query);
@@ -2015,6 +2021,7 @@ static void ares_detach_query(ares_query_t *query)
 static void end_query(ares_channel_t *channel, ares_server_t *server,
                       ares_query_t *query, ares_status_t status,
                       ares_dns_record_t *dnsrec, ares_array_t **requeue)
+  ARES_REQUIRES(*channel->lock)
 {
   ares_metrics_record(query, server, status, dnsrec);
 
@@ -2040,6 +2047,7 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
 
 void ares_finish_query(ares_query_t *query, ares_status_t status,
                        size_t timeouts, const ares_dns_record_t *dnsrec)
+  ARES_REQUIRES(*query->channel->lock)
 {
   /* Detach from all lookup lists before the callback.  Otherwise a reentrant
    * teardown from within it -- ares_cancel(), ares_set_servers_csv(), or a new
@@ -2052,7 +2060,7 @@ void ares_finish_query(ares_query_t *query, ares_status_t status,
   ares_free_query(query);
 }
 
-void ares_free_query(ares_query_t *query)
+void ares_free_query(ares_query_t *query) ARES_REQUIRES(*query->channel->lock)
 {
   ares_detach_query(query);
   /* Zero out some important stuff, to help catch bugs */

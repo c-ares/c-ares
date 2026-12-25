@@ -72,14 +72,14 @@ struct host_query {
                                     default, file and dns respectively) */
 
   /* Search order for names */
-  ares_array_t *names;
-  size_t        next_name_idx;     /* next name index being attempted */
+  ares_array_t         *names;
+  size_t                next_name_idx; /* next name index being attempted */
 
-  struct ares_addrinfo *ai;        /* store results between lookups */
-  unsigned short        qid_a;     /* qid for A request */
-  unsigned short        qid_aaaa;  /* qid for AAAA request */
+  struct ares_addrinfo *ai;            /* store results between lookups */
+  unsigned short        qid_a;         /* qid for A request */
+  unsigned short        qid_aaaa;      /* qid for AAAA request */
 
-  size_t                remaining; /* number of DNS answers waiting for */
+  size_t                remaining;     /* number of DNS answers waiting for */
 
   /* Track nodata responses to possibly override final result */
   size_t                nodata_cnt;
@@ -514,6 +514,7 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
 
 static void terminate_retries(const struct host_query *hquery,
                               unsigned short           qid)
+  ARES_REQUIRES(*hquery->channel->lock)
 {
   unsigned short term_qid =
     (qid == hquery->qid_a) ? hquery->qid_aaaa : hquery->qid_a;
@@ -546,7 +547,7 @@ static ares_bool_t ai_has_ipv4(struct ares_addrinfo *ai)
 }
 
 static void host_callback(void *arg, ares_status_t status, size_t timeouts,
-                          const ares_dns_record_t *dnsrec)
+                          const ares_dns_record_t *dnsrec) ARES_NO_TSA
 {
   struct host_query *hquery         = (struct host_query *)arg;
   ares_status_t      addinfostatus  = ARES_SUCCESS;

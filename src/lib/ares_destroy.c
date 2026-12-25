@@ -29,6 +29,17 @@
 #include "event/ares_event.h"
 #include <assert.h>
 
+/*! Free the query lists.  Called after the channel lock is released during
+ *  teardown, when no other thread can reach the channel, which is the reverse
+ *  of what the guarded annotations on these fields assume. */
+static void ares_destroy_query_lists(ares_channel_t *channel) ARES_NO_TSA
+{
+  ares_llist_destroy(channel->all_queries);
+  ares_llist_destroy(channel->queries_being_cancelled);
+  ares_slist_destroy(channel->queries_by_timeout);
+  ares_htable_szvp_destroy(channel->queries_by_qid);
+}
+
 void ares_destroy(ares_channel_t *channel)
 {
   ares_llist_node_t *node = NULL;
@@ -128,10 +139,7 @@ void ares_destroy(ares_channel_t *channel)
 
   ares_array_destroy(channel->domains);
 
-  ares_llist_destroy(channel->all_queries);
-  ares_llist_destroy(channel->queries_being_cancelled);
-  ares_slist_destroy(channel->queries_by_timeout);
-  ares_htable_szvp_destroy(channel->queries_by_qid);
+  ares_destroy_query_lists(channel);
   ares_htable_asvp_destroy(channel->connnode_by_socket);
 
   ares_free(channel->sortlist);

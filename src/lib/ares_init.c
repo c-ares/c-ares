@@ -241,7 +241,8 @@ error:
 }
 
 int ares_init_options(ares_channel_t           **channelptr,
-                      const struct ares_options *options, int optmask)
+                      const struct ares_options *options,
+                      int                        optmask) ARES_NO_TSA
 {
   ares_channel_t *channel;
   ares_status_t   status = ARES_SUCCESS;
