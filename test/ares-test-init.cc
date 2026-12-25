@@ -734,6 +734,38 @@ TEST_F(DefaultChannelTest, SetSortlistAllocFail) {
   }
 }
 
+TEST_F(DefaultChannelTest, SetServersAtomicOnAllocFail)
+{
+  // A failed server update (e.g. OOM) must leave the previous server list and
+  // its order unchanged, matching ares_set_sortlist() semantics.
+  const char *old_csv = "1.1.1.1:53,3.3.3.3:53";
+  const char *new_csv = "3.3.3.3:53,2.2.2.2:53,1.1.1.1:53,4.4.4.4:5353";
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+  char *baseline = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, baseline);
+
+  for (int ii = 1; ii <= 60; ii++) {
+    ClearFails();
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_set_servers_ports_csv(channel_, new_csv);
+    ClearFails();
+    EXPECT_TRUE(rc == ARES_ENOMEM || rc == ARES_SUCCESS) << ii << ": " << rc;
+    char *after = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, after);
+    if (rc == ARES_ENOMEM) {
+      EXPECT_STREQ(baseline, after) << ii;
+    } else {
+      EXPECT_STREQ("3.3.3.3:53,2.2.2.2:53,1.1.1.1:53,4.4.4.4:5353", after)
+        << ii;
+    }
+    ares_free_string(after);
+  }
+  ares_free_string(baseline);
+}
+
 #ifdef USE_WINSOCK
 TEST(Init, NoLibraryInit) {
   ares_channel_t *channel = nullptr;

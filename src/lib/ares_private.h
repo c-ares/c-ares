@@ -233,8 +233,8 @@ struct ares_channeldata {
   /* Server addresses and communications state. Sorted by least consecutive
    * failures, followed by the configuration order if failures are equal. */
   ares_slist_t        *servers;
-  /*! Bumped by each ares_servers_update().  Lets the stale-server removal loop
-   *  tell that a nested reconfiguration reconciled the list underneath it. */
+  /*! Bumped by each ares_servers_update().  Lets iterators of channel->servers
+   *  tell that a reconfiguration replaced the list underneath them. */
   size_t               servers_generation;
 
   /* random state to use when generating new ids and generating retry penalties
@@ -655,6 +655,19 @@ ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
 ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
                                       const struct ares_addrinfo_hints *hints,
                                       struct ares_addrinfo             *ai);
+
+/*! SkipList comparison callback for channel->servers (configuration order
+ *  among servers with equal failure state)
+ *  \param[in] data1 First server
+ *  \param[in] data2 Second server
+ *  \return < 0 if data1 sorts before data2, > 0 if after, 0 if equal
+ */
+int ares_server_sort_cb(const void *data1, const void *data2);
+
+/*! SkipList value destructor for channel->servers
+ *  \param[in] data ares_server_t pointer to destroy
+ */
+void ares_server_destroy_cb(void *data);
 
 ares_status_t ares_servers_update(ares_channel_t *channel,
                                   ares_llist_t   *server_list,
