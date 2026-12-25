@@ -114,6 +114,36 @@ ares_bool_t ares_channel_refuses_silently(const ares_channel_t *channel)
                                                             : ARES_FALSE;
 }
 
+/* Per RFC 6761 section 6.3, localhost names must not be resolved through DNS.
+ * Check every send path here so search-list candidates, HOSTALIASES aliases and
+ * caller-built records never leak such names to a DNS server. */
+static ares_status_t ares_send_check_localhost(const ares_dns_record_t *dnsrec)
+{
+  size_t i;
+  size_t qdcount = ares_dns_record_query_cnt(dnsrec);
+
+  for (i = 0; i < qdcount; i++) {
+    const char   *name         = NULL;
+    ares_bool_t   is_localhost = ARES_FALSE;
+    ares_status_t status =
+      ares_dns_record_query_get(dnsrec, i, &name, NULL, NULL);
+
+    if (status != ARES_SUCCESS || name == NULL) {
+      continue;
+    }
+
+    status = ares_is_localhost(name, &is_localhost);
+    if (status != ARES_SUCCESS) {
+      return status;
+    }
+    if (is_localhost) {
+      return ARES_ENOTFOUND;
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_send_flags_t        flags,
                                const ares_dns_record_t *dnsrec,
@@ -148,6 +178,12 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
       channel->in_shutdown_refusal = ARES_FALSE;
     }
     return ARES_EDESTRUCTION;
+  }
+
+  status = ares_send_check_localhost(dnsrec);
+  if (status != ARES_SUCCESS) {
+    callback(arg, status, 0, NULL);
+    return status;
   }
 
   ares_tvnow(&now);
