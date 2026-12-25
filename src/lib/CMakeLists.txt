@@ -84,7 +84,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	str/ares_buf.c
 	str/ares_str.c
 	util/ares_iface_ips.c
-	util/ares_math.c
 	util/ares_rand.c
 )
 CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
