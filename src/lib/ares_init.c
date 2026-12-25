@@ -393,24 +393,32 @@ static void *ares_reinit_thread(void *arg)
 {
   ares_channel_t *channel = arg;
   ares_status_t   status;
+  ares_bool_t     again;
 
-  /* ares_init_by_sysconfig() will lock when applying the config, but not
-   * when retrieving. */
-  status = ares_init_by_sysconfig(channel);
-  if (status != ARES_SUCCESS) {
-    DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
-                   ares_strerror(status)));
-  }
+  do {
+    /* ares_init_by_sysconfig() will lock when applying the config, but not
+     * when retrieving. */
+    status = ares_init_by_sysconfig(channel);
+    if (status != ARES_SUCCESS) {
+      DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
+                     ares_strerror(status)));
+    }
 
-  ares_channel_lock(channel);
+    ares_channel_lock(channel);
 
-  /* Flush cached queries on reinit */
-  if (status == ARES_SUCCESS && channel->qcache) {
-    ares_qcache_flush(channel->qcache);
-  }
+    /* Flush cached queries on reinit */
+    if (status == ARES_SUCCESS && channel->qcache) {
+      ares_qcache_flush(channel->qcache);
+    }
 
-  channel->reinit_pending = ARES_FALSE;
-  ares_channel_unlock(channel);
+    /* If ares_reinit() was called again in the meantime, the configuration may
+     * have changed after it was read above, so go around once more.  No need to
+     * if we are shutting down. */
+    again = (channel->reinit_again && channel->sys_up) ? ARES_TRUE : ARES_FALSE;
+    channel->reinit_again   = ARES_FALSE;
+    channel->reinit_pending = again;
+    ares_channel_unlock(channel);
+  } while (again);
 
   return NULL;
 }
@@ -425,9 +433,16 @@ ares_status_t ares_reinit(ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
-  /* If a reinit is already in process, lets not do it again. Or if we are
-   * shutting down, skip. */
-  if (!channel->sys_up || channel->reinit_pending) {
+  /* If we are shutting down, skip. */
+  if (!channel->sys_up) {
+    ares_channel_unlock(channel);
+    return ARES_SUCCESS;
+  }
+
+  /* If a reinit is already in process, don't start another one, but have it
+   * read the configuration again as it may have changed since it was read. */
+  if (channel->reinit_pending) {
+    channel->reinit_again = ARES_TRUE;
     ares_channel_unlock(channel);
     return ARES_SUCCESS;
   }
