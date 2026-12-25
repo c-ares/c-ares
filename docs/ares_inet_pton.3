@@ -37,7 +37,8 @@ are set to zero, so "10.1" is 10.1.0.0.
 It returns 1 if the address was valid for the specified address family, or 0
 if the address was not parseable in the specified address family, or -1 if
 the address family is not supported (in which case errno will have been set
-to EAFNOSUPPORT).
+to EAFNOSUPPORT) or memory could not be allocated (in which case errno will
+have been set to ENOMEM).
 
 .SH SEE ALSO
 .BR ares_init (3),

@@ -30,6 +30,7 @@
 #include <climits>
 #include <clocale>
 #include <cstdint>
+#include <functional>
 #include <stdio.h>
 
 #ifdef HAVE_UNISTD_H
@@ -3572,24 +3573,46 @@ TEST_F(LibraryTest, InetPtoNTable)
   }
 }
 
-TEST_F(LibraryTest, InetPtoNNoAlloc)
+TEST_F(LibraryTest, InetPtoNAllocFail)
 {
-  struct in_addr   a4;
-  struct in6_addr  a6;
-  struct ares_addr addr;
-  size_t           len = 0;
+  static const struct {
+    int         af;
+    const char *src;
+  } cases[] = {
+    { AF_INET,  "1.2.3.4"   },
+    { AF_INET6, "::1"       },
+    { AF_INET6, "::1.2.3.4" },
+    { AF_INET6, "bogus"     },
+  };
 
-  // Parsing never allocates: with the first allocation set to fail, every
-  // form still parses.
-  SetAllocFail(1);
-  EXPECT_EQ(1, ares_inet_pton(AF_INET, "1.2.3.4", &a4));
-  EXPECT_EQ(1, ares_inet_pton(AF_INET6, "::1", &a6));
-  EXPECT_EQ(1, ares_inet_pton(AF_INET6, "2001:db8::1.2.3.4", &a6));
+  for (const auto &c : cases) {
+    unsigned char dst[16];
+    int           ret = ares_inet_pton(c.af, c.src, dst);
+
+    // Out of memory is not "not an address"
+    SetAllocFail(1);
+    errno = 0;
+    EXPECT_EQ(-1, ares_inet_pton(c.af, c.src, dst)) << c.src;
+#ifndef _WIN32
+    EXPECT_EQ(ENOMEM, errno) << c.src;
+#endif
+    // There is no second allocation
+    SetAllocFail(2);
+    EXPECT_EQ(ret, ares_inet_pton(c.af, c.src, dst)) << c.src;
+    ClearFails();
+  }
+}
+
+TEST_F(LibraryTest, DnsPtonAllocFail)
+{
+  struct ares_addr addr;
+  size_t           len = 99;
+
   memset(&addr, 0, sizeof(addr));
   addr.family = AF_UNSPEC;
-  EXPECT_NE(nullptr, ares_dns_pton("2001:db8::1", &addr, &len));
-  EXPECT_EQ(AF_INET6, addr.family);
-  EXPECT_EQ((size_t)16, len);
+  SetAllocFail(1);
+  EXPECT_EQ(nullptr, ares_dns_pton("::1", &addr, &len));
+  EXPECT_EQ((size_t)0, len);
   ClearFails();
 }
 
@@ -3835,12 +3858,168 @@ TEST_F(LibraryTest, InetNetPtoNErrno)
   EXPECT_EQ(ENOENT, errno);
 #  endif
 
-  // Parsing never allocates
+  for (const char *src : { "2001:db8::/32", "::ffff:1.2.3.4/32" }) {
+    SetAllocFail(1);
+    errno = 0;
+    EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, src, dst, 16)) << src;
+#  ifndef _WIN32
+    EXPECT_EQ(ENOMEM, errno) << src;
+#  endif
+    // There is no second allocation
+    SetAllocFail(2);
+    EXPECT_EQ(32, ares_inet_net_pton(AF_INET6, src, dst, 16)) << src;
+    ClearFails();
+  }
   SetAllocFail(1);
-  EXPECT_EQ(8, ares_inet_net_pton(AF_INET, "10/8", dst, 4));
-  EXPECT_EQ(32, ares_inet_net_pton(AF_INET6, "2001:db8::/32", dst, 16));
-  EXPECT_EQ(96, ares_inet_net_pton(AF_INET6, "::ffff:1.2.3.4/96", dst, 16));
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "10/8", dst, 4));
+#  ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#  endif
   ClearFails();
+}
+
+// Fails each allocation op makes in turn, the ones in the address parsers
+// included.  Every one must end in ARES_ENOMEM: a caller may neither ignore it
+// nor take it for "not an address".
+static void PtonCallerAllocFail(const char                           *what,
+                                const std::function<ares_status_t()> &op)
+{
+  bool done = false;
+
+  EXPECT_EQ(ARES_SUCCESS, op()) << what;
+  for (int nth = 1; nth <= 60; nth++) {
+    LibraryTest::SetAllocFail(nth);
+    ares_status_t status = op();
+    LibraryTest::ClearFails();
+    // Success means op makes fewer than nth allocations
+    done = done || status == ARES_SUCCESS;
+    EXPECT_EQ(done ? ARES_SUCCESS : ARES_ENOMEM, status) << what << " " << nth;
+  }
+}
+
+static void PtonCallerAllocFailLookup(const char *hosts)
+{
+  TempFile                   hostsfile(hosts);
+  ares_channel_t            *channel = nullptr;
+  const ares_hosts_entry_t  *entry   = nullptr;
+  struct ares_options        opts;
+  struct ares_addrinfo_hints hints;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = const_cast<char *>(hostsfile.filename());
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_flags  = ARES_AI_NOSORT | ARES_AI_NUMERICSERV;
+
+  // No name gives the loopback addresses
+  for (const char *name : { "1.2.3.4", "2001:db8::1", (const char *)nullptr }) {
+    PtonCallerAllocFail(name ? name : "no name", [&]() {
+      AddrInfoResult result;
+      ares_getaddrinfo(channel, name, "80", &hints, AddrInfoCallback, &result);
+      ares_cancel(channel);  // Should it have gone on to a DNS query
+      return (ares_status_t)result.status_;
+    });
+  }
+
+  PtonCallerAllocFail("hosts file", [&]() {
+    ares_hosts_file_destroy(channel->hf);
+    channel->hf = nullptr;
+    return ares_hosts_search_ipaddr(channel, ARES_FALSE, "2001:DB8::1", &entry);
+  });
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_hosts_search_host(channel, ARES_FALSE, "example.com", &entry));
+  for (bool localhost : { false, true }) {
+    PtonCallerAllocFail(localhost ? "localhost" : "hosts entry", [&]() {
+      struct ares_addrinfo *ai =
+        (struct ares_addrinfo *)ares_malloc_zero(sizeof(*ai));
+      if (ai == nullptr) {
+        return ARES_ENOMEM;
+      }
+      ares_status_t status =
+        localhost ? ares_addrinfo_localhost("localhost", 80, &hints, ai)
+                  : ares_hosts_entry_to_addrinfo(entry, "example.com",
+                                                 AF_UNSPEC, 80, ARES_TRUE, ai);
+      ares_freeaddrinfo(ai);
+      return status;
+    });
+  }
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, PtonCallerAllocFailLookup)
+{
+  // With one address the search that follows reading the file is still within
+  // the allocations that can be failed.  An entry needs two to lose one.
+  PtonCallerAllocFailLookup("2001:db8::1 example.com\n");
+  PtonCallerAllocFailLookup("1.2.3.4 example.com\n2001:db8::1 example.com\n");
+}
+
+TEST_F(LibraryTest, HostsAddrInfoOneFamily)
+{
+  TempFile        hostsfile("1.2.3.4 example.com\n2001:db8::1 example.com\n");
+  ares_channel_t *channel = nullptr;
+  struct ares_options        opts;
+  struct ares_addrinfo_hints hints;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = const_cast<char *>(hostsfile.filename());
+  opts.lookups    = const_cast<char *>("f");
+  EXPECT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
+  memset(&hints, 0, sizeof(hints));
+  // The address of the other family, first or last, is just skipped
+  for (int family : { AF_INET, AF_INET6 }) {
+    AddrInfoResult result;
+    hints.ai_family = family;
+    ares_getaddrinfo(channel, "example.com", nullptr, &hints, AddrInfoCallback,
+                     &result);
+    EXPECT_EQ(ARES_SUCCESS, result.status_) << family;
+  }
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, PtonCallerAllocFailConfig)
+{
+  ares_channel_t *channel = nullptr;
+
+  PtonCallerAllocFail("sortlist", []() {
+    struct apattern *sortlist = nullptr;
+    size_t           nsort    = 0;
+    ares_status_t    status   = ares_parse_sortlist(
+      &sortlist, &nsort, "130.155.160.0/255.255.240.0 2001:db8::/32");
+    ares_free(sortlist);
+    return status;
+  });
+
+  // As from resolv.conf, where an invalid server is ignored
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  PtonCallerAllocFail("servers", [&]() {
+    ares_llist_t *servers = nullptr;
+    ares_status_t status  = ares_sconfig_append_fromstr(
+      channel, &servers, "1.2.3.4:53,[2001:db8::1]:53,dns://5.6.7.8:5353",
+      ARES_TRUE);
+    ares_llist_destroy(servers);
+    return status;
+  });
+  ares_destroy(channel);
+
+  // Parsing normalizes the host, writing puts [ ] around an IPv6 address
+  PtonCallerAllocFail("uri", []() {
+    ares_uri_t   *uri    = nullptr;
+    char         *out    = nullptr;
+    ares_status_t status = ares_uri_parse(&uri, "dns://[2001:DB8::1]:53");
+    if (status == ARES_SUCCESS) {
+      status = ares_uri_write(&out, uri);
+    }
+    ares_free(out);
+    ares_uri_destroy(uri);
+    return status;
+  });
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
@@ -7140,83 +7319,6 @@ TEST_F(LibraryTest, BufParseEmptyDnsBinstrAllocFail)
   ares_buf_destroy(buf);
 }
 
-TEST_F(LibraryTest, BufInitConst)
-{
-  static const unsigned char data[] = { 'a', 'b', 'c' };
-  ares_buf_t                 buf;
-  ares_buf_t                 empty;
-  unsigned char              c   = 0;
-  size_t                     len = 0;
-
-  // Nothing allocates
-  SetAllocFail(1);
-
-  ares_buf_init_const(&buf, data, sizeof(data));
-  EXPECT_EQ((size_t)3, ares_buf_len(&buf));
-  ares_buf_tag(&buf);
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(&buf, &c, 1));
-  EXPECT_EQ('a', c);
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_tag_rollback(&buf));
-  EXPECT_EQ((size_t)3, ares_buf_len(&buf));
-  EXPECT_EQ(data, ares_buf_peek(&buf, &len));
-  EXPECT_EQ((size_t)3, len);
-  // Read only
-  EXPECT_EQ(ARES_EFORMERR, ares_buf_append_byte(&buf, 'd'));
-  EXPECT_EQ((size_t)3, ares_buf_len(&buf));
-
-  ares_buf_init_const(&empty, nullptr, 0);
-  EXPECT_EQ((size_t)0, ares_buf_len(&empty));
-  EXPECT_EQ(ARES_EBADRESP, ares_buf_peek_byte(&empty, &c));
-  EXPECT_EQ(ARES_EFORMERR, ares_buf_append_byte(&empty, 'd'));
-
-  ClearFails();
-}
-
-TEST_F(LibraryTest, BufInitFixed)
-{
-  unsigned char mem[5] = { 0xA5, 0xA5, 0xA5, 0xA5, 0xA5 };
-  unsigned char out[4];
-  ares_buf_t    buf;
-  ares_buf_t    none;
-  size_t        len = 0;
-
-  // Nothing allocates
-  SetAllocFail(1);
-
-  ares_buf_init_fixed(&buf, mem, 4);
-  EXPECT_EQ((size_t)0, ares_buf_len(&buf));
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_be16(&buf, 0x0102));
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(&buf, 3));
-  // Too big for the remaining byte: nothing is written
-  EXPECT_EQ(ARES_ENOMEM,
-            ares_buf_append(&buf, (const unsigned char *)"\x04\x05", 2));
-  EXPECT_EQ((size_t)3, ares_buf_len(&buf));
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_byte(&buf, 4));
-  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, 5));
-  EXPECT_EQ(1, mem[0]);
-  EXPECT_EQ(2, mem[1]);
-  EXPECT_EQ(3, mem[2]);
-  EXPECT_EQ(4, mem[3]);
-  EXPECT_EQ(0xA5, mem[4]);  // Never past mem_len
-
-  // Consumed data is not moved, appends still fail once mem is full
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(&buf, 2));
-  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&buf, 5));
-  EXPECT_EQ(1, mem[0]);
-  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(&buf, out, 2));
-  EXPECT_EQ(3, out[0]);
-  EXPECT_EQ(4, out[1]);
-
-  // Caller memory is never handed out
-  EXPECT_EQ(nullptr, ares_buf_finish_bin(&buf, &len));
-
-  ares_buf_init_fixed(&none, nullptr, 0);
-  EXPECT_EQ(ARES_ENOMEM, ares_buf_append_byte(&none, 1));
-  EXPECT_EQ((size_t)0, ares_buf_len(&none));
-
-  ClearFails();
-}
-
 TEST_F(LibraryTest, BufFetchNumDec)
 {
   static const struct {
@@ -7245,16 +7347,17 @@ TEST_F(LibraryTest, BufFetchNumDec)
   };
 
   for (const auto &c : cases) {
-    ares_buf_t buf;
-    size_t     num = 12345;
+    ares_buf_t *buf = ares_buf_create();
+    size_t      num = 12345;
 
     if (sizeof(size_t) < 8 && std::string(c.in).size() >= 20) {
       continue;
     }
-    ares_buf_init_const(&buf, (const unsigned char *)c.in, strlen(c.in));
-    EXPECT_EQ(c.status, ares_buf_fetch_num_dec(&buf, c.max, &num)) << c.in;
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, c.in));
+    EXPECT_EQ(c.status, ares_buf_fetch_num_dec(buf, c.max, &num)) << c.in;
     EXPECT_EQ(c.status == ARES_SUCCESS ? c.num : (size_t)12345, num) << c.in;
-    EXPECT_EQ(c.left, ares_buf_len(&buf)) << c.in;
+    EXPECT_EQ(c.left, ares_buf_len(buf)) << c.in;
+    ares_buf_destroy(buf);
   }
 
   EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_dec(nullptr, 1, nullptr));
@@ -7286,23 +7389,24 @@ TEST_F(LibraryTest, BufFetchNumHex)
   };
 
   for (const auto &c : cases) {
-    ares_buf_t buf;
-    size_t     num = 12345;
+    ares_buf_t *buf = ares_buf_create();
+    size_t      num = 12345;
 
-    ares_buf_init_const(&buf, (const unsigned char *)c.in, strlen(c.in));
-    EXPECT_EQ(c.status, ares_buf_fetch_num_hex(&buf, c.max_len, &num)) << c.in;
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, c.in));
+    EXPECT_EQ(c.status, ares_buf_fetch_num_hex(buf, c.max_len, &num)) << c.in;
     EXPECT_EQ(c.status == ARES_SUCCESS ? c.num : (size_t)12345, num) << c.in;
-    EXPECT_EQ(c.left, ares_buf_len(&buf)) << c.in;
+    EXPECT_EQ(c.left, ares_buf_len(buf)) << c.in;
+    ares_buf_destroy(buf);
   }
 
-  ares_buf_t buf;
-  size_t     num = 0;
-  ares_buf_init_const(&buf, (const unsigned char *)"1", 1);
-  EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_hex(&buf, 0, &num));
+  ares_buf_t *buf = ares_buf_create_const((const unsigned char *)"1", 1);
+  size_t      num = 0;
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_hex(buf, 0, &num));
   EXPECT_EQ(ARES_EFORMERR,
-            ares_buf_fetch_num_hex(&buf, sizeof(size_t) * 2 + 1, &num));
+            ares_buf_fetch_num_hex(buf, sizeof(size_t) * 2 + 1, &num));
   EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_hex(nullptr, 4, nullptr));
-  EXPECT_EQ((size_t)1, ares_buf_len(&buf));
+  EXPECT_EQ((size_t)1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
 }
 
 TEST_F(LibraryTest, BufParseEmptyDnsBinstr)

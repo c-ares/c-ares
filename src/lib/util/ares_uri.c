@@ -433,7 +433,6 @@ const char *ares_uri_get_password(const ares_uri_t *uri)
 ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
 {
   struct ares_addr addr;
-  size_t           addrlen;
   size_t           host_len;
   char             hoststr[256];
   ares_buf_t      *hostbuf   = NULL;
@@ -480,7 +479,11 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
   /* If its an IP address, normalize it */
   memset(&addr, 0, sizeof(addr));
   addr.family = AF_UNSPEC;
-  if (ares_dns_pton(hoststr, &addr, &addrlen) != NULL) {
+  status      = ares_addr_pton(hoststr, &addr);
+  if (status == ARES_ENOMEM) {
+    goto done;
+  }
+  if (status == ARES_SUCCESS) {
     char ipaddr[INET6_ADDRSTRLEN];
     ares_inet_ntop(addr.family, &addr.addr, ipaddr, sizeof(ipaddr));
     /* Only IPv6 is allowed to have a scope */
@@ -533,6 +536,7 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
   }
 
   ares_strcpy(uri->host, host, sizeof(uri->host));
+  status = ARES_SUCCESS;
 
 done:
   ares_buf_destroy(hostbuf);
@@ -897,10 +901,13 @@ static ares_status_t ares_uri_write_authority(const ares_uri_t *uri,
   } else {
     /* Parse the host to see if it is an ipv6 address */
     struct ares_addr addr;
-    size_t           addrlen;
     memset(&addr, 0, sizeof(addr));
     addr.family = AF_INET6;
-    if (ares_dns_pton(uri->host, &addr, &addrlen) != NULL) {
+    status      = ares_addr_pton(uri->host, &addr);
+    if (status == ARES_ENOMEM) {
+      return status;
+    }
+    if (status == ARES_SUCCESS) {
       is_ipv6 = ARES_TRUE;
     }
   }

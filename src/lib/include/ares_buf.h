@@ -45,25 +45,9 @@
  *
  * @{
  */
-/*! Buffer object.  The members are private to ares_buf.c and must not be
- *  used directly; the structure is only visible so that a buffer can live on
- *  the stack, see ares_buf_init_const() and ares_buf_init_fixed(). */
-struct ares_buf {
-  const unsigned char *data;          /*!< pointer to start of data buffer */
-  size_t               data_len;      /*!< total size of data in buffer */
+struct ares_buf;
 
-  unsigned char       *alloc_buf;     /*!< Pointer to allocated data buffer,
-                                       *   not used for const buffers */
-  size_t               alloc_buf_len; /*!< Size of allocated data buffer */
-
-  size_t               offset;        /*!< Current working offset in buffer */
-  size_t               tag_offset;    /*!< Tagged offset in buffer. Uses
-                                       *   SIZE_MAX if not set. */
-  ares_bool_t          fixed;         /*!< alloc_buf is caller memory that is
-                                       *   never grown or freed */
-};
-
-/*! Buffer object, see struct ares_buf */
+/*! Opaque data type for generic hash table implementation */
 typedef struct ares_buf ares_buf_t;
 
 /*! Create a new buffer object that dynamically allocates buffers for data.
@@ -83,36 +67,6 @@ CARES_EXTERN ares_buf_t *ares_buf_create(void);
  */
 CARES_EXTERN ares_buf_t *ares_buf_create_const(const unsigned char *data,
                                                size_t               data_len);
-
-/*! Initialize a caller-owned buffer object, typically on the stack, to parse
- *  user-provided data.  Like ares_buf_create_const() the data is not copied
- *  and cannot be appended to, but nothing is allocated, so this cannot fail.
- *  The object needs no cleanup and must not be passed to ares_buf_destroy(),
- *  ares_buf_finish_bin() or ares_buf_finish_str().
- *
- *  \param[out] buf      Buffer object to initialize, must not be NULL.
- *  \param[in]  data     Data to provide to buffer, may be NULL only if
- *                       data_len is 0.
- *  \param[in]  data_len Size of buffer provided, may be 0.
- */
-CARES_EXTERN void ares_buf_init_const(ares_buf_t          *buf,
-                                      const unsigned char *data,
-                                      size_t               data_len);
-
-/*! Initialize a caller-owned buffer object, typically on the stack, that
- *  writes into caller-provided memory of a fixed size.  Appended bytes are
- *  stored at mem[0], mem[1], ... in order (consumed data is never moved), and
- *  an append fails with ARES_ENOMEM if it would exceed mem_len bytes; mem is
- *  never reallocated or freed, and nothing is allocated.  The
- *  object needs no cleanup and must not be passed to ares_buf_destroy(),
- *  ares_buf_finish_bin() or ares_buf_finish_str().
- *
- *  \param[out] buf      Buffer object to initialize, must not be NULL.
- *  \param[in]  mem      Memory to write to, may be NULL only if mem_len is 0.
- *  \param[in]  mem_len  Size of mem in bytes.
- */
-CARES_EXTERN void ares_buf_init_fixed(ares_buf_t *buf, unsigned char *mem,
-                                      size_t mem_len);
 
 
 /*! Destroy an initialized buffer object.
