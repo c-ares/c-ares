@@ -292,7 +292,7 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
 
   /* Tabs separate entries too: LOCALDOMAIN doesn't go through the resolv.conf
    * line handling that converts tabs, and glibc splits it on space or tab. */
-  status = ares_strsplit_array(str, ", \t", &domains);
+  status = ares_array_strsplit(str, ", \t", &domains);
   if (status != ARES_SUCCESS) {
     return status;
   }

@@ -207,7 +207,7 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
 
     dot = strchr(hostname, '.');
     if (dot) {
-      rc = ares_str_array_append(&channel->domains, dot + 1);
+      rc = ares_array_append_str(&channel->domains, dot + 1);
       if (rc != ARES_SUCCESS) {
         goto error;
       }

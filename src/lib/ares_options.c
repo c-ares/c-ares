@@ -164,7 +164,7 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
 
       for (i = 0; i < ndomains; i++) {
         options->domains[i] =
-          ares_strdup(ares_str_array_at(channel->domains, i));
+          ares_strdup(ares_array_at_str(channel->domains, i));
         if (!options->domains[i]) {
           options->ndomains = (int)i;
           return ARES_ENOMEM;
@@ -425,7 +425,7 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
     }
     for (i = 0; i < ndomains; i++) {
       ares_status_t status =
-        ares_str_array_append(&channel->domains, options->domains[i]);
+        ares_array_append_str(&channel->domains, options->domains[i]);
       if (status != ARES_SUCCESS) {
         return status;
       }
