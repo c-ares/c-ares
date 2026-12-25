@@ -1261,6 +1261,75 @@ TEST_P(CacheQueriesTest, ReentrantFlushInCallbackNoUseAfterFree) {
   EXPECT_EQ((size_t)1, data.ancount);
 }
 
+/* With every query ID held by an outstanding query, a cache hit is still
+ * answered; only a request that needs the network fails with ARES_ENOMEM. */
+TEST_P(CacheQueriesTest, QueryIdExhaustionCacheHit)
+{
+  const size_t             max_queries = 65536;
+  std::vector<QueryResult> pending(max_queries);
+  ares_socket_functions    sock_funcs = {};
+  unsigned short           qid        = 0;
+
+  DNSPacket                rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("cached.example", T_A))
+    .add_answer(new DNSARR("cached.example", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("cached.example", T_A))
+    .WillOnce(SetReply(&server_, &rsp));
+  EXPECT_CALL(server_, OnRequest("pending.example", T_A)).Times(0);
+  EXPECT_CALL(server_, OnRequest("uncached.example", T_A)).Times(0);
+
+  /* Populate the cache. */
+  QueryResult first;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "cached.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &first, nullptr));
+  Process();
+  EXPECT_TRUE(first.done_);
+  EXPECT_EQ(ARES_SUCCESS, first.status_);
+
+  /* Leave the event loop idle so all queries remain outstanding. */
+  sock_funcs.asendv = QueryIdExhaustionSendv;
+  ares_set_socket_functions(channel_, &sock_funcs, nullptr);
+  for (size_t i = 0; i < max_queries; i++) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "pending.example", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &pending[i],
+                                nullptr));
+  }
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  QueryResult hit;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "cached.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &hit, &qid));
+  EXPECT_TRUE(hit.done_);
+  EXPECT_EQ(ARES_SUCCESS, hit.status_);
+  ASSERT_NE(nullptr, hit.dnsrec_.dnsrec_);
+  EXPECT_EQ(qid, ares_dns_record_get_id(hit.dnsrec_.dnsrec_));
+  EXPECT_EQ((size_t)1,
+            ares_dns_record_rr_cnt(hit.dnsrec_.dnsrec_, ARES_SECTION_ANSWER));
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  QueryResult miss;
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_query_dnsrec(channel_, "uncached.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &miss, nullptr));
+  EXPECT_TRUE(miss.done_);
+  EXPECT_EQ(ARES_ENOMEM, miss.status_);
+  EXPECT_EQ(nullptr, miss.dnsrec_.dnsrec_);
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  ares_cancel(channel_);
+  ares_set_socket_functions(channel_, nullptr, nullptr);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
+  for (size_t i = 0; i < max_queries; i++) {
+    EXPECT_TRUE(pending[i].done_);
+    EXPECT_EQ(ARES_ECANCELLED, pending[i].status_);
+  }
+}
+
 // The cache key covered the question and a couple of header flags but ignored
 // the request's OPT record entirely, so two requests differing only in their
 // EDNS options collided.  An answer obtained under one set of options is not
@@ -8388,7 +8457,7 @@ class ServerRecoveryMultiMockTest
 TEST_P(ServerRecoveryMultiMockTest, ProbeAfterQueryIdExhaustion)
 {
   if (GetParam().second) {
-    GTEST_SKIP() << "UDP send failure is synchronous.";
+    GTEST_SKIP() << "Saturation relies on the UDP send override.";
   }
 
   const size_t             max_queries = 65536;
