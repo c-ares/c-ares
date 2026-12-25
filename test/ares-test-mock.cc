@@ -2245,6 +2245,49 @@ TEST_P(MockUDPChannelTest, RetryWithoutEDNSNonCompliant) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+class MockOnionSearchTest
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<int> {
+ public:
+  MockOnionSearchTest()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_DOMAINS)
+  {
+  }
+
+  static struct ares_options* FillOptions(struct ares_options* opts)
+  {
+    static char  domain[]  = "onion";
+    static char* domains[] = { domain };
+    memset(opts, 0, sizeof(*opts));
+    opts->ndomains = 1;
+    opts->domains  = domains;
+    return opts;
+  }
+
+ private:
+  struct ares_options opts_;
+};
+
+// A search suffix must not turn a short name into a .onion name that is sent
+// to the DNS server (RFC 7686).
+TEST_P(MockOnionSearchTest, SearchSuffixOnionNotSent)
+{
+  DNSPacket bare_nx;
+  bare_nx.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("secret", T_A));
+  EXPECT_CALL(server_, OnRequest("secret", T_A))
+    .Times(1)
+    .WillOnce(SetReply(&server_, &bare_nx));
+  EXPECT_CALL(server_, OnRequest("secret.onion", T_A)).Times(0);
+
+  SearchResult result;
+  ares_search(channel_, "secret", C_IN, T_A, SearchCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
 TEST_P(MockChannelTest, SearchDomains) {
   DNSPacket nofirst;
   nofirst.set_response().set_aa().set_rcode(NXDOMAIN)
@@ -8576,6 +8619,9 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, ContainedMockChannelSysConfig, ::testi
 #endif
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPChannelTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockOnionSearchTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRetryDepthChannelTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 
