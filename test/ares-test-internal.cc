@@ -3266,6 +3266,59 @@ TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
 }
 #  endif
 
+#  if defined(HAVE_PIPE) && defined(CARES_THREADS) && !defined(_WIN32)
+TEST_F(LibraryTest, EventWaitAllocFailNoBlock)
+{
+  static const ares_event_sys_t * const backends[] = {
+#    ifdef HAVE_POLL
+    &ares_evsys_poll,
+#    endif
+    &ares_evsys_select
+  };
+  int                 fds[2];
+  ares_event_thread_t e;
+  ares_event_t        ev;
+  int                 fail;
+
+  ASSERT_EQ(0, pipe(fds));
+
+  memset(&e, 0, sizeof(e));
+  memset(&ev, 0, sizeof(ev));
+  e.ev_sock_handles = ares_htable_asvp_create(NULL);
+  ASSERT_NE(nullptr, e.ev_sock_handles);
+
+  ev.fd    = fds[0];
+  ev.flags = ARES_EVENT_FLAG_READ;
+  ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
+
+  /* There is data to read, so only a wait that left out the pipe because it
+   * couldn't allocate the list of sockets would last until the timeout. */
+  ASSERT_EQ(1, write(fds[1], "x", 1));
+
+  for (const ares_event_sys_t *sys : backends) {
+    SCOPED_TRACE(sys->name);
+    for (fail = 1; fail <= 4; fail++) {
+      ares_timeval_t start;
+      ares_timeval_t stop;
+      ares_timeval_t diff;
+
+      SCOPED_TRACE(fail);
+      ares_tvnow(&start);
+      SetAllocFail(fail);
+      sys->wait(&e, 5000);
+      ClearFails();
+      ares_tvnow(&stop);
+      ares_timeval_diff(&diff, &start, &stop);
+      EXPECT_LT(diff.sec, 4);
+    }
+  }
+
+  ares_htable_asvp_destroy(e.ev_sock_handles);
+  close(fds[0]);
+  close(fds[1]);
+}
+#  endif
+
 #  ifndef WIN32
 TEST_F(LibraryTest, HostAliasIgnoredWithNoEnv)
 {
