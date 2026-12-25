@@ -734,6 +734,31 @@ TEST_F(DefaultChannelTest, SetSortlistAllocFail) {
   }
 }
 
+TEST_F(DefaultChannelTest, SetServersCsvUriAllocFail)
+{
+  // Valid dns:// server URIs must report ARES_ENOMEM on allocation failure,
+  // never ARES_EBADSTR, and must not partially apply a failed update.
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, "1.1.1.1:53"));
+
+  for (int ii = 1; ii <= 25; ii++) {
+    char *before = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, before);
+    ClearFails();
+    SetAllocFail(ii);
+    int rc =
+      ares_set_servers_ports_csv(channel_, "dns://8.8.8.8:53?tcpport=5353");
+    ClearFails();
+    EXPECT_TRUE(rc == ARES_ENOMEM || rc == ARES_SUCCESS) << ii << ": " << rc;
+    if (rc == ARES_ENOMEM) {
+      char *after = ares_get_servers_csv(channel_);
+      ASSERT_NE(nullptr, after);
+      EXPECT_STREQ(before, after) << ii;
+      ares_free_string(after);
+    }
+    ares_free_string(before);
+  }
+}
+
 #ifdef USE_WINSOCK
 TEST(Init, NoLibraryInit) {
   ares_channel_t *channel = nullptr;
