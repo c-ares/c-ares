@@ -1216,6 +1216,7 @@ TEST_F(LibraryTest, URI) {
   EXPECT_NE(ARES_SUCCESS, ares_uri_set_query_key(NULL, NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_del_query_key(NULL, NULL));
   EXPECT_EQ(nullptr, ares_uri_get_query_key(NULL, NULL));
+  EXPECT_FALSE(ares_uri_has_query_key(nullptr, "domain"));
   EXPECT_EQ(nullptr, ares_uri_get_query_keys(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_uri_set_fragment(NULL, NULL));
   EXPECT_EQ(nullptr, ares_uri_get_fragment(NULL));

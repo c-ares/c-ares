@@ -185,6 +185,26 @@ TEST_F(DefaultChannelTest, SetServersCSV) {
   EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel_, "2.3.4.5,1.2.3.4:Z,3.4.5.6"));
 }
 
+TEST_F(DefaultChannelTest, SetServersCSVRejectsDomain)
+{
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, "dns://192.0.2.10?tcpport=1153"));
+  const auto before = GetNameServers(channel_);
+
+  for (const char *csv :
+       { "dns://192.0.2.1?domain=vpn.test",
+         "192.0.2.2,dns://[2001:db8::1]?tcpport=54&domain=vpn.test",
+         "dns://192.0.2.1?domain", "dns://192.0.2.1?domain=",
+         "dns://192.0.2.1?DOMAIN=vpn.test", "dns://192.0.2.1?%64omain=vpn.test",
+         "dns://192.0.2.1?domain=vpn.test&domain" }) {
+    SCOPED_TRACE(csv);
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel_, csv));
+    EXPECT_EQ(before, GetNameServers(channel_));
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_ports_csv(channel_, csv));
+    EXPECT_EQ(before, GetNameServers(channel_));
+  }
+}
+
 TEST_F(DefaultChannelTest, TimeoutValue) {
   struct timeval tinfo;
   tinfo.tv_sec = 0;

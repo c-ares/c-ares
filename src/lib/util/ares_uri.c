@@ -740,6 +740,14 @@ const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key)
   return ares_htable_dict_get_direct(uri->query, key);
 }
 
+ares_bool_t ares_uri_has_query_key(const ares_uri_t *uri, const char *key)
+{
+  if (uri == NULL || ares_strlen(key) == 0) {
+    return ARES_FALSE;
+  }
+  return ares_htable_dict_get(uri->query, key, NULL);
+}
+
 char **ares_uri_get_query_keys(const ares_uri_t *uri, size_t *num)
 {
   if (uri == NULL || num == NULL) {
