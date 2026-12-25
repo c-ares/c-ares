@@ -3010,6 +3010,48 @@ TEST_F(LibraryTest, QcacheKeyDistinguishesQuestions) {
   }
 }
 
+static std::string CalcSingleQueryCacheKey(const char *name)
+{
+  ares_dns_record_t *req = nullptr;
+  char              *key = nullptr;
+  std::string        out;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&req, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_add(req, name, ARES_REC_TYPE_A,
+                                                    ARES_CLASS_IN));
+  key = ares_qcache_calc_key(req);
+  EXPECT_NE(nullptr, key);
+  if (key != nullptr) {
+    out = key;
+  }
+  ares_free_string(key);
+  ares_dns_record_destroy(req);
+  return out;
+}
+
+TEST_F(LibraryTest, QcacheKeyEscapedTrailingDot)
+{
+  /* Ordinary root dot is stripped. */
+  EXPECT_EQ(CalcSingleQueryCacheKey("example.com"),
+            CalcSingleQueryCacheKey("example.com."));
+
+  /* Escaped trailing dot is part of the label ("a."), not a root dot; the
+   * root-qualified spelling "a\.." strips only the final unescaped dot. */
+  EXPECT_EQ(CalcSingleQueryCacheKey("a\\."), CalcSingleQueryCacheKey("a\\.."));
+
+  /* Escaped backslash followed by an unescaped root dot strips the root dot. */
+  EXPECT_EQ(CalcSingleQueryCacheKey("a\\\\"),
+            CalcSingleQueryCacheKey("a\\\\."));
+
+  /* Single-label "." ("\\." / "\\..") must match itself and remain distinct
+   * from the root name ("." / ""). */
+  EXPECT_EQ(CalcSingleQueryCacheKey("\\."), CalcSingleQueryCacheKey("\\.."));
+  EXPECT_EQ(CalcSingleQueryCacheKey(""), CalcSingleQueryCacheKey("."));
+  EXPECT_NE(CalcSingleQueryCacheKey("\\."), CalcSingleQueryCacheKey("."));
+}
+
 #if !defined(_WIN32) && defined(HAVE_UNISTD_H)
 /* A child created by fork() holds a copy of the parent's random byte cache,
  * exactly like a process restored from a snapshot.  Without a reinit, both

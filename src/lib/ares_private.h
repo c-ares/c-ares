@@ -394,6 +394,11 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
                                   ares_server_t *server);
 
+/*! Count unescaped label-separator dots in a presentation-format domain name
+ *  (RFC 1035 section 5.1) and optionally report whether it ends in an unescaped
+ *  trailing root '.'. */
+size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute);
+
 /*! Count the number of labels (dots+1) in a domain */
 size_t ares_name_label_cnt(const char *name);
 
