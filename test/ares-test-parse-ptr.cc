@@ -232,6 +232,18 @@ TEST_F(LibraryTest, ParsePtrReplyErrors) {
   // Negative Length
   EXPECT_EQ(ARES_EBADRESP, ares_parse_ptr_reply(data.data(), -1,
                                                 addrv4, sizeof(addrv4), AF_INET, &host));
+
+  // A malformed reply must clear a stale host pointer on failure.
+  host = reinterpret_cast<struct hostent *>(0x1);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_ptr_reply(data.data(), 1, addrv4, sizeof(addrv4),
+                                 AF_INET, &host));
+  EXPECT_EQ(nullptr, host);
+
+  // A NULL host output pointer is rejected.
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_parse_ptr_reply(data.data(), 1, addrv4, sizeof(addrv4),
+                                 AF_INET, nullptr));
 }
 
 TEST_F(LibraryTest, ParsePtrReplyAllocFailSome) {
