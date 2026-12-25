@@ -45,14 +45,9 @@
 
 #include "ares_inet_net_pton.h"
 
-static void sort_addresses(const struct hostent  *host,
-                           const struct apattern *sortlist, size_t nsort);
-static void sort6_addresses(const struct hostent  *host,
-                            const struct apattern *sortlist, size_t nsort);
-static size_t get_address_index(const struct in_addr  *addr,
-                                const struct apattern *sortlist, size_t nsort);
-static size_t get6_address_index(const struct ares_in6_addr *addr,
-                                 const struct apattern *sortlist, size_t nsort);
+static ares_status_t sort_addrinfo_nodes(struct ares_addrinfo  *result,
+                                         const struct apattern *sortlist,
+                                         size_t                 nsort);
 
 struct host_query {
   ares_host_callback callback;
@@ -66,6 +61,13 @@ static void ares_gethostbyname_callback(void *arg, int status, int timeouts,
   struct hostent    *hostent  = NULL;
   struct host_query *ghbn_arg = arg;
 
+  if (status == ARES_SUCCESS && ghbn_arg->channel->nsort &&
+      ghbn_arg->channel->sortlist != NULL && result != NULL &&
+      result->nodes != NULL) {
+    sort_addrinfo_nodes(result, ghbn_arg->channel->sortlist,
+                        ghbn_arg->channel->nsort);
+  }
+
   if (status == ARES_SUCCESS) {
     status = (int)ares_addrinfo2hostent(result, AF_UNSPEC, &hostent);
   }
@@ -76,17 +78,6 @@ static void ares_gethostbyname_callback(void *arg, int status, int timeouts,
   if (status == ARES_SUCCESS && hostent &&
       (!hostent->h_addr_list || !hostent->h_addr_list[0])) {
     status = ARES_ENODATA;
-  }
-
-  if (status == ARES_SUCCESS && ghbn_arg->channel->nsort && hostent) {
-    if (hostent->h_addrtype == AF_INET6) {
-      sort6_addresses(hostent, ghbn_arg->channel->sortlist,
-                      ghbn_arg->channel->nsort);
-    }
-    if (hostent->h_addrtype == AF_INET) {
-      sort_addresses(hostent, ghbn_arg->channel->sortlist,
-                     ghbn_arg->channel->nsort);
-    }
   }
 
   ghbn_arg->callback(ghbn_arg->arg, status, timeouts, hostent);
@@ -138,125 +129,235 @@ void ares_gethostbyname(ares_channel_t *channel, const char *name, int family,
                    ghbn_arg);
 }
 
-static void sort_addresses(const struct hostent  *host,
-                           const struct apattern *sortlist, size_t nsort)
-{
-  struct in_addr a1;
-  struct in_addr a2;
-  int            i1;
-  int            i2;
-  size_t         ind1;
-  size_t         ind2;
+struct sortlist_elem {
+  struct ares_addrinfo_node *node;
+  size_t                     sort_idx;
+  size_t                     orig_idx;
+};
 
-  /* This is a simple insertion sort, not optimized at all.  i1 walks
-   * through the address list, with the loop invariant that everything
-   * to the left of i1 is sorted.  In the loop body, the value at i1 is moved
-   * back through the list (via i2) until it is in sorted order.
-   *
-   * The IPs are sorted in ascending order of corresponding sortlist
-   * indices, with those that don't match the subnets in the sortlist
-   * coming last.  There is no particular order amongst IPs that tie
-   * in this sorting scheme.
-   */
-  for (i1 = 0; host->h_addr_list[i1]; i1++) {
-    memcpy(&a1, host->h_addr_list[i1], sizeof(struct in_addr));
-    ind1 = get_address_index(&a1, sortlist, nsort);
-    for (i2 = i1 - 1; i2 >= 0; i2--) {
-      memcpy(&a2, host->h_addr_list[i2], sizeof(struct in_addr));
-      ind2 = get_address_index(&a2, sortlist, nsort);
-      if (ind2 <= ind1) {
-        break;
-      }
-      memcpy(host->h_addr_list[i2 + 1], &a2, sizeof(struct in_addr));
-    }
-    memcpy(host->h_addr_list[i2 + 1], &a1, sizeof(struct in_addr));
+static int sortlist_elem_cmp(const void *arg1, const void *arg2)
+{
+  const struct sortlist_elem *elem1 = arg1;
+  const struct sortlist_elem *elem2 = arg2;
+
+  if (elem1->sort_idx < elem2->sort_idx) {
+    return -1;
   }
+  if (elem1->sort_idx > elem2->sort_idx) {
+    return 1;
+  }
+  if (elem1->orig_idx < elem2->orig_idx) {
+    return -1;
+  }
+  if (elem1->orig_idx > elem2->orig_idx) {
+    return 1;
+  }
+  return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
 }
 
 /* Find the first entry in sortlist which matches addr.  Return nsort
  * if none of them match.
  */
-static size_t get_address_index(const struct in_addr  *addr,
-                                const struct apattern *sortlist, size_t nsort)
+static size_t sortlist_find_index(const struct ares_addr *addr,
+                                  ares_buf_t *patbuf, size_t nsort)
 {
-  size_t           i;
-  struct ares_addr aaddr;
+  size_t i;
 
-  memset(&aaddr, 0, sizeof(aaddr));
-  aaddr.family = AF_INET;
-  memcpy(&aaddr.addr.addr4, addr, 4);
+  if (ares_buf_set_position(patbuf, 0) != ARES_SUCCESS) {
+    return nsort; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
   for (i = 0; i < nsort; i++) {
-    if (sortlist[i].addr.family != AF_INET) {
+    struct apattern pat;
+
+    if (ares_buf_fetch_bytes(patbuf, (unsigned char *)&pat, sizeof(pat)) !=
+        ARES_SUCCESS) {
+      break; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    if (pat.addr.family != addr->family) {
       continue;
     }
 
-    if (ares_subnet_match(&aaddr, &sortlist[i].addr, sortlist[i].mask)) {
-      break;
+    if (ares_subnet_match(addr, &pat.addr, pat.mask)) {
+      return i;
     }
   }
 
-  return i;
+  return nsort;
 }
 
-static void sort6_addresses(const struct hostent  *host,
-                            const struct apattern *sortlist, size_t nsort)
+static ares_bool_t
+  addrinfo_node_to_ares_addr(const struct ares_addrinfo_node *node,
+                             struct ares_addr                *aaddr)
 {
-  struct ares_in6_addr a1;
-  struct ares_in6_addr a2;
-  int                  i1;
-  int                  i2;
-  size_t               ind1;
-  size_t               ind2;
+  memset(aaddr, 0, sizeof(*aaddr));
 
-  /* This is a simple insertion sort, not optimized at all.  i1 walks
-   * through the address list, with the loop invariant that everything
-   * to the left of i1 is sorted.  In the loop body, the value at i1 is moved
-   * back through the list (via i2) until it is in sorted order.
-   *
-   * The IPv6s are sorted in ascending order of corresponding sortlist
-   * indices, with those that don't match the subnets in the sortlist
-   * coming last.  There is no particular order amongst IPs that tie
-   * in this sorting scheme.
-   */
-  for (i1 = 0; host->h_addr_list[i1]; i1++) {
-    memcpy(&a1, host->h_addr_list[i1], sizeof(struct ares_in6_addr));
-    ind1 = get6_address_index(&a1, sortlist, nsort);
-    for (i2 = i1 - 1; i2 >= 0; i2--) {
-      memcpy(&a2, host->h_addr_list[i2], sizeof(struct ares_in6_addr));
-      ind2 = get6_address_index(&a2, sortlist, nsort);
-      if (ind2 <= ind1) {
-        break;
-      }
-      memcpy(host->h_addr_list[i2 + 1], &a2, sizeof(struct ares_in6_addr));
-    }
-    memcpy(host->h_addr_list[i2 + 1], &a1, sizeof(struct ares_in6_addr));
+  if (node == NULL || node->ai_addr == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
+
+  if (node->ai_family == AF_INET) {
+    aaddr->family = AF_INET;
+    memcpy(
+      &aaddr->addr.addr4,
+      &(CARES_INADDR_CAST(const struct sockaddr_in *, node->ai_addr)->sin_addr),
+      sizeof(aaddr->addr.addr4));
+    return ARES_TRUE;
+  }
+
+  if (node->ai_family == AF_INET6) {
+    aaddr->family = AF_INET6;
+    memcpy(&aaddr->addr.addr6,
+           &(CARES_INADDR_CAST(const struct sockaddr_in6 *, node->ai_addr)
+               ->sin6_addr),
+           sizeof(aaddr->addr.addr6));
+    return ARES_TRUE;
+  }
+
+  return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
 }
 
-/* Find the first entry in sortlist which matches addr.  Return nsort
- * if none of them match.
+/* Sort the nodes matching the selected family in ascending order of
+ * corresponding sortlist indices, with unmatched addresses placed last while
+ * preserving original order on ties.  Leaves result->nodes unchanged if no
+ * sorting is needed or on allocation failure.
  */
-static size_t get6_address_index(const struct ares_in6_addr *addr,
-                                 const struct apattern *sortlist, size_t nsort)
+static ares_status_t sort_addrinfo_nodes(struct ares_addrinfo  *result,
+                                         const struct apattern *sortlist,
+                                         size_t                 nsort)
 {
-  size_t           i;
-  struct ares_addr aaddr;
+  ares_status_t              status = ARES_SUCCESS;
+  int                        family;
+  size_t                     nelem = 0;
+  size_t                     sortlist_bytes;
+  size_t                     i;
+  ares_buf_t                *patbuf      = NULL;
+  ares_array_t              *elems       = NULL;
+  struct ares_addrinfo_node *cur         = NULL;
+  struct ares_addrinfo_node *sorted_head = NULL;
+  struct ares_addrinfo_node *sorted_tail = NULL;
+  struct ares_addrinfo_node *other_head  = NULL;
+  struct ares_addrinfo_node *other_tail  = NULL;
 
-  memset(&aaddr, 0, sizeof(aaddr));
-  aaddr.family = AF_INET6;
-  memcpy(&aaddr.addr.addr6, addr, 16);
+  if (result == NULL || result->nodes == NULL || sortlist == NULL ||
+      nsort == 0) {
+    return ARES_SUCCESS; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
-  for (i = 0; i < nsort; i++) {
-    if (sortlist[i].addr.family != AF_INET6) {
+  /* ares_addrinfo2hostent(result, AF_UNSPEC, ...) picks the family of the
+   * first node, since a hostent holds only a single address family. */
+  family = result->nodes->ai_family;
+  if (family != AF_INET && family != AF_INET6) {
+    return ARES_SUCCESS; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  for (cur = result->nodes; cur != NULL; cur = cur->ai_next) {
+    if (cur->ai_family == family) {
+      nelem++;
+    }
+  }
+
+  if (nelem < 2) {
+    return ARES_SUCCESS;
+  }
+
+  if (ares_size_t_mul_overflow(nsort, sizeof(*sortlist), &sortlist_bytes)) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  patbuf =
+    ares_buf_create_const((const unsigned char *)sortlist, sortlist_bytes);
+  if (patbuf == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  elems = ares_array_create(sizeof(struct sortlist_elem), NULL);
+  if (elems == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  status = ares_array_set_size(elems, nelem);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  i = 0;
+  for (cur = result->nodes; cur != NULL; cur = cur->ai_next) {
+    struct sortlist_elem *elem = NULL;
+    struct ares_addr      aaddr;
+
+    if (cur->ai_family != family) {
       continue;
     }
 
-    if (ares_subnet_match(&aaddr, &sortlist[i].addr, sortlist[i].mask)) {
-      break;
+    status = ares_array_insert_last((void **)&elem, elems);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    elem->node     = cur;
+    elem->orig_idx = i++;
+    if (addrinfo_node_to_ares_addr(cur, &aaddr)) {
+      elem->sort_idx = sortlist_find_index(&aaddr, patbuf, nsort);
+    } else {
+      elem->sort_idx = nsort; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
   }
-  return i;
+
+  status = ares_array_sort(elems, sortlist_elem_cmp);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* Keep non-matching-family nodes attached after the sorted ones so
+   * ares_freeaddrinfo() continues to own and free every node. */
+  cur = result->nodes;
+  while (cur != NULL) {
+    struct ares_addrinfo_node *next = cur->ai_next;
+
+    if (cur->ai_family != family) {
+      cur->ai_next = NULL;
+      if (other_tail == NULL) {
+        other_head = cur;
+      } else {
+        other_tail->ai_next = cur;
+      }
+      other_tail = cur;
+    }
+    cur = next;
+  }
+
+  for (i = 0; i < nelem; i++) {
+    const struct sortlist_elem *elem =
+      (const struct sortlist_elem *)ares_array_at_const(elems, i);
+    struct ares_addrinfo_node *node;
+
+    if (elem == NULL) {
+      continue; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    node          = elem->node;
+    node->ai_next = NULL;
+    if (sorted_tail == NULL) {
+      sorted_head = node;
+    } else {
+      sorted_tail->ai_next = node;
+    }
+    sorted_tail = node;
+  }
+
+  if (sorted_tail != NULL) {
+    sorted_tail->ai_next = other_head;
+  }
+  result->nodes = sorted_head;
+
+done:
+  ares_array_destroy(elems);
+  ares_buf_destroy(patbuf);
+  return status;
 }
 
 /* I really have no idea why this is exposed as a public function, but since
