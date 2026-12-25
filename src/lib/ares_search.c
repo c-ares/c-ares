@@ -175,7 +175,7 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
  * finds every label separator.  Returns the number of unescaped dots and, if
  * is_absolute is not NULL, sets it to whether the name ends in an unescaped
  * '.' (the root). */
-static size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
+size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
 {
   const char *p;
   size_t      ndots    = 0;

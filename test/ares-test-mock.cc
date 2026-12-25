@@ -1439,6 +1439,45 @@ TEST_P(CacheQueriesTest, CachedAStopsAAAARetries)
   EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
+TEST_P(CacheQueriesTest, EscapedTrailingDotCacheKey)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("a\\.", T_A))
+    .add_answer(new DNSARR("a\\.", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("a\\.", T_A))
+    .Times(1)
+    .WillRepeatedly(SetReply(&server_, &rsp));
+
+  /* First lookup of single-label name "a." (presentation "a\.") populates the
+   * query cache. */
+  QueryResult r1;
+  ares_query_dnsrec(channel_, "a\\.", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &r1, nullptr);
+  Process();
+  EXPECT_TRUE(r1.done_);
+  EXPECT_EQ(ARES_SUCCESS, r1.status_);
+
+  /* Root-qualified spelling "a\.." encodes the same wire name (\x02a.\x00) and
+   * must be served from the cache without a second wire request. */
+  QueryResult r2;
+  ares_query_dnsrec(channel_, "a\\..", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &r2, nullptr);
+  Process();
+  EXPECT_TRUE(r2.done_);
+  EXPECT_EQ(ARES_SUCCESS, r2.status_);
+
+  /* Malformed name "a\" (trailing escape) must not collide with "a\."'s cache
+   * key and must fail with ARES_EBADNAME. */
+  QueryResult r3;
+  ares_query_dnsrec(channel_, "a\\", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &r3, nullptr);
+  Process();
+  EXPECT_TRUE(r3.done_);
+  EXPECT_EQ(ARES_EBADNAME, r3.status_);
+}
+
 TEST_P(CacheQueriesTest, CookieDoesNotSplitCacheEntries) {
   DNSPacket rsp;
   rsp.set_response().set_aa()
