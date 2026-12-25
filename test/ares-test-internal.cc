@@ -330,6 +330,34 @@ void CheckPtoN4(int size, unsigned int value, const char *input) {
   EXPECT_EQ(expected, a4.s_addr) << " for input " << input;
 }
 
+TEST_F(LibraryTest, Log2)
+{
+  EXPECT_EQ((size_t)0, ares_log2(0));
+  EXPECT_EQ((size_t)0, ares_log2(1));
+  EXPECT_EQ((size_t)1, ares_log2(2));
+  EXPECT_EQ((size_t)1, ares_log2(3));
+  EXPECT_EQ((size_t)2, ares_log2(4));
+  EXPECT_EQ((size_t)2, ares_log2(7));
+  EXPECT_EQ((size_t)3, ares_log2(8));
+  EXPECT_EQ((size_t)10, ares_log2(1024));
+  EXPECT_EQ((size_t)10, ares_log2(2047));
+  EXPECT_EQ((size_t)31, ares_log2((size_t)1 << 31));
+  if (ares_is_64bit()) {
+    EXPECT_EQ((size_t)32, ares_log2((size_t)1 << 32));
+    EXPECT_EQ((size_t)63, ares_log2((size_t)-1));
+  }
+}
+
+TEST_F(LibraryTest, CountBitsU8)
+{
+  EXPECT_EQ(0, (int)ares_count_bits_u8(0));
+  EXPECT_EQ(1, (int)ares_count_bits_u8(1));
+  EXPECT_EQ(8, (int)ares_count_bits_u8(0xFF));
+  EXPECT_EQ(2, (int)ares_count_bits_u8(0x81));
+  EXPECT_EQ(4, (int)ares_count_bits_u8(0xAA));
+  EXPECT_EQ(4, (int)ares_count_bits_u8(0x55));
+}
+
 TEST_F(LibraryTest, CountBitsU32)
 {
   EXPECT_EQ(0, (int)ares_count_bits_u32(0));
