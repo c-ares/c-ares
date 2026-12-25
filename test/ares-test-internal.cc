@@ -7488,6 +7488,7 @@ TEST_F(LibraryTest, DnsAddrToPtr) {
   EXPECT_EQ(nullptr, ares_dns_addr_to_ptr(&addr));
 }
 
+#ifndef CARES_SYMBOL_HIDING
 // RFC 1035 5.1: a byte that isn't printable is presented as \DDD, always three
 // decimal digits, and that must parse back to the same byte.
 TEST_F(LibraryTest, DnsNameEscapeNonPrintable) {
@@ -7523,6 +7524,7 @@ TEST_F(LibraryTest, DnsNameEscapeNonPrintable) {
     ares_free_string(name);
   }
 }
+#endif /* !CARES_SYMBOL_HIDING */
 
 TEST_F(LibraryTest, BufReplaceNullBuf) {
   EXPECT_EQ(ARES_EFORMERR,
