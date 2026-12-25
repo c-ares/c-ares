@@ -1645,7 +1645,13 @@ ares_status_t ares_dns_parse(const unsigned char *buf, size_t buf_len,
   ares_buf_t   *parser = NULL;
   ares_status_t status;
 
-  if (buf == NULL || buf_len == 0 || dnsrec == NULL) {
+  if (dnsrec == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  *dnsrec = NULL;
+
+  if (buf == NULL || buf_len == 0) {
     return ARES_EFORMERR;
   }
 
