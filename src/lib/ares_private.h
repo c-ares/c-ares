@@ -295,6 +295,10 @@ struct ares_channeldata {
 
   struct ares_socket_functions_ex     sock_funcs;
   void                               *sock_func_cb_data;
+  /*! Descriptors currently open through sock_funcs.  A descriptor stays
+   *  counted after its connection is unlinked until its close notification
+   *  has been delivered and the descriptor is closed. */
+  size_t                              sock_open_count;
   const struct ares_socket_functions *legacy_sock_funcs;
   void                               *legacy_sock_funcs_cb_data;
 

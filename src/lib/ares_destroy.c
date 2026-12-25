@@ -116,6 +116,7 @@ void ares_destroy(ares_channel_t *channel)
 
 #ifndef NDEBUG
   assert(ares_htable_asvp_num_keys(channel->connnode_by_socket) == 0);
+  assert(channel->sock_open_count == 0);
 #endif
 
   /* No more callbacks will be triggered after this point, unlock */
