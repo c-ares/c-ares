@@ -46,13 +46,6 @@ static ares_bool_t ares_evsys_select_init(ares_event_thread_t *e)
   if (e->ev_signal == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: UntestablePath */
   }
-  /* The wake pipe must fit in an fd_set too.  If it does not, the update
-   * that registers it is rejected and freed, leaving e->ev_signal dangling,
-   * so fail initialization instead. */
-  if (e->ev_signal->fd >= (ares_socket_t)FD_SETSIZE) {
-    e->ev_signal = NULL;
-    return ARES_FALSE;
-  }
   return ARES_TRUE;
 }
 
@@ -99,6 +92,12 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
   int             nfds = 0;
   struct timeval  tv;
   struct timeval *tout = NULL;
+
+  /* The wake handle is always registered, so an empty list means out of memory.
+   * Return to try again, as nothing could end a wait without the handle. */
+  if (fdlist == NULL) {
+    return 0; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   FD_ZERO(&read_fds);
   FD_ZERO(&write_fds);
