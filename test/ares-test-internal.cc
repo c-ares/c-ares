@@ -4424,6 +4424,184 @@ TEST_F(FileChannelTest, GetAddrInfoAllocFail) {
   }
 }
 
+TEST_F(LibraryTest, GetAddrInfoFilesOnlyAndEmptyLookupsNotFound)
+{
+  TempFile                   hostsfile("192.0.2.1 present.example alias1\n");
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_INET;
+
+  {
+    ares_channel_t     *ch = nullptr;
+    struct ares_options opts;
+    char                lookups[] = "f";
+    memset(&opts, 0, sizeof(opts));
+    opts.lookups    = lookups;
+    opts.hosts_path = strdup(hostsfile.filename());
+    ASSERT_EQ(
+      ARES_SUCCESS,
+      ares_init_options(&ch, &opts, ARES_OPT_LOOKUPS | ARES_OPT_HOSTS_FILE));
+    free(opts.hosts_path);
+
+    AddrInfoResult missing_ai = {};
+    ares_getaddrinfo(ch, "missing.example", NULL, &hints, AddrInfoCallback,
+                     &missing_ai);
+    EXPECT_TRUE(missing_ai.done_);
+    EXPECT_EQ(ARES_ENOTFOUND, missing_ai.status_);
+
+    HostResult missing_host;
+    ares_gethostbyname(ch, "missing.example", AF_INET, HostCallback,
+                       &missing_host);
+    EXPECT_TRUE(missing_host.done_);
+    EXPECT_EQ(ARES_ENOTFOUND, missing_host.status_);
+
+    ares_destroy(ch);
+  }
+
+  {
+    ares_channel_t     *empty_ch = nullptr;
+    struct ares_options opts;
+    char                lookups[] = "";
+    memset(&opts, 0, sizeof(opts));
+    opts.lookups = lookups;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_init_options(&empty_ch, &opts, ARES_OPT_LOOKUPS));
+
+    AddrInfoResult empty_res = {};
+    ares_getaddrinfo(empty_ch, "missing.example", NULL, &hints,
+                     AddrInfoCallback, &empty_res);
+    EXPECT_TRUE(empty_res.done_);
+    EXPECT_EQ(ARES_ENOTFOUND, empty_res.status_);
+
+    ares_destroy(empty_ch);
+  }
+}
+
+TEST_F(LibraryTest, FileLookupOOMPropagates)
+{
+  TempFile                   hostsfile("192.0.2.1 present.example alias1\n");
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_INET;
+  hints.ai_flags                   = ARES_AI_CANONNAME;
+
+  /* OOM during localhost file/fallback lookup must report ARES_ENOMEM, not
+   * ARES_ECONNREFUSED. */
+  for (int ii = 1; ii <= 25; ii++) {
+    ares_channel_t     *ch = nullptr;
+    struct ares_options opts;
+    char                lookups[] = "f";
+    memset(&opts, 0, sizeof(opts));
+    opts.lookups    = lookups;
+    opts.hosts_path = strdup(hostsfile.filename());
+    ASSERT_EQ(
+      ARES_SUCCESS,
+      ares_init_options(&ch, &opts, ARES_OPT_LOOKUPS | ARES_OPT_HOSTS_FILE));
+    free(opts.hosts_path);
+
+    AddrInfoResult lh_res = {};
+    ClearFails();
+    SetAllocFail(ii);
+    ares_getaddrinfo(ch, "localhost", NULL, &hints, AddrInfoCallback, &lh_res);
+    ClearFails();
+    EXPECT_TRUE(lh_res.done_);
+    if (lh_res.status_ != ARES_SUCCESS) {
+      EXPECT_EQ(ARES_ENOMEM, lh_res.status_) << "localhost alloc #" << ii;
+    }
+    ares_destroy(ch);
+  }
+
+  /* On a "fb" channel with no DNS servers, an OOM while loading/converting a
+   * matched hosts entry must fail with ARES_ENOMEM rather than falling through
+   * to DNS ('b' -> ARES_ENOSERVER). */
+  for (int ii = 1; ii <= 25; ii++) {
+    ares_channel_t     *ch = nullptr;
+    struct ares_options opts;
+    char                lookups[] = "fb";
+    memset(&opts, 0, sizeof(opts));
+    opts.lookups    = lookups;
+    opts.hosts_path = strdup(hostsfile.filename());
+    ASSERT_EQ(
+      ARES_SUCCESS,
+      ares_init_options(&ch, &opts, ARES_OPT_LOOKUPS | ARES_OPT_HOSTS_FILE));
+    free(opts.hosts_path);
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(ch, ""));
+
+    AddrInfoResult fb_res = {};
+    ClearFails();
+    SetAllocFail(ii);
+    ares_getaddrinfo(ch, "present.example", NULL, &hints, AddrInfoCallback,
+                     &fb_res);
+    ClearFails();
+    EXPECT_TRUE(fb_res.done_);
+    if (fb_res.status_ != ARES_SUCCESS) {
+      EXPECT_EQ(ARES_ENOMEM, fb_res.status_) << "fb getaddrinfo alloc #" << ii;
+    }
+    ares_destroy(ch);
+  }
+
+  /* Reverse hosts-file lookup OOM in ares_gethostbyaddr() / ares_getnameinfo()
+   * must propagate ARES_ENOMEM instead of falling through to DNS or degrading
+   * to a numeric IP via ARES_ENOTFOUND. */
+  struct in_addr addr4;
+  ares_inet_pton(AF_INET, "192.0.2.1", &addr4);
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_addr   = addr4;
+
+  for (int ii = 1; ii <= 25; ii++) {
+    ares_channel_t     *ch = nullptr;
+    struct ares_options opts;
+    char                lookups[] = "fb";
+    memset(&opts, 0, sizeof(opts));
+    opts.lookups    = lookups;
+    opts.hosts_path = strdup(hostsfile.filename());
+    ASSERT_EQ(
+      ARES_SUCCESS,
+      ares_init_options(&ch, &opts, ARES_OPT_LOOKUPS | ARES_OPT_HOSTS_FILE));
+    free(opts.hosts_path);
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(ch, ""));
+
+    HostResult h_res;
+    ClearFails();
+    SetAllocFail(ii);
+    ares_gethostbyaddr(ch, &addr4, sizeof(addr4), AF_INET, HostCallback,
+                       &h_res);
+    ClearFails();
+    EXPECT_TRUE(h_res.done_);
+    if (h_res.status_ != ARES_SUCCESS) {
+      EXPECT_EQ(ARES_ENOMEM, h_res.status_) << "fb gethostbyaddr alloc #" << ii;
+    }
+    ares_destroy(ch);
+  }
+
+  for (int ii = 1; ii <= 25; ii++) {
+    ares_channel_t     *ch = nullptr;
+    struct ares_options opts;
+    char                lookups[] = "f";
+    memset(&opts, 0, sizeof(opts));
+    opts.lookups    = lookups;
+    opts.hosts_path = strdup(hostsfile.filename());
+    ASSERT_EQ(
+      ARES_SUCCESS,
+      ares_init_options(&ch, &opts, ARES_OPT_LOOKUPS | ARES_OPT_HOSTS_FILE));
+    free(opts.hosts_path);
+
+    NameInfoResult ni_res = {};
+    ClearFails();
+    SetAllocFail(ii);
+    ares_getnameinfo(ch, (const struct sockaddr *)&sa, sizeof(sa), 0,
+                     NameInfoCallback, &ni_res);
+    ClearFails();
+    EXPECT_TRUE(ni_res.done_);
+    if (ni_res.status_ == ARES_SUCCESS) {
+      EXPECT_EQ("present.example", ni_res.node_) << "getnameinfo alloc #" << ii;
+    } else {
+      EXPECT_EQ(ARES_ENOMEM, ni_res.status_) << "getnameinfo alloc #" << ii;
+    }
+    ares_destroy(ch);
+  }
+}
+
 // Build a record holding one TXT RR with the strings "ab", "cd" and "ef".
 static ares_dns_rr_t *TxtTestRecord(ares_dns_record_t **dnsrec)
 {

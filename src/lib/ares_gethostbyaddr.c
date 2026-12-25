@@ -151,7 +151,7 @@ static void next_lookup(struct addr_query *aquery)
         /* this status check below previously checked for !ARES_ENOTFOUND,
            but we should not assume that this single error code is the one
            that can occur, as that is in fact no longer the case */
-        if (status == ARES_SUCCESS) {
+        if (status == ARES_SUCCESS || status == ARES_ENOMEM) {
           end_aquery(aquery, status, host);
           return;
         }

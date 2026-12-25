@@ -482,6 +482,8 @@ done:
 
 static void next_lookup(struct host_query *hquery, ares_status_t status)
 {
+  ares_status_t fstatus;
+
   switch (*hquery->remaining_lookups) {
     case 'b':
       /* RFC6761 section 6.3 #3 says "Name resolution APIs SHOULD NOT send
@@ -498,8 +500,9 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
 
     case 'f':
       /* Host file lookup */
-      if (file_lookup(hquery) == ARES_SUCCESS) {
-        end_hquery(hquery, ARES_SUCCESS);
+      fstatus = file_lookup(hquery);
+      if (fstatus == ARES_SUCCESS || fstatus == ARES_ENOMEM) {
+        end_hquery(hquery, fstatus);
         break;
       }
       hquery->remaining_lookups++;
@@ -810,7 +813,7 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   hquery->remaining_lookups = hquery->lookups;
 
   /* Start performing lookups according to channel->lookups. */
-  next_lookup(hquery, ARES_ECONNREFUSED /* initial error code */);
+  next_lookup(hquery, ARES_ENOTFOUND /* initial error code */);
 }
 
 void ares_getaddrinfo(ares_channel_t *channel, const char *name,
