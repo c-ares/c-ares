@@ -242,37 +242,37 @@ struct ares_channeldata {
   ares_rand_state     *rand_state;
 
   /* All active queries in a single list */
-  ares_llist_t        *all_queries;
+  ares_llist_t *all_queries             ARES_GUARDED_BY(*lock);
   /* Queries currently being cancelled */
-  ares_llist_t        *queries_being_cancelled;
+  ares_llist_t *queries_being_cancelled ARES_GUARDED_BY(*lock);
   /* Queries bucketed by qid, for quickly dispatching DNS responses: */
-  ares_htable_szvp_t  *queries_by_qid;
+  ares_htable_szvp_t *queries_by_qid    ARES_GUARDED_BY(*lock);
 
   /*! Monotonic source for ares_query_t.serial.  Never reused for the life of
    *  the channel, so a recycled query id cannot impersonate an older query. */
-  size_t               query_serial;
+  size_t                                query_serial;
 
   /* Queries bucketed by timeout, for quickly handling timeouts: */
-  ares_slist_t        *queries_by_timeout;
+  ares_slist_t *queries_by_timeout      ARES_GUARDED_BY(*lock);
 
   /* Map linked list node member for connection to file descriptor.  We use
    * the node instead of the connection object itself so we can quickly look
    * up a connection and remove it if necessary (as otherwise we'd have to
    * scan all connections) */
-  ares_htable_asvp_t  *connnode_by_socket;
+  ares_htable_asvp_t                   *connnode_by_socket;
 
-  ares_sock_state_cb   sock_state_cb;
-  void                *sock_state_cb_data;
+  ares_sock_state_cb                    sock_state_cb;
+  void                                 *sock_state_cb_data;
   /*! Socket-state notifications queued during processing, delivered once the
    *  library is no longer holding a connection a reentrant call could free.
    *  Insertion order is preserved, so an application observes the same
    *  sequence of state changes it would have seen inline. */
-  ares_array_t        *sock_state_queue;
+  ares_array_t                         *sock_state_queue;
   /*! Depth of nested library entry points that may produce a deferred
    *  application notification.  Queues are delivered as this returns to
    *  zero.  Shared by every deferred callback kind rather than one counter
    *  per kind, so the delivery rule exists in exactly one place. */
-  size_t               deferred_cb_depth;
+  size_t                                deferred_cb_depth;
 
   /*! Servers and connections that have been unlinked from every lookup
    *  structure but not yet freed, because a library call was in progress and
@@ -284,41 +284,41 @@ struct ares_channeldata {
    *  still revalidate before *acting* on one -- ares_server_in_channel() and
    *  friends -- but a missed check is now "used a server that was removed"
    *  rather than a use-after-free. */
-  ares_server_t       *pending_servers;
-  ares_conn_t         *pending_conns;
+  ares_server_t                        *pending_servers;
+  ares_conn_t                          *pending_conns;
 
-  ares_sock_create_callback           sock_create_cb;
-  void                               *sock_create_cb_data;
+  ares_sock_create_callback             sock_create_cb;
+  void                                 *sock_create_cb_data;
 
-  ares_sock_config_callback           sock_config_cb;
-  void                               *sock_config_cb_data;
+  ares_sock_config_callback             sock_config_cb;
+  void                                 *sock_config_cb_data;
 
-  struct ares_socket_functions_ex     sock_funcs;
-  void                               *sock_func_cb_data;
-  const struct ares_socket_functions *legacy_sock_funcs;
-  void                               *legacy_sock_funcs_cb_data;
+  struct ares_socket_functions_ex       sock_funcs;
+  void                                 *sock_func_cb_data;
+  const struct ares_socket_functions   *legacy_sock_funcs;
+  void                                 *legacy_sock_funcs_cb_data;
 
-  ares_pending_write_cb               notify_pending_write_cb;
-  void                               *notify_pending_write_cb_data;
-  ares_bool_t                         notify_pending_write;
+  ares_pending_write_cb                 notify_pending_write_cb;
+  void                                 *notify_pending_write_cb_data;
+  ares_bool_t                           notify_pending_write;
 
-  ares_query_enqueue_cb               query_enqueue_cb;
-  void                               *query_enqueue_cb_data;
+  ares_query_enqueue_cb                 query_enqueue_cb;
+  void                                 *query_enqueue_cb_data;
 
   /* Path for resolv.conf file, configurable via ares_options */
-  char                               *resolvconf_path;
+  char                                 *resolvconf_path;
 
   /* Path for hosts file, configurable via ares_options */
-  char                               *hosts_path;
+  char                                 *hosts_path;
 
   /* Maximum UDP queries per connection allowed */
-  size_t                              udp_max_queries;
+  size_t                                udp_max_queries;
 
   /* Cache of local hosts file */
-  ares_hosts_file_t                  *hf;
+  ares_hosts_file_t                    *hf;
 
   /* Query Cache */
-  ares_qcache_t                      *qcache;
+  ares_qcache_t                        *qcache;
 
   /* Fields controlling server failover behavior.
    * The retry chance is the probability (1/N) by which we will retry a failed
@@ -327,34 +327,34 @@ struct ares_channeldata {
    * The retry delay is the minimum time in milliseconds to wait between doing
    * such retries (applied per-server).
    */
-  unsigned short                      server_retry_chance;
-  size_t                              server_retry_delay;
+  unsigned short                        server_retry_chance;
+  size_t                                server_retry_delay;
 
   /* Callback triggered when a server has a successful or failed response */
-  ares_server_state_callback          server_state_cb;
-  void                               *server_state_cb_data;
+  ares_server_state_callback            server_state_cb;
+  void                                 *server_state_cb_data;
   /*! Server-state notifications queued during processing, dispatched once the
    *  library is no longer holding pointers a reentrant callback could free.
    *  See ares_deferred_cb_leave(). */
-  ares_array_t                       *server_state_queue;
+  ares_array_t                         *server_state_queue;
 
   /* TRUE if a reinit is pending.  Reinit spawns a thread to read the system
    * configuration and then apply the configuration since configuration
    * reading may block.  The thread handle is provided for waiting on thread
    * exit. */
-  ares_bool_t                         reinit_pending;
-  ares_thread_t                      *reinit_thread;
+  ares_bool_t                           reinit_pending;
+  ares_thread_t                        *reinit_thread;
 
   /* Whether the system is up or not.  This is mainly to prevent deadlocks
    * and access violations during the cleanup process.  Some things like
    * system config changes might get triggered and we need a flag to make
    * sure we don't take action. */
-  ares_bool_t                         sys_up;
+  ares_bool_t                           sys_up;
 
   /*! Set while ares_send_nolock() is running the refusal notification for a
    *  channel being destroyed.  Bounds the recursion at one frame when the
    *  application's callback responds by starting another lookup. */
-  ares_bool_t                         in_shutdown_refusal;
+  ares_bool_t                           in_shutdown_refusal;
 };
 
 /*! Determine whether a name is within the ".onion" special-use domain
@@ -983,8 +983,10 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
 ares_status_t ares_channel_threading_init(ares_channel_t *channel);
 void ares_channel_threading_destroy(ares_channel_t *channel);
-void ares_channel_lock(const ares_channel_t *channel);
-void ares_channel_unlock(const ares_channel_t *channel);
+void ares_channel_lock(const ares_channel_t *channel)
+  ARES_ACQUIRE(*channel->lock);
+void ares_channel_unlock(const ares_channel_t *channel)
+  ARES_RELEASE(*channel->lock);
 
 struct ares_event_thread;
 typedef struct ares_event_thread ares_event_thread_t;
