@@ -560,8 +560,17 @@ void ares_addrinfo_cat_nodes(struct ares_addrinfo_node **head,
 
 void ares_freeaddrinfo_cnames(struct ares_addrinfo_cname *head);
 
+/*! Allocate a zeroed addrinfo cname entry and append it to a list in O(1).
+ *
+ *  \param[in,out] head  Head of the list; set to the new entry if it was empty.
+ *  \param[in,out] tail  Must point at the last entry of \p *head, or be NULL
+ *                       when the list is empty; set to the new entry on
+ *                       success.
+ *  \return The new entry, or NULL on allocation failure.
+ */
 struct ares_addrinfo_cname *
-  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head);
+  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head,
+                             struct ares_addrinfo_cname **tail);
 
 /*! Build an addrinfo node for an address and append it to \p *nodes.
  *

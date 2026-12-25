@@ -61,6 +61,7 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
   ares_bool_t                 got_aaaa  = ARES_FALSE;
   ares_bool_t                 got_cname = ARES_FALSE;
   struct ares_addrinfo_cname *cnames    = NULL;
+  struct ares_addrinfo_cname *cnametail = NULL;
   struct ares_addrinfo_node  *nodes     = NULL;
   struct ares_addrinfo_node  *tail      = NULL;
 
@@ -119,7 +120,7 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
       /* replace hostname with data from cname */
       hostname = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
 
-      cname = ares_append_addrinfo_cname(&cnames);
+      cname = ares_append_addrinfo_cname(&cnames, &cnametail);
       if (cname == NULL) {
         status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
         goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
