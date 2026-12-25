@@ -31,7 +31,7 @@
 #ifdef CARES_THREADS
 #  ifdef _WIN32
 
-struct ares_thread_mutex {
+struct ARES_CAPABILITY("ares_thread_mutex") ares_thread_mutex {
   CRITICAL_SECTION mutex;
 };
 
@@ -55,7 +55,7 @@ void ares_thread_mutex_destroy(ares_thread_mutex_t *mut)
   ares_free(mut);
 }
 
-void ares_thread_mutex_lock(ares_thread_mutex_t *mut)
+void ares_thread_mutex_lock(ares_thread_mutex_t *mut) ARES_NO_TSA
 {
   if (mut == NULL) {
     return;
@@ -63,7 +63,7 @@ void ares_thread_mutex_lock(ares_thread_mutex_t *mut)
   EnterCriticalSection(&mut->mutex);
 }
 
-void ares_thread_mutex_unlock(ares_thread_mutex_t *mut)
+void ares_thread_mutex_unlock(ares_thread_mutex_t *mut) ARES_NO_TSA
 {
   if (mut == NULL) {
     return;
@@ -425,7 +425,7 @@ ares_status_t ares_thread_join(ares_thread_t *thread, void **rv)
 #      include <sys/time.h>
 #    endif
 
-struct ares_thread_mutex {
+struct ARES_CAPABILITY("ares_thread_mutex") ares_thread_mutex {
   pthread_mutex_t mutex;
 };
 
@@ -470,7 +470,7 @@ void ares_thread_mutex_destroy(ares_thread_mutex_t *mut)
   ares_free(mut);
 }
 
-void ares_thread_mutex_lock(ares_thread_mutex_t *mut)
+void ares_thread_mutex_lock(ares_thread_mutex_t *mut) ARES_NO_TSA
 {
   if (mut == NULL) {
     return;
@@ -478,7 +478,7 @@ void ares_thread_mutex_lock(ares_thread_mutex_t *mut)
   pthread_mutex_lock(&mut->mutex);
 }
 
-void ares_thread_mutex_unlock(ares_thread_mutex_t *mut)
+void ares_thread_mutex_unlock(ares_thread_mutex_t *mut) ARES_NO_TSA
 {
   if (mut == NULL) {
     return;
@@ -648,12 +648,12 @@ void ares_thread_mutex_destroy(ares_thread_mutex_t *mut)
   (void)mut;
 }
 
-void ares_thread_mutex_lock(ares_thread_mutex_t *mut)
+void ares_thread_mutex_lock(ares_thread_mutex_t *mut) ARES_NO_TSA
 {
   (void)mut;
 }
 
-void ares_thread_mutex_unlock(ares_thread_mutex_t *mut)
+void ares_thread_mutex_unlock(ares_thread_mutex_t *mut) ARES_NO_TSA
 {
   (void)mut;
 }

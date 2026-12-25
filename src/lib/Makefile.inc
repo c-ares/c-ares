@@ -127,6 +127,7 @@ HHEADERS = ares_android.h			\
   util/ares_math.h			\
   util/ares_rand.h			\
   util/ares_time.h			\
+  util/ares_tsa.h			\
   util/ares_threads.h			\
   util/ares_uri.h			\
   thirdparty/apple/dnsinfo.h

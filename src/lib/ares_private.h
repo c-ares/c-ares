@@ -983,8 +983,10 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
 ares_status_t ares_channel_threading_init(ares_channel_t *channel);
 void ares_channel_threading_destroy(ares_channel_t *channel);
-void ares_channel_lock(const ares_channel_t *channel);
-void ares_channel_unlock(const ares_channel_t *channel);
+void ares_channel_lock(const ares_channel_t *channel)
+  ARES_ACQUIRE(*channel->lock);
+void ares_channel_unlock(const ares_channel_t *channel)
+  ARES_RELEASE(*channel->lock);
 
 struct ares_event_thread;
 typedef struct ares_event_thread ares_event_thread_t;
