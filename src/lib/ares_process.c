@@ -753,9 +753,10 @@ ares_bool_t ares_server_in_channel(const ares_channel_t *channel,
  *   1. Retries are re-dispatched by appending to this same list and looping,
  *      rather than recursing ares_requeue_query() -> ares_send_query() until
  *      the stack is exhausted (issue #1043).
- *   2. A query is fully detached from all lookup lists before its callback is
- *      invoked, so a reentrant ares_cancel() from within that callback cannot
- *      find and free the same query, which would otherwise double-free it
+ *   2. A query is ended by ares_finish_query(), which fully detaches it from
+ *      all lookup lists before its callback is invoked, so a reentrant
+ *      ares_cancel() from within that callback cannot find and free the same
+ *      query, which would otherwise double-free it
  *      (CVE-2026-33630 / GHSA-6wfj-rwm7-3542).
  *
  * On return the list has been fully processed, an empty-queue notification has
@@ -821,14 +822,7 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
       }
     } else { /* REQUEUE_ENDQUERY */
       if (query != NULL) {
-        /* Detach the query from all lookup lists BEFORE invoking the callback.
-         * Otherwise a reentrant ares_cancel() from within the callback would
-         * find this query still linked in all_queries/queries_by_qid, free it,
-         * and the ares_free_query() below would then double-free it. */
-        ares_detach_query(query);
-        query->callback(query->arg, entry.status, query->timeouts,
-                        entry.dnsrec);
-        ares_free_query(query);
+        ares_finish_query(query, entry.status, query->timeouts, entry.dnsrec);
       }
       ares_dns_record_destroy(entry.dnsrec);
     }
@@ -2000,7 +1994,9 @@ done:
   return rv;
 }
 
-void ares_detach_query(ares_query_t *query)
+/*! Unlink a query from every list and table that tracks it.  Safe to call more
+ *  than once on the same query. */
+static void ares_detach_query(ares_query_t *query)
 {
   /* Remove the query from all the lists in which it is linked */
   ares_query_remove_from_conn(query);
@@ -2028,19 +2024,10 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
     return;
   }
 
-  /* Detach from all lookup lists before the callback, otherwise a reentrant
-   * ares_cancel() from within it would find this query still linked, free it,
-   * and the ares_free_query() below would double-free.  Mirrors
-   * ares_flush_requeue() for every synchronous path that reaches here with a
-   * NULL requeue: connection teardown via handle_conn_error(), and server
-   * removal via ares_servers_update() and ares_destroy_servers_state(), both
-   * of which reach ares_close_sockets().
-   * ares_detach_query() may safely run twice on the same query. */
-  ares_detach_query(query);
-
-  /* Invoke the callback. */
-  query->callback(query->arg, status, query->timeouts, dnsrec);
-  ares_free_query(query);
+  /* Synchronous paths reach here with a NULL requeue: connection teardown via
+   * handle_conn_error(), and server removal via ares_servers_update() and
+   * ares_destroy_servers_state(), both of which reach ares_close_sockets(). */
+  ares_finish_query(query, status, query->timeouts, dnsrec);
 
   /* Check and notify if no other queries are enqueued on the channel.  This
    * must come after the callback and freeing the query for 2 reasons.
@@ -2049,6 +2036,20 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
    *     point it is no longer tracked.
    */
   ares_queue_notify_empty(channel);
+}
+
+void ares_finish_query(ares_query_t *query, ares_status_t status,
+                       size_t timeouts, const ares_dns_record_t *dnsrec)
+{
+  /* Detach from all lookup lists before the callback.  Otherwise a reentrant
+   * teardown from within it -- ares_cancel(), ares_set_servers_csv(), or a new
+   * query hitting a connection error -- would find this query still linked and
+   * end it a second time.  Claiming one list node is not enough: a query is
+   * also in queries_by_qid, on conn->queries_to_conn and in
+   * queries_by_timeout. */
+  ares_detach_query(query);
+  query->callback(query->arg, status, timeouts, dnsrec);
+  ares_free_query(query);
 }
 
 void ares_free_query(ares_query_t *query)

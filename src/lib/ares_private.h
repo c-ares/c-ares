@@ -421,15 +421,20 @@ void *ares_dnsrec_convert_arg(ares_callback callback, void *arg);
 void ares_dnsrec_convert_cb(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec);
 
-/*! Unlink a query from every list and table that tracks it.
+/*! End a query: unlink it, run its callback and free it, in that order.
  *
- *  Must be called before running application code that could reach the query
- *  again, so a reentrant teardown cannot find it and end it a second time.
+ *  Every path that ends a query which other code can find goes through here,
+ *  so the order is written down once.  The query is unlinked before the
+ *  callback runs, since the callback may re-enter the library.
  *
- *  \param[in] query  Query to detach.  Safe to call more than once on the
- *                    same query.
+ *  \param[in] query     Query to end.  Freed on return.
+ *  \param[in] status    Status to hand to the callback.
+ *  \param[in] timeouts  Number of timeouts to report to the callback.
+ *  \param[in] dnsrec    Response to hand to the callback, may be NULL.  Not
+ *                       freed here.
  */
-void ares_detach_query(ares_query_t *query);
+void ares_finish_query(ares_query_t *query, ares_status_t status,
+                       size_t timeouts, const ares_dns_record_t *dnsrec);
 
 void ares_free_query(ares_query_t *query);
 
