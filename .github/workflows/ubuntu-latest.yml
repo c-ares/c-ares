@@ -48,6 +48,7 @@ jobs:
           grep -qF 'libcares_la_CFLAGS_EXTRA = -fstack-protector-strong' atoolsbld/src/lib/Makefile
           grep -A1 '^libcares_la_CFLAGS_EXTRA = ' atoolsbld/src/lib/Makefile | grep -qF -- '-ftrivial-auto-var-init=zero'
           nm -D atoolsbld/src/lib/.libs/libcares.so | grep __stack_chk_fail
+          grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' atoolsbld/src/lib/ares_config.h
           readelf -n atoolsbld/src/lib/.libs/libcares.so | grep 'IBT, SHSTK'
           ./ci/test.sh
           ./ci/distcheck.sh
@@ -69,6 +70,19 @@ jobs:
         run: |
           ./ci/build.sh
           sudo ./ci/test.sh
+      - name: "CMake: (optimized) build and test c-ares"
+        # Clang, because the GCC of Ubuntu already sets _FORTIFY_SOURCE itself.
+        env:
+          BUILD_TYPE: CMAKE
+          CC: "clang"
+          CXX: "clang++"
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -G Ninja"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
+          TEST_DEBUGGER: gdb
+        run: |
+          ./ci/build.sh
+          nm -D cmakebld/lib/libcares.so | grep '_chk@'
+          sudo ./ci/test.sh
       - name: "CMake: UBSAN: build and test c-ares"
         env:
           BUILD_TYPE: "ubsan"
@@ -84,6 +98,7 @@ jobs:
           grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
           grep -qF -- '-ftrivial-auto-var-init=zero' cmakebld/build.ninja
           nm -D cmakebld/lib/libcares.so | grep __stack_chk_fail
+          grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' cmakebld/ares_config.h
           readelf -n cmakebld/lib/libcares.so | grep 'IBT, SHSTK'
           sudo ./ci/test.sh
       - name: "CMake: ASAN: build and test c-ares"

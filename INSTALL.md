@@ -84,6 +84,14 @@ accepts it. CPUs without these features ignore the added instructions. Use
 if it conflicts with your `CFLAGS`, as with GCC's
 `-mindirect-branch=thunk`.
 
+On Linux with GCC or Clang, an optimized build of the library uses
+`_FORTIFY_SOURCE` by default: the C library then stops the process when
+functions such as `memcpy()` or `snprintf()` would write past the end of a
+buffer whose size is known. The level is 3 if the compiler and the C library
+support it, otherwise 2. A value in your `CPPFLAGS` or `CFLAGS` is kept. Use
+`--disable-fortify-source` to leave the setting to the compiler. It is not used
+together with the address, memory or thread sanitizer.
+
 On Linux with GCC or Clang, configure adds `-fstack-protector-strong` to
 the library by default if the link check succeeds. Use
 `--disable-stack-protector` to skip adding the flag.
@@ -263,6 +271,7 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_SYMBOL_HIDING         | Hide private symbols in shared libraries                              | Off            |
 | CARES_THREADS               | Build with thread-safety support                                      | On             |
 | CARES_BRANCH_PROTECTION     | Enable CET (x86-64) or PAC and BTI (arm64) for the library on Linux   | On             |
+| CARES_FORTIFY_SOURCE        | Use `_FORTIFY_SOURCE` in optimized library builds on Linux (GCC/Clang) | On             |
 | CARES_STACK_PROTECTOR       | Enable `-fstack-protector-strong` for the library on Linux (GCC/Clang) | On             |
 | CARES_AUTO_VAR_INIT         | Zero uninitialized locals in the library (Linux, GCC 12+/Clang 16+)   | On             |
 | CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |

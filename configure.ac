@@ -107,6 +107,10 @@ AC_ARG_ENABLE(branch-protection,
   AS_HELP_STRING([--disable-branch-protection], [Disable CET / PAC and BTI for the library on x86-64 and arm64 Linux]),
   [], [enable_branch_protection=yes])
 
+AC_ARG_ENABLE(fortify-source,
+  AS_HELP_STRING([--disable-fortify-source], [Disable _FORTIFY_SOURCE for the library in optimized builds on Linux]),
+  [], [enable_fortify_source=yes])
+
 AC_ARG_ENABLE(stack-protector,
   AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
   [], [enable_stack_protector=yes])
@@ -276,6 +280,33 @@ case "$enable_branch_protection:$host_os:$ax_cv_c_compiler_vendor" in
     ;;
 esac
 AC_SUBST(CARES_BRANCH_PROTECTION_CFLAG)
+
+CARES_FORTIFY_SOURCE_LEVEL=""
+case "$enable_fortify_source:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl Level 3 needs GCC 12 or Clang 9, and a glibc that knows it.  glibc warns
+    dnl if it can't use the level, and if there is no optimization.  Sanitizers
+    dnl don't see the memory accesses of the checked functions.
+    for level in 2 3 ; do
+      AX_CHECK_COMPILE_FLAG([-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$level],
+        [CARES_FORTIFY_SOURCE_LEVEL=$level], [], [],
+        [AC_LANG_PROGRAM([[
+#include <string.h>
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#  error sanitizer
+#endif
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#    error sanitizer
+#  endif
+#endif
+        ]], [])])
+    done
+    ;;
+esac
+if test "x$CARES_FORTIFY_SOURCE_LEVEL" != "x" ; then
+  AC_DEFINE_UNQUOTED([CARES_FORTIFY_SOURCE_LEVEL], [$CARES_FORTIFY_SOURCE_LEVEL], [Value of _FORTIFY_SOURCE for optimized builds, not defined to leave it alone])
+fi
 
 CARES_STACK_PROTECTOR_CFLAG=""
 case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in
