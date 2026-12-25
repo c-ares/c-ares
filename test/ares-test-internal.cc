@@ -3189,6 +3189,44 @@ TEST_F(LibraryTest, TimevalDiffEqualUsec)
   EXPECT_EQ(500000u, diff.usec);
 }
 
+#  ifdef CARES_THREADS
+TEST_F(LibraryTest, EventThreadInitAllocFail)
+{
+  ares_channel_t      *channel = nullptr;
+  ares_event_thread_t *e;
+  ares_status_t        status = ARES_ENOMEM;
+  int                  i;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  /* Fail every allocation made while the event thread starts, one at a time,
+   * until none is left to fail.  Each failure must be reported and must not
+   * leave anything behind in the channel. */
+  for (i = 1; i <= 64 && status != ARES_SUCCESS; i++) {
+    SCOPED_TRACE(i);
+    SetAllocFail(i);
+    status = ares_event_thread_init(channel);
+    ClearFails();
+    if (status != ARES_SUCCESS) {
+      EXPECT_EQ(nullptr, channel->sock_state_cb_data);
+      EXPECT_EQ(nullptr, channel->notify_pending_write_cb_data);
+      EXPECT_EQ(nullptr, channel->query_enqueue_cb_data);
+    }
+  }
+  ASSERT_EQ(ARES_SUCCESS, status);
+
+  /* A thread that did start has its wake handle registered */
+  e = static_cast<ares_event_thread_t *>(channel->sock_state_cb_data);
+  ares_thread_mutex_lock(e->mutex);
+  EXPECT_EQ(1u, ares_htable_asvp_num_keys(e->ev_sock_handles) +
+                  ares_htable_vpvp_num_keys(e->ev_cust_handles));
+  ares_thread_mutex_unlock(e->mutex);
+
+  ares_event_thread_destroy(channel);
+  ares_destroy(channel);
+}
+#  endif
+
 #  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
     !defined(_WIN32)
 TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
@@ -3209,12 +3247,21 @@ TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
   ev.flags = ARES_EVENT_FLAG_READ;
   ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
 
+  /* With data already waiting, only a wait that left out the pipe can block */
+  ASSERT_EQ(1, write(fds[1], "x", 1));
+
   /* Exercise every allocation failure path in ares_evsys_poll.wait (buckets,
    * fdlist, and pollfd).  Failing pollfd must free fdlist instead of leaking.
    */
   for (fail = 1; fail <= 4; fail++) {
+    ares_timeval_t start;
+    ares_timeval_t end;
+
+    ares_tvnow(&start);
     SetAllocFail(fail);
-    ares_evsys_poll.wait(&e, 1);
+    ares_evsys_poll.wait(&e, 5000);
+    ares_tvnow(&end);
+    EXPECT_LT(end.sec - start.sec, 5);
   }
   ClearFails();
 
