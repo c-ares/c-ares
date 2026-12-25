@@ -5370,23 +5370,6 @@ class ServerFailoverOptsMultiMockTest
   struct ares_options opts_;
 };
 
-struct CancelProbeCallbackArg {
-  ares_channel_t *channel;
-  HostResult     *result;
-};
-
-static void CancelProbeCallback(void *arg, int status, int timeouts,
-                                struct hostent *hostent)
-{
-  CancelProbeCallbackArg *data = static_cast<CancelProbeCallbackArg *>(arg);
-
-  HostCallback(data->result, status, timeouts, hostent);
-  if (status == ARES_SUCCESS) {
-    ares_cancel(data->channel);
-  }
-}
-
-
 // Test case to trigger server failover behavior. We use a retry chance of
 // 100% and a retry delay so that we can test behavior reliably.
 TEST_P(ServerFailoverOptsMultiMockTest, ServerFailoverOpts) {
@@ -5601,6 +5584,22 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeTimeout) {
   ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback, &result3);
   Process();
   EXPECT_TRUE(result3.done_);
+}
+
+struct CancelProbeCallbackArg {
+  ares_channel_t *channel;
+  HostResult     *result;
+};
+
+static void CancelProbeCallback(void *arg, int status, int timeouts,
+                                struct hostent *hostent)
+{
+  CancelProbeCallbackArg *data = static_cast<CancelProbeCallbackArg *>(arg);
+
+  HostCallback(data->result, status, timeouts, hostent);
+  if (status == ARES_SUCCESS) {
+    ares_cancel(data->channel);
+  }
 }
 
 // A probe is an ordinary internal query, but its completion also clears the

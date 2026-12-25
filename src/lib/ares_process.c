@@ -1363,6 +1363,11 @@ static ares_server_t *ares_random_server(ares_channel_t *channel)
 static void server_probe_cb(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec)
 {
+  /* The probe is sent with no retries to this one server, so it always ends
+   * before the server is freed: removing a server ends every query on its
+   * connections first, and one removed while this callback is queued is kept
+   * readable until the outer library call returns.  At worst this clears the
+   * flag on a server that has just been unlinked, which is harmless. */
   ares_server_t *server = arg;
 
   server->probe_pending = ARES_FALSE;
