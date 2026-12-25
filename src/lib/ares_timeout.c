@@ -98,6 +98,7 @@ static void struct_timeval_to_ares_timeval(ares_timeval_t       *atv,
 static struct timeval *ares_timeout_int(const ares_channel_t *channel,
                                         struct timeval       *maxtv,
                                         struct timeval       *tvbuf)
+  ARES_REQUIRES(*channel->lock)
 {
   const ares_query_t *query;
   ares_slist_node_t  *node;

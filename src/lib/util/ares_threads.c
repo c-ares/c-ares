@@ -816,6 +816,7 @@ ares_status_t ares_queue_wait_empty(ares_channel_t *channel, int timeout_ms)
 }
 
 void ares_queue_notify_empty(ares_channel_t *channel)
+  ARES_REQUIRES(*channel->lock)
 {
   if (channel == NULL) {
     return;

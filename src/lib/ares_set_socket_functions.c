@@ -93,6 +93,7 @@ struct iovec {
  * already gone but whose close notification has not been delivered yet -- or
  * while the channel has queries or a pending reinit. */
 static ares_bool_t ares_sock_funcs_in_use(const ares_channel_t *channel)
+  ARES_REQUIRES(*channel->lock)
 {
   if (channel->sock_open_count != 0 ||
       ares_llist_len(channel->all_queries) != 0 || channel->reinit_pending) {
