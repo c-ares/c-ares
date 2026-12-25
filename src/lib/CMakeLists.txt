@@ -78,9 +78,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	inet_ntop.c
 	legacy/ares_fds.c
 	legacy/ares_getsock.c
-	record/ares_dns_mapping.c
-	record/ares_dns_name.c
-	record/ares_dns_record.c
 	str/ares_buf.c
 	str/ares_str.c
 	util/ares_iface_ips.c

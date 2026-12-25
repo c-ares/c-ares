@@ -1092,6 +1092,89 @@ TEST_F(LibraryTest, DNSMappingClassRoundTrip)
   EXPECT_FALSE(ares_dns_class_fromstr(&qclass, NULL));
 }
 
+TEST_F(LibraryTest, DNSMappingFromStrAllNames)
+{
+  // Every name must be found, whatever its case.  Both lists are searched with
+  // bsearch(), so an entry added out of order would fail here.
+  static const struct {
+    const char         *name;
+    ares_dns_rec_type_t type;
+  } types[] = {
+    { "A",          ARES_REC_TYPE_A          },
+    { "NS",         ARES_REC_TYPE_NS         },
+    { "CNAME",      ARES_REC_TYPE_CNAME      },
+    { "SOA",        ARES_REC_TYPE_SOA        },
+    { "PTR",        ARES_REC_TYPE_PTR        },
+    { "HINFO",      ARES_REC_TYPE_HINFO      },
+    { "MX",         ARES_REC_TYPE_MX         },
+    { "TXT",        ARES_REC_TYPE_TXT        },
+    { "SIG",        ARES_REC_TYPE_SIG        },
+    { "AAAA",       ARES_REC_TYPE_AAAA       },
+    { "SRV",        ARES_REC_TYPE_SRV        },
+    { "NAPTR",      ARES_REC_TYPE_NAPTR      },
+    { "OPT",        ARES_REC_TYPE_OPT        },
+    { "DS",         ARES_REC_TYPE_DS         },
+    { "SSHFP",      ARES_REC_TYPE_SSHFP      },
+    { "RRSIG",      ARES_REC_TYPE_RRSIG      },
+    { "NSEC",       ARES_REC_TYPE_NSEC       },
+    { "DNSKEY",     ARES_REC_TYPE_DNSKEY     },
+    { "NSEC3",      ARES_REC_TYPE_NSEC3      },
+    { "NSEC3PARAM", ARES_REC_TYPE_NSEC3PARAM },
+    { "TLSA",       ARES_REC_TYPE_TLSA       },
+    { "SVCB",       ARES_REC_TYPE_SVCB       },
+    { "HTTPS",      ARES_REC_TYPE_HTTPS      },
+    { "ANY",        ARES_REC_TYPE_ANY        },
+    { "URI",        ARES_REC_TYPE_URI        },
+    { "CAA",        ARES_REC_TYPE_CAA        },
+    { "RAW_RR",     ARES_REC_TYPE_RAW_RR     }
+  };
+  static const struct {
+    const char      *name;
+    ares_dns_class_t qclass;
+  } classes[] = {
+    { "IN",   ARES_CLASS_IN     },
+    { "CH",   ARES_CLASS_CHAOS  },
+    { "HS",   ARES_CLASS_HESIOD },
+    { "NONE", ARES_CLASS_NONE   },
+    { "ANY",  ARES_CLASS_ANY    }
+  };
+
+  for (const auto &t : types) {
+    std::string lower = t.name;
+    for (char &c : lower) {
+      if (c >= 'A' && c <= 'Z') {
+        c = (char)(c - 'A' + 'a');
+      }
+    }
+    std::string mixed = lower;
+    mixed[0]          = t.name[0];
+
+    for (const std::string &name : { std::string(t.name), lower, mixed }) {
+      ares_dns_rec_type_t type = (ares_dns_rec_type_t)0;
+      EXPECT_TRUE(ares_dns_rec_type_fromstr(&type, name.c_str())) << name;
+      EXPECT_EQ(t.type, type) << name;
+    }
+  }
+
+  for (const auto &c : classes) {
+    ares_dns_class_t qclass = (ares_dns_class_t)0;
+    EXPECT_TRUE(ares_dns_class_fromstr(&qclass, c.name)) << c.name;
+    EXPECT_EQ(c.qclass, qclass) << c.name;
+  }
+
+  // Near misses, and names sorting before the first and after the last entry
+  for (const char *name : { "", "0", "AA", "AAA", "AAAAA", "NSEC3PARA",
+                            "NSEC3PARAMS", "RAW", "RAW_RR ", "UR", "URIS",
+                            "ZZZ", "\xff" }) {
+    ares_dns_rec_type_t type   = ARES_REC_TYPE_MX;
+    ares_dns_class_t    qclass = ARES_CLASS_HESIOD;
+    EXPECT_FALSE(ares_dns_rec_type_fromstr(&type, name)) << name;
+    EXPECT_EQ(ARES_REC_TYPE_MX, type) << name;
+    EXPECT_FALSE(ares_dns_class_fromstr(&qclass, name)) << name;
+    EXPECT_EQ(ARES_CLASS_HESIOD, qclass) << name;
+  }
+}
+
 TEST_F(LibraryTest, DNSMappingURITargetIsString)
 {
   // RFC 7553 sections 4.4 and 4.5: the target of a URI record is a URI such
