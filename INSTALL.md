@@ -92,6 +92,12 @@ support it, otherwise 2. A value in your `CPPFLAGS` or `CFLAGS` is kept. Use
 `--disable-fortify-source` to leave the setting to the compiler. It is not used
 together with the address, memory or thread sanitizer.
 
+On Linux with GCC or Clang, configure links the shared library with
+`-Wl,-z,relro,-z,now` by default if the linker accepts it. The dynamic linker
+then resolves all functions that the library calls when it loads the library,
+and makes the table with their addresses read-only. Your own `LDFLAGS` come
+last and win. Use `--disable-relro` to skip adding the flag.
+
 On Linux with GCC or Clang, configure adds `-fstack-protector-strong` to
 the library by default if the link check succeeds. Use
 `--disable-stack-protector` to skip adding the flag.
@@ -272,6 +278,7 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_THREADS               | Build with thread-safety support                                      | On             |
 | CARES_BRANCH_PROTECTION     | Enable CET (x86-64) or PAC and BTI (arm64) for the library on Linux   | On             |
 | CARES_FORTIFY_SOURCE        | Use `_FORTIFY_SOURCE` in optimized library builds on Linux (GCC/Clang) | On             |
+| CARES_RELRO                 | Link the shared library with `-z relro -z now` on Linux (GCC/Clang)   | On             |
 | CARES_STACK_PROTECTOR       | Enable `-fstack-protector-strong` for the library on Linux (GCC/Clang) | On             |
 | CARES_AUTO_VAR_INIT         | Zero uninitialized locals in the library (Linux, GCC 12+/Clang 16+)   | On             |
 | CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |
