@@ -44,8 +44,18 @@ typedef unsigned long long ares_uint64_t;
 
 ares_bool_t ares_is_64bit(void);
 size_t ares_round_up_pow2(size_t n);
+/*! Floor of log2(n); 0 for n == 0 and n == 1.
+ *
+ *  \param[in] n  Value to take the logarithm of
+ *  \return largest result with (1 << result) <= n, or 0 for n < 2
+ */
 size_t ares_log2(size_t n);
 size_t ares_count_hexdigits(size_t n);
+/*! Count the number of bits set in an 8-bit value (population count).
+ *
+ *  \param[in] x  Value to count the set bits of
+ *  \return number of bits set, 0 to 8
+ */
 unsigned char ares_count_bits_u8(unsigned char x);
 
 /*! Count the number of bits set in a 32-bit value (population count).
