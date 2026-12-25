@@ -169,15 +169,49 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
   end_squery(squery, mystatus, NULL);
 }
 
+/* Walk a presentation-format name (RFC 1035 section 5.1) the way the query
+ * writer does.  A backslash escapes the next character, and the digits of a
+ * \DDD escape are never '.', so skipping one character after each backslash
+ * finds every label separator.  Returns the number of unescaped dots and, if
+ * is_absolute is not NULL, sets it to whether the name ends in an unescaped
+ * '.' (the root). */
+static size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
+{
+  const char *p;
+  size_t      ndots    = 0;
+  ares_bool_t absolute = ARES_FALSE;
+
+  for (p = name; p != NULL && *p != 0; p++) {
+    absolute = ARES_FALSE;
+    if (*p == '\\') {
+      p++;
+      if (*p == 0) {
+        break;
+      }
+      continue;
+    }
+    if (*p == '.') {
+      ndots++;
+      absolute = ARES_TRUE;
+    }
+  }
+
+  if (is_absolute != NULL) {
+    *is_absolute = absolute;
+  }
+  return ndots;
+}
+
 /* Determine if the domain should be looked up as-is, or if it is eligible
  * for search by appending domains */
 static ares_bool_t ares_search_eligible(const ares_channel_t *channel,
                                         const char           *name)
 {
-  size_t len = ares_strlen(name);
+  ares_bool_t is_absolute = ARES_FALSE;
 
-  /* Name ends in '.', cannot search */
-  if (len && name[len - 1] == '.') {
+  /* Name ends in the root '.', cannot search */
+  ares_name_dot_cnt(name, &is_absolute);
+  if (is_absolute) {
     return ARES_FALSE;
   }
 
@@ -190,21 +224,12 @@ static ares_bool_t ares_search_eligible(const ares_channel_t *channel,
 
 size_t ares_name_label_cnt(const char *name)
 {
-  const char *p;
-  size_t      ndots = 0;
-
   if (name == NULL) {
     return 0;
   }
 
-  for (p = name; p != NULL && *p != 0; p++) {
-    if (*p == '.') {
-      ndots++;
-    }
-  }
-
   /* Label count is 1 greater than ndots */
-  return ndots + 1;
+  return ares_name_dot_cnt(name, NULL) + 1;
 }
 
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
