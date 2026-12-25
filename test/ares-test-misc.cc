@@ -34,6 +34,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef CARES_THREADS
+#  include <chrono>
+#  include <thread>
+#endif
 
 namespace ares {
 namespace test {
@@ -1465,6 +1469,105 @@ TEST_F(LibraryTest, DnsWriteBinstrMultiChunk)
   ares_dns_record_destroy(parsed);
   ares_dns_record_destroy(dnsrec);
 }
+
+#ifdef CARES_THREADS
+static void NoopSetterHost(void *arg, int status, int timeouts,
+                           struct hostent *hostent)
+{
+  (void)arg;
+  (void)status;
+  (void)timeouts;
+  (void)hostent;
+}
+
+static int SetterSockCb(ares_socket_t sock, int readable, void *data)
+{
+  (void)sock;
+  (void)readable;
+  (void)data;
+  return 0;
+}
+
+static void SetterEnqueueCb(void *data)
+{
+  (void)data;
+}
+
+static void SetterStateCb(const char *server, ares_bool_t up, int fam,
+                          void *data)
+{
+  (void)server;
+  (void)up;
+  (void)fam;
+  (void)data;
+}
+
+// Runs queries and process calls while another thread sets the callbacks.
+static void SetterQueryDriver(ares_channel_t *channel)
+{
+  for (int i = 0; i < 200; i++) {
+    ares_gethostbyname(channel, "setter.test", AF_INET, NoopSetterHost,
+                       nullptr);
+    struct timeval  tv = { 0, 1000 };
+    struct timeval  now;
+    struct timeval *tvp = ares_timeout(channel, &tv, &now);
+    if (tvp != nullptr) {
+      std::this_thread::sleep_for(std::chrono::seconds(tvp->tv_sec) +
+                                  std::chrono::microseconds(tvp->tv_usec));
+    }
+    ares_process_fd(channel, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
+  }
+}
+
+static void SetterCallbackWriter(ares_channel_t *channel)
+{
+  for (intptr_t i = 0; i < 200; i++) {
+    void *arg = reinterpret_cast<void *>(i);
+    ares_set_socket_callback(channel, SetterSockCb, arg);
+    ares_set_socket_configure_callback(channel, nullptr, arg);
+    ares_set_pending_write_cb(channel, nullptr, arg);
+    ares_set_query_enqueue_cb(channel, SetterEnqueueCb, arg);
+    ares_set_server_state_callback(channel, SetterStateCb, arg);
+  }
+}
+
+// Public setters take the channel lock (docs/ares_threadsafety.3). Only
+// ThreadSanitizer reports a race if one skips the lock, so without a sanitizer
+// this test only checks that both threads finish. It uses stub socket
+// functions and never touches the network.
+TEST_F(LibraryTest, SetterCallbacksAgainstConcurrentQueries)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  struct ares_options             opts;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version     = 1;
+  funcs.asocket     = StubSocket;
+  funcs.aclose      = StubClose;
+  funcs.asetsockopt = StubSetsockopt;
+  funcs.aconnect    = StubConnect;
+  funcs.arecvfrom   = StubRecvfrom;
+  funcs.asendto     = StubSendto;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.flags   = ARES_FLAG_NOCHECKRESP;
+  opts.timeout = 5;
+  opts.tries   = 1;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts,
+                                            ARES_OPT_FLAGS | ARES_OPT_TIMEOUT |
+                                              ARES_OPT_TRIES));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1"));
+
+  std::thread driver(SetterQueryDriver, channel);
+  std::thread writer(SetterCallbackWriter, channel);
+  driver.join();
+  writer.join();
+  ares_destroy(channel);
+}
+#endif /* CARES_THREADS */
 
 
 }  // namespace test
