@@ -1920,6 +1920,14 @@ ares_status_t ares_buf_load_file(const char *filename, ares_buf_t *buf)
     status = ARES_EFILE; /* LCOV_EXCL_LINE: DefensiveCoding */
     goto done;           /* LCOV_EXCL_LINE: DefensiveCoding */
   }
+
+  /* fopen() can succeed on a directory, and on Linux ext4 fseek(SEEK_END)/
+   * ftell() then report LONG_MAX.  Reject that as a file error rather than
+   * attempting to allocate LONG_MAX bytes and returning ARES_ENOMEM. */
+  if (ftell_len == LONG_MAX) {
+    status = ARES_EFILE;
+    goto done;
+  }
   len = (size_t)ftell_len;
 
   if (fseek(fp, 0, SEEK_SET) != 0) {

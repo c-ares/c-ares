@@ -499,7 +499,8 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
       break;
 
     case 'f':
-      /* Host file lookup */
+      /* Host file lookup.  Out of memory is not "not found", so it ends the
+       * query instead of moving on to the next lookup source. */
       fstatus = file_lookup(hquery);
       if (fstatus == ARES_SUCCESS || fstatus == ARES_ENOMEM) {
         end_hquery(hquery, fstatus);

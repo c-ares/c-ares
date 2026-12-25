@@ -149,8 +149,10 @@ static void next_lookup(struct addr_query *aquery)
         status = file_lookup(aquery->channel, &aquery->addr, &host);
 
         /* this status check below previously checked for !ARES_ENOTFOUND,
-           but we should not assume that this single error code is the one
-           that can occur, as that is in fact no longer the case */
+         * but we should not assume that this single error code is the one
+         * that can occur, as that is in fact no longer the case.  Out of
+         * memory is not "not found", so it ends the query instead of moving
+         * on to the next lookup source. */
         if (status == ARES_SUCCESS || status == ARES_ENOMEM) {
           end_aquery(aquery, status, host);
           return;
