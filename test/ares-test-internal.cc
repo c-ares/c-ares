@@ -868,7 +868,142 @@ TEST_F(LibraryTest, SearchNameListAllocFail)
   ares_array_destroy(sentinel);
 }
 
+static int CompareSlistInts(const void *a, const void *b)
+{
+  int lhs = *static_cast<const int *>(a);
+  int rhs = *static_cast<const int *>(b);
+  return (lhs > rhs) - (lhs < rhs);
+}
+
+TEST_F(LibraryTest, SlistEmbeddedHead)
+{
+  ares_rand_state *state = ares_init_rand_state();
+  ASSERT_NE(nullptr, state);
+  SetAllocFail(1);
+  ares_slist_t *list = ares_slist_create(state, CompareSlistInts, nullptr);
+  ClearFails();
+  EXPECT_EQ(nullptr, list);
+
+  /* An empty list needs no separate allocation for level heads. */
+  SetAllocFail(2);
+  list = ares_slist_create(state, CompareSlistInts, nullptr);
+  ClearFails();
+  EXPECT_NE(nullptr, list);
+  EXPECT_EQ(nullptr, ares_slist_node_first(list));
+  EXPECT_EQ(nullptr, ares_slist_node_last(list));
+  ares_slist_destroy(list);
+  ares_destroy_rand_state(state);
+}
+
+TEST_F(LibraryTest, SlistOrderingAndReinsert)
+{
+  ares_rand_state *state = ares_init_rand_state();
+  ASSERT_NE(nullptr, state);
+  ares_slist_t *list = ares_slist_create(state, CompareSlistInts, nullptr);
+  ASSERT_NE(nullptr, list);
+
+  /* Insert each key twice in interleaved order. Equal keys must be
+   * returned newest first regardless of which links were promoted. */
+  const size_t                     count = 512;
+  std::vector<int>                 values(count * 2);
+  std::vector<ares_slist_node_t *> nodes(count * 2);
+  for (size_t i = 0; i < nodes.size(); i++) {
+    size_t idx  = (i * 37) % count + (i / count) * count;
+    values[idx] = static_cast<int>(idx % count);
+    nodes[idx]  = ares_slist_insert(list, &values[idx]);
+    ASSERT_NE(nullptr, nodes[idx]);
+  }
+  EXPECT_EQ(nodes.size(), ares_slist_len(list));
+  for (size_t i = 0; i < count; i++) {
+    EXPECT_EQ(nodes[i + count], ares_slist_node_find(list, &values[i]));
+    EXPECT_EQ(nodes[i], ares_slist_node_next(nodes[i + count]));
+    EXPECT_EQ(nodes[i + count], ares_slist_node_prev(nodes[i]));
+    EXPECT_EQ(&values[i + count], ares_slist_node_claim(nodes[i + count]));
+    EXPECT_EQ(nodes[i], ares_slist_node_find(list, &values[i]));
+  }
+
+  /* Move the smallest key to the end, then make it a tie for first.
+   * Relinking must reuse the existing links even under memory pressure. */
+  values[0] = static_cast<int>(count);
+  SetAllocFail(1);
+  ares_slist_node_reinsert(nodes[0]);
+  void *probe = amalloc(1);
+  ClearFails();
+  EXPECT_EQ(nullptr, probe);
+  afree(probe);
+  EXPECT_EQ(nodes[0], ares_slist_node_last(list));
+  EXPECT_EQ(nodes[1], ares_slist_node_first(list));
+  values[0] = values[1];
+  ares_slist_node_reinsert(nodes[0]);
+  EXPECT_EQ(nodes[0], ares_slist_node_find(list, &values[1]));
+  int missing = 0;
+  EXPECT_EQ(nullptr, ares_slist_node_find(list, &missing));
+  missing = static_cast<int>(count);
+  EXPECT_EQ(nullptr, ares_slist_node_find(list, &missing));
+
+  ares_slist_node_t *node = ares_slist_node_last(list);
+  for (size_t i = count; i-- > 0;) {
+    ASSERT_EQ(nodes[i], node);
+    EXPECT_EQ(list, ares_slist_node_parent(node));
+    node = ares_slist_node_prev(node);
+  }
+  EXPECT_EQ(nullptr, node);
+  ares_slist_destroy(list);
+  ares_destroy_rand_state(state);
+}
+
+TEST_F(LibraryTest, SlistFailedInsertLeavesLinksIntact)
+{
+  ares_rand_state *state = ares_init_rand_state();
+  ASSERT_NE(nullptr, state);
+  /* A fresh list each time also exercises growing the heads. The number
+   * of allocations varies with the height chosen for each insertion. */
+  for (int i = 0; i < 128; i++) {
+    SCOPED_TRACE(i);
+    ares_slist_t *list = ares_slist_create(state, CompareSlistInts, nullptr);
+    ASSERT_NE(nullptr, list);
+    ares_slist_replace_destructor(
+      list, [](void *p) { *static_cast<int *>(p) += 10; });
+    int                low = 1, mid = 2, high = 3;
+    int                before = 0, after = 4;
+    ares_slist_node_t *first = ares_slist_insert(list, &before);
+    ares_slist_node_t *left  = ares_slist_insert(list, &low);
+    ares_slist_node_t *right = ares_slist_insert(list, &high);
+    ares_slist_node_t *last  = ares_slist_insert(list, &after);
+    ASSERT_NE(nullptr, first);
+    ASSERT_NE(nullptr, left);
+    ASSERT_NE(nullptr, right);
+    ASSERT_NE(nullptr, last);
+    SetAllocFail(1 + i % 4);
+    ares_slist_node_t *node = ares_slist_insert(list, &mid);
+    ClearFails();
+    if (i % 4 == 0) {
+      EXPECT_EQ(nullptr, node);
+    }
+    if (node == nullptr) {
+      EXPECT_EQ(size_t{ 4 }, ares_slist_len(list));
+      EXPECT_EQ(right, ares_slist_node_next(left));
+      EXPECT_EQ(left, ares_slist_node_prev(right));
+      EXPECT_EQ(nullptr, ares_slist_node_find(list, &mid));
+      node = ares_slist_insert(list, &mid);
+      ASSERT_NE(nullptr, node);
+    }
+    EXPECT_EQ(node, ares_slist_node_find(list, &mid));
+    EXPECT_EQ(&mid, ares_slist_node_claim(node));
+    EXPECT_EQ(first, ares_slist_node_first(list));
+    EXPECT_EQ(last, ares_slist_node_last(list));
+    ares_slist_destroy(list);
+    EXPECT_EQ(10, before);
+    EXPECT_EQ(11, low);
+    EXPECT_EQ(13, high);
+    EXPECT_EQ(14, after);
+    EXPECT_EQ(2, mid);  // Failed insertions and claims leave ownership with us.
+  }
+  ares_destroy_rand_state(state);
+}
+
 TEST_F(LibraryTest, SlistMisuse) {
+  ares_slist_node_reinsert(nullptr);
   EXPECT_EQ(NULL, ares_slist_create(NULL, NULL, NULL));
   ares_slist_replace_destructor(NULL, NULL);
   EXPECT_EQ(NULL, ares_slist_insert(NULL, NULL));
