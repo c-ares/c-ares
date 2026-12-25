@@ -504,13 +504,13 @@ static ares_bool_t ares_evsys_win32_init(ares_event_thread_t *e)
     goto fail;
   }
 
-  ew->sockets = ares_htable_vpvp_create(NULL, NULL);
-  if (ew->sockets == NULL) {
+  e->ev_signal = ares_iocpevent_create(e);
+  if (e->ev_signal == NULL) {
     goto fail;
   }
 
-  e->ev_signal = ares_iocpevent_create(e);
-  if (e->ev_signal == NULL) {
+  ew->sockets = ares_htable_vpvp_create(NULL, NULL);
+  if (ew->sockets == NULL) {
     goto fail;
   }
 

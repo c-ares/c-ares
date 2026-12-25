@@ -48,14 +48,20 @@ void ares_event_configchg_destroy(ares_event_configchg_t *configchg)
 #  include <sys/inotify.h>
 
 struct ares_event_configchg {
-  int inotify_fd;
+  int                  inotify_fd;
+  ares_event_thread_t *e;
 };
 
 void ares_event_configchg_destroy(ares_event_configchg_t *configchg)
 {
-  (void)configchg;
+  if (configchg == NULL) {
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
-  /* Owned by the event registered for it, cleanup happens automatically */
+  /* Tell event system to stop monitoring for changes.  This will cause the
+   * cleanup to be called */
+  ares_event_update(NULL, configchg->e, ARES_EVENT_FLAG_NONE, NULL,
+                    configchg->inotify_fd, NULL, NULL, NULL);
 }
 
 static void ares_event_configchg_free(void *data)
@@ -174,6 +180,7 @@ ares_status_t ares_event_configchg_init(ares_event_configchg_t **configchg,
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  c->e          = e;
   c->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
   if (c->inotify_fd == -1) {
     status = ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */

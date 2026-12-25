@@ -579,6 +579,8 @@ ares_status_t ares_event_thread_init(ares_channel_t *channel)
   ares_set_query_enqueue_cb(channel, notifyenqueue_cb, e);
 
   if (!e->ev_sys->init(e)) {
+    /* It was never registered, so it can't be used to wake anything */
+    e->ev_signal = NULL;
     ares_event_thread_destroy(channel);
     return ARES_ESERVFAIL;
   }
