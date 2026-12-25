@@ -509,6 +509,126 @@ TEST_F(LibraryTest, EnvInitNoEnv)
   ares_destroy(channel);
 }
 
+#ifndef CARES_SYMBOL_HIDING
+static void ReinitAndWait(ares_channel_t *channel)
+{
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  /* The reinit runs on its own thread when threading is available, wait for
+   * it before looking at the result */
+  if (channel->reinit_thread != NULL) {
+    void *rv;
+    EXPECT_EQ(ARES_SUCCESS, ares_thread_join(channel->reinit_thread, &rv));
+    channel->reinit_thread = NULL;
+  }
+}
+#endif
+
+/* System configuration "options use-vc" (here via RES_OPTIONS, which is
+ * read on every platform) only ever adds TCP on top of the flags the
+ * application passes, including unrelated ones.  Removing it from the
+ * system configuration clears only the bit it added on reinit, and a
+ * sysconfig-added bit is not saved as a user flag. */
+TEST_F(LibraryTest, UseVcFromSysconfigIsAdditive)
+{
+  ares_channel_t *channel = nullptr;
+  ares_channel_t *dup     = nullptr;
+
+  std::unique_ptr<EnvValue> res_options(new EnvValue("RES_OPTIONS", "usevc"));
+  TempFile resolvconf("nameserver 127.0.0.1\n");
+
+  struct ares_options opts;
+  struct ares_options saved;
+  int                 saved_optmask = 0;
+
+  /* Unrelated user flags do not disable use-vc */
+  memset(&opts, 0, sizeof(opts));
+  opts.flags           = ARES_FLAG_NOCHECKRESP;
+  opts.resolvconf_path = (char *)resolvconf.filename();
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_FLAGS | ARES_OPT_RESOLVCONF));
+  ASSERT_NE(nullptr, channel);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_USEVC);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_NOCHECKRESP);
+
+  /* The sysconfig-added bit is not a user flag, so it is not saved, and
+   * ares_dup() re-derives it from system configuration instead */
+  memset(&saved, 0, sizeof(saved));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_EQ(0, saved.flags & ARES_FLAG_USEVC);
+  EXPECT_NE(0, saved.flags & ARES_FLAG_NOCHECKRESP);
+  ares_destroy_options(&saved);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+  ASSERT_NE(nullptr, dup);
+  EXPECT_NE(0, dup->flags & ARES_FLAG_USEVC);
+  memset(&saved, 0, sizeof(saved));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(dup, &saved, &saved_optmask));
+  EXPECT_EQ(0, saved.flags & ARES_FLAG_USEVC);
+  ares_destroy_options(&saved);
+
+  res_options.reset();
+  res_options.reset(new EnvValue("RES_OPTIONS", "ndots:1"));
+#  ifndef CARES_SYMBOL_HIDING
+  ReinitAndWait(channel);
+  EXPECT_EQ(0, channel->flags & ARES_FLAG_USEVC);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_NOCHECKRESP);
+  ReinitAndWait(dup);
+  EXPECT_EQ(0, dup->flags & ARES_FLAG_USEVC);
+  EXPECT_NE(0, dup->flags & ARES_FLAG_NOCHECKRESP);
+#  endif
+  ares_destroy(dup);
+  dup = nullptr;
+  ares_destroy(channel);
+  channel = nullptr;
+
+  /* A USEVC the application set itself is never cleared */
+  res_options.reset();
+  res_options.reset(new EnvValue("RES_OPTIONS", "usevc"));
+  memset(&opts, 0, sizeof(opts));
+  opts.flags           = ARES_FLAG_USEVC;
+  opts.resolvconf_path = (char *)resolvconf.filename();
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_FLAGS | ARES_OPT_RESOLVCONF));
+  ASSERT_NE(nullptr, channel);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_USEVC);
+  memset(&saved, 0, sizeof(saved));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_NE(0, saved.flags & ARES_FLAG_USEVC);
+  ares_destroy_options(&saved);
+
+  res_options.reset();
+  res_options.reset(new EnvValue("RES_OPTIONS", "ndots:1"));
+#  ifndef CARES_SYMBOL_HIDING
+  ReinitAndWait(channel);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_USEVC);
+#  endif
+  ares_destroy(channel);
+  channel = nullptr;
+
+  /* Without user-provided flags, use-vc applies, and removing it takes
+   * effect on reinit */
+  res_options.reset();
+  res_options.reset(new EnvValue("RES_OPTIONS", "usevc"));
+  memset(&opts, 0, sizeof(opts));
+  opts.resolvconf_path = (char *)resolvconf.filename();
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_RESOLVCONF));
+  ASSERT_NE(nullptr, channel);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_USEVC);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_EDNS);
+
+  res_options.reset();
+  res_options.reset(new EnvValue("RES_OPTIONS", "ndots:1"));
+#  ifndef CARES_SYMBOL_HIDING
+  ReinitAndWait(channel);
+  EXPECT_EQ(0, channel->flags & ARES_FLAG_USEVC);
+  EXPECT_NE(0, channel->flags & ARES_FLAG_EDNS);
+#  endif
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, EnvInitBogusAttempts)
 {
   ares_channel_t *channel = nullptr;

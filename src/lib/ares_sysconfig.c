@@ -696,8 +696,18 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
     channel->rotate = sysconfig->rotate;
   }
 
+  /* resolv.conf "options use-vc" only ever adds TCP on top of the user's
+   * flags.  Remember whether we added it so removing it from the system
+   * configuration takes effect on reinit, without touching a USEVC the
+   * application set itself. */
   if (sysconfig->usevc) {
-    channel->flags |= ARES_FLAG_USEVC;
+    if (!(channel->flags & ARES_FLAG_USEVC)) {
+      channel->flags                |= ARES_FLAG_USEVC;
+      channel->usevc_from_sysconfig  = ARES_TRUE;
+    }
+  } else if (channel->usevc_from_sysconfig) {
+    channel->flags                &= ~(unsigned int)ARES_FLAG_USEVC;
+    channel->usevc_from_sysconfig  = ARES_FALSE;
   }
 
   return ARES_SUCCESS;
