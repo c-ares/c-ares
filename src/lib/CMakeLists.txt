@@ -57,7 +57,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_search.c
 	ares_send.c
 	ares_set_socket_functions.c
-	ares_sortaddrinfo.c
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
 	ares_sysconfig_pase.c

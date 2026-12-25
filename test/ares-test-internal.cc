@@ -8166,6 +8166,60 @@ TEST_F(SortAddrinfoTest, PolicyTablePrecedence)
             Sort());
 }
 
+/* First and last address of each special range against a neighbour just outside
+ * it.  No destination has a source address, so only its own scope, label and
+ * precedence decide the order. */
+TEST_F(SortAddrinfoTest, AddressRangeEdges)
+{
+  static const struct {
+    const char *first;
+    const char *second;
+  } tests[] = {
+    /* Loopback ::1 (precedence 50), and :: which is in no special range */
+    { "::1",                 "::2"                      },
+    { "::",                  "::1"                      },
+    /* IPv4-compatible ::/96 */
+    { "::",                  "::2"                      },
+    { "::1:0:1",             "::2"                      },
+    { "::1:0:1",             "::255.255.255.255"        },
+    /* IPv4-mapped ::ffff:0:0/96 */
+    { "::fffe:0:1",          "::ffff:0.0.0.0"           },
+    { "::1:ffff:0:1",        "::ffff:255.255.255.255"   },
+    { "::1:0:0:ffff:0:1",    "::ffff:0.0.0.1"           },
+    { "1::ffff:0:1",         "::ffff:0.0.0.1"           },
+    /* Teredo 2001::/32 */
+    { "2000:ffff::1",        "2001::1"                  },
+    { "2001:1::1",           "2001:0:ffff::1"           },
+    /* 6to4 2002::/16 */
+    { "2001:ffff::1",        "2002::1"                  },
+    { "2003::1",             "2002:ffff::1"             },
+    /* 6bone 3ffe::/16 */
+    { "3ffd:ffff::1",        "3ffe::1"                  },
+    { "3fff::1",             "3ffe:ffff::1"             },
+    /* ULA fc00::/7 */
+    { "fbff:ffff::1",        "fc00::1"                  },
+    { "fe00::1",             "fdff:ffff::1"             },
+    /* Link-local fe80::/10 sorts first for its smaller scope */
+    { "fe80::1",             "fe7f:ffff::1"             },
+    { "febf:ffff::1",        "fe7f:ffff::1"             },
+    /* Site-local fec0::/10 */
+    { "febf:ffff::1",        "fec0::1"                  },
+    { "2001:db8::1",         "feff:ffff::1"             },
+    /* Multicast ff00::/8: scope is the low four bits of the second byte */
+    { "ff02::1",             "ff05::1"                  },
+    { "ff12::1",             "ff05::1"                  },
+    { "ff05::1",             "ff0e::1"                  }
+  };
+
+  for (const auto &t : tests) {
+    nodes_.clear();
+    addrs_.clear();
+    Add(t.second, "");
+    Add(t.first, "");
+    EXPECT_EQ(std::vector<std::string>({ t.first, t.second }), Sort());
+  }
+}
+
 /* RFC 6724 section 6, rule 8: prefer smaller scope */
 TEST_F(SortAddrinfoTest, PreferSmallerScope)
 {
