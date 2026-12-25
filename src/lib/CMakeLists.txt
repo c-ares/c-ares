@@ -33,6 +33,72 @@ IF (CARES_FORTIFY_SOURCE AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMP
 	ENDFOREACH ()
 ENDIF ()
 
+# Safe Buffers: library sources must do no pointer arithmetic and no indexing
+# through raw pointers; all buffer access goes through ares_buf and the other
+# internal containers (see "Internal library" in AGENTS.md).  clang's
+# -Wunsafe-buffer-usage holds every library source to that, as an error with
+# CARES_WERROR, except the files below.  They still need raw buffer access.
+# A file should only be on this list until it is converted to ares_buf; then
+# remove it.  Do not add new files to it.
+SET (CARES_UNSAFE_BUFFERS_SOURCES
+	ares_addrinfo2hostent.c
+	ares_addrinfo_localhost.c
+	ares_android.c
+	ares_conn.c
+	ares_data.c
+	ares_getaddrinfo.c
+	ares_gethostbyname.c
+	ares_getnameinfo.c
+	ares_init.c
+	ares_library_init.c
+	ares_metrics.c
+	ares_options.c
+	ares_process.c
+	ares_search.c
+	ares_send.c
+	ares_set_socket_functions.c
+	ares_sortaddrinfo.c
+	ares_sysconfig.c
+	ares_sysconfig_mac.c
+	ares_sysconfig_pase.c
+	ares_sysconfig_win.c
+	ares_update_servers.c
+	dsa/ares_array.c
+	dsa/ares_htable.c
+	dsa/ares_htable_asvp.c
+	dsa/ares_htable_dict.c
+	dsa/ares_slist.c
+	event/ares_event_epoll.c
+	event/ares_event_kqueue.c
+	event/ares_event_poll.c
+	event/ares_event_select.c
+	event/ares_event_wake_pipe.c
+	event/ares_event_win32.c
+	inet_net_pton.c
+	inet_ntop.c
+	legacy/ares_fds.c
+	legacy/ares_getsock.c
+	record/ares_dns_mapping.c
+	record/ares_dns_name.c
+	record/ares_dns_record.c
+	str/ares_buf.c
+	str/ares_str.c
+	util/ares_iface_ips.c
+	util/ares_math.c
+	util/ares_rand.c
+)
+CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
+IF (HAVE_WUNSAFE_BUFFER_USAGE)
+	# CMake 3.5 has no way to remove a flag from a single source, so set it on
+	# each source that is not on the list instead of on the target.
+	FOREACH (SRC ${CSOURCES})
+		LIST (FIND CARES_UNSAFE_BUFFERS_SOURCES "${SRC}" SRC_INDEX)
+		IF (SRC_INDEX EQUAL -1)
+			SET_SOURCE_FILES_PROPERTIES ("${SRC}" PROPERTIES COMPILE_FLAGS -Wunsafe-buffer-usage)
+		ENDIF ()
+	ENDFOREACH ()
+ENDIF ()
+
 # Write ares_config.h configuration file.  This is used only for the build.
 CONFIGURE_FILE (ares_config.h.cmake ${PROJECT_BINARY_DIR}/ares_config.h)
 
