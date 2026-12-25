@@ -26,6 +26,8 @@
 #ifndef __ARES__HTABLE_ASVP_H
 #define __ARES__HTABLE_ASVP_H
 
+#include "ares_array.h"
+
 /*! \addtogroup ares_htable_asvp HashTable with ares_socket_t Key and
  *                                void pointer Value
  *
@@ -68,14 +70,21 @@ CARES_EXTERN void ares_htable_asvp_destroy(ares_htable_asvp_t *htable);
 CARES_EXTERN ares_htable_asvp_t *
   ares_htable_asvp_create(ares_htable_asvp_val_free_t val_free);
 
-/*! Retrieve an array of keys from the hashtable.
+/*! Copy all socket keys stored in the hashtable into a caller-owned array.
  *
- *  \param[in]  htable   Initialized hashtable
- *  \param[out] num      Count of returned keys
- *  \return Array of keys in the hashtable. Must be free'd with ares_free().
+ *  The output array must have been created with element size
+ *  sizeof(ares_socket_t).  It is cleared on entry (retaining its allocated
+ *  capacity) and populated with the socket keys currently in the hashtable, so
+ *  repeated calls perform no allocations once the internal and output arrays
+ *  have grown to fit the table.  On error, the output array is left empty.
+ *
+ *  \param[in,out] htable  Initialized hashtable
+ *  \param[in,out] out     Caller-owned array of ares_socket_t to populate
+ *  \return ARES_SUCCESS on success (including an empty hashtable),
+ *          ARES_EFORMERR on invalid parameters, ARES_ENOMEM on out of memory.
  */
-CARES_EXTERN ares_socket_t *
-  ares_htable_asvp_keys(const ares_htable_asvp_t *htable, size_t *num);
+CARES_EXTERN ares_status_t ares_htable_asvp_keys(ares_htable_asvp_t *htable,
+                                                 ares_array_t       *out);
 
 
 /*! Insert key/value into hash table

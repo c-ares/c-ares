@@ -40,25 +40,59 @@
 #    include <sys/select.h>
 #  endif
 
+typedef struct {
+  ares_array_t *fds;
+} ares_evsys_select_t;
+
+static void ares_evsys_select_destroy(ares_event_thread_t *e)
+{
+  ares_evsys_select_t *es = NULL;
+
+  if (e == NULL) {
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  es = e->ev_sys_data;
+  if (es == NULL) {
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  ares_array_destroy(es->fds);
+  ares_free(es);
+  e->ev_sys_data = NULL;
+}
+
 static ares_bool_t ares_evsys_select_init(ares_event_thread_t *e)
 {
+  ares_evsys_select_t *es = NULL;
+
+  es = ares_malloc_zero(sizeof(*es));
+  if (es == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  e->ev_sys_data = es;
+
+  es->fds = ares_array_create(sizeof(ares_socket_t), NULL);
+  if (es->fds == NULL) {
+    ares_evsys_select_destroy(e); /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_FALSE;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   e->ev_signal = ares_pipeevent_create(e);
   if (e->ev_signal == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: UntestablePath */
+    ares_evsys_select_destroy(e); /* LCOV_EXCL_LINE: UntestablePath */
+    return ARES_FALSE;            /* LCOV_EXCL_LINE: UntestablePath */
   }
   /* The wake pipe must fit in an fd_set too.  If it does not, the update
    * that registers it is rejected and freed, leaving e->ev_signal dangling,
    * so fail initialization instead. */
   if (e->ev_signal->fd >= (ares_socket_t)FD_SETSIZE) {
     e->ev_signal = NULL;
+    ares_evsys_select_destroy(e);
     return ARES_FALSE;
   }
   return ARES_TRUE;
-}
-
-static void ares_evsys_select_destroy(ares_event_thread_t *e)
-{
-  (void)e;
 }
 
 static ares_bool_t ares_evsys_select_event_add(ares_event_t *event)
@@ -88,25 +122,44 @@ static void ares_evsys_select_event_mod(ares_event_t      *event,
 static size_t ares_evsys_select_wait(ares_event_thread_t *e,
                                      unsigned long        timeout_ms)
 {
-  size_t          num_fds = 0;
-  ares_socket_t  *fdlist  = ares_htable_asvp_keys(e->ev_sock_handles, &num_fds);
-  int             rv;
-  size_t          cnt = 0;
-  size_t          i;
-  fd_set          read_fds;
-  fd_set          write_fds;
-  fd_set          except_fds;
-  int             nfds = 0;
-  struct timeval  tv;
-  struct timeval *tout = NULL;
+  ares_evsys_select_t *es = e->ev_sys_data;
+  size_t               num_fds;
+  int                  rv;
+  size_t               cnt = 0;
+  size_t               i;
+  fd_set               read_fds;
+  fd_set               write_fds;
+  fd_set               except_fds;
+  int                  nfds = 0;
+  struct timeval       tv;
+  struct timeval      *tout = NULL;
+
+  if (es == NULL || es->fds == NULL) {
+    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  if (ares_htable_asvp_keys(e->ev_sock_handles, es->fds) != ARES_SUCCESS) {
+    return 0;
+  }
 
   FD_ZERO(&read_fds);
   FD_ZERO(&write_fds);
   FD_ZERO(&except_fds);
 
+  num_fds = ares_array_len(es->fds);
   for (i = 0; i < num_fds; i++) {
-    const ares_event_t *ev =
-      ares_htable_asvp_get_direct(e->ev_sock_handles, fdlist[i]);
+    const ares_socket_t *fdp = ares_array_at_const(es->fds, i);
+    const ares_event_t  *ev;
+
+    if (fdp == NULL) {
+      break; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
+    ev = ares_htable_asvp_get_direct(e->ev_sock_handles, *fdp);
+    if (ev == NULL) {
+      continue; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+
     if (ev->flags & ARES_EVENT_FLAG_READ) {
       FD_SET(ev->fd, &read_fds);
     }
@@ -128,19 +181,24 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
   rv = select(nfds, &read_fds, &write_fds, &except_fds, tout);
   if (rv > 0) {
     for (i = 0; i < num_fds; i++) {
-      ares_event_t      *ev;
-      ares_event_flags_t flags = 0;
+      const ares_socket_t *fdp = ares_array_at_const(es->fds, i);
+      ares_event_t        *ev;
+      ares_event_flags_t   flags = 0;
 
-      ev = ares_htable_asvp_get_direct(e->ev_sock_handles, fdlist[i]);
+      if (fdp == NULL) {
+        break; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+
+      ev = ares_htable_asvp_get_direct(e->ev_sock_handles, *fdp);
       if (ev == NULL || ev->cb == NULL) {
         continue; /* LCOV_EXCL_LINE: DefensiveCoding */
       }
 
-      if (FD_ISSET(fdlist[i], &read_fds) || FD_ISSET(fdlist[i], &except_fds)) {
+      if (FD_ISSET(*fdp, &read_fds) || FD_ISSET(*fdp, &except_fds)) {
         flags |= ARES_EVENT_FLAG_READ;
       }
 
-      if (FD_ISSET(fdlist[i], &write_fds)) {
+      if (FD_ISSET(*fdp, &write_fds)) {
         flags |= ARES_EVENT_FLAG_WRITE;
       }
 
@@ -150,11 +208,9 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
 
       cnt++;
 
-      ev->cb(e, fdlist[i], ev->data, flags);
+      ev->cb(e, *fdp, ev->data, flags);
     }
   }
-
-  ares_free(fdlist);
 
   return cnt;
 }
@@ -162,8 +218,8 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
 const ares_event_sys_t ares_evsys_select = {
   "select",
   ares_evsys_select_init,
-  ares_evsys_select_destroy,   /* NoOp */
-  ares_evsys_select_event_add, /* NoOp */
+  ares_evsys_select_destroy,
+  ares_evsys_select_event_add,
   ares_evsys_select_event_del, /* NoOp */
   ares_evsys_select_event_mod, /* NoOp */
   ares_evsys_select_wait
