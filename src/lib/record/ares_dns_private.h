@@ -64,16 +64,30 @@ ares_status_t ares_dns_rr_set_abin_own(ares_dns_rr_t          *dns_rr,
 ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, unsigned short opt,
                                       unsigned char *val, size_t val_len);
-/*! Append an EDNS option to an OPT RR, even if one with the same code is
- *  already present: RFC 8914 section 3 lets a message carry several Extended
- *  DNS Error options.  Takes ownership of val on success.
- *  \param[in] dns_rr  OPT resource record
+/*! Append an option to an RR without scanning for a duplicate, even if one
+ *  with the same code is already present: RFC 8914 section 3 lets a message
+ *  carry several Extended DNS Error options, and SVCB/HTTPS params parsed
+ *  from the wire are sorted and deduplicated once by
+ *  ares_dns_rr_opts_sort_dedupe() instead of on every insert.  Takes
+ *  ownership of val on success.
+ *  \param[in] dns_rr  Resource record
+ *  \param[in] key     Option key for the record type
  *  \param[in] opt     Option code
  *  \param[in] val     Option value, may be NULL if val_len is 0
  *  \param[in] val_len Length of val
  *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR on misuse */
-ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
+ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t    *dns_rr,
+                                      ares_dns_rr_key_t key, unsigned short opt,
                                       unsigned char *val, size_t val_len);
+/*! Sort an RR's options by code and drop all but the last occurrence of each
+ *  code, matching the replace-on-duplicate behaviour of
+ *  ares_dns_rr_set_opt_own() in O(n log n) instead of the O(n^2) of inserting
+ *  each parsed SVCB/HTTPS param at its sorted position.
+ *  \param[in] dns_rr Resource record
+ *  \param[in] key    Option key for the record type
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR on misuse */
+ares_status_t ares_dns_rr_opts_sort_dedupe(ares_dns_rr_t    *dns_rr,
+                                           ares_dns_rr_key_t key);
 ares_status_t ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
                                           ares_dns_section_t sect, size_t cnt);
 ares_dns_rr_t *ares_dns_get_opt_rr(ares_dns_record_t *rec);
@@ -276,6 +290,9 @@ typedef struct {
   unsigned short opt;
   unsigned char *val;
   size_t         val_len;
+  /*! Append order, used as the sort tie-break so that deduplication after
+   *  sorting keeps the last occurrence of a repeated code */
+  size_t         seq;
 } ares_dns_optval_t;
 
 typedef struct {

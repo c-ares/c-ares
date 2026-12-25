@@ -1588,16 +1588,27 @@ done:
   return ARES_SUCCESS;
 }
 
-/* Only EDNS options may repeat, SvcParamKeys must be unique (RFC 9460
- * section 2.2), so this only ever appends to ARES_RR_OPT_OPTIONS */
-ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
+/* Append without a duplicate scan.  EDNS options may repeat (RFC 8914
+ * section 3); SVCB/HTTPS SvcParamKeys must be unique (RFC 9460 section 2.2),
+ * but a record parsed from the wire is sorted and deduplicated once by
+ * ares_dns_rr_opts_sort_dedupe() after all of its params are read.  Scanning
+ * for a duplicate (and, for SVCB/HTTPS, shifting the array to insert at the
+ * sorted position) on every param would make parsing a record with n params
+ * O(n^2). */
+ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t    *dns_rr,
+                                      ares_dns_rr_key_t key, unsigned short opt,
                                       unsigned char *val, size_t val_len)
 {
   ares_array_t     **options;
   ares_dns_optval_t *optptr = NULL;
   ares_status_t      status;
+  size_t             seq;
 
-  options = ares_dns_rr_data_ptr(dns_rr, ARES_RR_OPT_OPTIONS, NULL);
+  if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_OPT) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
   if (options == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
@@ -1610,6 +1621,7 @@ ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
     }
   }
 
+  seq    = ares_array_len(*options);
   status = ares_array_insert_last((void **)&optptr, *options);
   if (status != ARES_SUCCESS) {
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1618,7 +1630,126 @@ ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
   optptr->opt     = opt;
   optptr->val     = val;
   optptr->val_len = val_len;
+  optptr->seq     = seq;
   return ARES_SUCCESS;
+}
+
+static int ares_dns_opt_cmp(const void *data1, const void *data2)
+{
+  const ares_dns_optval_t *opt1 = data1;
+  const ares_dns_optval_t *opt2 = data2;
+
+  if (opt1->opt != opt2->opt) {
+    return (opt1->opt < opt2->opt) ? -1 : 1;
+  }
+  if (opt1->seq != opt2->seq) {
+    return (opt1->seq < opt2->seq) ? -1 : 1;
+  }
+  return 0;
+}
+
+/* ARES_TRUE when option codes are already in non-decreasing order, which
+ * is the common case for wire-parsed SVCB/HTTPS params.  Sets *has_dupes
+ * when any code repeats. */
+static ares_bool_t ares_dns_opts_in_order(const ares_array_t *options,
+                                          ares_bool_t        *has_dupes)
+{
+  size_t i;
+  size_t cnt = ares_array_len(options);
+
+  *has_dupes = ARES_FALSE;
+  for (i = 1; i < cnt; i++) {
+    const ares_dns_optval_t *prev = ares_array_at_const(options, i - 1);
+    const ares_dns_optval_t *cur  = ares_array_at_const(options, i);
+
+    if (cur->opt < prev->opt) {
+      return ARES_FALSE;
+    }
+    if (cur->opt == prev->opt) {
+      *has_dupes = ARES_TRUE;
+    }
+  }
+  return ARES_TRUE;
+}
+
+ares_status_t ares_dns_rr_opts_sort_dedupe(ares_dns_rr_t    *dns_rr,
+                                           ares_dns_rr_key_t key)
+{
+  ares_array_t **options;
+  ares_array_t  *deduped   = NULL;
+  ares_status_t  status    = ARES_SUCCESS;
+  ares_bool_t    has_dupes = ARES_FALSE;
+  size_t         cnt;
+  size_t         i;
+
+  if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_OPT) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+  if (options == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  if (*options == NULL || ares_array_len(*options) < 2) {
+    return ARES_SUCCESS;
+  }
+
+  if (ares_dns_opts_in_order(*options, &has_dupes)) {
+    if (!has_dupes) {
+      /* Already sorted with unique codes: nothing to sort or copy. */
+      return ARES_SUCCESS;
+    }
+    /* In order but repeated codes still need deduplication below. */
+  } else {
+    status = ares_array_sort(*options, ares_dns_opt_cmp);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+  }
+
+  deduped =
+    ares_array_create(sizeof(ares_dns_optval_t), ares_dns_opt_free_cb);
+  if (deduped == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  cnt = ares_array_len(*options);
+  for (i = 0; i < cnt; i++) {
+    ares_dns_optval_t       *cur  = ares_array_at(*options, i);
+    const ares_dns_optval_t *next = NULL;
+
+    if (i + 1 < cnt) {
+      next = ares_array_at_const(*options, i + 1);
+    }
+
+    /* Sorted by (code, append order), so every occurrence but the last of a
+     * repeated code is followed by the same code.  Drop it, keeping the last
+     * value as ares_dns_rr_set_opt_own() would have. */
+    if (next != NULL && next->opt == cur->opt) {
+      ares_free(cur->val);
+      cur->val = NULL;
+      continue;
+    }
+
+    status = ares_array_insertdata_last(deduped, cur);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    /* Ownership of val moved to deduped */
+    cur->val = NULL;
+  }
+
+done:
+  if (status == ARES_SUCCESS) {
+    ares_array_destroy(*options);
+    *options = deduped;
+  } else {
+    /* Transferred and dropped values are NULL in *options, so destroying
+     * both arrays frees every value exactly once */
+    ares_array_destroy(deduped); /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  return status;
 }
 
 /* Remove every occurrence of option opt, or every one but the first if
