@@ -422,9 +422,7 @@ void ares_socket_close(ares_channel_t *channel, ares_socket_t s)
   }
 
   channel->sock_funcs.aclose(s, channel->sock_func_cb_data);
-  if (channel->sock_open_count > 0) {
-    channel->sock_open_count--;
-  }
+  channel->sock_open_count--;
 }
 
 void ares_set_socket_callback(ares_channel_t           *channel,
