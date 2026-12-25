@@ -3231,6 +3231,72 @@ TEST_F(LibraryTest, TimevalDiffEqualUsec)
   EXPECT_EQ(500000u, diff.usec);
 }
 
+#  ifdef CARES_THREADS
+TEST_F(LibraryTest, EventThreadInitAllocFail)
+{
+  static const struct {
+    ares_evsys_t evsys;
+    const char  *name;
+  } backends[] = {
+    { ARES_EVSYS_DEFAULT, "default" },
+#    ifdef HAVE_POLL
+    { ARES_EVSYS_POLL,    "poll"    },
+#    endif
+#    ifdef HAVE_PIPE
+    { ARES_EVSYS_SELECT,  "select"  },
+#    endif
+  };
+
+  for (const auto &backend : backends) {
+    ares_channel_t *channel = nullptr;
+    ares_status_t   status  = ARES_ENOMEM;
+    int             i;
+
+    SCOPED_TRACE(backend.name);
+    ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+    channel->evsys = backend.evsys;
+
+    /* Fail every allocation made while the event thread starts, one at a time,
+     * until none is left to fail.  Each failure must be reported and must not
+     * leave anything behind in the channel. */
+    for (i = 1; i <= 64 && status != ARES_SUCCESS; i++) {
+      SCOPED_TRACE(i);
+
+      /* A thread that did start needs the channel lock before its first wait,
+       * so it can't use up the failure meant for the initialization. */
+      ares_channel_lock(channel);
+      SetAllocFail(i);
+      status = ares_event_thread_init(channel);
+      ClearFails();
+      ares_channel_unlock(channel);
+
+      if (status != ARES_SUCCESS) {
+        EXPECT_EQ(nullptr, channel->sock_state_cb_data);
+        EXPECT_EQ(nullptr, channel->notify_pending_write_cb_data);
+        EXPECT_EQ(nullptr, channel->query_enqueue_cb_data);
+      } else {
+        ares_event_thread_t *e =
+          static_cast<ares_event_thread_t *>(channel->sock_state_cb_data);
+        size_t registered;
+
+        ares_thread_mutex_lock(e->mutex);
+        registered = ares_htable_asvp_num_keys(e->ev_sock_handles) +
+                     ares_htable_vpvp_num_keys(e->ev_cust_handles);
+        ares_thread_mutex_unlock(e->mutex);
+
+        /* Stop here if the wake handle isn't registered, as destroying the
+         * event thread could then wait forever. */
+        ASSERT_EQ(1u, registered);
+      }
+    }
+    ASSERT_EQ(ARES_SUCCESS, status);
+
+    ares_event_thread_destroy(channel);
+    ares_destroy(channel);
+  }
+}
+#  endif
+
 #  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
     !defined(_WIN32)
 TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)

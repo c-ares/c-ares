@@ -46,13 +46,6 @@ static ares_bool_t ares_evsys_select_init(ares_event_thread_t *e)
   if (e->ev_signal == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: UntestablePath */
   }
-  /* The wake pipe must fit in an fd_set too.  If it does not, the update
-   * that registers it is rejected and freed, leaving e->ev_signal dangling,
-   * so fail initialization instead. */
-  if (e->ev_signal->fd >= (ares_socket_t)FD_SETSIZE) {
-    e->ev_signal = NULL;
-    return ARES_FALSE;
-  }
   return ARES_TRUE;
 }
 

@@ -296,6 +296,8 @@ static void ares_event_process_updates(ares_event_thread_t *e)
 
     /* Adding new */
     if (oldev == NULL) {
+      ares_bool_t added = ARES_FALSE;
+
       newev->e = e;
       /* Don't try to add a new event if all flags are cleared, that's basically
        * someone trying to delete something already deleted.  Also if it fails
@@ -303,13 +305,20 @@ static void ares_event_process_updates(ares_event_thread_t *e)
       if (newev->flags == ARES_EVENT_FLAG_NONE ||
           !e->ev_sys->event_add(newev)) {
         newev->e = NULL;
-        ares_event_destroy_cb(newev);
+      } else if (newev->fd == ARES_SOCKET_BAD) {
+        added = ares_htable_vpvp_insert(e->ev_cust_handles, newev->data, newev);
       } else {
-        if (newev->fd == ARES_SOCKET_BAD) {
-          ares_htable_vpvp_insert(e->ev_cust_handles, newev->data, newev);
-        } else {
-          ares_htable_asvp_insert(e->ev_sock_handles, newev->fd, newev);
+        added = ares_htable_asvp_insert(e->ev_sock_handles, newev->fd, newev);
+      }
+
+      /* Nothing else owns an event that isn't registered.  If only the insert
+       * failed, newev->e is still set so this also removes it from the event
+       * subsystem. */
+      if (!added) {
+        if (newev == e->ev_signal) {
+          e->ev_signal = NULL;
         }
+        ares_event_destroy_cb(newev);
       }
       continue;
     }
@@ -570,12 +579,10 @@ ares_status_t ares_event_thread_init(ares_channel_t *channel)
   ares_set_query_enqueue_cb(channel, notifyenqueue_cb, e);
 
   if (!e->ev_sys->init(e)) {
-    /* LCOV_EXCL_START: UntestablePath */
-    ares_event_thread_destroy_int(e);
-    channel->sock_state_cb      = NULL;
-    channel->sock_state_cb_data = NULL;
+    /* It was never registered, so it can't be used to wake anything */
+    e->ev_signal = NULL;
+    ares_event_thread_destroy(channel);
     return ARES_ESERVFAIL;
-    /* LCOV_EXCL_STOP */
   }
 
   /* Before starting the thread, process any possible events the initialization
@@ -585,14 +592,12 @@ ares_status_t ares_event_thread_init(ares_channel_t *channel)
    * (like the event system wake handle itself). */
   ares_event_process_updates(e);
 
-  /* Start thread */
-  if (ares_thread_create(&e->thread, ares_event_thread, e) != ARES_SUCCESS) {
-    /* LCOV_EXCL_START: UntestablePath */
-    ares_event_thread_destroy_int(e);
-    channel->sock_state_cb      = NULL;
-    channel->sock_state_cb_data = NULL;
+  /* Start thread.  Without its wake handle it could never be woken, not even to
+   * shut down. */
+  if (e->ev_signal == NULL ||
+      ares_thread_create(&e->thread, ares_event_thread, e) != ARES_SUCCESS) {
+    ares_event_thread_destroy(channel);
     return ARES_ESERVFAIL;
-    /* LCOV_EXCL_STOP */
   }
 
   return ARES_SUCCESS;
