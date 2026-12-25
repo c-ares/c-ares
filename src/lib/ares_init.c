@@ -184,15 +184,10 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
     }
   }
 
-  if (channel->ndomains == 0) {
-    /* Derive a default domain search list from the kernel hostname,
-     * or set it to empty if the hostname isn't helpful.
-     */
-#ifndef HAVE_GETHOSTNAME
-    channel->ndomains = 0; /* default to none */
-#else
-    size_t len        = 256;
-    channel->ndomains = 0; /* default to none */
+#ifdef HAVE_GETHOSTNAME
+  /* Derive a default search domain from the kernel hostname. */
+  if (ares_array_len(channel->domains) == 0) {
+    size_t len = 256;
 
     hostname = ares_malloc_zero(len);
     if (!hostname) {
@@ -212,21 +207,13 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
 
     dot = strchr(hostname, '.');
     if (dot) {
-      /* a dot was found */
-      channel->domains = ares_malloc(sizeof(char *));
-      if (!channel->domains) {
-        rc = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-        goto error;       /* LCOV_EXCL_LINE: OutOfMemory */
+      rc = ares_array_append_str(&channel->domains, dot + 1);
+      if (rc != ARES_SUCCESS) {
+        goto error;
       }
-      channel->domains[0] = ares_strdup(dot + 1);
-      if (!channel->domains[0]) {
-        rc = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-        goto error;       /* LCOV_EXCL_LINE: OutOfMemory */
-      }
-      channel->ndomains = 1;
     }
-#endif
   }
+#endif
 
   if (channel->nsort == 0) {
     channel->sortlist = NULL;

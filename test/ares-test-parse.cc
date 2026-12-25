@@ -581,6 +581,51 @@ TEST_F(LibraryTest, ParseOptInAuthorityAsRaw)
   ares_dns_record_destroy(dnsrec);
 }
 
+// RFC 1035 section 3.2.1: ANY is a query-only wildcard.  A type 255 resource
+// record in a response is not a response RR type c-ares decodes, so it is
+// preserved as a raw record and written back unchanged instead of making the
+// whole response unparseable.
+TEST_F(LibraryTest, ParseAnyRecordAsRaw)
+{
+  const std::vector<byte> data = {
+    0x12, 0x34,                                // ID
+    0x81, 0x80,                                // QR=1, RD=1, RA=1
+    0x00, 0x01,                                // QDCOUNT=1
+    0x00, 0x01,                                // ANCOUNT=1
+    0x00, 0x00,                                // NSCOUNT=0
+    0x00, 0x00,                                // ARCOUNT=0
+    0x07, 'e',  'x',  'a',  'm',  'p',  'l',  'e',
+    0x03, 'c',  'o',  'm',  0x00, 0x00, 0x01,  // QTYPE=A
+    0x00, 0x01,                                // QCLASS=IN
+    0xc0, 0x0c,              // Answer name pointer to example.com
+    0x00, 0xff,              // TYPE=ANY (255)
+    0x00, 0x01,              // CLASS=IN
+    0x00, 0x00, 0x01, 0x2c,  // TTL=300
+    0x00, 0x02,              // RDLENGTH=2
+    0xde, 0xad               // RDATA
+  };
+
+  ares_dns_record_t *dnsrec = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(data.data(), data.size(), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  ASSERT_EQ((size_t)1, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+
+  const ares_dns_rr_t *rr =
+    ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_REC_TYPE_RAW_RR, ares_dns_rr_get_type(rr));
+  EXPECT_EQ(255, ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE));
+
+  unsigned char *buf    = NULL;
+  size_t         buflen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(data, std::vector<byte>(buf, buf + buflen));
+
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
 // RFC 6891 6.1.1: more than one OPT record in a message is a format error.
 TEST_F(LibraryTest, ParseMultipleOptRejected) {
   DNSPacket pkt;

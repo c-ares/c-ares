@@ -1094,6 +1094,7 @@ static ares_status_t
 {
   struct ares_addrinfo_cname *cname       = NULL;
   struct ares_addrinfo_cname *cnames      = NULL;
+  struct ares_addrinfo_cname *cnametail   = NULL;
   const char                 *primaryhost = ares_llist_first_val(entry->hosts);
   ares_llist_node_t          *node;
   ares_status_t               status;
@@ -1112,7 +1113,7 @@ static ares_status_t
       break; /* LCOV_EXCL_LINE: FallbackCode */
     }
 
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1135,7 +1136,7 @@ static ares_status_t
 
   /* No entries, add only primary */
   if (cnames == NULL) {
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */

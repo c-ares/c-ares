@@ -68,10 +68,11 @@ ares_dns_multistring_t *ares_dns_multistring_create(void)
   return strs;
 }
 
-/* Build the combined string from all strings except the one at skip_idx
- * (SIZE_MAX keeps all of them) and swap it in on success.  On failure the
- * object is unchanged. */
+/* Build the combined string from strings starting at start_idx, except the
+ * one at skip_idx (SIZE_MAX keeps all of them), and swap it in on success.
+ * On failure the object is unchanged. */
 static ares_status_t ares_dns_multistring_combine(ares_dns_multistring_t *strs,
+                                                  size_t start_idx,
                                                   size_t skip_idx)
 {
   ares_buf_t    *buf = ares_buf_create();
@@ -83,7 +84,7 @@ static ares_status_t ares_dns_multistring_combine(ares_dns_multistring_t *strs,
     return ARES_ENOMEM;
   }
 
-  for (i = 0; i < ares_array_len(strs->strs); i++) {
+  for (i = start_idx; i < ares_array_len(strs->strs); i++) {
     const multistring_data_t *data = ares_array_at_const(strs->strs, i);
     if (i == skip_idx) {
       continue;
@@ -140,7 +141,7 @@ ares_status_t ares_dns_multistring_del(ares_dns_multistring_t *strs, size_t idx)
     return ARES_EFORMERR;
   }
 
-  status = ares_dns_multistring_combine(strs, idx);
+  status = ares_dns_multistring_combine(strs, 0, idx);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -195,7 +196,7 @@ ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
     return status;
   }
 
-  status = ares_dns_multistring_combine(strs, SIZE_MAX);
+  status = ares_dns_multistring_combine(strs, 0, SIZE_MAX);
   if (status != ARES_SUCCESS) {
     /* The caller still owns str on failure */
     multistring_data_t *data = ares_array_last(strs->strs);
@@ -205,6 +206,37 @@ ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
     ares_array_remove_last(strs->strs);
   }
   return status;
+}
+
+ares_status_t ares_dns_multistring_replace_own(ares_dns_multistring_t *strs,
+                                               unsigned char *str, size_t len)
+{
+  ares_status_t       status;
+  multistring_data_t *data;
+  size_t              idx;
+
+  status = ares_dns_multistring_append(strs, str, len);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  idx    = ares_array_len(strs->strs) - 1;
+  status = ares_dns_multistring_combine(strs, idx, SIZE_MAX);
+  if (status != ARES_SUCCESS) {
+    /* The caller still owns str on failure */
+    data = ares_array_last(strs->strs);
+    if (data != NULL && str != NULL) {
+      data->data = NULL;
+    }
+    ares_array_remove_last(strs->strs);
+    return status;
+  }
+
+  while (ares_array_len(strs->strs) > 1) {
+    ares_array_remove_first(strs->strs);
+  }
+
+  return ARES_SUCCESS;
 }
 
 size_t ares_dns_multistring_cnt(const ares_dns_multistring_t *strs)
@@ -310,7 +342,7 @@ ares_status_t ares_dns_multistring_parse_buf(ares_buf_t *buf,
 
   /* Build the combined string once, not once per string */
   if (status == ARES_SUCCESS && strs != NULL) {
-    status = ares_dns_multistring_combine(*strs, SIZE_MAX);
+    status = ares_dns_multistring_combine(*strs, 0, SIZE_MAX);
   }
 
   if (status != ARES_SUCCESS && strs != NULL) {

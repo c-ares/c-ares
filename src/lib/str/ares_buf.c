@@ -207,14 +207,10 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len)
+ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len)
 {
-  if (buf == NULL || ares_buf_is_const(buf)) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  if (len >= buf->alloc_buf_len - buf->offset) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (buf == NULL || ares_buf_is_const(buf) || len > ares_buf_len(buf)) {
+    return ARES_EFORMERR;
   }
 
   buf->data_len = len + buf->offset;
@@ -263,6 +259,26 @@ ares_status_t ares_buf_append_be16(ares_buf_t *buf, unsigned short u16)
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf, size_t pos)
+{
+  size_t len = ares_buf_len(buf);
+
+  /* Check against the current data, including both bytes of the prefix,
+   * before doing any offset arithmetic. */
+  if (buf == NULL || ares_buf_is_const(buf) || len < 2 || pos > len - 2) {
+    return ARES_EFORMERR;
+  }
+
+  len -= pos + 2;
+  if (len > 65535) {
+    return ARES_EBADQUERY;
+  }
+
+  buf->alloc_buf[buf->offset + pos]     = (unsigned char)((len >> 8) & 0xff);
+  buf->alloc_buf[buf->offset + pos + 1] = (unsigned char)(len & 0xff);
   return ARES_SUCCESS;
 }
 
@@ -642,8 +658,13 @@ ares_bool_t ares_buf_isprint(const ares_buf_t *buf)
 
 ares_status_t ares_buf_consume(ares_buf_t *buf, size_t len)
 {
-  size_t remaining_len = ares_buf_len(buf);
+  size_t remaining_len;
 
+  if (buf == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  remaining_len = ares_buf_len(buf);
   if (remaining_len < len) {
     return ARES_EBADRESP;
   }
@@ -1012,7 +1033,7 @@ size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
   ares_bool_t          found = ARES_FALSE;
 
   if (ptr == NULL || charset == NULL || len == 0) {
-    return 0;
+    return require_charset ? SIZE_MAX : 0;
   }
 
   /* Optimize for single character searches */
@@ -1095,7 +1116,7 @@ size_t ares_buf_consume_until_seq(ares_buf_t *buf, const unsigned char *seq,
   size_t               consume_len = 0;
 
   if (ptr == NULL || seq == NULL || len == 0) {
-    return 0;
+    return require_seq ? SIZE_MAX : 0;
   }
 
   p = ares_memmem(ptr, remaining_len, seq, len);

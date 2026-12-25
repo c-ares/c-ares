@@ -295,8 +295,7 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
   }
 
   domains    = ares_get_android_search_domains_list();
-  dom_status = ares_strsplit_status(domains, ", ", &sysconfig->domains,
-                                    &sysconfig->ndomains);
+  dom_status = ares_array_strsplit(domains, ", ", &sysconfig->domains);
   ares_free(domains);
   if (dom_status != ARES_SUCCESS) {
     return dom_status;
@@ -396,17 +395,14 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
   /* Read confstr(_CS_DOMAIN, ...), but if we had a search path specified with
    * more than one domain, lets prefer that instead.  Its not exactly clear
    * the best way to handle this. */
-  if (sysconfig->ndomains <= 1) {
+  if (ares_array_len(sysconfig->domains) <= 1) {
     char   domain[256];
     size_t domain_len;
 
     domain_len = confstr(_CS_DOMAIN, domain, sizeof(domain));
     if (domain_len != 0) {
-      ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
-      sysconfig->domains  = NULL;
-      sysconfig->ndomains = 0;
-      status = ares_strsplit_status(domain, ", ", &sysconfig->domains,
-                                    &sysconfig->ndomains);
+      ares_array_destroy(sysconfig->domains);
+      status = ares_array_strsplit(domain, ", ", &sysconfig->domains);
       if (status != ARES_SUCCESS) {
         goto done;
       }
@@ -430,7 +426,6 @@ static ares_status_t
   union res_sockaddr_union addr[MAXNS];
   int                      nscount;
   size_t                   i;
-  size_t                   entries = 0;
   ares_buf_t              *ipbuf   = NULL;
 
   memset(&res, 0, sizeof(res));
@@ -520,24 +515,10 @@ static ares_status_t
     }
   }
 
-  while ((entries < MAXDNSRCH) && res.dnsrch[entries]) {
-    entries++;
-  }
-
-  if (entries) {
-    sysconfig->domains = ares_malloc_zero(entries * sizeof(char *));
-    if (sysconfig->domains == NULL) {
-      status = ARES_ENOMEM;
+  for (i = 0; i < MAXDNSRCH && res.dnsrch[i] != NULL; i++) {
+    status = ares_array_append_str(&sysconfig->domains, res.dnsrch[i]);
+    if (status != ARES_SUCCESS) {
       goto done;
-    } else {
-      sysconfig->ndomains = entries;
-      for (i = 0; i < sysconfig->ndomains; i++) {
-        sysconfig->domains[i] = ares_strdup(res.dnsrch[i]);
-        if (sysconfig->domains[i] == NULL) {
-          status = ARES_ENOMEM;
-          goto done;
-        }
-      }
     }
   }
 
@@ -577,68 +558,87 @@ done:
 
 ares_status_t ares_sysconfig_domains_idna(ares_sysconfig_t *sysconfig)
 {
-  size_t i;
-  size_t cnt = 0;
+  ares_array_t *domains = sysconfig->domains;
+  ares_array_t *result  = NULL;
+  size_t        count   = ares_array_len(domains);
+  ares_status_t status;
 
-  for (i = 0; i < sysconfig->ndomains; i++) {
-    char *domain = sysconfig->domains[i];
+  if (count == 0) {
+    ares_array_destroy(domains);
+    sysconfig->domains = NULL;
+    return ARES_SUCCESS;
+  }
 
-    sysconfig->domains[i] = NULL;
+  /* Limit the storage kept by the channel, even if the input was large.
+   * Count usable suffixes only: a failed conversion must not cost a slot. */
+  result = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (result == NULL) {
+    return ARES_ENOMEM;
+  }
+  if (count > ARES_MAX_SEARCH_DOMAINS) {
+    count = ARES_MAX_SEARCH_DOMAINS;
+  }
+  status = ares_array_set_size(result, count);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
 
+  while (ares_array_len(domains) != 0 && ares_array_len(result) < count) {
+    char *domain = NULL;
+
+    status = ares_array_claim_at(&domain, sizeof(domain), domains, 0);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
     if (!ares_str_isprint(domain, ares_strlen(domain))) {
-      char         *encoded = NULL;
-      ares_status_t status  = ares_idna_encode_domain(domain, &encoded);
-
+      char *encoded = NULL;
+      status        = ares_idna_encode_domain(domain, &encoded);
       ares_free(domain);
-
       if (status == ARES_ENOMEM) {
-        return status;
+        goto done;
       }
 
-      if (status != ARES_SUCCESS) {
-        /* Skip a domain we can't represent rather than break the rest of
-         * the configuration */
-        continue;
-      }
-
-      /* IDNA encoding leaves ASCII untouched, so an entry that was
-       * unprintable due to embedded control bytes rather than unicode is
-       * still unusable; drop it like any other unrepresentable entry */
-      if (!ares_str_isprint(encoded, ares_strlen(encoded))) {
+      /* Encoding leaves ASCII control characters untouched. */
+      if (status != ARES_SUCCESS ||
+          !ares_str_isprint(encoded, ares_strlen(encoded))) {
         ares_free(encoded);
         continue;
       }
-
       domain = encoded;
     }
 
-    sysconfig->domains[cnt++] = domain;
+    status = ares_array_insertdata_last(result, &domain);
+    if (status != ARES_SUCCESS) {
+      ares_free(domain);
+      goto done;
+    }
   }
 
-  sysconfig->ndomains = cnt;
-
-  /* If every domain was dropped, the array must be released too:
-   * ares_sysconfig_apply() treats a non-NULL domains as a request to apply,
-   * and ares_strsplit_duplicate() fails on a zero-length list */
-  if (cnt == 0) {
-    ares_free(sysconfig->domains);
-    sysconfig->domains = NULL;
+  /* An empty list leaves the current channel configuration alone. */
+  ares_array_destroy(domains);
+  sysconfig->domains = NULL;
+  if (ares_array_len(result) != 0) {
+    sysconfig->domains = result;
+    result             = NULL;
   }
+  status = ARES_SUCCESS;
 
-  return ARES_SUCCESS;
+done:
+  ares_array_destroy(result);
+  return status;
 }
 
 static void ares_sysconfig_free(ares_sysconfig_t *sysconfig)
 {
   ares_llist_destroy(sysconfig->sconfig);
-  ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
+  ares_array_destroy(sysconfig->domains);
   ares_free(sysconfig->sortlist);
   ares_free(sysconfig->lookups);
   memset(sysconfig, 0, sizeof(*sysconfig));
 }
 
-static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
-                                          const ares_sysconfig_t *sysconfig)
+static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
+                                          ares_sysconfig_t *sysconfig)
 {
   ares_status_t status;
 
@@ -647,24 +647,6 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
     if (status != ARES_SUCCESS) {
       return status;
     }
-  }
-
-  if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
-    /* Make sure we duplicate first then replace so even if there is
-     * ARES_ENOMEM, the channel stays in a good state */
-    size_t ndomains = sysconfig->ndomains;
-    char **temp;
-    if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
-      ndomains = ARES_MAX_SEARCH_DOMAINS;
-    }
-    temp = ares_strsplit_duplicate(sysconfig->domains, ndomains);
-    if (temp == NULL) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-
-    ares_strsplit_free(channel->domains, channel->ndomains);
-    channel->domains  = temp;
-    channel->ndomains = ndomains;
   }
 
   if (sysconfig->lookups && !(channel->optmask & ARES_OPT_LOOKUPS)) {
@@ -689,6 +671,12 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
     ares_free(channel->sortlist);
     channel->sortlist = temp;
     channel->nsort    = sysconfig->nsortlist;
+  }
+
+  if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
+    ares_array_t *old  = channel->domains;
+    channel->domains   = sysconfig->domains;
+    sysconfig->domains = old;
   }
 
   if (!(channel->optmask & ARES_OPT_NDOTS)) {

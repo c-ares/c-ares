@@ -44,6 +44,10 @@ OPTION (CARES_SYMBOL_HIDING "Hide private symbols in shared libraries"          
 OPTION (CARES_THREADS       "Build with thread-safety support"                                      ON)
 OPTION (CARES_COVERAGE      "Build for code coverage"                                               OFF)
 OPTION (CARES_WERROR        "Treat compiler warnings on the c-ares library as errors"               OFF)
+OPTION (CARES_BRANCH_PROTECTION "Enable CET / PAC and BTI for the library on x86-64 and arm64 Linux" ON)
+OPTION (CARES_FORTIFY_SOURCE "Enable _FORTIFY_SOURCE for the library in optimized builds on Linux" ON)
+OPTION (CARES_STACK_PROTECTOR "Enable strong stack protection for the library on Linux"             ON)
+OPTION (CARES_AUTO_VAR_INIT "Zero uninitialized local variables in the library on Linux"            ON)
 SET    (CARES_RANDOM_FILE "/dev/urandom" CACHE STRING "Suitable File / Device Path for entropy, such as /dev/urandom")
 
 # Tests require static to be enabled on Windows to be able to access otherwise hidden symbols
