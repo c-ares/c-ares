@@ -48,6 +48,9 @@
 
 const struct ares_in6_addr ares_in6addr_any = { { { 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                                     0, 0, 0, 0, 0, 0, 0 } } };
+const struct ares_in6_addr ares_in6addr_loopback = {
+  { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }
+};
 
 /* The parsers in this file read their input through a const ares_buf_t over
  * the source string, the one allocation of a parse.  They report one of these

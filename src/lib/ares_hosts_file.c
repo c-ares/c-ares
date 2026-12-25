@@ -149,22 +149,27 @@ struct ares_hosts_entry {
 
 ares_status_t ares_addr_pton(const char *ipaddr, struct ares_addr *addr)
 {
-  int rc = 0;
+  int family = addr->family;
+  int rc     = 0;
 
-  if (addr->family == AF_INET || addr->family == AF_UNSPEC) {
-    rc = ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4);
-    if (rc > 0) {
-      addr->family = AF_INET;
-      return ARES_SUCCESS;
-    }
+  /* An IPv6 address always has a ':' and an IPv4 address never does.  Parsing
+   * allocates, so do it only once. */
+  if (family == AF_UNSPEC) {
+    family = ares_memmem((const unsigned char *)ipaddr, ares_strlen(ipaddr),
+                         (const unsigned char *)":", 1) != NULL
+               ? AF_INET6
+               : AF_INET;
   }
 
-  if (rc == 0 && (addr->family == AF_INET6 || addr->family == AF_UNSPEC)) {
+  if (family == AF_INET) {
+    rc = ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4);
+  } else if (family == AF_INET6) {
     rc = ares_inet_pton(AF_INET6, ipaddr, &addr->addr.addr6);
-    if (rc > 0) {
-      addr->family = AF_INET6;
-      return ARES_SUCCESS;
-    }
+  }
+
+  if (rc > 0) {
+    addr->family = family;
+    return ARES_SUCCESS;
   }
 
   /* The family is supported, so -1 can only be out of memory */

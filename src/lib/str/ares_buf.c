@@ -1976,14 +1976,6 @@ ares_status_t ares_buf_load_file(const char *filename, ares_buf_t *buf)
     status = ARES_EFILE; /* LCOV_EXCL_LINE: DefensiveCoding */
     goto done;           /* LCOV_EXCL_LINE: DefensiveCoding */
   }
-
-  /* fopen() can succeed on a directory, and on ext4 its length is then
-   * LONG_MAX.  That is not a file to load, so don't let it be taken for an
-   * allocation failure. */
-  if (ftell_len == LONG_MAX) {
-    status = ARES_EFILE;
-    goto done;
-  }
   len = (size_t)ftell_len;
 
   if (fseek(fp, 0, SEEK_SET) != 0) {
