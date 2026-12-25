@@ -72,9 +72,8 @@ struct host_query {
                                     default, file and dns respectively) */
 
   /* Search order for names */
-  char      **names;
-  size_t      names_cnt;
-  size_t      next_name_idx;       /* next name index being attempted */
+  ares_array_t *names;
+  size_t        next_name_idx;     /* next name index being attempted */
 
   struct ares_addrinfo *ai;        /* store results between lookups */
   unsigned short        qid_a;     /* qid for A request */
@@ -84,6 +83,9 @@ struct host_query {
 
   /* Track nodata responses to possibly override final result */
   size_t                nodata_cnt;
+
+  /* Whether name is a localhost name (RFC 6761 section 6.3) */
+  ares_bool_t           is_localhost;
 };
 
 static const struct ares_addrinfo_hints default_hints = {
@@ -96,27 +98,27 @@ static const struct ares_addrinfo_hints default_hints = {
 /* forward declarations */
 static ares_bool_t next_dns_lookup(struct host_query *hquery);
 
+/* Allocate a new cname entry and append it to the list.  *tail must point at
+ * the last entry of *head, or be NULL when the list is empty; it is updated to
+ * the new entry, so each append is O(1). */
 struct ares_addrinfo_cname *
-  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head)
+  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head,
+                             struct ares_addrinfo_cname **tail)
 {
-  struct ares_addrinfo_cname *tail = ares_malloc_zero(sizeof(*tail));
-  struct ares_addrinfo_cname *last = *head;
+  struct ares_addrinfo_cname *cname = ares_malloc_zero(sizeof(*cname));
 
-  if (tail == NULL) {
+  if (cname == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (!last) {
-    *head = tail;
-    return tail;
+  if (*tail == NULL) {
+    *head = cname;
+  } else {
+    (*tail)->next = cname;
   }
 
-  while (last->next) {
-    last = last->next;
-  }
-
-  last->next = tail;
-  return tail;
+  *tail = cname;
+  return cname;
 }
 
 void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
@@ -135,28 +137,27 @@ void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
   last->next = tail;
 }
 
-/* Allocate new addrinfo and append to the tail. */
+/* Allocate a new addrinfo node and append it to the list.  *tail must point
+ * at the last node of *head whenever *head is non-NULL; it is updated to the
+ * new node, so each append is O(1). */
 struct ares_addrinfo_node *
-  ares_append_addrinfo_node(struct ares_addrinfo_node **head)
+  ares_append_addrinfo_node(struct ares_addrinfo_node **head,
+                            struct ares_addrinfo_node **tail)
 {
-  struct ares_addrinfo_node *tail = ares_malloc_zero(sizeof(*tail));
-  struct ares_addrinfo_node *last = *head;
+  struct ares_addrinfo_node *node = ares_malloc_zero(sizeof(*node));
 
-  if (tail == NULL) {
+  if (node == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (!last) {
-    *head = tail;
-    return tail;
+  if (*head == NULL) {
+    *head = node;
+  } else {
+    (*tail)->ai_next = node;
   }
 
-  while (last->ai_next) {
-    last = last->ai_next;
-  }
-
-  last->ai_next = tail;
-  return tail;
+  *tail = node;
+  return node;
 }
 
 void ares_addrinfo_cat_nodes(struct ares_addrinfo_node **head,
@@ -229,6 +230,35 @@ static unsigned short lookup_service(const char *service, int flags)
   return 0;
 }
 
+/* Resolve service name into port number given in host byte order, looking in
+ * the services database of the protocol the hints ask for: "udp" for
+ * SOCK_DGRAM or IPPROTO_UDP, otherwise "tcp".  A datagram request still falls
+ * back to "tcp", so a name that resolved before keeps resolving.  Per POSIX
+ * getaddrinfo(), a socket type and protocol of zero accept any type, so then
+ * "udp" is tried after "tcp".
+ * If not resolved, return 0.
+ */
+static unsigned short
+  lookup_service_hints(const char                       *service,
+                       const struct ares_addrinfo_hints *hints)
+{
+  unsigned short port;
+
+  if (hints->ai_socktype == SOCK_DGRAM || hints->ai_protocol == IPPROTO_UDP) {
+    port = lookup_service(service, ARES_NI_UDP);
+    if (!port) {
+      port = lookup_service(service, 0);
+    }
+    return port;
+  }
+
+  port = lookup_service(service, 0);
+  if (!port && hints->ai_socktype == 0 && hints->ai_protocol == 0) {
+    port = lookup_service(service, ARES_NI_UDP);
+  }
+  return port;
+}
+
 /* If the name looks like an IP address or an error occurred,
  * fake up a host entry, end the query immediately, and return true.
  * Otherwise return false.
@@ -239,9 +269,11 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
                                  ares_addrinfo_callback callback, void *arg)
 {
   struct ares_addrinfo_cname *cname;
-  ares_status_t               status = ARES_SUCCESS;
-  ares_bool_t                 result = ARES_FALSE;
-  int                         family = hints->ai_family;
+  struct ares_addrinfo_cname *cnametail = NULL;
+  ares_status_t               status    = ARES_SUCCESS;
+  ares_bool_t                 result    = ARES_FALSE;
+  int                         family    = hints->ai_family;
+  struct ares_addrinfo_node  *tail      = NULL;
 
   if (name == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -270,8 +302,22 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
       struct in_addr addr4;
       result =
         ares_inet_pton(AF_INET, name, &addr4) < 1 ? ARES_FALSE : ARES_TRUE;
+      if (result && family == AF_INET6) {
+        /* The name is an address literal, so there is nothing to look up, but
+         * an IPv4 address is not an answer to a request for AF_INET6.  The
+         * AF_INET6 block below is already restricted to the families that
+         * accept it, and ares_getaddrinfo(3) documents ai_family as the
+         * family to return, with AF_UNSPEC the only value that takes both.
+         * Appending the node below would hand back a struct sockaddr_in to a
+         * caller that asked for AF_INET6 only.  ARES_ENODATA matches what a
+         * name with only A records returns for the same request. */
+        ares_freeaddrinfo(ai);
+        callback(arg, ARES_ENODATA, 0, NULL);
+        return ARES_TRUE;
+      }
       if (result) {
-        status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes);
+        status =
+          ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes, &tail);
         if (status != ARES_SUCCESS) {
           ares_freeaddrinfo(ai);
           callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
@@ -286,7 +332,8 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     result =
       ares_inet_pton(AF_INET6, name, &addr6) < 1 ? ARES_FALSE : ARES_TRUE;
     if (result) {
-      status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes);
+      status =
+        ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
       if (status != ARES_SUCCESS) {
         ares_freeaddrinfo(ai);
         callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
@@ -300,7 +347,7 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   }
 
   if (hints->ai_flags & ARES_AI_CANONNAME) {
-    cname = ares_append_addrinfo_cname(&ai->cnames);
+    cname = ares_append_addrinfo_cname(&ai->cnames, &cnametail);
     if (!cname) {
       /* LCOV_EXCL_START: OutOfMemory */
       ares_freeaddrinfo(ai);
@@ -330,7 +377,7 @@ static void hquery_free(struct host_query *hquery, ares_bool_t cleanup_ai)
   if (cleanup_ai) {
     ares_freeaddrinfo(hquery->ai);
   }
-  ares_strsplit_free(hquery->names, hquery->names_cnt);
+  ares_array_destroy(hquery->names);
   ares_free(hquery->name);
   ares_free(hquery->lookups);
   ares_free(hquery);
@@ -364,31 +411,36 @@ static void end_hquery(struct host_query *hquery, ares_status_t status)
   hquery_free(hquery, ARES_FALSE);
 }
 
-ares_bool_t ares_is_localhost(const char *name)
+ares_status_t ares_is_localhost(const char *name, ares_bool_t *is_localhost)
 {
-  /* RFC6761 6.3 says : The domain "localhost." and any names falling within
-   * ".localhost." */
-  size_t len;
+  if (is_localhost == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  *is_localhost = ARES_FALSE;
 
   if (name == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+    return ARES_SUCCESS;
   }
 
-  if (ares_strcaseeq(name, "localhost")) {
-    return ARES_TRUE;
+  /* An escape can change how the name splits into labels, e.g. "\108ocalhost"
+   * is sent as "localhost" while "x\.localhost" is the single label
+   * "x.localhost".  So a name with an escape is judged only by its decoded
+   * form. */
+  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
+                  (const unsigned char *)"\\", 1) != NULL) {
+    return ares_dns_name_in_tld(name, "localhost", ARES_TRUE, is_localhost);
   }
 
-  len = ares_strlen(name);
-  if (len < 10 /* strlen(".localhost") */) {
-    return ARES_FALSE;
+  /* RFC 6761 section 6.3: "localhost." and names within ".localhost." are
+   * localhost names.  Accept them with or without the trailing root dot. */
+  if (ares_strcaseeq(name, "localhost") || ares_strcaseeq(name, "localhost.") ||
+      ares_str_caseendswith(name, ".localhost") ||
+      ares_str_caseendswith(name, ".localhost.")) {
+    *is_localhost = ARES_TRUE;
   }
 
-  if (ares_strcaseeq(name + (len - 10 /* strlen(".localhost") */),
-                     ".localhost")) {
-    return ARES_TRUE;
-  }
-
-  return ARES_FALSE;
+  return ARES_SUCCESS;
 }
 
 static ares_status_t file_lookup(struct host_query *hquery)
@@ -396,11 +448,8 @@ static ares_status_t file_lookup(struct host_query *hquery)
   const ares_hosts_entry_t *entry = NULL;
   ares_status_t             status;
 
-  /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
-  if (ares_is_onion_domain(hquery->name)) {
-    return ARES_ENOTFOUND;
-  }
-
+  /* ".onion" names (RFC 7686) were already refused by ares_getaddrinfo_int()
+   * and never get this far. */
   status = ares_hosts_search_host(
     hquery->channel,
     (hquery->hints.ai_flags & ARES_AI_ENVHOSTS) ? ARES_TRUE : ARES_FALSE,
@@ -421,21 +470,13 @@ static ares_status_t file_lookup(struct host_query *hquery)
 
 
 done:
-  /* RFC6761 section 6.3 #3 states that "Name resolution APIs and libraries
-   * SHOULD recognize localhost names as special and SHOULD always return the
-   * IP loopback address for address queries".
-   * We will also ignore ALL errors when trying to resolve localhost, such
-   * as permissions errors reading /etc/hosts or a malformed /etc/hosts.
-   *
-   * Also, just because the query itself returned success from /etc/hosts
-   * lookup doesn't mean it returned everything it needed to for all requested
-   * address families. As long as we're not on a critical out of memory
-   * condition pass it through to fill in any other address classes. */
-  if (status != ARES_ENOMEM && ares_is_localhost(hquery->name)) {
+  /* RFC6761 section 6.3 #3 requires loopback addresses for localhost names.
+   * Preserve valid hosts entries, discard non-loopback addresses and fill in
+   * missing families. Ignore hosts-file errors except allocation failures. */
+  if (status != ARES_ENOMEM && hquery->is_localhost) {
     return ares_addrinfo_localhost(hquery->name, hquery->port, &hquery->hints,
                                    hquery->ai);
   }
-
   return status;
 }
 
@@ -447,7 +488,7 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
        * queries for localhost names to their configured caching DNS
        * server(s)."
        * Otherwise, DNS lookup. */
-      if (!ares_is_localhost(hquery->name) && next_dns_lookup(hquery)) {
+      if (!hquery->is_localhost && next_dns_lookup(hquery)) {
         break;
       }
 
@@ -569,8 +610,8 @@ static void host_callback(void *arg, ares_status_t status, size_t timeouts,
       }
       next_lookup(hquery, hquery->nodata_cnt ? ARES_ENODATA : status);
     } else if ((status == ARES_ESERVFAIL || status == ARES_EREFUSED) &&
-               ares_name_label_cnt(hquery->names[hquery->next_name_idx - 1]) ==
-                 1) {
+               ares_name_label_cnt(ares_array_at_str(
+                 hquery->names, hquery->next_name_idx - 1)) == 1) {
       /* Issue #852, systemd-resolved may return SERVFAIL or REFUSED on a
        * single label domain name. */
       next_lookup(hquery, hquery->nodata_cnt ? ARES_ENODATA : status);
@@ -596,6 +637,7 @@ static ares_status_t
   ares_bool_t                passive = ARES_FALSE;
   ares_status_t              status;
   struct ares_addrinfo_node *node;
+  struct ares_addrinfo_node *tail = NULL;
 
   if (hints->ai_flags & ARES_AI_PASSIVE) {
     passive = ARES_TRUE;
@@ -607,7 +649,7 @@ static ares_status_t
     if (!passive) {
       ares_inet_pton(AF_INET6, "::1", &addr6);
     }
-    status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes);
+    status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -619,7 +661,7 @@ static ares_status_t
     if (!passive) {
       ares_inet_pton(AF_INET, "127.0.0.1", &addr4);
     }
-    status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes);
+    status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes, &tail);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -643,6 +685,11 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   int                   family;
   struct ares_addrinfo *ai;
   ares_status_t         status;
+  ares_bool_t           is_onion = ARES_FALSE;
+
+  if (ares_channel_refuses_silently(channel)) {
+    return;
+  }
 
   if (!hints) {
     hints = &default_hints;
@@ -664,24 +711,31 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;
   }
 
-  if (ares_is_onion_domain(name)) {
+  /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+    return;                              /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     callback(arg, ARES_ENOTFOUND, 0, NULL);
     return;
   }
 
   if (service) {
-    if (hints->ai_flags & ARES_AI_NUMERICSERV) {
-      if (!ares_parse_port(service, &port, ARES_TRUE)) {
+    /* A port number is used as it is and never looked up in a services
+     * database, as glibc does: Windows getservbyname() matches a numeric
+     * string against the ports it lists, in network byte order, so "56070"
+     * would come back as 1755 (#1374). */
+    if (!ares_parse_port(service, &port, ARES_TRUE)) {
+      if ((hints->ai_flags & ARES_AI_NUMERICSERV) || ares_str_isnum(service)) {
         callback(arg, ARES_ESERVICE, 0, NULL);
         return;
       }
-    } else {
-      port = lookup_service(service, 0);
+      port = lookup_service_hints(service, hints);
       if (!port) {
-        if (!ares_parse_port(service, &port, ARES_TRUE)) {
-          callback(arg, ARES_ESERVICE, 0, NULL);
-          return;
-        }
+        callback(arg, ARES_ESERVICE, 0, NULL);
+        return;
       }
     }
   }
@@ -731,8 +785,14 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;
   }
 
-  status =
-    ares_search_name_list(channel, name, &hquery->names, &hquery->names_cnt);
+  status = ares_is_localhost(name, &hquery->is_localhost);
+  if (status != ARES_SUCCESS) {
+    hquery_free(hquery, ARES_TRUE);      /* LCOV_EXCL_LINE: OutOfMemory */
+    callback(arg, (int)status, 0, NULL); /* LCOV_EXCL_LINE: OutOfMemory */
+    return;                              /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_search_name_list(channel, name, &hquery->names);
   if (status != ARES_SUCCESS) {
     hquery_free(hquery, ARES_TRUE);
     callback(arg, (int)status, 0, NULL);
@@ -775,11 +835,11 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
 {
   const char *name = NULL;
 
-  if (hquery->next_name_idx >= hquery->names_cnt) {
+  if (hquery->next_name_idx >= ares_array_len(hquery->names)) {
     return ARES_FALSE;
   }
 
-  name = hquery->names[hquery->next_name_idx++];
+  name = ares_array_at_str(hquery->names, hquery->next_name_idx++);
 
   /* NOTE: hquery may be invalidated during the call to ares_query_qid(),
    *       so should not be referenced after this point */
@@ -797,11 +857,14 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
       break;
     case AF_UNSPEC:
       hquery->remaining += 2;
-      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
-                        host_callback, hquery, &hquery->qid_a);
+      /* AAAA first, as RFC 8305 section 3 recommends.  It also matters here:
+       * an A answer from the query cache is delivered inline, and
+       * terminate_retries() can only stop an AAAA query that already exists */
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
                         ARES_REC_TYPE_AAAA, host_callback, hquery,
                         &hquery->qid_aaaa);
+      ares_query_nolock(hquery->channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                        host_callback, hquery, &hquery->qid_a);
       break;
     default:
       break;

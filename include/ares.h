@@ -239,6 +239,7 @@ typedef enum {
 #define ARES_FLAG_EDNS        (1 << 8)
 #define ARES_FLAG_NO_DFLT_SVR (1 << 9)
 #define ARES_FLAG_DNS0x20     (1 << 10)
+#define ARES_FLAG_NOENV       (1 << 11)
 
 /* Option mask values */
 #define ARES_OPT_FLAGS           (1 << 0)
@@ -306,9 +307,11 @@ typedef enum {
 #define ARES_GETSOCK_MAXNUM                       \
   16 /* ares_getsock() can return info about this \
         many sockets */
-#define ARES_GETSOCK_READABLE(bits, num) (bits & (1 << (num)))
+/* Shift an unsigned value: the last socket's writable bit is bit 31, and
+ * 1 << 31 overflows a signed int, which is undefined behavior. */
+#define ARES_GETSOCK_READABLE(bits, num) ((unsigned int)(bits) & (1U << (num)))
 #define ARES_GETSOCK_WRITABLE(bits, num) \
-  (bits & (1 << ((num) + ARES_GETSOCK_MAXNUM)))
+  ((unsigned int)(bits) & (1U << ((num) + ARES_GETSOCK_MAXNUM)))
 
 /* c-ares library initialization flag values */
 #define ARES_LIB_INIT_NONE  (0)
@@ -510,6 +513,18 @@ CARES_EXTERN int ares_dup(ares_channel_t **dest, const ares_channel_t *src);
 
 CARES_EXTERN ares_status_t ares_reinit(ares_channel_t *channel);
 
+/*! Reset the channel state that a restore from a snapshot would leave the
+ *  same in every copy: discard the cached random bytes and reinitialize the
+ *  random source, give each server a new client DNS cookie, and retire open
+ *  connections so later queries use new source ports.  Call after the address
+ *  space has been cloned without a fork (a VM restored from a snapshot, a
+ *  checkpoint restore), before the next query.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \return ARES_SUCCESS, or ARES_EFORMERR if channel is NULL
+ */
+CARES_EXTERN ares_status_t ares_reinit_after_restore(ares_channel_t *channel);
+
 CARES_EXTERN void ares_destroy(ares_channel_t *channel);
 
 CARES_EXTERN void ares_cancel(ares_channel_t *channel);
@@ -581,6 +596,17 @@ struct ares_socket_functions {
   ares_ssize_t (*asendv)(ares_socket_t, const struct iovec *, int, void *);
 };
 
+/*! Set legacy socket functions.  Must be called right after the channel is
+ *  created, before any queries are sent and before the channel is shared with
+ *  other threads.  If the channel has open connections, outstanding queries or
+ *  a pending reinit, this function does nothing and the functions already
+ *  installed stay in effect.
+ *
+ *  \param[in] channel   An initialized c-ares channel.
+ *  \param[in] funcs     Structure registering the implementations for the
+ *                       various functions.  This pointer is stored, not copied.
+ *  \param[in] user_data User data thunk passed to each registered callback.
+ */
 CARES_EXTERN CARES_DEPRECATED_FOR(
   ares_set_socket_functions_ex) void ares_set_socket_functions(ares_channel_t
                                                                  *channel,
@@ -642,7 +668,10 @@ struct ares_socket_functions_ex {
    * be opened in non-blocking mode (so that reads and writes never block).
    * Recommended other options would be to disable signals on write errors
    * (SO_NOSIGPIPE), Disable the Nagle algorithm on SOCK_STREAM (TCP_NODELAY),
-   * and to automatically close file descriptors on exec (FD_CLOEXEC).
+   * to automatically close file descriptors on exec (FD_CLOEXEC, or
+   * WSA_FLAG_NO_HANDLE_INHERIT on Windows), and on Linux to report ICMP errors
+   * such as host unreachable on SOCK_DGRAM (IP_RECVERR, or IPV6_RECVERR for
+   * AF_INET6).
    *
    *  \param[in] domain      Socket domain. Valid values are AF_INET, AF_INET6.
    *  \param[in] type       Socket type. Valid values are SOCK_STREAM (tcp) and
@@ -811,6 +840,11 @@ struct ares_socket_functions_ex {
 /*! Override the native socket functions for the OS with the provided set.
  *  An optional user data thunk may be specified which will be passed to
  *  each registered callback.  Replaces ares_set_socket_functions().
+ *
+ *  Must be called right after the channel is created, before any queries are
+ *  sent and before the channel is shared with other threads.  If the channel
+ *  has open connections, outstanding queries or a pending reinit, ARES_EFORMERR
+ *  is returned and the functions already installed stay in effect.
  *
  *  \param[in] channel   An initialized c-ares channel.
  *  \param[in] funcs     Structure registering the implementations for the

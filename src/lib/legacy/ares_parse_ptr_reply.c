@@ -39,10 +39,12 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
                                           int family, struct hostent **host)
 {
   ares_status_t   status;
-  size_t          ptrcount = 0;
   struct hostent *hostent  = NULL;
   const char     *hostname = NULL;
   const char     *ptrname  = NULL;
+  ares_array_t   *aliases  = NULL;
+  char           *alias    = NULL;
+  size_t          naliases = 0;
   size_t          i;
   size_t          ancount;
 
@@ -77,20 +79,20 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
     goto done;
   }
   if (addr != NULL && addrlen > 0) {
-    hostent->h_addr_list[0] = ares_malloc((size_t)addrlen);
-    if (hostent->h_addr_list[0] == NULL) {
+    char *addrcopy = ares_malloc((size_t)addrlen);
+    if (addrcopy == NULL) {
       status = ARES_ENOMEM;
       goto done;
     }
-    memcpy(hostent->h_addr_list[0], addr, (size_t)addrlen);
+    memcpy(addrcopy, addr, (size_t)addrlen);
+    /* The one address, followed by the NULL terminator */
+    *hostent->h_addr_list = addrcopy;
   }
   hostent->h_addrtype = (HOSTENT_ADDRTYPE_TYPE)family;
   hostent->h_length   = (HOSTENT_LENGTH_TYPE)addrlen;
 
-  /* Preallocate the maximum number + 1 */
-  hostent->h_aliases =
-    ares_malloc_zero_array(ancount + 1, sizeof(*hostent->h_aliases));
-  if (hostent->h_aliases == NULL) {
+  aliases = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (aliases == NULL) {
     status = ARES_ENOMEM;
     goto done;
   }
@@ -148,20 +150,34 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
     }
 
     /* Append as an alias */
-    hostent->h_aliases[ptrcount] = ares_strdup(hostname);
-    if (hostent->h_aliases[ptrcount] == NULL) {
+    alias = ares_strdup(hostname);
+    if (alias == NULL) {
       status = ARES_ENOMEM;
       goto done;
     }
-    ptrcount++;
+    status = ares_array_insertdata_last(aliases, &alias);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    alias = NULL;
   }
 
-  if (ptrcount == 0) {
+  if (ares_array_len(aliases) == 0) {
     status = ARES_ENODATA;
     goto done;
-  } else {
-    status = ARES_SUCCESS;
   }
+
+  /* h_aliases is NULL-terminated */
+  status = ares_array_insert_last(NULL, aliases);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+  hostent->h_aliases = ares_array_finish(aliases, &naliases);
+  if (hostent->h_aliases == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: DefensiveCoding */
+    goto done;            /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  aliases = NULL;
 
   /* Fill in hostname */
   hostent->h_name = ares_strdup(hostname);
@@ -171,6 +187,8 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
   }
 
 done:
+  ares_free(alias);
+  ares_array_destroy(aliases);
   if (status != ARES_SUCCESS) {
     ares_free_hostent(hostent);
     /* Compatibility */

@@ -25,6 +25,9 @@ ninja
 ```
 ${CC} -W -Wall -Og -fsanitize=address,fuzzer -I../include -I../src/lib -I. -o ares-test-fuzz ../test/ares-test-fuzz.c -L./lib -Wl,-rpath ./lib -lcares
 ${CC} -W -Wall -Og -fsanitize=address,fuzzer -I../include -I../src/lib -I. -o ares-test-fuzz-name ../test/ares-test-fuzz-name.c -L./lib -Wl,-rpath ./lib -lcares
+${CC} -W -Wall -Og -fsanitize=address,fuzzer -I../include -I../src/lib -I. -o ares-test-fuzz-response ../test/ares-test-fuzz-response.c -L./lib -Wl,-rpath ./lib -lcares
+${CC} -W -Wall -Og -fsanitize=address,fuzzer -I../include -I../src/lib -I. -o ares-test-fuzz-build ../test/ares-test-fuzz-dnsbuild.c -L./lib -Wl,-rpath ./lib -lcares
+${CC} -W -Wall -Og -fsanitize=address,fuzzer -I../include -I../src/lib -I. -o ares-test-fuzz-config ../test/ares-test-fuzz-config.c -L./lib -Wl,-rpath ./lib -lcares
 ```
 
 4. Run the fuzzer, its better if you can provide seed input but it does pretty
@@ -41,6 +44,24 @@ or
 mkdir corpus
 cp ../test/fuzznames/* corpus
 ./ares-test-fuzz-name -max_len=1024 corpus
+```
+or
+```
+mkdir corpus
+cp ../test/fuzzresponse/* corpus
+./ares-test-fuzz-response -max_len=8201 corpus
+```
+or
+```
+mkdir corpus
+cp ../test/fuzzbuild/* corpus
+./ares-test-fuzz-build -max_len=1024 corpus
+```
+or
+```
+mkdir corpus
+cp ../test/fuzzconfig/* corpus
+./ares-test-fuzz-config -max_len=9000 corpus
 ```
 
 

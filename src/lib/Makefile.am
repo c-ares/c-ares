@@ -33,7 +33,7 @@ if CARES_USE_NO_UNDEFINED
 libcares_la_LDFLAGS += -no-undefined
 endif
 
-libcares_la_CFLAGS_EXTRA =
+libcares_la_CFLAGS_EXTRA = @CARES_STACK_PROTECTOR_CFLAG@ @CARES_AUTO_VAR_INIT_CFLAG@
 
 libcares_la_CPPFLAGS_EXTRA = -DCARES_BUILDING_LIBRARY
 
@@ -41,6 +41,8 @@ if CARES_SYMBOL_HIDING
 libcares_la_CFLAGS_EXTRA += @CARES_SYMBOL_HIDING_CFLAG@
 libcares_la_CPPFLAGS_EXTRA += -DCARES_SYMBOL_HIDING
 endif
+
+libcares_la_CFLAGS_EXTRA += @CARES_BRANCH_PROTECTION_CFLAG@
 
 include $(top_srcdir)/aminclude_static.am
 libcares_la_LIBS = $(CODE_COVERAGE_LIBS)

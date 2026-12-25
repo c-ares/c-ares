@@ -91,7 +91,7 @@ jobs:
           BUILD_TYPE: "valgrind"
           TEST_WRAP: "valgrind --leak-check=full"
           TEST_FILTER: "--gtest_filter=-*Container*:*LiveSearchANY*:*LiveSearchTXT*"
-          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON -DCARES_AUTO_VAR_INIT=OFF"
           TEST_DEBUGGER: none
         run: |
           sudo sysctl -w net.ipv4.tcp_fastopen=0

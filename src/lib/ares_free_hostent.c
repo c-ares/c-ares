@@ -32,23 +32,14 @@
 
 void ares_free_hostent(struct hostent *host)
 {
-  char **p;
-
   if (!host) {
     return;
   }
 
   ares_free(host->h_name);
-  for (p = host->h_aliases; p && *p; p++) {
-    ares_free(*p);
-  }
-  ares_free(host->h_aliases);
-  if (host->h_addr_list) {
-    size_t i;
-    for (i = 0; host->h_addr_list[i] != NULL; i++) {
-      ares_free(host->h_addr_list[i]);
-    }
-    ares_free(host->h_addr_list);
-  }
+
+  /* Both lists are NULL-terminated */
+  ares_free_array(host->h_aliases, SIZE_MAX, ares_free);
+  ares_free_array(host->h_addr_list, SIZE_MAX, ares_free);
   ares_free(host);
 }

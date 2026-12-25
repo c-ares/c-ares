@@ -82,7 +82,6 @@ static char *lookup_service(unsigned short port, unsigned int flags, char *buf,
 static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
                            char *buf, size_t buflen);
 #endif
-static char *ares_striendstr(const char *s1, const char *s2);
 
 static void ares_getnameinfo_int(ares_channel_t        *channel,
                                  const struct sockaddr *sa,
@@ -94,6 +93,10 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
   struct nameinfo_query     *niquery;
   unsigned short             port  = 0;
   unsigned int               flags = (unsigned int)flags_int;
+
+  if (ares_channel_refuses_silently(channel)) {
+    return;
+  }
 
   /* Validate socket address family and length */
   if (sa && sa->sa_family == AF_INET &&
@@ -228,17 +231,17 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
      */
 #ifdef HAVE_GETHOSTNAME
     if (niquery->flags & ARES_NI_NOFQDN) {
-      char        buf[255] = "";
-      const char *domain;
+      char                 buf[255] = "";
+      const unsigned char *domain;
       if (gethostname(buf, (GETHOSTNAME_TYPE_ARG2)sizeof(buf)) != 0) {
         buf[0] = '\0';
       }
       buf[sizeof(buf) - 1] = '\0';
-      if ((domain = strchr(buf, '.')) != NULL) {
-        char *end = ares_striendstr(host->h_name, domain);
-        if (end) {
-          *end = 0;
-        }
+      /* Our domain is everything from the first dot of our own name on */
+      domain = ares_memmem((const unsigned char *)buf, ares_strlen(buf),
+                           (const unsigned char *)".", 1);
+      if (domain != NULL) {
+        ares_str_casestrip_suffix(host->h_name, (const char *)domain);
       }
     }
 #endif
@@ -361,85 +364,58 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
   int is_ll;
   int is_mcll;
 #  endif
-  char   tmpbuf[IF_NAMESIZE + 2];
-  size_t bufl;
-
-  tmpbuf[0] = '%';
+  char tmpbuf[IF_NAMESIZE + 2] = "%";
+  char scope[IF_NAMESIZE + 1];
 
 #  ifdef HAVE_IF_INDEXTONAME
   is_ll   = IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr);
   is_mcll = IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr);
   if ((flags & ARES_NI_NUMERICSCOPE) || (!is_ll && !is_mcll)) {
-    snprintf(&tmpbuf[1], sizeof(tmpbuf) - 1, "%lu",
-             (unsigned long)addr6->sin6_scope_id);
+    snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   } else {
-    if (if_indextoname(addr6->sin6_scope_id, &tmpbuf[1]) == NULL) {
-      snprintf(&tmpbuf[1], sizeof(tmpbuf) - 1, "%lu",
+    if (if_indextoname(addr6->sin6_scope_id, scope) == NULL) {
+      snprintf(scope, sizeof(scope), "%lu",
                (unsigned long)addr6->sin6_scope_id);
     }
   }
 #  else
-  snprintf(&tmpbuf[1], sizeof(tmpbuf) - 1, "%lu",
-           (unsigned long)addr6->sin6_scope_id);
+  snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   (void)flags;
 #  endif
-  tmpbuf[IF_NAMESIZE + 1] = '\0';
-  bufl                    = ares_strlen(buf);
+  scope[IF_NAMESIZE] = '\0';
 
-  if (bufl + ares_strlen(tmpbuf) < buflen) {
-    /* only append the scopeid string if it fits in the target buffer */
-    ares_strcpy(&buf[bufl], tmpbuf, buflen - bufl);
-  }
+  ares_str_append(tmpbuf, scope, sizeof(tmpbuf));
+  /* Only append the scope id if all of it fits in the target buffer */
+  ares_str_append(buf, tmpbuf, buflen);
 }
 #endif
 
-/* Determines if s1 ends with the string in s2 (case-insensitive) */
-static char *ares_striendstr(const char *s1, const char *s2)
+ares_status_t ares_is_onion_domain(const char *name, ares_bool_t *is_onion)
 {
-  const char *c1;
-  const char *c2;
-  const char *c1_begin;
-  int         lo1;
-  int         lo2;
-  size_t      s1_len = ares_strlen(s1);
-  size_t      s2_len = ares_strlen(s2);
-
-  if (s1 == NULL || s2 == NULL) {
-    return NULL;
+  if (is_onion == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  /* If the substr is longer than the full str, it can't match */
-  if (s2_len > s1_len) {
-    return NULL;
+  *is_onion = ARES_FALSE;
+
+  if (name == NULL) {
+    return ARES_SUCCESS;
   }
 
-  /* Jump to the end of s1 minus the length of s2 */
-  c1_begin = s1 + s1_len - s2_len;
-  c1       = c1_begin;
-  c2       = s2;
-  while (c2 < s2 + s2_len) {
-    lo1 = ares_tolower((unsigned char)*c1);
-    lo2 = ares_tolower((unsigned char)*c2);
-    if (lo1 != lo2) {
-      return NULL;
-    } else {
-      c1++;
-      c2++;
-    }
-  }
-  /* Cast off const */
-  return (char *)((size_t)c1_begin);
-}
-
-ares_bool_t ares_is_onion_domain(const char *name)
-{
-  if (ares_striendstr(name, ".onion")) {
-    return ARES_TRUE;
+  /* An escape can change how the name splits into labels, e.g. "x.\111nion"
+   * is sent as "x.onion" while "x\.onion" is the single label "x.onion".  So
+   * a name with an escape is judged only by its decoded form. */
+  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
+                  (const unsigned char *)"\\", 1) != NULL) {
+    return ares_dns_name_in_tld(name, "onion", ARES_FALSE, is_onion);
   }
 
-  if (ares_striendstr(name, ".onion.")) {
-    return ARES_TRUE;
+  /* RFC 7686 section 2: names ending in ".onion" must not be resolved via
+   * DNS. */
+  if (ares_str_caseendswith(name, ".onion") ||
+      ares_str_caseendswith(name, ".onion.")) {
+    *is_onion = ARES_TRUE;
   }
 
-  return ARES_FALSE;
+  return ARES_SUCCESS;
 }

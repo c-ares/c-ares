@@ -45,10 +45,15 @@ Fuzzing
 -------
 
 `aresfuzz` drives `ares_dns_parse` and round-trips through
-`ares_dns_write`; `aresfuzzname` fuzzes name parsing.  The corpora in
-`fuzzinput/` and `fuzznames/` are executed on every CI run — add
-corpus entries when introducing new record types or wire-format
-handling.  See `../FUZZING.md` for libFuzzer/AFL instructions.
+`ares_dns_write`; `aresfuzzname` fuzzes name parsing;
+`aresfuzzresponse` drives the response state machine (including the
+truncation/TCP-fallback flow) through a fake in-memory DNS server;
+`aresfuzzbuild` fuzzes record construction and `ares_dns_write()`;
+`aresfuzzconfig` fuzzes resolv.conf/hosts configuration handling.  The
+corpora in `fuzzinput/`, `fuzznames/`, `fuzzresponse/`, `fuzzbuild/`
+and `fuzzconfig/` are executed on every CI run — add corpus entries
+when introducing new record types or wire-format handling.  See
+`../FUZZING.md` for libFuzzer/AFL instructions.
 
 Code coverage
 -------------

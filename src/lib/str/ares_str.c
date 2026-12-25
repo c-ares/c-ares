@@ -426,6 +426,8 @@ int ares_strncmp(const char *a, const char *b, size_t n)
 
 int ares_strcasecmp(const char *a, const char *b)
 {
+  size_t i;
+
   if (a == NULL && b == NULL) {
     return 0;
   }
@@ -444,33 +446,27 @@ int ares_strcasecmp(const char *a, const char *b)
     return -1;
   }
 
-#if defined(HAVE_STRCASECMP)
-  return strcasecmp(a, b);
-#elif defined(HAVE_STRCMPI)
-  return strcmpi(a, b);
-#elif defined(HAVE_STRICMP)
-  return stricmp(a, b);
-#else
-  {
-    size_t i;
-
-    for (i = 0; i < (size_t)-1; i++) {
-      int c1 = ares_tolower(a[i]);
-      int c2 = ares_tolower(b[i]);
-      if (c1 != c2) {
-        return c1 - c2;
-      }
-      if (!c1) {
-        break;
-      }
+  /* Fold with ares_tolower(), not libc strcasecmp()/stricmp(): those follow
+   * LC_CTYPE.  glibc does not fold 'I' to 'i' in the Turkish and Azeri
+   * locales, and macOS folds the Latin-1 letters 0xC0-0xDE in UTF-8 locales.
+   * DNS names are case-insensitive over ASCII only (RFC 4343, section 3). */
+  for (i = 0; i < (size_t)-1; i++) {
+    int c1 = ares_tolower((unsigned char)a[i]);
+    int c2 = ares_tolower((unsigned char)b[i]);
+    if (c1 != c2) {
+      return c1 - c2;
+    }
+    if (!c1) {
+      break;
     }
   }
   return 0;
-#endif
 }
 
 int ares_strncasecmp(const char *a, const char *b, size_t n)
 {
+  size_t i;
+
   if (n == 0) {
     return 0;
   }
@@ -493,29 +489,18 @@ int ares_strncasecmp(const char *a, const char *b, size_t n)
     return -1;
   }
 
-#if defined(HAVE_STRNCASECMP)
-  return strncasecmp(a, b, n);
-#elif defined(HAVE_STRNCMPI)
-  return strncmpi(a, b, n);
-#elif defined(HAVE_STRNICMP)
-  return strnicmp(a, b, n);
-#else
-  {
-    size_t i;
-
-    for (i = 0; i < n; i++) {
-      int c1 = ares_tolower(a[i]);
-      int c2 = ares_tolower(b[i]);
-      if (c1 != c2) {
-        return c1 - c2;
-      }
-      if (!c1) {
-        break;
-      }
+  /* ASCII-only fold, see ares_strcasecmp() */
+  for (i = 0; i < n; i++) {
+    int c1 = ares_tolower((unsigned char)a[i]);
+    int c2 = ares_tolower((unsigned char)b[i]);
+    if (c1 != c2) {
+      return c1 - c2;
+    }
+    if (!c1) {
+      break;
     }
   }
   return 0;
-#endif
 }
 
 ares_bool_t ares_strcaseeq(const char *a, const char *b)
@@ -526,6 +511,60 @@ ares_bool_t ares_strcaseeq(const char *a, const char *b)
 ares_bool_t ares_strcaseeq_max(const char *a, const char *b, size_t n)
 {
   return ares_strncasecmp(a, b, n) == 0 ? ARES_TRUE : ARES_FALSE;
+}
+
+ares_bool_t ares_str_caseendswith(const char *str, const char *suffix)
+{
+  size_t str_len    = ares_strlen(str);
+  size_t suffix_len = ares_strlen(suffix);
+
+  if (suffix_len == 0) {
+    return ARES_TRUE;
+  }
+
+  if (str == NULL || suffix == NULL || suffix_len > str_len) {
+    return ARES_FALSE;
+  }
+
+  return ares_strcaseeq(str + str_len - suffix_len, suffix);
+}
+
+ares_bool_t ares_str_casestrip_suffix(char *str, const char *suffix)
+{
+  size_t str_len;
+  size_t suffix_len;
+
+  suffix_len = ares_strlen(suffix);
+  if (str == NULL || suffix_len == 0 || !ares_str_caseendswith(str, suffix)) {
+    return ARES_FALSE;
+  }
+
+  str_len                   = ares_strlen(str);
+  str[str_len - suffix_len] = '\0';
+  return ARES_TRUE;
+}
+
+ares_bool_t ares_str_append(char *dest, const char *src, size_t dest_size)
+{
+  size_t dest_len;
+  size_t src_len;
+
+  if (dest == NULL || dest_size == 0) {
+    return ARES_FALSE;
+  }
+
+  if (src == NULL) {
+    src = "";
+  }
+
+  dest_len = ares_strnlen(dest, dest_size);
+  src_len  = ares_strlen(src);
+  if (dest_len == dest_size || src_len >= dest_size - dest_len) {
+    return ARES_FALSE;
+  }
+
+  memcpy(dest + dest_len, src, src_len + 1);
+  return ARES_TRUE;
 }
 
 ares_bool_t ares_streq(const char *a, const char *b)
@@ -560,4 +599,10 @@ void ares_free_array(void *arrp, size_t nmembers, void (*freefunc)(void *))
   }
 
   ares_free(arr);
+}
+
+void ares_free_str_member(void *member)
+{
+  char **str = member;
+  ares_free(*str);
 }

@@ -506,6 +506,14 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     }
 
     err = ares_conn_write(conn, data, data_len, &count);
+    if (err == ARES_CONN_ERR_NOBUFS && !(conn->flags & ARES_CONN_FLAG_TCP)) {
+      /* A queue below the socket dropped the datagram.  Linux reports this
+       * only with IP_RECVERR; macOS and the BSDs report it without any option.
+       * Treat it as sent, so the query's own timeout retries it instead of the
+       * connection and every query on it being torn down. */
+      err   = ARES_CONN_ERR_SUCCESS;
+      count = data_len;
+    }
     if (err != ARES_CONN_ERR_SUCCESS) {
       if (err != ARES_CONN_ERR_WOULDBLOCK) {
         status = ARES_ECONNREFUSED;
@@ -538,9 +546,9 @@ done:
       flags |= ARES_CONN_STATE_WRITE;
     }
 
-    /* If using TCP and not all data was written (partial write), that means
-     * we need to also wait on a write event */
-    if (conn->flags & ARES_CONN_FLAG_TCP && ares_buf_len(conn->out_buf)) {
+    /* If data remains queued (a partial TCP write or a UDP datagram the socket
+     * reported as would-block), we need to also wait on a write event */
+    if (ares_buf_len(conn->out_buf)) {
       flags |= ARES_CONN_STATE_WRITE;
     }
 

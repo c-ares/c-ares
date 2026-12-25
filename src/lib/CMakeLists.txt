@@ -5,8 +5,93 @@
 transform_makefile_inc("Makefile.inc" "${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake")
 include(${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake)
 
+# Level 3 needs GCC 12 or Clang 9, and a glibc that knows it.  glibc warns if it
+# can't use the level, and if there is no optimization.  Sanitizers don't see the
+# memory accesses of the checked functions.
+IF (CARES_FORTIFY_SOURCE AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	FOREACH (level 3 2)
+		CMAKE_PUSH_CHECK_STATE (RESET)
+		SET (CMAKE_REQUIRED_FLAGS "-O2 -Werror -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=${level}")
+		CHECK_C_SOURCE_COMPILES ("
+			#include <string.h>
+			#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+			#  error sanitizer
+			#endif
+			#if defined(__has_feature)
+			#  if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+			#    error sanitizer
+			#  endif
+			#endif
+			int main(void) { return 0; }"
+		                         CARES_HAVE_FORTIFY_SOURCE_${level})
+		CMAKE_POP_CHECK_STATE ()
+		IF (CARES_HAVE_FORTIFY_SOURCE_${level})
+			SET (CARES_FORTIFY_SOURCE_LEVEL ${level})
+			BREAK ()
+		ENDIF ()
+	ENDFOREACH ()
+ENDIF ()
+
 # Write ares_config.h configuration file.  This is used only for the build.
 CONFIGURE_FILE (ares_config.h.cmake ${PROJECT_BINARY_DIR}/ares_config.h)
+
+IF (CARES_BRANCH_PROTECTION AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	# GCC rejects -fcf-protection together with its retpoline options, so the
+	# checks also see the caller's own flags.
+	FOREACH (check "X86_CET;-fcf-protection=full;__x86_64__" "ARM64_PAC_BTI;-mbranch-protection=standard;__aarch64__")
+		LIST (GET check 0 check_name)
+		LIST (GET check 1 check_flag)
+		LIST (GET check 2 check_arch)
+		CMAKE_PUSH_CHECK_STATE (RESET)
+		SET (CMAKE_REQUIRED_FLAGS "${check_flag}")
+		CHECK_C_SOURCE_COMPILES ("
+			#ifndef ${check_arch}
+			#  error other architecture
+			#endif
+			int main(void) { return 0; }"
+		                         CARES_HAVE_${check_name})
+		CMAKE_POP_CHECK_STATE ()
+		IF (CARES_HAVE_${check_name})
+			# Keep explicit toolchain and per-configuration flags last.
+			SET (CMAKE_C_FLAGS "${check_flag} ${CMAKE_C_FLAGS}")
+		ENDIF ()
+	ENDFOREACH ()
+ENDIF ()
+
+IF (CARES_STACK_PROTECTOR AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_FLAGS "-fstack-protector-strong")
+	CHECK_C_SOURCE_COMPILES ("int main(void) { char buf[16]; char *volatile p = buf; return !p; }"
+	                         CARES_HAVE_STACK_PROTECTOR_STRONG)
+	CMAKE_POP_CHECK_STATE ()
+	IF (CARES_HAVE_STACK_PROTECTOR_STRONG)
+		# Keep explicit toolchain and per-configuration flags last.
+		SET (CMAKE_C_FLAGS "-fstack-protector-strong ${CMAKE_C_FLAGS}")
+	ENDIF ()
+ENDIF ()
+
+IF (CARES_AUTO_VAR_INIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_FLAGS "-ftrivial-auto-var-init=zero")
+	# MemorySanitizer can't report variables which the compiler has initialized.
+	CHECK_C_SOURCE_COMPILES ("
+		#if defined(__has_feature)
+		#  if __has_feature(memory_sanitizer)
+		#    error MemorySanitizer
+		#  endif
+		#endif
+		int main(void) { return 0; }"
+	                         CARES_HAVE_AUTO_VAR_INIT_ZERO)
+	CMAKE_POP_CHECK_STATE ()
+	IF (CARES_HAVE_AUTO_VAR_INIT_ZERO)
+		# Keep explicit toolchain and per-configuration flags last.
+		SET (CMAKE_C_FLAGS "-ftrivial-auto-var-init=zero ${CMAKE_C_FLAGS}")
+	ENDIF ()
+ENDIF ()
 
 # Build the dynamic/shared library
 IF (CARES_SHARED)
@@ -158,6 +243,22 @@ IF (CARES_STATIC)
 		# Only use static for the generic alias if shared lib wasn't built.
 		ADD_LIBRARY (${PROJECT_NAME}::cares ALIAS ${LIBNAME})
 	ENDIF ()
+ENDIF ()
+
+IF (CARES_MSVC_CFG AND CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND NOT MSVC_VERSION LESS 1900)
+	# Leave Debug and custom configurations under the caller's control.
+	FOREACH (config Release RelWithDebInfo MinSizeRel)
+		SET (cfg_compile_flag "$<$<AND:$<CONFIG:${config}>,$<COMPILE_LANGUAGE:C>>:/guard:cf>")
+		IF (CARES_SHARED)
+			TARGET_COMPILE_OPTIONS (${PROJECT_NAME} PRIVATE "${cfg_compile_flag}")
+			STRING (TOUPPER "${config}" config_upper)
+			SET_PROPERTY (TARGET ${PROJECT_NAME} APPEND_STRING
+				PROPERTY LINK_FLAGS_${config_upper} " /GUARD:CF")
+		ENDIF ()
+		IF (CARES_STATIC)
+			TARGET_COMPILE_OPTIONS (${LIBNAME} PRIVATE "${cfg_compile_flag}")
+		ENDIF ()
+	ENDFOREACH ()
 ENDIF ()
 
 
