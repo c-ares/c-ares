@@ -83,7 +83,7 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
    * ares_deferred_cb_enter()/ares_deferred_cb_leave(), so that what this
    * unlinks stays readable for the frames still holding it and the
    * notifications it queues are delivered once they have unwound.  One that
-   * does not is a bug, which the immediate reap at the end only softens. */
+   * does not is a bug; the immediate reap at the end is only a fallback. */
   assert(channel->deferred_cb_depth > 0);
 
   /* Unlink from everything that can find this connection.  After this it is
