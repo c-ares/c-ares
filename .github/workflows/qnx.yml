@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - 'v*'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.ref }}-qnx
@@ -24,10 +25,9 @@ jobs:
     name: "QNX"
     steps:
       - name: Install packages
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: cmake ninja-build autoconf automake libtool qemu-user qemu-system-x86 qemu-utils bridge-utils net-tools libvirt-clients libvirt-daemon-system
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build autoconf automake libtool qemu-user qemu-system-x86 qemu-utils bridge-utils net-tools libvirt-clients libvirt-daemon-system
       # Logic for intalling SDP taken right out of https://github.com/qnx-ports/build-files/blob/main/.github/workflows/c-ares.yml
       - name: Download SDP 8.0
         env:

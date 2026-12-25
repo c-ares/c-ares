@@ -246,16 +246,60 @@ CARES_EXTERN ares_bool_t ares_strcaseeq(const char *a, const char *b);
 CARES_EXTERN ares_bool_t ares_strcaseeq_max(const char *a, const char *b,
                                             size_t n);
 
+/*! Determine if a string ends with a suffix, compared case-insensitively.
+ *
+ *  \param[in] str    String to check, NULL is treated as ""
+ *  \param[in] suffix Suffix to look for, NULL is treated as ""
+ *  \return ARES_TRUE if str ends with suffix, ARES_FALSE otherwise
+ */
+CARES_EXTERN ares_bool_t ares_str_caseendswith(const char *str,
+                                               const char *suffix);
+
+/*! Remove a suffix from the end of a string, in place, if the string ends
+ *  with it.  The comparison is case-insensitive and folds ASCII only.
+ *
+ *  \param[in,out] str    NULL-terminated string to modify.  May be NULL.
+ *  \param[in]     suffix Suffix to remove, including any leading separator
+ *                        such as a dot.  NULL or "" never matches.
+ *  \return ARES_TRUE if the suffix was found and removed, ARES_FALSE if
+ *          \p str was left unchanged.
+ */
+CARES_EXTERN ares_bool_t ares_str_casestrip_suffix(char       *str,
+                                                   const char *suffix);
+
+/*! Append a string to the NULL-terminated string already in a fixed-size
+ *  buffer, only if all of it fits.  Unlike a truncating copy, the
+ *  destination is left unchanged when the result would not fit, so a
+ *  caller never ends up with a partial value.
+ *
+ *  \param[in,out] dest      NULL-terminated string to append to.
+ *  \param[in]     src       String to append.  NULL is treated as "".
+ *  \param[in]     dest_size Total size of the \p dest buffer, including
+ *                           the space already used.
+ *  \return ARES_TRUE if \p src was appended, ARES_FALSE if it did not fit
+ *          (or \p dest is NULL, or not terminated within \p dest_size).
+ */
+CARES_EXTERN ares_bool_t ares_str_append(char *dest, const char *src,
+                                         size_t dest_size);
+
 /*! Free a C array, each element in the array will be freed by the provided
  *  free function.  Both NULL-terminated arrays and known length arrays are
  *  supported.
  *
- *  \param[in] arr      Array to be freed.
+ *  \param[in] arrp     Array to be freed.
  *  \param[in] nmembers Number of members in the array, or SIZE_MAX for
  *                      NULL-terminated arrays
  *  \param[in] freefunc Function to call on each array member (e.g. ares_free)
  */
-CARES_EXTERN void ares_free_array(void *arr, size_t nmembers,
+CARES_EXTERN void ares_free_array(void *arrp, size_t nmembers,
                                   void (*freefunc)(void *));
+
+/*! Free the string held by an array member that is an allocated string
+ *  (char *).  Meant as the ares_array_destructor_t of an ares_array_t of
+ *  strings.
+ *
+ *  \param[in] member  Pointer to the array member, i.e. a char **
+ */
+CARES_EXTERN void ares_free_str_member(void *member);
 
 #endif /* __ARES_STR_H */

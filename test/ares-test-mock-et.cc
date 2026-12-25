@@ -31,6 +31,8 @@
 #ifndef WIN32
 #include <sys/types.h>
 #include <sys/stat.h>
+#    include <fcntl.h>
+#    include <unistd.h>
 #endif
 
 #include <sstream>
@@ -408,6 +410,75 @@ TEST_P(MockUDPEventThreadSingleQueryPerConnTest, LotsOfConnections) {
   }
 }
 #endif
+
+/* This tests a batch of connections being closed simultaneously.
+ *
+ * When using `kqueue` (on macOS/BSD), closing many connections in a single
+ * ares_check_cleanup_conns() pass (e.g. because their queries timed out or were
+ * cancelled together) results in queueing a batch of EV_DELETEs for sockets
+ * that have already been closed. That results in those changelist entries
+ * erroring with ENOENT. However, kevent() only reports a failing changelist
+ * entry in the eventlist if there is room for it. Otherwise, kevent() returns
+ * -1. In that case, we consider the changelist unconsumed and submit it again
+ * on the next iteration. Our eventlist used to be fixed at 8 entries, so more
+ * than 8 failures made this loop forever: the event thread spun at 100% CPU
+ * and no further socket could be registered. This checks we handle this
+ * scenario correctly. */
+class MockUDPEventThreadBatchTeardownTest
+    : public MockEventThreadOptsTest,
+      public ::testing::WithParamInterface<std::tuple<ares_evsys_t,int>> {
+ public:
+  MockUDPEventThreadBatchTeardownTest()
+    : MockEventThreadOptsTest(1, std::get<0>(GetParam()), std::get<1>(GetParam()), false,
+                          FillOptions(&opts_),
+                          ARES_OPT_UDP_MAX_QUERIES | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES) {}
+  static struct ares_options* FillOptions(struct ares_options * opts) {
+    memset(opts, 0, sizeof(struct ares_options));
+    /* One query per connection, so N queries leave N connections to reap */
+    opts->udp_max_queries = 1;
+    /* Long enough that the queries are still pending when ares_cancel() closes
+     * them, and don't retry */
+    opts->timeout         = 1000;
+    opts->tries           = 1;
+    return opts;
+  }
+ private:
+  struct ares_options opts_;
+};
+
+#define BATCHTEARDOWN_CNT 32
+TEST_P(MockUDPEventThreadBatchTeardownTest, ChannelUsableAfterBatchClose) {
+  /* The server accepts the queries but never answers.  Give the event thread
+   * time to register every socket with the kernel, then close all the
+   * connections at once so they are reaped in a single
+   * ares_check_cleanup_conns() pass. */
+  HostResult result[BATCHTEARDOWN_CNT];
+  for (size_t i=0; i<BATCHTEARDOWN_CNT; i++) {
+    ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result[i]);
+  }
+  ares_sleep_time(100);
+  ares_cancel(channel_);
+  Process();
+  for (size_t i=0; i<BATCHTEARDOWN_CNT; i++) {
+    EXPECT_TRUE(result[i].done_);
+    EXPECT_EQ(ARES_ECANCELLED, result[i].status_);
+  }
+
+  /* Let the server answer. If the event thread is broken, this query's socket is
+   * never registered, so it won't succeed no matter how long we wait. */
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  HostResult after;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &after);
+  Process();
+  EXPECT_TRUE(after.done_);
+  EXPECT_EQ(ARES_SUCCESS, after.status_);
+}
 
 class CacheQueriesEventThreadTest
     : public MockEventThreadOptsTest,
@@ -958,6 +1029,30 @@ TEST_P(MockEventThreadTest, DestroyQuick) {
   ares_destroy(channel_);
   channel_ = nullptr;
   EXPECT_TRUE(result.done_);
+}
+
+TEST_P(MockEventThreadTest, DupDestroySource) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  /* The copy gets its own event thread, so it must keep working once the
+   * channel it was duplicated from is gone. */
+  ares_channel_t *copy = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  ares_destroy(channel_);
+  channel_ = copy;
+
+  HostResult result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_EQ("{'www.google.com' aliases=[] addrs=[2.3.4.5]}", ss.str());
 }
 
 // Test case for Issue #662
@@ -1710,6 +1805,104 @@ TEST_P(ServerFailoverOptsMockEventThreadTest, ServerFailoverOpts) {
   CheckExample();
 }
 
+#  ifndef WIN32
+struct StaleFdData {
+  ares_channel_t *channel;
+  bool            switched;
+  QueryResult     result;
+};
+
+// Runs just after the refused connection's descriptor is closed, so the
+// connection opened here reuses its number while the event thread may still
+// hold events for the old one in its current batch.
+static void StaleFdServerState(const char *, ares_bool_t success, int,
+                               void *data)
+{
+  StaleFdData *d = static_cast<StaleFdData *>(data);
+  if (!success && !d->switched) {
+    d->switched = true;
+    ares_set_servers_ports_csv(d->channel, "127.0.0.1:53");
+    ares_query_dnsrec(d->channel, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &d->result, NULL);
+  }
+}
+
+static ares_socket_t StaleFdSocket(int domain, int type, int protocol, void *)
+{
+  int fd = socket(domain, type, protocol);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  return fd;
+}
+
+// After the switch connect() never completes: the socket is left listening,
+// so it is never readable or writable, and reading it fails with ENOTCONN.
+static int StaleFdConnect(ares_socket_t sock, const struct sockaddr *addr,
+                          ares_socklen_t len, unsigned int, void *data)
+{
+  if (!static_cast<StaleFdData *>(data)->switched) {
+    return connect(sock, addr, len);
+  }
+  listen(sock, 1);
+  errno = EINPROGRESS;
+  return -1;
+}
+
+// A stale event for a closed descriptor must not reach a new connection that
+// reused the descriptor number.
+TEST_F(LibraryTest, EventThreadStaleEventAfterFdReuse)
+{
+  const ares_evsys_t all[] = { ARES_EVSYS_EPOLL, ARES_EVSYS_KQUEUE,
+                               ARES_EVSYS_POLL, ARES_EVSYS_SELECT };
+  struct ares_socket_functions_ex funcs;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version     = 1;
+  funcs.flags       = ARES_SOCKFUNC_FLAG_NONBLOCKING;
+  funcs.asocket     = StaleFdSocket;
+  funcs.aconnect    = StaleFdConnect;
+  funcs.aclose      = [](ares_socket_t s, void *) { return close(s); };
+  funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                         ares_socklen_t, void *) { return -1; };
+  funcs.arecvfrom   = [](ares_socket_t s, void *b, size_t n, int f,
+                         struct sockaddr *a, ares_socklen_t *l, void *) {
+    return (ares_ssize_t)recvfrom(s, b, n, f, a, l);
+  };
+  funcs.asendto = [](ares_socket_t s, const void *b, size_t n, int f,
+                     const struct sockaddr *a, ares_socklen_t l,
+                     void *) { return (ares_ssize_t)sendto(s, b, n, f, a, l); };
+
+  for (ares_evsys_t evsys : all) {
+    struct ares_options opts;
+    StaleFdData         data{};
+    QueryResult         result1;
+
+    SCOPED_TRACE(evsys);
+    memset(&opts, 0, sizeof(opts));
+    opts.evsys   = evsys;
+    opts.flags   = ARES_FLAG_USEVC;
+    opts.tries   = 1;
+    opts.timeout = 250;
+    if (ares_init_options(&data.channel, &opts,
+                          ARES_OPT_EVENT_THREAD | ARES_OPT_FLAGS |
+                            ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS) !=
+        ARES_SUCCESS) {
+      continue;  // backend not available on this platform
+    }
+    ares_set_socket_functions_ex(data.channel, &funcs, &data);
+    ares_set_server_state_callback(data.channel, StaleFdServerState, &data);
+    // Nothing listens on port 1, so the first connection is refused.
+    ares_set_servers_ports_csv(data.channel, "127.0.0.1:1");
+    ares_query_dnsrec(data.channel, "www.google.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+    ares_queue_wait_empty(data.channel, -1);
+
+    EXPECT_EQ(ARES_ECONNREFUSED, result1.status_);
+    EXPECT_EQ(ARES_ETIMEOUT, data.result.status_);
+    ares_destroy(data.channel);
+  }
+}
+#  endif
+
 static const char *evsys_tostr(ares_evsys_t evsys)
 {
   switch (evsys) {
@@ -1777,6 +1970,8 @@ INSTANTIATE_TEST_SUITE_P(TransportModes, ServerFailoverOptsMockEventThreadTest, 
 #if 0
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadSingleQueryPerConnTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
 #endif
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadBatchTeardownTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
 
 }  // namespace test
 }  // namespace ares

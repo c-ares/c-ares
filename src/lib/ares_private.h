@@ -62,14 +62,10 @@
 #include "ares_socket.h"
 #include "ares_conn.h"
 #include "ares_str.h"
-#include "str/ares_strsplit.h"
 #include "ares_punycode.h"
 #include "util/ares_uri.h"
 
-#ifndef HAVE_GETENV
-#  include "ares_getenv.h"
-#  define getenv(ptr) ares_getenv(ptr)
-#endif
+#include "ares_getenv.h"
 
 #define DEFAULT_TIMEOUT 2000 /* milliseconds */
 #define DEFAULT_TRIES   3
@@ -139,6 +135,12 @@ W32_FUNC const char *_w32_GetHostsFile(void);
  * servers once it comes back online. */
 #define SERVER_CONSEC_FAILURES_CAP 16
 
+/* Maximum number of search domains kept from any configuration source; the
+ * rest are ignored.  A lookup whose names are all answered from the query
+ * cache recurses once per search domain, so this bounds the stack depth.
+ * glibc historically allowed only 6 (MAXDNSRCH). */
+#define ARES_MAX_SEARCH_DOMAINS 64
+
 struct ares_query;
 typedef struct ares_query ares_query_t;
 
@@ -146,9 +148,15 @@ typedef struct ares_query ares_query_t;
 struct ares_query {
   /* Query ID from qbuf, for faster lookup, and current timeout */
   unsigned short       qid; /* host byte order */
-  ares_timeval_t       ts;  /*!< Timestamp query was sent */
+  /*! Distinguishes this query from any later one handed the same qid.
+   *  Query ids are 16-bit and recycled; this counter is not. */
+  size_t               serial;
+  ares_timeval_t       ts; /*!< Timestamp query was sent */
   ares_timeval_t       timeout;
   ares_channel_t      *channel;
+  /*! Query cache key, derived from the caller's request before the send path
+   *  can mutate query->query.  NULL when the cache is disabled. */
+  char                *qcache_key;
 
   /*
    * Node object for each list entry the query belongs to in order to
@@ -200,8 +208,7 @@ struct ares_channeldata {
   unsigned short       tcp_port;                   /* stored in network order */
   int                  socket_send_buffer_size;    /* setsockopt takes int */
   int                  socket_receive_buffer_size; /* setsockopt takes int */
-  char               **domains;
-  size_t               ndomains;
+  ares_array_t        *domains;                    /* owns char * members */
   struct apattern     *sortlist;
   size_t               nsort;
   char                *lookups;
@@ -226,6 +233,9 @@ struct ares_channeldata {
   /* Server addresses and communications state. Sorted by least consecutive
    * failures, followed by the configuration order if failures are equal. */
   ares_slist_t        *servers;
+  /*! Bumped by each ares_servers_update().  Lets the stale-server removal loop
+   *  tell that a nested reconfiguration reconciled the list underneath it. */
+  size_t               servers_generation;
 
   /* random state to use when generating new ids and generating retry penalties
    */
@@ -233,8 +243,14 @@ struct ares_channeldata {
 
   /* All active queries in a single list */
   ares_llist_t        *all_queries;
+  /* Queries currently being cancelled */
+  ares_llist_t        *queries_being_cancelled;
   /* Queries bucketed by qid, for quickly dispatching DNS responses: */
   ares_htable_szvp_t  *queries_by_qid;
+
+  /*! Monotonic source for ares_query_t.serial.  Never reused for the life of
+   *  the channel, so a recycled query id cannot impersonate an older query. */
+  size_t               query_serial;
 
   /* Queries bucketed by timeout, for quickly handling timeouts: */
   ares_slist_t        *queries_by_timeout;
@@ -247,6 +263,29 @@ struct ares_channeldata {
 
   ares_sock_state_cb   sock_state_cb;
   void                *sock_state_cb_data;
+  /*! Socket-state notifications queued during processing, delivered once the
+   *  library is no longer holding a connection a reentrant call could free.
+   *  Insertion order is preserved, so an application observes the same
+   *  sequence of state changes it would have seen inline. */
+  ares_array_t        *sock_state_queue;
+  /*! Depth of nested library entry points that may produce a deferred
+   *  application notification.  Queues are delivered as this returns to
+   *  zero.  Shared by every deferred callback kind rather than one counter
+   *  per kind, so the delivery rule exists in exactly one place. */
+  size_t               deferred_cb_depth;
+
+  /*! Servers and connections that have been unlinked from every lookup
+   *  structure but not yet freed, because a library call was in progress and
+   *  may still hold a pointer to them.  Drained by the same flush that
+   *  delivers deferred notifications, once no frame can still be holding one.
+   *
+   *  This is what makes a stale ares_server_t or ares_conn_t readable rather
+   *  than freed for the remainder of the call that captured it.  Callers
+   *  still revalidate before *acting* on one -- ares_server_in_channel() and
+   *  friends -- but a missed check is now "used a server that was removed"
+   *  rather than a use-after-free. */
+  ares_server_t       *pending_servers;
+  ares_conn_t         *pending_conns;
 
   ares_sock_create_callback           sock_create_cb;
   void                               *sock_create_cb_data;
@@ -294,6 +333,10 @@ struct ares_channeldata {
   /* Callback triggered when a server has a successful or failed response */
   ares_server_state_callback          server_state_cb;
   void                               *server_state_cb_data;
+  /*! Server-state notifications queued during processing, dispatched once the
+   *  library is no longer holding pointers a reentrant callback could free.
+   *  See ares_deferred_cb_leave(). */
+  ares_array_t                       *server_state_queue;
 
   /* TRUE if a reinit is pending.  Reinit spawns a thread to read the system
    * configuration and then apply the configuration since configuration
@@ -307,10 +350,28 @@ struct ares_channeldata {
    * system config changes might get triggered and we need a flag to make
    * sure we don't take action. */
   ares_bool_t                         sys_up;
+
+  /*! Set while ares_send_nolock() is running the refusal notification for a
+   *  channel being destroyed.  Bounds the recursion at one frame when the
+   *  application's callback responds by starting another lookup. */
+  ares_bool_t                         in_shutdown_refusal;
 };
 
-/* Does the domain end in ".onion" or ".onion."? Case-insensitive. */
-ares_bool_t ares_is_onion_domain(const char *name);
+/*! Determine whether a name is within the ".onion" special-use domain
+ *  (RFC 7686), which must never be resolved via DNS.  The comparison is
+ *  case-insensitive and a trailing root "." is ignored.  A name containing
+ *  an escape sequence (RFC 1035 5.1) is judged only after decoding it as the
+ *  query writer does, which allocates: "x.\111nion" is sent as "x.onion" and
+ *  matches, while "x\.onion" is the single label "x.onion" and does not.
+ *  Names without an escape are compared in place without allocating.
+ *
+ *  \param[in]  name      Name in presentation format, may be NULL (never an
+ *                        onion name).
+ *  \param[out] is_onion  Set to ARES_TRUE if the name is within ".onion".
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          if is_onion is NULL.
+ */
+ares_status_t ares_is_onion_domain(const char *name, ares_bool_t *is_onion);
 
 /* Returns one of the normal ares status codes like ARES_SUCCESS */
 ares_status_t ares_send_query(ares_server_t *requested_server /* Optional */,
@@ -321,23 +382,33 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_dns_record_t *dnsrec,
                                  ares_array_t     **requeue);
 
+/*! Detach a query from its connection and queue it to be sent again.  Unlike
+ *  ares_requeue_query() this always resends, it is not limited by the number of
+ *  tries or query->no_retries.
+ *
+ *  \param[in,out] requeue Requeue list, created if it doesn't exist
+ *  \param[in]     query   Query to send again
+ *  \param[in]     server  Server to send to, or NULL to select one
+ *  \return ARES_SUCCESS or ARES_ENOMEM
+ */
+ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
+                                  ares_server_t *server);
+
 /*! Count the number of labels (dots+1) in a domain */
 size_t ares_name_label_cnt(const char *name);
 
 /*! Retrieve a list of names to use for searching.  The first successful
- *  query in the list wins.  This function also uses the HOSTSALIASES file
+ *  query in the list wins.  This function also uses the HOSTALIASES file
  *  as well as uses channel configuration to determine the search order.
  *
- *  \param[in]  channel   initialized ares channel
- *  \param[in]  name      initial name being searched
- *  \param[out] names     array of names to attempt, use ares_strsplit_free()
- *                        when no longer needed.
- *  \param[out] names_len number of names in array
+ *  \param[in]  channel initialized ares channel
+ *  \param[in]  name    initial name being searched
+ *  \param[out] names   array of owned C strings (char * members) to attempt;
+ *                      free with ares_array_destroy(). NULL on failure.
  *  \return ARES_SUCCESS on success, otherwise one of the other error codes.
  */
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
-                                    const char *name, char ***names,
-                                    size_t *names_len);
+                                    const char *name, ares_array_t **names);
 
 /*! Function to create callback arg for converting from ares_callback_dnsrec
  *  to ares_calback */
@@ -349,6 +420,21 @@ void *ares_dnsrec_convert_arg(ares_callback callback, void *arg);
  */
 void ares_dnsrec_convert_cb(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec);
+
+/*! End a query: unlink it, run its callback and free it, in that order.
+ *
+ *  Every path that ends a query which other code can find goes through here,
+ *  so the order is written down once.  The query is unlinked before the
+ *  callback runs, since the callback may re-enter the library.
+ *
+ *  \param[in] query     Query to end.  Freed on return.
+ *  \param[in] status    Status to hand to the callback.
+ *  \param[in] timeouts  Number of timeouts to report to the callback.
+ *  \param[in] dnsrec    Response to hand to the callback, may be NULL.  Not
+ *                       freed here.
+ */
+void ares_finish_query(ares_query_t *query, ares_status_t status,
+                       size_t timeouts, const ares_dns_record_t *dnsrec);
 
 void ares_free_query(ares_query_t *query);
 
@@ -371,8 +457,7 @@ typedef struct {
   ares_llist_t    *sconfig;
   struct apattern *sortlist;
   size_t           nsortlist;
-  char           **domains;
-  size_t           ndomains;
+  ares_array_t    *domains; /* owns char * members */
   char            *lookups;
   size_t           ndots;
   size_t           tries;
@@ -387,7 +472,7 @@ ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,
 /*! Convert any unicode (IDN) search domains gathered from system
  *  configuration into their punycode form as needed on the wire.  Domains
  *  that cannot be converted are dropped so the remaining configuration
- *  still applies.
+ *  still applies. Keep the first ARES_MAX_SEARCH_DOMAINS usable entries.
  *
  *  \param[in,out] sysconfig  System configuration with gathered domains
  *  \return ARES_SUCCESS or ARES_ENOMEM
@@ -395,7 +480,6 @@ ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,
 ares_status_t ares_sysconfig_domains_idna(ares_sysconfig_t *sysconfig);
 
 ares_status_t ares_init_by_environment(ares_sysconfig_t *sysconfig);
-
 
 typedef ares_status_t (*ares_sysconfig_line_cb_t)(const ares_channel_t *channel,
                                                   ares_sysconfig_t *sysconfig,
@@ -417,6 +501,17 @@ ares_status_t ares_init_sysconfig_files(const ares_channel_t *channel,
 ares_status_t ares_init_sysconfig_macos(const ares_channel_t *channel,
                                         ares_sysconfig_t     *sysconfig);
 #endif
+#ifdef __PASE__
+ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
+                                       ares_sysconfig_t     *sysconfig);
+#endif
+
+/* Extended Binary Coded Decimal Interchange Code (EBCDIC) to ASCII helpers.
+ * Compiled on all platforms so the conversion logic is unit-testable off
+ * IBM i. */
+extern const unsigned char ares_ebcdic_to_ascii_table[256];
+void ares_ebcdic_to_ascii_str(const char *ebcdic, size_t len, char *out);
+
 #ifdef USE_WINSOCK
 ares_status_t ares_init_sysconfig_windows(const ares_channel_t *channel,
                                           ares_sysconfig_t     *sysconfig);
@@ -434,26 +529,79 @@ ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,
 ares_bool_t ares_parse_port(const char *str, unsigned short *port,
                             ares_bool_t allow_zero);
 
-ares_status_t ares_cat_domain(const char *name, const char *domain, char **s);
+/*! Append a name and a search suffix.
+ *  \param[in] buf    Destination buffer.
+ *  \param[in] name   Name to qualify.
+ *  \param[in] domain Search suffix, or "." for the root.
+ *  \return ARES_SUCCESS or a c-ares error code.
+ */
+ares_status_t ares_cat_domain(ares_buf_t *buf, const char *name,
+                              const char *domain);
 ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
-                                struct ares_addrinfo_node *ai_node);
+                                struct ares_addrinfo_node *list_sentinel);
 
-void ares_freeaddrinfo_nodes(struct ares_addrinfo_node *ai_node);
-ares_bool_t ares_is_localhost(const char *name);
+void ares_freeaddrinfo_nodes(struct ares_addrinfo_node *head);
+/*! Determine whether a name is a localhost name: "localhost" or a name
+ *  within "localhost" (RFC 6761 section 6.3).  The comparison is
+ *  case-insensitive and a trailing root "." is ignored.  A name containing
+ *  an escape sequence (RFC 1035 5.1) is judged only after decoding it as the
+ *  query writer does, which allocates: "\108ocalhost" is sent as "localhost"
+ *  and matches, while "x\.localhost" is the single label "x.localhost" and
+ *  does not.  Names without an escape are compared in place without
+ *  allocating.
+ *
+ *  \param[in]  name          Name in presentation format, may be NULL (never
+ *                            a localhost name).
+ *  \param[out] is_localhost  Set to ARES_TRUE if the name is a localhost name.
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          if is_localhost is NULL.
+ */
+ares_status_t ares_is_localhost(const char *name, ares_bool_t *is_localhost);
 
+/*! Allocate a zeroed addrinfo node and append it to a list in O(1).
+ *
+ *  \param[in,out] head  Head of the list; set to the new node if it was NULL.
+ *  \param[in,out] tail  Must point at the last node of \p *head whenever
+ *                       \p *head is non-NULL (ignored when it is NULL); set
+ *                       to the new node on success.
+ *  \return The new node, or NULL on allocation failure.
+ */
 struct ares_addrinfo_node *
-  ares_append_addrinfo_node(struct ares_addrinfo_node **ai_node);
+  ares_append_addrinfo_node(struct ares_addrinfo_node **head,
+                            struct ares_addrinfo_node **tail);
 void ares_addrinfo_cat_nodes(struct ares_addrinfo_node **head,
                              struct ares_addrinfo_node  *tail);
 
-void ares_freeaddrinfo_cnames(struct ares_addrinfo_cname *ai_cname);
+void ares_freeaddrinfo_cnames(struct ares_addrinfo_cname *head);
 
+/*! Allocate a zeroed addrinfo cname entry and append it to a list in O(1).
+ *
+ *  \param[in,out] head  Head of the list; set to the new entry if it was empty.
+ *  \param[in,out] tail  Must point at the last entry of \p *head, or be NULL
+ *                       when the list is empty; set to the new entry on
+ *                       success.
+ *  \return The new entry, or NULL on allocation failure.
+ */
 struct ares_addrinfo_cname *
-  ares_append_addrinfo_cname(struct ares_addrinfo_cname **ai_cname);
+  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head,
+                             struct ares_addrinfo_cname **tail);
 
+/*! Build an addrinfo node for an address and append it to \p *nodes.
+ *
+ *  \param[in]     aftype  AF_INET or AF_INET6.
+ *  \param[in]     port    Port in host byte order.
+ *  \param[in]     ttl     TTL for the address, zero if unknown.
+ *  \param[in]     adata   Address bytes (4 or 16 depending on \p aftype).
+ *  \param[in,out] nodes   Head of the node list.
+ *  \param[in,out] tail    Must point at the last node of \p *nodes whenever
+ *                         \p *nodes is non-NULL; set to the new node on
+ *                         success.
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR.
+ */
 ares_status_t ares_append_ai_node(int aftype, unsigned short port,
                                   unsigned int ttl, const void *adata,
-                                  struct ares_addrinfo_node **nodes);
+                                  struct ares_addrinfo_node **nodes,
+                                  struct ares_addrinfo_node **tail);
 
 void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
                               struct ares_addrinfo_cname  *tail);
@@ -466,10 +614,30 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
                                           const void *addr, int addrlen,
                                           int family, struct hostent **host);
 
-/* host address must be valid or NULL as will create or append */
+/*! Convert the addrinfo result to a newly allocated hostent
+ *
+ *  \param[in]  ai     addrinfo to convert
+ *  \param[in]  family Address family to return, AF_UNSPEC for the family of the
+ *                     first address.
+ *  \param[out] host   Resulting hostent, must be free'd with
+ *                     ares_free_hostent().  Set to NULL on failure.
+ *  \return ARES_SUCCESS on success, ARES_ENODATA if there is neither an address
+ *          of the family nor a cname, ARES_EBADQUERY if there is no usable
+ *          family, ARES_ENOMEM on out of memory.
+ */
 ares_status_t ares_addrinfo2hostent(const struct ares_addrinfo *ai, int family,
                                     struct hostent **host);
 
+/*! Copy the addresses and TTLs of the addrinfo result to the caller's array
+ *
+ *  \param[in]  ai            addrinfo to convert
+ *  \param[in]  family        AF_INET or AF_INET6
+ *  \param[in]  req_naddrttls Number of members the output array has room for
+ *  \param[out] addrttls      Output array for AF_INET, otherwise unused
+ *  \param[out] addr6ttls     Output array for AF_INET6, otherwise unused
+ *  \param[out] naddrttls     Number of members written.
+ *  \return ARES_SUCCESS on success, ARES_EBADQUERY on misuse.
+ */
 ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
                                     size_t                req_naddrttls,
                                     struct ares_addrttl  *addrttls,
@@ -537,6 +705,33 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_callback_dnsrec callback, void *arg,
                                unsigned short *qid);
 
+/*! Whether a new request on this channel must be refused without a
+ *  notification: the channel is being destroyed and the caller is already
+ *  inside the ARES_EDESTRUCTION notification of a refused request.  See
+ *  ares_destroy(3).
+ *
+ *  Check this before allocating anything for the request: ares_send_nolock()
+ *  refuses such a request without invoking its callback, so nothing would
+ *  release what the request allocated.
+ *
+ *  \param[in] channel  Initialized ares channel, lock held.
+ *  \return ARES_TRUE if the request must be refused silently.
+ */
+ares_bool_t ares_channel_refuses_silently(const ares_channel_t *channel);
+
+/*! Same as ares_process_fds() except does not take a channel lock.  Use this
+ *  if a channel lock is already held.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ *  \param[in] events   Array of file descriptor events.
+ *  \param[in] nevents  Number of elements in \p events.
+ *  \param[in] flags    Flags from ares_process_flag_t.
+ *  \return ARES_SUCCESS, or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
+                                      const ares_fd_events_t *events,
+                                      size_t nevents, unsigned int flags);
+
 /* Same as ares_gethostbyaddr() except does not take a channel lock.  Use this
  * if a channel lock is already held */
 void ares_gethostbyaddr_nolock(ares_channel_t *channel, const void *addr,
@@ -571,20 +766,44 @@ ares_status_t ares_dns_name_parse(ares_buf_t *buf, char **name,
  *  flag is set, it will strictly validate the character set.
  *
  *  \param[in,out]  buf   Initialized buffer object to write name to
- *  \param[in,out]  list  Pointer passed by reference to maintain a list of
- *                        domain name to indexes used for name compression.
- *                        Pass NULL (not by reference) if name compression isn't
- *                        desired.  Otherwise the list will be automatically
- *                        created upon first entry.
+ *  \param[in,out]  ctx   Message write context holding the list of domain
+ *                        names to message offsets used for name compression,
+ *                        and the buffer offset at which the message starts.
+ *                        Pass NULL if name compression isn't desired.
+ *                        Otherwise the list will be automatically created upon
+ *                        first entry.
  *  \param[in]      validate_hostname Validate the hostname character set.
  *  \param[in]      name              Name to write out, it may have escape
  *                                    sequences.
  *  \return ARES_SUCCESS on success, most likely ARES_EBADNAME if the name is
  *          bad.
  */
-ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_llist_t **list,
+ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
+
+/*! Determine whether a name in presentation format ends in the given
+ *  top-level label once its escape sequences (RFC 1035 5.1) are decoded
+ *  exactly as ares_dns_name_write() decodes them, so the result describes the
+ *  name that would actually be sent.  The label is compared
+ *  case-insensitively (ASCII letters only) and a trailing root "." on the
+ *  name is ignored.  The decoded name is built in a temporary buffer, so this
+ *  allocates; callers on hot paths should only use it for names that contain
+ *  an escape.
+ *
+ *  \param[in]  name        Name in presentation format, may contain escapes.
+ *  \param[in]  tld         Top-level label to look for, unescaped, without
+ *                          dots (e.g. "onion").
+ *  \param[in]  allow_bare  If ARES_TRUE, a name made up of only that label
+ *                          matches too; otherwise at least one label must
+ *                          precede it.
+ *  \param[out] match       Set to ARES_TRUE on a match.  Names that can't be
+ *                          encoded as a domain name never match.
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          on invalid parameters.
+ */
+ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
+                                   ares_bool_t allow_bare, ares_bool_t *match);
 
 /*! Check if the queue is empty, if so, wake any waiters.  This is only
  *  effective if built with threading support.
@@ -595,10 +814,93 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_llist_t **list,
  */
 void ares_queue_notify_empty(ares_channel_t *channel);
 
+/*! Is this server still installed on the channel?
+ *
+ *  Application callbacks may reconfigure the servers, which destroys any that
+ *  the new configuration omits.  A raw ares_server_t captured before such a
+ *  callback must be revalidated before it is used again.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ *  \param[in] server   Server pointer captured earlier.
+ *  \return ARES_TRUE if still present.
+ */
+ares_bool_t ares_server_in_channel(const ares_channel_t *channel,
+                                   const ares_server_t  *server);
+
+/*! Free everything awaiting reclamation on the channel.
+ *
+ *  Called only from the deferred-callback flush, at the point where the
+ *  outermost library call is unwinding and no frame can still hold a pointer
+ *  to an unlinked server or connection.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_deferred_reclaim(ares_channel_t *channel);
+
+/*! Free one connection's memory.  Only for the deferred-reclaim path and the
+ *  immediate path in ares_close_connection(). */
+void ares_conn_reap(ares_conn_t *conn);
+
+/*! Free one server's memory.  Only for the deferred-reclaim path and the
+ *  immediate path in ares_destroy_server(). */
+void ares_server_reap(ares_server_t *server);
+
+/*! Enter a region that may produce application notifications the library is
+ *  not in a position to deliver yet -- socket-state and server-state changes.
+ *  Nesting is counted; queued notifications are delivered by the outermost
+ *  leave.
+ *
+ *  The outermost region must be opened by the public entry point itself
+ *  (ares_send_dnsrec(), ares_query_dnsrec(), ares_search(), ares_getaddrinfo(),
+ *  ares_process_fds(), ares_set_servers_*(), ...), with the channel lock
+ *  held, around everything it does.  Internal helpers such as
+ *  ares_send_nolock() open nested regions of their own, but their callers
+ *  often keep using lookup state afterwards -- a host or search query, a
+ *  query id out-pointer -- that a callback reentering the library may end
+ *  and free.  If such a helper were the outermost region, its leave would
+ *  run the callbacks while that state is still in use.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_deferred_cb_enter(ares_channel_t *channel);
+
+/*! Leave such a region.  The outermost leave delivers the queues, at which
+ *  point the library holds no connection a reentrant call could free.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_deferred_cb_leave(ares_channel_t *channel);
+
+/*! Deliver every server-state notification the channel has queued.  Called
+ *  only from the shared deferred-callback flush.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_server_state_dispatch(ares_channel_t *channel);
+
 #define ARES_CONFIG_CHECK(x)                                              \
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
 
+/*! Return the number of leading bits two addresses of the same family have
+ *  in common.
+ *
+ *  \param[in] a  First address
+ *  \param[in] b  Second address, of the same family as a
+ *  \return Common prefix length in bits (0 to 32 for IPv4, 0 to 128 for IPv6).
+ *          0 if either address is NULL, the families differ, or the family is
+ *          neither AF_INET nor AF_INET6.
+ */
+size_t ares_addr_common_prefix_len(const struct ares_addr *a,
+                                   const struct ares_addr *b);
+
+/*! Check whether an address is inside a subnet.
+ *
+ *  \param[in] addr     Address to test
+ *  \param[in] subnet   Subnet base address, of the same family as addr
+ *  \param[in] netmask  Prefix length of the subnet in bits
+ *  \return ARES_TRUE if the first netmask bits of addr and subnet are equal
+ */
 ares_bool_t ares_subnet_match(const struct ares_addr *addr,
                               const struct ares_addr *subnet,
                               unsigned char           netmask);
@@ -609,14 +911,47 @@ ares_status_t ares_qcache_create(ares_rand_state *rand_state,
                                  unsigned int     max_ttl,
                                  ares_qcache_t  **cache_out);
 void ares_qcache_flush(ares_qcache_t *cache);
+/*! Derive the query cache key for a request.  Caller owns the result.
+ *
+ *  \param[in] dnsrec  Request to derive the key from.
+ *  \return allocated key, or NULL on failure.
+ */
+char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec);
+
+/*! Insert a response into the query cache.
+ *
+ *  \param[in] channel  Initialized channel object.
+ *  \param[in] now      Current timestamp.
+ *  \param[in] query    Query the response answers.  Its cache key, derived
+ *                      when the query was created, becomes the entry key; a
+ *                      NULL key means caching is switched off.
+ *  \param[in] dnsrec   Response to cache.  Duplicated internally; the caller
+ *                      retains ownership.
+ *  \return ARES_SUCCESS if cached, ARES_ENOTIMP if caching is off or the
+ *          response is not cacheable, otherwise another status.
+ */
 ares_status_t ares_qcache_insert(ares_channel_t          *channel,
                                  const ares_timeval_t    *now,
                                  const ares_query_t      *query,
                                  const ares_dns_record_t *dnsrec);
-ares_status_t ares_qcache_fetch(ares_channel_t           *channel,
-                                const ares_timeval_t     *now,
-                                const ares_dns_record_t  *dnsrec,
-                                const ares_dns_record_t **dnsrec_resp);
+/*! Fetch a cached answer for a request.
+ *
+ *  \param[in]  channel      Initialized channel object.
+ *  \param[in]  now          Current timestamp.
+ *  \param[in]  key          Cache key for the request, as produced by
+ *                           ares_qcache_calc_key().  Owned by the caller.
+ *  \param[out] dnsrec_resp  On ARES_SUCCESS, the cached answer, owned by the
+ *                           caller and destroyed with
+ *                           ares_dns_record_destroy().  Set to NULL on any
+ *                           other status, except ARES_EFORMERR, which is
+ *                           returned by the argument check before this is
+ *                           touched.
+ *  \return ARES_SUCCESS on a hit, ARES_ENOTFOUND on a miss, ARES_EFORMERR on
+ *          invalid arguments.
+ */
+ares_status_t ares_qcache_fetch(ares_channel_t       *channel,
+                                const ares_timeval_t *now, const char *key,
+                                ares_dns_record_t **dnsrec_resp);
 
 void ares_metrics_record(const ares_query_t *query, ares_server_t *server,
                          ares_status_t status, const ares_dns_record_t *dnsrec);
@@ -625,6 +960,22 @@ size_t ares_metrics_server_timeout(const ares_server_t  *server,
 
 ares_status_t ares_cookie_apply(ares_dns_record_t *dnsrec, ares_conn_t *conn,
                                 const ares_timeval_t *now);
+/*! Give a server a new client DNS cookie and drop the server cookie paired
+ *  with the old one, as the rotation timer does, keeping the cookie state.
+ *  Does nothing for a server that has no client cookie.
+ *
+ *  \param[in] server  Server whose cookie to reset
+ */
+void ares_cookie_reset_client(ares_server_t *server);
+/*! Whether a reply to this query is only accepted with a valid DNS Cookie:
+ *  the request carried a Cookie and the server has shown it supports them.
+ *  This is the rule ares_cookie_validate() applies to a parsed reply.
+ *
+ *  \param[in] query Query in flight
+ *  \param[in] conn  Connection the query was sent on
+ *  \return ARES_TRUE if a reply without a valid Cookie would be dropped */
+ares_bool_t ares_cookie_expected(const ares_query_t *query,
+                                 const ares_conn_t  *conn);
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
                                    ares_conn_t *conn, const ares_timeval_t *now,
@@ -640,7 +991,6 @@ typedef struct ares_event_thread ares_event_thread_t;
 
 void ares_event_thread_destroy(ares_channel_t *channel);
 ares_status_t ares_event_thread_init(ares_channel_t *channel);
-
 
 #ifdef _WIN32
 #  define HOSTENT_ADDRTYPE_TYPE short

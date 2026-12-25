@@ -75,6 +75,34 @@ by running configure like:
 
     ./configure --disable-shared
 
+On Linux with GCC or Clang, configure adds `-fcf-protection=full` on
+x86-64 (shadow stack and indirect branch tracking) and
+`-mbranch-protection=standard` on arm64 (signed return addresses and
+branch target identification) to the library by default if the compiler
+accepts it. CPUs without these features ignore the added instructions. Use
+`--disable-branch-protection` to skip adding the flag. It is also skipped
+if it conflicts with your `CFLAGS`, as with GCC's
+`-mindirect-branch=thunk`.
+
+On Linux with GCC or Clang, an optimized build of the library uses
+`_FORTIFY_SOURCE` by default: the C library then stops the process when
+functions such as `memcpy()` or `snprintf()` would write past the end of a
+buffer whose size is known. The level is 3 if the compiler and the C library
+support it, otherwise 2. A value in your `CPPFLAGS` or `CFLAGS` is kept. Use
+`--disable-fortify-source` to leave the setting to the compiler. It is not used
+together with the address, memory or thread sanitizer.
+
+On Linux with GCC or Clang, configure adds `-fstack-protector-strong` to
+the library by default if the link check succeeds. Use
+`--disable-stack-protector` to skip adding the flag.
+
+On Linux with GCC 12 or Clang 16 and newer, configure also adds
+`-ftrivial-auto-var-init=zero` to the library by default, which makes the
+compiler zero local variables that have no initializer. Use
+`--disable-auto-var-init` to skip adding the flag, for example to look for
+uninitialized variables with Valgrind. It is never added to a
+MemorySanitizer build.
+
 If you're a c-ares developer and use gcc, you might want to enable more
 debug options with the `--enable-debug` option.
 
@@ -242,6 +270,20 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_BUILD_TOOLS           | Build tools                                                           | On             |
 | CARES_SYMBOL_HIDING         | Hide private symbols in shared libraries                              | Off            |
 | CARES_THREADS               | Build with thread-safety support                                      | On             |
+| CARES_BRANCH_PROTECTION     | Enable CET (x86-64) or PAC and BTI (arm64) for the library on Linux   | On             |
+| CARES_FORTIFY_SOURCE        | Use `_FORTIFY_SOURCE` in optimized library builds on Linux (GCC/Clang) | On             |
+| CARES_STACK_PROTECTOR       | Enable `-fstack-protector-strong` for the library on Linux (GCC/Clang) | On             |
+| CARES_AUTO_VAR_INIT         | Zero uninitialized locals in the library (Linux, GCC 12+/Clang 16+)   | On             |
+| CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |
+
+With the Microsoft C compiler from Visual Studio 2015 or newer, CMake
+instruments the shared and static libraries in `Release`, `RelWithDebInfo`,
+and `MinSizeRel` builds and enables Control Flow Guard when linking the DLL.
+Applications using the static library can enable it at their own final link
+with `/GUARD:CF`. Set `-DCARES_MSVC_CFG=OFF` when using incompatible flags
+such as Edit and Continue (`/ZI`). This option applies only to MSVC CMake
+builds. The clang-cl, `Makefile.msvc`, and autotools builds do not enable
+Control Flow Guard.
 
 Ninja
 -----
@@ -411,6 +453,28 @@ sure that the var `OSTYPE` contains the string 'linux'; set the var
 `NDKBASE` to point to the base of your Novell NDK; and then type
 `make -f Makefile.netware` from the top source directory;
 
+
+AmigaOS
+-------
+
+Applications using c-ares on AmigaOS must open bsdsocket.library themselves
+before calling `ares_library_init()`, and must define the global
+`struct Library *SocketBase`, plus `struct SocketIFace *ISocket` on AmigaOS 4,
+because c-ares calls bsdsocket.library through them.  See `src/tools/adig.c`
+for a working example.
+
+c-ares must be built without threads support, using
+`configure --disable-cares-threads` or `cmake -DCARES_THREADS=OFF`, because
+bsdsocket.library cannot be used from c-ares's own threads, and the event
+thread's `select()` does not work on bsdsocket.library sockets.
+
+Note that the TCP/IP stack must support `ObtainDomainNameServerList()` for
+c-ares to fetch the system DNS servers.  This can be checked through
+`SocketBaseTags()` with `SBTC_HAVE_DNS_API`.  On TCP/IP stacks where this
+is not available, clients should set DNS servers themselves by calling
+`ares_set_servers_csv()`.
+
+
 VCPKG
 =====
 
@@ -461,6 +525,7 @@ runs on, that isn't listed, please let us know!
      - Tru64 (Alpha)
      - IRIX (MIPS)
      - Novell NetWare (i386)
+     - AmigaOS (m68k, PPC)
 
 
 Useful URLs

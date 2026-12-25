@@ -46,10 +46,18 @@ typedef enum {
   ARES_CONN_FLAG_TFO_INITIAL = 1 << 2,
   /*! Connection has been retired: it must not be handed any NEW queries (e.g.
    *  it experienced a query timeout, suggesting packets are being dropped on
-   *  it).  Its in-flight queries continue to drain and it is cleaned up once
-   *  idle.  This is a per-connection signal so that a transient failure does
-   *  not evict otherwise-healthy connections to the same server. */
-  ARES_CONN_FLAG_NONEW = 1 << 3
+   *  it, or it received more datagrams than queries were sent on it).  Its
+   *  in-flight queries continue to drain and it is cleaned up once idle.  This
+   *  is a per-connection signal so that a transient failure does not evict
+   *  otherwise-healthy connections to the same server. */
+  ARES_CONN_FLAG_NONEW = 1 << 3,
+  /*! Connection has been torn down: unlinked from every lookup structure, its
+   *  descriptor closed or handed to a pending notification, and its queries
+   *  requeued.  It survives only so that a caller further up the stack which
+   *  captured it before the teardown can still read it; see
+   *  ares_deferred_reclaim().  Teardown is idempotent -- a second
+   *  ares_close_connection() on a dead connection does nothing. */
+  ARES_CONN_FLAG_DEAD = 1 << 4
 } ares_conn_flags_t;
 
 typedef enum {
@@ -59,6 +67,12 @@ typedef enum {
   ARES_CONN_STATE_CONNECTED = 1 << 2, /* This doesn't get a callback */
   ARES_CONN_STATE_CBFLAGS   = ARES_CONN_STATE_READ | ARES_CONN_STATE_WRITE
 } ares_conn_state_flags_t;
+
+/*! Once this many retired UDP connections to a server are still open, no other
+ *  one is retired for surplus datagrams (timeouts still retire connections).
+ *  Bounds the sockets an attacker can make us hold open with forged datagrams.
+ */
+#define ARES_MAX_RETIRED_UDP_CONNS 2
 
 struct ares_conn {
   ares_server_t          *server;
@@ -82,8 +96,16 @@ struct ares_conn {
   /* total number of queries run on this connection since it was established */
   size_t                  total_queries;
 
+  /* total number of datagrams received on this connection, whether or not they
+   * matched a query.  UDP only. */
+  size_t                  total_udp_received;
+
   /* list of outstanding queries to this connection */
   ares_llist_t           *queries_to_conn;
+
+  /*! Next connection awaiting reclamation.  Set only while this connection is
+   *  on channel->pending_conns; see ares_deferred_reclaim(). */
+  ares_conn_t            *next_pending;
 };
 
 /*! Various buckets for grouping history */
@@ -124,17 +146,17 @@ typedef enum {
 typedef struct {
   /*! starts at INITIAL, transitions as needed. */
   ares_cookie_state_t state;
-  /*! randomly-generate client cookie */
-  unsigned char       client[8];
+  /*! Cookie as sent: the 8-byte randomly generated client cookie followed by
+   *  the server cookie last received, if any (RFC 7873 section 4) */
+  unsigned char       value[40];
+  /*! 0 before a client cookie exists, otherwise 8 plus the server cookie
+   *  length */
+  size_t              value_len;
   /*! timestamp client cookie was generated, used for rotation purposes */
   ares_timeval_t      client_ts;
   /*! IP address last used for client to connect to server.  If this changes
    *  The client cookie gets invalidated */
   struct ares_addr    client_ip;
-  /*! Server Cookie last received, 8-32 bytes in length */
-  unsigned char       server[32];
-  /*! Length of server cookie on file. */
-  size_t              server_len;
   /*! Timestamp of last attempt to use cookies, but it was determined that the
    *  server didn't support them */
   ares_timeval_t      unsupported_ts;
@@ -168,6 +190,10 @@ struct ares_server {
 
   /* Link back to owning channel */
   ares_channel_t       *channel;
+
+  /*! Next server awaiting reclamation.  Set only while this server is on
+   *  channel->pending_servers; see ares_deferred_reclaim(). */
+  ares_server_t        *next_pending;
 };
 
 void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status);
@@ -185,6 +211,22 @@ ares_status_t ares_conn_flush(ares_conn_t *conn);
 ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
                                size_t *read_bytes);
 ares_conn_t *ares_conn_from_fd(const ares_channel_t *channel, ares_socket_t fd);
+
+/*! Queue the "stop watching this descriptor" notification for a connection
+ *  being torn down, handing the descriptor to that queued message.
+ *
+ *  The application must be told to stop watching a descriptor while it is
+ *  still open -- close first and the number can be handed to something else,
+ *  including by application code running from a deferred query callback,
+ *  before the notification naming it is delivered.
+ *
+ *  \param[in] conn  Connection being closed.
+ *  \return ARES_TRUE if the queued notification took the descriptor, in which
+ *          case the caller must not close it; ARES_FALSE if no notification is
+ *          due, and the caller closes the descriptor itself.
+ */
+ares_bool_t ares_conn_sock_state_cb_close(ares_conn_t *conn);
+
 void ares_conn_sock_state_cb_update(ares_conn_t            *conn,
                                     ares_conn_state_flags_t flags);
 ares_conn_err_t ares_socket_recv(ares_channel_t *channel, ares_socket_t s,

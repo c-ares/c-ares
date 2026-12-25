@@ -156,6 +156,50 @@ TEST_P(MockUDPChannelTestAI, TruncationRetry) {
   EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
 }
 
+// Once the A query is answered the AAAA query isn't allowed any more retries
+// due to failure.  If its reply is then missing the DNS Cookie the server is
+// known to support, it must still be sent over TCP or its addresses are lost.
+TEST_P(MockUDPChannelTestAI, DNSCookieMissingRetryTCP) {
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  // The AAAA query is sent first, BADCOOKIE has it sent again after the A query
+  DNSPacket rsp6_badcookie;
+  rsp6_badcookie.set_response().set_rcode(ARES_RCODE_BADCOOKIE & 0xF)
+    .add_question(new DNSQuestion("www.google.com", T_AAAA))
+    .add_additional(new DNSOptRR((ARES_RCODE_BADCOOKIE >> 4) & 0xFF, 0, 0, 1280, { }, server_cookie, false));
+  DNSPacket rsp6_nocookie;
+  rsp6_nocookie.set_response()
+    .add_question(new DNSQuestion("www.google.com", T_AAAA))
+    .add_answer(new DNSAaaaRR("www.google.com", 100,
+                              {0x21, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, { }, false));
+  DNSPacket rsp4;
+  rsp4.set_response()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_AAAA))
+    .WillOnce(SetReply(&server_, &rsp6_badcookie))
+    .WillOnce(SetReply(&server_, &rsp6_nocookie))
+    .WillOnce(SetReply(&server_, &rsp6_nocookie));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &rsp4));
+
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "www.google.com.", NULL, &hints, AddrInfoCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(result.status_, ARES_SUCCESS);
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+  EXPECT_THAT(result.ai_, IncludesNumAddresses(2));
+  EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
+  EXPECT_THAT(result.ai_, IncludesV6Address("2121:0000:0000:0000:0000:0000:0000:0303"));
+}
+
 TEST_P(MockTCPChannelTestAI, MalformedResponse) {
   std::vector<byte> one = {0x01};
   ON_CALL(server_, OnRequest("www.google.com", T_A))
@@ -617,6 +661,81 @@ TEST_P(MockChannelTestAI, FamilyV6) {
   EXPECT_THAT(result.ai_, IncludesV6Address("2121:0000:0000:0000:0000:0000:0000:0303"));
 }
 
+TEST_P(MockChannelTestAI, FamilyV6IgnoresARecords) {
+  DNSPacket rsp6;
+  rsp6.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_AAAA))
+    .add_answer(new DNSARR("example.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("example.com", T_AAAA))
+    .WillByDefault(SetReply(&server_, &rsp6));
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET6;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "example.com.", NULL, &hints,
+                   AddrInfoCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENODATA, result.status_);
+}
+
+// An IPv4 address literal is not an answer to a request for AF_INET6.  It used
+// to be accepted, handing back a struct sockaddr_in with ai_family AF_INET to
+// a caller that had excluded that family.
+TEST_P(MockChannelTestAI, FamilyV6RejectsIPv4Literal) {
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_flags = ARES_AI_NOSORT;
+
+  hints.ai_family = AF_INET6;
+  AddrInfoResult result6;
+  ares_getaddrinfo(channel_, "1.2.3.4", NULL, &hints, AddrInfoCallback,
+                   &result6);
+  EXPECT_TRUE(result6.done_);  // Immediate return, no lookup for a literal
+  EXPECT_EQ(ARES_ENODATA, result6.status_);
+
+  // The families that do accept it are unchanged.
+  hints.ai_family = AF_INET;
+  AddrInfoResult result4;
+  ares_getaddrinfo(channel_, "1.2.3.4", NULL, &hints, AddrInfoCallback,
+                   &result4);
+  EXPECT_TRUE(result4.done_);
+  EXPECT_EQ(ARES_SUCCESS, result4.status_);
+  EXPECT_THAT(result4.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result4.ai_, IncludesV4Address("1.2.3.4"));
+
+  hints.ai_family = AF_UNSPEC;
+  AddrInfoResult resultu;
+  ares_getaddrinfo(channel_, "1.2.3.4", NULL, &hints, AddrInfoCallback,
+                   &resultu);
+  EXPECT_TRUE(resultu.done_);
+  EXPECT_EQ(ARES_SUCCESS, resultu.status_);
+  EXPECT_THAT(resultu.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(resultu.ai_, IncludesV4Address("1.2.3.4"));
+}
+
+// A numeric host with a "/bits" prefix length is a network, not an address.
+// It used to be accepted, returning uninitialized stack memory as the address.
+TEST_P(MockChannelTestAI, NumericHostRejectsPrefixLength) {
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET6;
+  hints.ai_flags  = ARES_AI_NUMERICHOST;
+
+  AddrInfoResult result;
+  ares_getaddrinfo(channel_, "::1/0", NULL, &hints, AddrInfoCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_NE(ARES_SUCCESS, result.status_);
+
+  AddrInfoResult result2;
+  ares_getaddrinfo(channel_, "::1", NULL, &hints, AddrInfoCallback, &result2);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_THAT(result2.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result2.ai_,
+              IncludesV6Address("0000:0000:0000:0000:0000:0000:0000:0001"));
+}
+
 // Test case for Issue #662
 TEST_P(MockChannelTestAI, PartialQueryCancel) {
   std::vector<byte> nothing;
@@ -645,6 +764,96 @@ TEST_P(MockChannelTestAI, PartialQueryCancel) {
   EXPECT_EQ(ARES_ECANCELLED, result.status_);
 }
 
+// The query writer decodes escapes (RFC 1035 5.1), so "\111" is "o" and
+// these names would be sent as x.onion: they must never reach the server.
+TEST_P(MockChannelTestAI, OnionDomainEscapedNotSent)
+{
+  static const char * const names[] = { "x.\\111nion", "x.onio\\110" };
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+  for (const char *name : names) {
+    AddrInfoResult             result = {};
+    struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+    hints.ai_family                   = AF_UNSPEC;
+    ares_getaddrinfo(channel_, name, NULL, &hints, AddrInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+// "\108ocalhost" is "localhost" once decoded: per RFC 6761 section 6.3 it
+// is answered with loopback addresses and never sent to the server.
+TEST_P(MockChannelTestAI, LocalhostEscapedNotSent)
+{
+  DNSPacket rsp4;
+  rsp4.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("localhost", T_A))
+    .add_answer(new DNSARR("localhost", 100, { 192, 0, 2, 1 }));
+  ON_CALL(server_, OnRequest("localhost", T_A))
+    .WillByDefault(SetReply(&server_, &rsp4));
+  EXPECT_CALL(server_, OnRequest("localhost", T_A)).Times(0);
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "\\108ocalhost", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.ai_, IncludesV4Address("127.0.0.1"));
+  EXPECT_THAT(result.ai_, testing::Not(IncludesV4Address("192.0.2.1")));
+}
+
+// Escaped names outside .onion and localhost are still sent.
+TEST_P(MockChannelTestAI, EscapedNonSpecialNameStillSent)
+{
+  DNSPacket rsp4;
+  rsp4.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("onion.example.com", T_A))
+    .add_answer(new DNSARR("onion.example.com", 100, { 2, 3, 4, 5 }));
+  ON_CALL(server_, OnRequest("onion.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp4));
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "\\111nion.example.com.", NULL, &hints,
+                   AddrInfoCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_THAT(result.ai_, IncludesV4Address("2.3.4.5"));
+}
+
+// "x\\.onion" and "x\\.localhost" are single labels on the wire, outside
+// .onion and localhost, so they are sent like any other name.
+TEST_P(MockChannelTestAI, EscapedDotSingleLabelStillSent)
+{
+  static const char * const names[] = { "x\\.onion", "x\\.localhost" };
+  for (const char *name : names) {
+    DNSPacket rsp4;
+    rsp4.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 2, 3, 4, 5 }));
+    EXPECT_CALL(server_, OnRequest(name, T_A))
+      .WillOnce(SetReply(&server_, &rsp4));
+    AddrInfoResult             result = {};
+    struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+    hints.ai_family                   = AF_INET;
+    hints.ai_flags                    = ARES_AI_NOSORT;
+    ares_getaddrinfo(channel_, (std::string(name) + ".").c_str(), NULL, &hints,
+                     AddrInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_SUCCESS, result.status_) << name;
+    EXPECT_THAT(result.ai_, IncludesV4Address("2.3.4.5")) << name;
+    testing::Mock::VerifyAndClearExpectations(&server_);
+  }
+}
+
 TEST_P(MockChannelTestAI, FamilyV4) {
   DNSPacket rsp4;
   rsp4.set_response().set_aa()
@@ -660,6 +869,29 @@ TEST_P(MockChannelTestAI, FamilyV4) {
                    AddrInfoCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
+  EXPECT_THAT(result.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result.ai_, IncludesV4Address("2.3.4.5"));
+}
+
+TEST_P(MockChannelTestAI, FamilyV4IgnoresAAAARecords) {
+  DNSPacket rsp4;
+  rsp4.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSAaaaRR("example.com", 100,
+                              {0x21, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03}))
+    .add_answer(new DNSARR("example.com", 100, {2, 3, 4, 5}));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp4));
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "example.com.", NULL, &hints,
+                   AddrInfoCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
   EXPECT_THAT(result.ai_, IncludesNumAddresses(1));
   EXPECT_THAT(result.ai_, IncludesV4Address("2.3.4.5"));
 }

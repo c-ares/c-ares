@@ -41,10 +41,12 @@ int ares_parse_ns_reply(const unsigned char *abuf, int alen_int,
 {
   ares_status_t      status;
   size_t             alen;
-  size_t             nscount  = 0;
   struct hostent    *hostent  = NULL;
   const char        *hostname = NULL;
   ares_dns_record_t *dnsrec   = NULL;
+  ares_array_t      *aliases  = NULL;
+  char              *alias    = NULL;
+  size_t             naliases = 0;
   size_t             i;
   size_t             ancount;
 
@@ -76,14 +78,15 @@ int ares_parse_ns_reply(const unsigned char *abuf, int alen_int,
 
   memset(hostent, 0, sizeof(*hostent));
 
-  hostent->h_addr_list = ares_malloc(sizeof(*hostent->h_addr_list));
+  /* No addresses, just the NULL terminator */
+  hostent->h_addr_list =
+    ares_malloc_zero_array(1, sizeof(*hostent->h_addr_list));
   if (hostent->h_addr_list == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
-  hostent->h_addr_list[0] = NULL;
-  hostent->h_addrtype     = AF_INET;
-  hostent->h_length       = sizeof(struct in_addr);
+  hostent->h_addrtype = AF_INET;
+  hostent->h_length   = sizeof(struct in_addr);
 
   /* Fill in hostname */
   status = ares_dns_record_query_get(dnsrec, 0, &hostname, NULL, NULL);
@@ -96,10 +99,8 @@ int ares_parse_ns_reply(const unsigned char *abuf, int alen_int,
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Preallocate the maximum number + 1 */
-  hostent->h_aliases =
-    ares_malloc_zero_array(ancount + 1, sizeof(*hostent->h_aliases));
-  if (hostent->h_aliases == NULL) {
+  aliases = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (aliases == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -125,21 +126,38 @@ int ares_parse_ns_reply(const unsigned char *abuf, int alen_int,
       goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
-    hostent->h_aliases[nscount] = ares_strdup(hostname);
-    if (hostent->h_aliases[nscount] == NULL) {
+    alias = ares_strdup(hostname);
+    if (alias == NULL) {
       status = ARES_ENOMEM;
       goto done;
     }
-    nscount++;
+    status = ares_array_insertdata_last(aliases, &alias);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    alias = NULL;
   }
 
-  if (nscount == 0) {
+  if (ares_array_len(aliases) == 0) {
     status = ARES_ENODATA;
-  } else {
-    status = ARES_SUCCESS;
+    goto done;
   }
+
+  /* h_aliases is NULL-terminated */
+  status = ares_array_insert_last(NULL, aliases);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+  hostent->h_aliases = ares_array_finish(aliases, &naliases);
+  if (hostent->h_aliases == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: DefensiveCoding */
+    goto done;            /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  aliases = NULL;
 
 done:
+  ares_free(alias);
+  ares_array_destroy(aliases);
   if (status != ARES_SUCCESS) {
     ares_free_hostent(hostent);
     /* Compatibility */

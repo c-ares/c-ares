@@ -93,24 +93,6 @@ static unsigned char ip_natural_mask(const struct ares_addr *addr)
   return 24;
 }
 
-static ares_bool_t sortlist_append(struct apattern **sortlist, size_t *nsort,
-                                   const struct apattern *pat)
-{
-  struct apattern *newsort;
-
-  newsort = ares_realloc(*sortlist, (*nsort + 1) * sizeof(*newsort));
-  if (newsort == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  *sortlist = newsort;
-
-  memcpy(&(*sortlist)[*nsort], pat, sizeof(**sortlist));
-  (*nsort)++;
-
-  return ARES_TRUE;
-}
-
 static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
 {
   ares_status_t       status;
@@ -184,19 +166,16 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
       pat->mask = (unsigned char)mask;
     } else {
       /* Ipv4 subnet style mask */
-      struct ares_addr     maskaddr;
-      const unsigned char *ptr;
+      struct ares_addr maskaddr;
 
       memset(&maskaddr, 0, sizeof(maskaddr));
       maskaddr.family = AF_INET;
       if (ares_dns_pton(maskstr, &maskaddr, &addrlen) == NULL) {
         return ARES_EBADSTR;
       }
-      ptr       = (const unsigned char *)&maskaddr.addr.addr4;
-      pat->mask = (unsigned char)(ares_count_bits_u8(ptr[0]) +
-                                  ares_count_bits_u8(ptr[1]) +
-                                  ares_count_bits_u8(ptr[2]) +
-                                  ares_count_bits_u8(ptr[3]));
+
+      /* The number of set bits doesn't depend on byte order */
+      pat->mask = ares_count_bits_u32((unsigned int)maskaddr.addr.addr4.s_addr);
     }
   } else {
     pat->mask = ip_natural_mask(&pat->addr);
@@ -216,10 +195,11 @@ static ares_status_t parse_sort(ares_buf_t *buf, struct apattern *pat)
 ares_status_t ares_parse_sortlist(struct apattern **sortlist, size_t *nsort,
                                   const char *str)
 {
-  ares_buf_t   *buf    = NULL;
-  ares_status_t status = ARES_SUCCESS;
-  ares_array_t *arr    = NULL;
-  size_t        num    = 0;
+  ares_buf_t   *buf      = NULL;
+  ares_status_t status   = ARES_SUCCESS;
+  ares_array_t *arr      = NULL;
+  ares_array_t *patterns = NULL;
+  size_t        num      = 0;
   size_t        i;
 
   if (sortlist == NULL || nsort == NULL || str == NULL) {
@@ -233,10 +213,22 @@ ares_status_t ares_parse_sortlist(struct apattern **sortlist, size_t *nsort,
   *sortlist = NULL;
   *nsort    = 0;
 
+  /* An empty string is an empty sortlist.  ares_buf_create_const() rejects a
+   * zero length, which must not be reported as an allocation failure. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
   buf = ares_buf_create_const((const unsigned char *)str, ares_strlen(str));
   if (buf == NULL) {
     status = ARES_ENOMEM;
     goto done;
+  }
+
+  patterns = ares_array_create(sizeof(struct apattern), NULL);
+  if (patterns == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Split on space or semicolon. It's not clear why the split on
@@ -270,51 +262,48 @@ ares_status_t ares_parse_sortlist(struct apattern **sortlist, size_t *nsort,
       continue;
     }
 
-    if (!sortlist_append(sortlist, nsort, &pat)) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    status = ares_array_insertdata_last(patterns, &pat);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
   status = ARES_SUCCESS;
 
+  /* No usable entries is an empty sortlist, not an empty allocation */
+  if (ares_array_len(patterns) > 0) {
+    *sortlist = ares_array_finish(patterns, nsort);
+    patterns  = NULL;
+  }
+
 done:
   ares_buf_destroy(buf);
   ares_array_destroy(arr);
-
-  if (status != ARES_SUCCESS) {
-    ares_free(*sortlist);
-    *sortlist = NULL;
-    *nsort    = 0;
-  }
+  ares_array_destroy(patterns);
 
   return status;
 }
 
 static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
-                                   size_t max_domains)
+                                   ares_bool_t single_domain)
 {
-  if (sysconfig->domains && sysconfig->ndomains > 0) {
-    /* if we already have some domains present, free them first */
-    ares_strsplit_free(sysconfig->domains, sysconfig->ndomains);
-    sysconfig->domains  = NULL;
-    sysconfig->ndomains = 0;
+  ares_status_t status;
+  ares_array_t *domains = NULL;
+
+  /* Tabs separate entries too: LOCALDOMAIN doesn't go through the resolv.conf
+   * line handling that converts tabs, and glibc splits it on space or tab. */
+  status = ares_array_strsplit(str, ", \t", &domains);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
-  sysconfig->domains = ares_strsplit(str, ", ", &sysconfig->ndomains);
-  if (sysconfig->domains == NULL) {
-    return ARES_ENOMEM;
+  /* A "domain" directive keeps only the first entry. */
+  while (single_domain && ares_array_len(domains) > 1) {
+    ares_array_remove_last(domains);
   }
 
-  /* Truncate if necessary */
-  if (max_domains && sysconfig->ndomains > max_domains) {
-    size_t i;
-    for (i = max_domains; i < sysconfig->ndomains; i++) {
-      ares_free(sysconfig->domains[i]);
-      sysconfig->domains[i] = NULL;
-    }
-    sysconfig->ndomains = max_domains;
-  }
+  ares_array_destroy(sysconfig->domains);
+  sysconfig->domains = domains;
 
   return ARES_SUCCESS;
 }
@@ -332,54 +321,108 @@ static ares_status_t buf_fetch_string(ares_buf_t *buf, char *str,
   return status;
 }
 
+/* Fetch the value of a resolv.conf line, which is the rest of the line up to
+ * an inline comment.  resolv.conf(5) separates values with spaces or tabs.  A
+ * tab is not printable so it fails validation, and not every option parser
+ * splits on it, so tabs are converted to spaces first. */
+static ares_status_t resolv_fetch_value(ares_buf_t *line, char *value,
+                                        size_t value_len)
+{
+  ares_status_t status;
+  ares_buf_t   *buf;
+
+  ares_buf_tag(line);
+  if (ares_buf_consume_until_charset(line, (const unsigned char *)"#;", 2,
+                                     ARES_FALSE) == 0) {
+    return ARES_ENOTFOUND;
+  }
+
+  buf = ares_buf_create();
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_tag_fetch_into_buf(line, buf);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  ares_buf_replace(buf, (const unsigned char *)"\t", 1,
+                   (const unsigned char *)" ", 1);
+
+  status = buf_fetch_string(buf, value, value_len);
+
+done:
+  ares_buf_destroy(buf);
+  return status;
+}
+
 static ares_status_t config_lookup(ares_sysconfig_t *sysconfig, ares_buf_t *buf,
                                    const char *separators)
 {
   ares_status_t status;
-  char          lookupstr[32];
-  size_t        lookupstr_cnt = 0;
-  char        **lookups       = NULL;
-  size_t        num           = 0;
+  ares_buf_t   *lookupstr  = NULL;
+  ares_bool_t   seen_bind  = ARES_FALSE;
+  ares_bool_t   seen_files = ARES_FALSE;
+  ares_array_t *lookups    = NULL;
+  size_t        num        = 0;
   size_t        i;
   size_t        separators_len = ares_strlen(separators);
 
   status =
-    ares_buf_split_str(buf, (const unsigned char *)separators, separators_len,
-                       ARES_BUF_SPLIT_TRIM, 0, &lookups, &num);
+    ares_buf_split_str_array(buf, (const unsigned char *)separators,
+                             separators_len, ARES_BUF_SPLIT_TRIM, 0, &lookups);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
+  lookupstr = ares_buf_create();
+  if (lookupstr == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  num = ares_array_len(lookups);
   for (i = 0; i < num; i++) {
-    const char *value = lookups[i];
-    char        ch;
+    const char * const *valptr = ares_array_at_const(lookups, i);
+    const char         *value  = *valptr;
+    ares_bool_t        *seen;
+    unsigned char       ch;
 
     /* AIX /etc/netsvc.conf uses address-family-suffixed tokens such as
      * "bind4"/"bind6" and "local4"/"local6" in addition to the bare forms. */
     if (ares_strcaseeq(value, "dns") || ares_strcaseeq(value, "bind") ||
         ares_strcaseeq(value, "bind4") || ares_strcaseeq(value, "bind6") ||
         ares_strcaseeq(value, "resolv") || ares_strcaseeq(value, "resolve")) {
-      ch = 'b';
+      ch   = 'b';
+      seen = &seen_bind;
     } else if (ares_strcaseeq(value, "files") ||
                ares_strcaseeq(value, "file") ||
                ares_strcaseeq(value, "local") ||
                ares_strcaseeq(value, "local4") ||
                ares_strcaseeq(value, "local6")) {
-      ch = 'f';
+      ch   = 'f';
+      seen = &seen_files;
     } else {
       continue;
     }
 
     /* Look for a duplicate and ignore */
-    if (memchr(lookupstr, ch, lookupstr_cnt) == NULL) {
-      lookupstr[lookupstr_cnt++] = ch;
+    if (*seen) {
+      continue;
     }
+
+    status = ares_buf_append_byte(lookupstr, ch);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    *seen = ARES_TRUE;
   }
 
-  if (lookupstr_cnt) {
-    lookupstr[lookupstr_cnt] = 0;
+  if (ares_buf_len(lookupstr) > 0) {
     ares_free(sysconfig->lookups);
-    sysconfig->lookups = ares_strdup(lookupstr);
+    sysconfig->lookups = ares_buf_finish_str(lookupstr, NULL);
+    lookupstr          = NULL;
     if (sysconfig->lookups == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -392,35 +435,40 @@ done:
   if (status != ARES_ENOMEM) {
     status = ARES_SUCCESS;
   }
-  ares_free_array(lookups, num, ares_free);
+  ares_buf_destroy(lookupstr);
+  ares_array_destroy(lookups);
   return status;
 }
 
 static ares_status_t process_option(ares_sysconfig_t *sysconfig,
                                     ares_buf_t       *option)
 {
-  char        **kv  = NULL;
-  size_t        num = 0;
-  const char   *key;
-  const char   *val;
-  unsigned int  valint = 0;
-  ares_status_t status;
+  ares_array_t       *kv  = NULL;
+  size_t              num = 0;
+  const char * const *strptr;
+  const char         *key;
+  const char         *val;
+  unsigned int        valint = 0;
+  ares_status_t       status;
 
   /* Split on : */
-  status = ares_buf_split_str(option, (const unsigned char *)":", 1,
-                              ARES_BUF_SPLIT_TRIM, 2, &kv, &num);
+  status = ares_buf_split_str_array(option, (const unsigned char *)":", 1,
+                                    ARES_BUF_SPLIT_TRIM, 2, &kv);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
+  num = ares_array_len(kv);
   if (num < 1) {
     status = ARES_EBADSTR;
     goto done;
   }
 
-  key = kv[0];
+  strptr = ares_array_at_const(kv, 0);
+  key    = *strptr;
   if (num == 2) {
-    val = kv[1];
+    strptr = ares_array_at_const(kv, 1);
+    val    = *strptr;
     if (!ares_str_parse_uint(val, UINT_MAX, &valint)) {
       status = ARES_EBADSTR;
       goto done;
@@ -428,15 +476,24 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
   }
 
   if (ares_streq(key, "ndots")) {
+    if (num != 2) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
     sysconfig->ndots = valint;
   } else if (ares_streq(key, "retrans") || ares_streq(key, "timeout")) {
     if (valint == 0) {
       status = ARES_EFORMERR;
       goto done;
     }
+    /* No overflow guard on purpose: wrapping needs a timeout over ~49 days,
+     * which only local configuration can set, and each try is capped at 5s
+     * unless maxtimeout is set. */
     sysconfig->timeout_ms = valint * 1000;
   } else if (ares_streq(key, "retry") || ares_streq(key, "attempts")) {
-    if (valint == 0) {
+    if (valint == 0 || valint > 255) {
+      /* A bogus attempt count must not become an effectively unbounded
+       * retry loop; ignore it like other invalid options. */
       status = ARES_EFORMERR;
       goto done;
     }
@@ -448,7 +505,7 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
   }
 
 done:
-  ares_free_array(kv, num, ares_free);
+  ares_array_destroy(kv);
   return status;
 }
 
@@ -460,6 +517,13 @@ ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,
   size_t        num;
   size_t        i;
   ares_status_t status;
+
+  /* An empty value (e.g. RES_OPTIONS set to "") holds no options.  A
+   * zero-length buffer cannot be created, so don't let that be taken for an
+   * allocation failure, which would discard the whole system configuration. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
 
   buf = ares_buf_create_const((const unsigned char *)str, ares_strlen(str));
   if (buf == NULL) {
@@ -498,20 +562,23 @@ ares_status_t ares_init_by_environment(ares_sysconfig_t *sysconfig)
   const char   *res_options;
   ares_status_t status;
 
-  localdomain = getenv("LOCALDOMAIN");
+  localdomain = ares_getenv("LOCALDOMAIN");
   if (localdomain) {
     char *temp = ares_strdup(localdomain);
     if (temp == NULL) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    status = config_search(sysconfig, temp, 1);
+    /* resolv.conf(5): LOCALDOMAIN is a space-separated list of search domains
+     * that overrides the search keyword, so keep every entry (as glibc does)
+     * rather than only the first. */
+    status = config_search(sysconfig, temp, ARES_FALSE);
     ares_free(temp);
     if (status != ARES_SUCCESS) {
       return status;
     }
   }
 
-  res_options = getenv("RES_OPTIONS");
+  res_options = ares_getenv("RES_OPTIONS");
   if (res_options) {
     status = ares_sysconfig_set_options(sysconfig, res_options);
     if (status != ARES_SUCCESS) {
@@ -608,9 +675,9 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
 
   ares_buf_consume_whitespace(line, ARES_TRUE);
 
-  status = buf_fetch_string(line, value, sizeof(value));
+  status = resolv_fetch_value(line, value, sizeof(value));
   if (status != ARES_SUCCESS) {
-    return ARES_SUCCESS;
+    return (status == ARES_ENOMEM) ? ARES_ENOMEM : ARES_SUCCESS;
   }
 
   ares_str_trim(value);
@@ -621,16 +688,21 @@ ares_status_t ares_sysconfig_parse_resolv_line(const ares_channel_t *channel,
   /* At this point we have a string option and a string value, both trimmed
    * of leading and trailing whitespace.  Lets try to evaluate them */
   if (ares_streq(option, "domain")) {
-    /* Domain is legacy, don't overwrite an existing config set by search */
-    if (sysconfig->domains == NULL) {
-      status = config_search(sysconfig, value, 1);
-    }
+    /* resolv.conf(5): domain is an obsolete name for search that takes a
+     * single entry.  The keywords are mutually exclusive and the last
+     * instance of either one wins, as with glibc, musl and the BSDs. */
+    status = config_search(sysconfig, value, ARES_TRUE);
   } else if (ares_streq(option, "lookup") ||
              ares_streq(option, "hostresorder")) {
-    ares_buf_tag_rollback(line);
-    status = config_lookup(sysconfig, line, " \t");
+    ares_buf_t *value_buf =
+      ares_buf_create_const((const unsigned char *)value, ares_strlen(value));
+    if (value_buf == NULL) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    status = config_lookup(sysconfig, value_buf, " \t");
+    ares_buf_destroy(value_buf);
   } else if (ares_streq(option, "search")) {
-    status = config_search(sysconfig, value, 0);
+    status = config_search(sysconfig, value, ARES_FALSE);
   } else if (ares_streq(option, "nameserver")) {
     status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, value,
                                          ARES_TRUE);

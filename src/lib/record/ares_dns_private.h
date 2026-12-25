@@ -26,9 +26,24 @@
 #ifndef __ARES_DNS_PRIVATE_H
 #define __ARES_DNS_PRIVATE_H
 
+/* RFC 1035 3.1 limits a name to 255 octets.  We track presentation length
+ * (label octets plus one separator before each label after the first), which is
+ * up to ~2 octets looser than the strict wire limit and so never rejects a
+ * compliant name.  Shared by the read and write paths. */
+#define ARES_MAX_NAME_PRESENTATION_LEN 255
+
+/* The presentation form escapes each octet as up to "\DDD" (4 chars), so a
+ * valid name's escaped string can reach 4x its unescaped length.  Buffers and
+ * limits that hold an already-escaped name must use this, not the 255 above. */
+#define ARES_MAX_NAME_ESCAPED_LEN (ARES_MAX_NAME_PRESENTATION_LEN * 4)
+
 ares_status_t ares_dns_record_duplicate_ex(ares_dns_record_t      **dest,
                                            const ares_dns_record_t *src);
 ares_bool_t ares_dns_rec_allow_name_comp(ares_dns_rec_type_t type);
+/*! Whether an RR's RDATA names may be decompressed on receipt (RFC3597).
+ *  \param[in] type Record type.
+ *  \return ARES_TRUE if compressed RDATA names may be parsed. */
+ares_bool_t ares_dns_rec_allow_name_comp_read(ares_dns_rec_type_t type);
 ares_bool_t ares_dns_opcode_isvalid(ares_dns_opcode_t opcode);
 ares_bool_t ares_dns_rcode_isvalid(ares_dns_rcode_t rcode);
 ares_bool_t ares_dns_flags_arevalid(unsigned short flags);
@@ -49,6 +64,16 @@ ares_status_t ares_dns_rr_set_abin_own(ares_dns_rr_t          *dns_rr,
 ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, unsigned short opt,
                                       unsigned char *val, size_t val_len);
+/*! Append an EDNS option to an OPT RR, even if one with the same code is
+ *  already present: RFC 8914 section 3 lets a message carry several Extended
+ *  DNS Error options.  Takes ownership of val on success.
+ *  \param[in] dns_rr  OPT resource record
+ *  \param[in] opt     Option code
+ *  \param[in] val     Option value, may be NULL if val_len is 0
+ *  \param[in] val_len Length of val
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR on misuse */
+ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
+                                      unsigned char *val, size_t val_len);
 ares_status_t ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
                                           ares_dns_section_t sect, size_t cnt);
 ares_dns_rr_t *ares_dns_get_opt_rr(ares_dns_record_t *rec);
@@ -56,7 +81,32 @@ const ares_dns_rr_t *ares_dns_get_opt_rr_const(const ares_dns_record_t *rec);
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
                                    unsigned int       ttl_decrement);
 
-/* Same as ares_dns_write() but appends to an existing buffer object */
+/*! Parse only the header and the question of a DNS message, ignoring the
+ *  resource records that follow.  Used to attribute a message that
+ *  ares_dns_parse() rejects to the query it answers.
+ *
+ *  \param[in]  buf     DNS message
+ *  \param[in]  buf_len Length of the message
+ *  \param[out] dnsrec  Header and question; free with ares_dns_record_destroy()
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or the parse error */
+ares_status_t ares_dns_parse_question(const unsigned char *buf, size_t buf_len,
+                                      ares_dns_record_t **dnsrec);
+
+/*! State shared by the DNS message writers while serializing one message. */
+typedef struct {
+  /*! Array of previously written names (ares_nameoffset_t, private to
+   *  ares_dns_name.c) and their offsets, used for name compression.  Created
+   *  on first use, destroyed by ares_dns_write_buf(). */
+  ares_array_t *namelist;
+  /*! Length of the output buffer when the message began.  Name compression
+   *  offsets are relative to the start of the DNS message (RFC 1035 4.1.4),
+   *  so this is subtracted from buffer positions. */
+  size_t        msg_start;
+} ares_dns_write_ctx_t;
+
+/* Same as ares_dns_write() but appends to an existing buffer object.  The
+ * buffer need not be empty: name compression offsets are calculated relative
+ * to the start of the message being written, not the start of the buffer. */
 ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
                                  ares_buf_t              *buf);
 

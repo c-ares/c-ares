@@ -91,7 +91,7 @@ CARES_EXTERN ares_status_t ares_array_set_size(ares_array_t *arr, size_t size);
  *  persistent, any future elements inserted will not maintain this sort.
  *
  *  \param[in]  arr      Initialized array object.
- *  \param[in]  cb       Sort callback
+ *  \param[in]  cmp      Sort callback
  *  \return ARES_SUCCESS on success
  */
 CARES_EXTERN ares_status_t ares_array_sort(ares_array_t    *arr,
@@ -198,35 +198,35 @@ CARES_EXTERN ares_status_t ares_array_insertdata_first(ares_array_t *arr,
                                                        const void   *data_ptr);
 
 /*! Fetch a pointer to the given element in the array
- *  \param[in]  array  Initialized array object
+ *  \param[in]  arr    Initialized array object
  *  \param[in]  idx    Index to fetch
  *  \return pointer on success, NULL on failure */
 CARES_EXTERN void *ares_array_at(ares_array_t *arr, size_t idx);
 
 /*! Fetch a pointer to the first element in the array
- *  \param[in]  array  Initialized array object
+ *  \param[in]  arr    Initialized array object
  *  \return pointer on success, NULL on failure */
 CARES_EXTERN void *ares_array_first(ares_array_t *arr);
 
 /*! Fetch a pointer to the last element in the array
- *  \param[in]  array  Initialized array object
+ *  \param[in]  arr    Initialized array object
  *  \return pointer on success, NULL on failure */
 CARES_EXTERN void *ares_array_last(ares_array_t *arr);
 
 /*! Fetch a constant pointer to the given element in the array
- *  \param[in]  array  Initialized array object
+ *  \param[in]  arr    Initialized array object
  *  \param[in]  idx    Index to fetch
  *  \return pointer on success, NULL on failure */
 CARES_EXTERN const void *ares_array_at_const(const ares_array_t *arr,
                                              size_t              idx);
 
 /*! Fetch a constant pointer to the first element in the array
- *  \param[in]  array  Initialized array object
+ *  \param[in]  arr    Initialized array object
  *  \return pointer on success, NULL on failure */
 CARES_EXTERN const void *ares_array_first_const(const ares_array_t *arr);
 
 /*! Fetch a constant pointer to the last element in the array
- *  \param[in]  array  Initialized array object
+ *  \param[in]  arr    Initialized array object
  *  \return pointer on success, NULL on failure */
 CARES_EXTERN const void *ares_array_last_const(const ares_array_t *arr);
 
@@ -269,6 +269,41 @@ CARES_EXTERN ares_status_t ares_array_remove_first(ares_array_t *arr);
  *  \return ARES_SUCCESS if removed, ARES_EFORMERR on invalid use
  */
 CARES_EXTERN ares_status_t ares_array_remove_last(ares_array_t *arr);
+
+/*! Split a string on delms skipping empty or duplicate elements, returning
+ *  the elements in an array object.
+ *
+ *  Duplicate tokens are matched case-insensitively. Tokens may contain
+ *  validated UTF-8 in addition to printable ASCII. Input containing no usable
+ *  entries (NULL, empty, delimiters only, or invalid UTF-8) succeeds with zero
+ *  elements so callers can distinguish unusable input from allocation failure.
+ *
+ *  \param[in]  in    String to split. May be NULL or empty.
+ *  \param[in]  delms String of characters to treat as a delimiter.
+ *  \param[out] arr   Array of allocated C strings (char * members), or NULL
+ *                    when there are no elements.  Removing a member frees
+ *                    its string.  Free with ares_array_destroy().
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          on invalid arguments.
+ */
+CARES_EXTERN ares_status_t ares_array_strsplit(const char    *in,
+                                               const char    *delms,
+                                               ares_array_t **arr);
+
+/*! Append a copy to an array of owned strings. Create the array on demand.
+ *  \param[in,out] arr  String array or pointer to a NULL array
+ *  \param[in]     str  String to copy
+ *  \return ARES_SUCCESS or ARES_ENOMEM
+ */
+CARES_EXTERN ares_status_t ares_array_append_str(ares_array_t **arr,
+                                                 const char    *str);
+
+/*! Borrow a string until its owning array is modified or destroyed.
+ *  \param[in] arr  Array of owned strings
+ *  \param[in] idx  Zero-based index
+ *  \return The string, or NULL if the index is out of range
+ */
+CARES_EXTERN const char *ares_array_at_str(const ares_array_t *arr, size_t idx);
 
 
 /*! @} */

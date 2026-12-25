@@ -149,6 +149,8 @@ static size_t ares_evsys_epoll_wait(ares_event_thread_t *e,
 
   memset(events, 0, sizeof(events));
 
+  /* No INT_MAX clamp on purpose: exceeding it needs a single ~24.8 day wait,
+   * and a negative value just waits for the next event, which is harmless. */
   rv = epoll_wait(ep->epoll_fd, events, (int)nevents,
                   (timeout_ms == 0) ? -1 : (int)timeout_ms);
   if (rv < 0) {

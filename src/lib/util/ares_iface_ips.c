@@ -392,8 +392,14 @@ static ares_status_t ares_iface_ips_enumerate(ares_iface_ips_t *ips,
      * have if_nametoindex() or if_indextoname() as they don't have these
      * functions either! */
     NET_LUID luid;
-    ConvertInterfaceIndexToLuid(address->IfIndex, &luid);
-    ConvertInterfaceLuidToNameA(&luid, ifname, sizeof(ifname));
+    ULONG    ifidx =
+      address->IfIndex != 0 ? address->IfIndex : address->Ipv6IfIndex;
+    memset(&luid, 0, sizeof(luid));
+    if (ifidx == 0 || ConvertInterfaceIndexToLuid(ifidx, &luid) != NO_ERROR ||
+        ConvertInterfaceLuidToNameA(&luid, ifname, sizeof(ifname)) !=
+          NO_ERROR) {
+      ares_strcpy(ifname, address->AdapterName, sizeof(ifname));
+    }
 #  else
     ares_strcpy(ifname, address->AdapterName, sizeof(ifname));
 #  endif

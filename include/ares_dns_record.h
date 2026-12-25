@@ -356,7 +356,7 @@ typedef enum {
   ARES_RR_URI_PRIORITY = (ARES_REC_TYPE_URI * 100) + 1,
   /*! URI Record. Weight. Datatype: U16 */
   ARES_RR_URI_WEIGHT = (ARES_REC_TYPE_URI * 100) + 2,
-  /*! URI Record. Target domain. Datatype: NAME */
+  /*! URI Record. Target URI. Datatype: STR */
   ARES_RR_URI_TARGET = (ARES_REC_TYPE_URI * 100) + 3,
   /*! CAA Record. Critical flag. Datatype: U8 */
   ARES_RR_CAA_CRITICAL = (ARES_REC_TYPE_CAA * 100) + 1,
@@ -868,6 +868,9 @@ CARES_EXTERN size_t ares_dns_record_rr_cnt(const ares_dns_record_t *dnsrec,
  *  \param[out] rr_out   Pointer to created resource record.  This pointer
  *                       is owned by the DNS record itself, this is just made
  *                       available to facilitate adding RR-specific fields.
+ *                       It is only valid until the next call to
+ *                       ares_dns_record_rr_add() or ares_dns_record_rr_del()
+ *                       for the same section, which may move or free it.
  *  \param[in]  dnsrec   Initialized record object
  *  \param[in]  sect     Section to add resource record to
  *  \param[in]  name     Resource Record name/hostname
@@ -886,7 +889,10 @@ CARES_EXTERN ares_status_t ares_dns_record_rr_add(
  *  \param[in]  dnsrec   Initialized record object
  *  \param[in]  sect     Section for resource record
  *  \param[in]  idx      Index of resource record in section
- *  \return NULL on misuse, otherwise a writable pointer to the resource record
+ *  \return NULL on misuse, otherwise a writable pointer to the resource record.
+ *          The pointer is invalidated by the next call to
+ *          ares_dns_record_rr_add() or ares_dns_record_rr_del() for the same
+ *          section.
  */
 CARES_EXTERN ares_dns_rr_t *ares_dns_record_rr_get(ares_dns_record_t *dnsrec,
                                                    ares_dns_section_t sect,
@@ -897,14 +903,19 @@ CARES_EXTERN ares_dns_rr_t *ares_dns_record_rr_get(ares_dns_record_t *dnsrec,
  *  \param[in]  dnsrec   Initialized record object
  *  \param[in]  sect     Section for resource record
  *  \param[in]  idx      Index of resource record in section
- *  \return NULL on misuse, otherwise a const pointer to the resource record
+ *  \return NULL on misuse, otherwise a const pointer to the resource record.
+ *          The pointer is invalidated by the next call to
+ *          ares_dns_record_rr_add() or ares_dns_record_rr_del() for the same
+ *          section.
  */
 CARES_EXTERN const ares_dns_rr_t *
   ares_dns_record_rr_get_const(const ares_dns_record_t *dnsrec,
                                ares_dns_section_t sect, size_t idx);
 
 
-/*! Remove the resource record based on the section and index
+/*! Remove the resource record based on the section and index.  This
+ *  invalidates any resource record pointer previously retrieved for this
+ *  section: the removed record is freed and the following ones are moved.
  *
  *  \param[in]  dnsrec   Initialized record object
  *  \param[in]  sect     Section for resource record
@@ -1083,7 +1094,8 @@ CARES_EXTERN ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t       *dns_rr,
                                                const unsigned char *val,
                                                size_t               val_len);
 
-/*! Delete the option for the RR by id
+/*! Delete the option for the RR by id.  Every occurrence of the option is
+ *  removed.
  *
  *  \param[in] dns_rr   Pointer to resource record
  *  \param[in] key      DNS Resource Record Key
@@ -1221,7 +1233,8 @@ CARES_EXTERN unsigned short
   ares_dns_rr_get_opt(const ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
                       size_t idx, const unsigned char **val, size_t *val_len);
 
-/*! Retrieve the option for the RR by the option key/id.
+/*! Retrieve the option for the RR by the option key/id.  If the option
+ *  appears more than once, the first occurrence is returned.
  *
  *  \param[in]  dns_rr  Pointer to resource record
  *  \param[in]  key     DNS Resource Record Key

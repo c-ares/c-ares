@@ -535,16 +535,37 @@ void PushInt16(std::vector<byte>* data, int value) {
 
 std::vector<byte> EncodeString(const std::string &name) {
   std::vector<byte> data;
-  std::stringstream ss(name);
-  std::string label;
-  // TODO: cope with escapes
-  while (std::getline(ss, label, '.')) {
-    /* Label length of 0 indicates the end, and we always push an end
-     * terminator, so don't do it twice */
-    if (label.length() == 0)
-      break;
-    data.push_back((byte)label.length());
-    data.insert(data.end(), label.begin(), label.end());
+  std::string       label;
+  size_t            i;
+
+  /* Split on unescaped dots, decoding RFC 1035 section 5.1 escapes: "\X"
+   * is X and "\DDD" is the octet with that decimal value. */
+  for (i = 0; i <= name.length(); i++) {
+    if (i == name.length() || name[i] == '.') {
+      /* Label length of 0 indicates the end, and we always push an end
+       * terminator, so don't do it twice */
+      if (label.length() == 0) {
+        break;
+      }
+      data.push_back((byte)label.length());
+      data.insert(data.end(), label.begin(), label.end());
+      label.clear();
+      continue;
+    }
+    if (name[i] == '\\' && i + 1 < name.length()) {
+      if (i + 3 < name.length() && isdigit((unsigned char)name[i + 1]) &&
+          isdigit((unsigned char)name[i + 2]) &&
+          isdigit((unsigned char)name[i + 3])) {
+        label.push_back((char)((name[i + 1] - '0') * 100 +
+                               (name[i + 2] - '0') * 10 + (name[i + 3] - '0')));
+        i += 3;
+      } else {
+        label.push_back(name[i + 1]);
+        i++;
+      }
+      continue;
+    }
+    label.push_back(name[i]);
   }
   data.push_back(0);
   return data;

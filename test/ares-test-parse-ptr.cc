@@ -120,6 +120,11 @@ TEST_F(LibraryTest, ParseManyPtrReply) {
   EXPECT_EQ(ARES_SUCCESS, ares_parse_ptr_reply(data.data(), (int)data.size(),
                                                addrv4, sizeof(addrv4), AF_INET, &host));
   ASSERT_NE(nullptr, host);
+  std::stringstream ss;
+  ss << HostEnt(host);
+  EXPECT_EQ("{'other9.com' aliases=[main.com, other1.com, other2.com, "
+            "other3.com, other4.com, other5.com, other6.com, other7.com, "
+            "other8.com, other9.com] addrs=[16.32.48.64]}", ss.str());
   ares_free_hostent(host);
 }
 

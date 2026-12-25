@@ -106,10 +106,11 @@ ares_bool_t ares_dns_rec_type_isvalid(ares_dns_rec_type_t type,
     case ARES_REC_TYPE_TLSA:
     case ARES_REC_TYPE_SVCB:
     case ARES_REC_TYPE_HTTPS:
-    case ARES_REC_TYPE_ANY:
     case ARES_REC_TYPE_URI:
     case ARES_REC_TYPE_CAA:
       return ARES_TRUE;
+    case ARES_REC_TYPE_ANY:
+      return is_query ? ARES_TRUE : ARES_FALSE;
     case ARES_REC_TYPE_RAW_RR:
       return is_query ? ARES_FALSE : ARES_TRUE;
     default:
@@ -137,6 +138,21 @@ ares_bool_t ares_dns_rec_allow_name_comp(ares_dns_rec_type_t type)
       break;
   }
   return ARES_FALSE;
+}
+
+ares_bool_t ares_dns_rec_allow_name_comp_read(ares_dns_rec_type_t type)
+{
+  /* RFC3597 section 4 recommends decompressing these older RR types on
+   * receipt, even though their RDATA names must not be compressed on write.
+   * The other listed types (RP, AFSDB, RT, PX, NXT) are not implemented. */
+  switch (type) {
+    case ARES_REC_TYPE_SIG:
+    case ARES_REC_TYPE_SRV:
+    case ARES_REC_TYPE_NAPTR:
+      return ARES_TRUE;
+    default:
+      return ares_dns_rec_allow_name_comp(type);
+  }
 }
 
 ares_bool_t ares_dns_class_isvalid(ares_dns_class_t    qclass,
@@ -587,7 +603,6 @@ ares_dns_datatype_t ares_dns_rr_key_datatype(ares_dns_rr_key_t key)
     case ARES_RR_SVCB_TARGET:
     case ARES_RR_HTTPS_TARGET:
     case ARES_RR_NAPTR_REPLACEMENT:
-    case ARES_RR_URI_TARGET:
       return ARES_DATATYPE_NAME;
 
     case ARES_RR_HINFO_CPU:
@@ -596,6 +611,9 @@ ares_dns_datatype_t ares_dns_rr_key_datatype(ares_dns_rr_key_t key)
     case ARES_RR_NAPTR_SERVICES:
     case ARES_RR_NAPTR_REGEXP:
     case ARES_RR_CAA_TAG:
+    /* RFC 7553 sections 4.4 and 4.5: the URI target is a URI held as raw
+     * octets, not a domain name */
+    case ARES_RR_URI_TARGET:
       return ARES_DATATYPE_STR;
 
     case ARES_RR_SOA_SERIAL:

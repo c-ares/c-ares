@@ -108,19 +108,36 @@
  *  names. */
 #define ARES_HOSTS_MAX_ALIASES 100
 
+/* File identity snapshot used for cache invalidation.  `valid` is set when
+ * stat() succeeded; when it did not, the identity is not compared and only
+ * the time-based fallback can expire the cache. */
+typedef struct {
+  ares_bool_t  valid;
+  time_t       mtime;
+  ares_int64_t size;
+  ares_int64_t ino;
+  ares_int64_t dev;
+} ares_hosts_file_ident_t;
+
 struct ares_hosts_file {
-  time_t               ts;
+  time_t                  ts;
+  /*! File identity as observed when the file was parsed, used to detect the
+   *  file being replaced: with an older mtime (package rollback, tar -x,
+   *  cp -p, backup restore) or with the same mtime but a different size,
+   *  inode, or device (builds that normalize file times, or a symlink
+   *  retargeted to a different filesystem). */
+  ares_hosts_file_ident_t ident;
   /*! cache the filename so we know if the filename changes it automatically
    *  invalidates the cache */
-  char                *filename;
+  char                   *filename;
   /*! address (normalized str) -> cached reverse entry (ares_hosts_entry_t).
    *  Owns the entry via ares_hosts_entry_destroy_cb (reference counted). */
-  ares_htable_strvp_t *iphash;
+  ares_htable_strvp_t    *iphash;
   /*! hostname (str) -> cached entry to return for a forward lookup of that name
    *  (ares_hosts_entry_t).  May be the same object as an iphash reverse entry
    *  (single-address hostname) or a dedicated forward entry (multi-address).
    *  Owns the entry via ares_hosts_entry_destroy_cb (reference counted). */
-  ares_htable_strvp_t *hosthash;
+  ares_htable_strvp_t    *hosthash;
 };
 
 struct ares_hosts_entry {
@@ -697,21 +714,61 @@ static ares_status_t ares_parse_hosts_ipaddr(ares_buf_t          *buf,
   return ARES_SUCCESS;
 }
 
+static void ares_hosts_file_ident(const char              *filename,
+                                  ares_hosts_file_ident_t *ident)
+{
+  memset(ident, 0, sizeof(*ident));
+
+#ifdef HAVE_STAT
+  {
+    struct stat st;
+    if (stat(filename, &st) == 0) {
+      ident->valid = ARES_TRUE;
+      ident->mtime = st.st_mtime;
+      ident->size  = (ares_int64_t)st.st_size;
+      ident->ino   = (ares_int64_t)st.st_ino;
+      ident->dev   = (ares_int64_t)st.st_dev;
+    }
+  }
+#elif defined(_WIN32)
+  {
+    struct _stat st;
+    if (_stat(filename, &st) == 0) {
+      ident->valid = ARES_TRUE;
+      ident->mtime = st.st_mtime;
+      ident->size  = (ares_int64_t)st.st_size;
+      ident->dev   = (ares_int64_t)st.st_dev;
+      /* st_ino from _stat() is not meaningful on Windows; leave 0, and
+       * comparing 0 to 0 is harmless. */
+    }
+  }
+#else
+  (void)filename;
+#endif
+}
+
 static ares_status_t ares_parse_hosts(const char         *filename,
                                       ares_hosts_file_t **out)
 {
-  ares_buf_t          *buf    = NULL;
-  ares_status_t        status = ARES_EBADRESP;
-  ares_hosts_file_t   *hf     = NULL;
-  ares_hosts_entry_t  *entry  = NULL;
+  ares_buf_t             *buf    = NULL;
+  ares_status_t           status = ARES_EBADRESP;
+  ares_hosts_file_t      *hf     = NULL;
+  ares_hosts_entry_t     *entry  = NULL;
+  ares_hosts_file_ident_t ident;
   /* Small temporaries tracking ONLY multi-address hostnames: their ip lists
    * (multi) and the order they became multi (multi_names, holding references,
    * not owned, to hostname copies that live in the reverse entries).  For a
    * single-address file these stay empty.  Discarded before returning. */
-  ares_htable_strvp_t *multi       = NULL;
-  ares_llist_t        *multi_names = NULL;
+  ares_htable_strvp_t    *multi       = NULL;
+  ares_llist_t           *multi_names = NULL;
 
   *out = NULL;
+
+  /* Capture the file identity BEFORE reading the contents.  If the file is
+   * replaced between the stat and the read, the cached identity describes a
+   * file at least as old as the contents we parsed, so the worst case is an
+   * extra re-read; the cache can never be held past a replacement. */
+  ares_hosts_file_ident(filename, &ident);
 
   buf = ares_buf_create();
   if (buf == NULL) {
@@ -729,6 +786,8 @@ static ares_status_t ares_parse_hosts(const char         *filename,
     status = ARES_ENOMEM;
     goto done;
   }
+
+  hf->ident = ident;
 
   multi       = ares_htable_strvp_create(ares_hosts_list_destroy_cb);
   multi_names = ares_llist_create(NULL);
@@ -814,30 +873,12 @@ done:
 static ares_bool_t ares_hosts_expired(const char              *filename,
                                       const ares_hosts_file_t *hf)
 {
-  time_t mod_ts = 0;
+  ares_hosts_file_ident_t ident;
 
-#ifdef HAVE_STAT
-  struct stat st;
-  if (stat(filename, &st) == 0) {
-    mod_ts = st.st_mtime;
-  }
-#elif defined(_WIN32)
-  struct _stat st;
-  if (_stat(filename, &st) == 0) {
-    mod_ts = st.st_mtime;
-  }
-#else
-  (void)filename;
-#endif
+  ares_hosts_file_ident(filename, &ident);
 
   if (hf == NULL) {
     return ARES_TRUE;
-  }
-
-  /* Expire every 60s if we can't get a time */
-  if (mod_ts == 0) {
-    mod_ts =
-      time(NULL) - 60; /* LCOV_EXCL_LINE: only on systems without stat() */
   }
 
   /* If filenames are different, its expired */
@@ -845,7 +886,37 @@ static ares_bool_t ares_hosts_expired(const char              *filename,
     return ARES_TRUE;
   }
 
-  if (hf->ts <= mod_ts) {
+  /* The file was replaced, possibly with an older mtime (package rollback,
+   * tar -x, cp -p, backup restore) or with the same mtime but a different
+   * size, inode, or device (builds that normalize file times, or a symlink
+   * retargeted to a different filesystem).  Compare the identity only when
+   * it could be read. */
+  if (ident.valid && !hf->ident.valid) {
+    return ARES_TRUE;
+  }
+
+  if (ident.valid && hf->ident.valid) {
+    /* Both identities are known, so any change in them means the file was
+     * replaced.  With the identity unchanged, the only edit it can miss is
+     * one made in the same second as the parse that kept the size and
+     * inode, so re-read only then.  Testing for equality rather than "mtime
+     * is not older than the parse" keeps a file dated in the future (clock
+     * skew, a device booted before its clock was set, preserved timestamps)
+     * from being re-read on every lookup. */
+    if (ident.mtime != hf->ident.mtime || ident.size != hf->ident.size ||
+        ident.ino != hf->ident.ino || ident.dev != hf->ident.dev) {
+      return ARES_TRUE;
+    }
+    return (hf->ts == ident.mtime) ? ARES_TRUE : ARES_FALSE;
+  }
+
+  /* Expire every 60s if we can't get a time */
+  if (!ident.valid) {
+    ident.mtime =
+      time(NULL) - 60; /* LCOV_EXCL_LINE: only on systems without stat() */
+  }
+
+  if (hf->ts <= ident.mtime) {
     return ARES_TRUE;
   }
 
@@ -855,23 +926,22 @@ static ares_bool_t ares_hosts_expired(const char              *filename,
 static ares_status_t ares_hosts_path(const ares_channel_t *channel,
                                      ares_bool_t use_env, char **path)
 {
-  char *path_hosts = NULL;
+  char       *path_hosts = NULL;
+  const char *env_hosts  = NULL;
 
   *path = NULL;
 
-  if (channel->hosts_path) {
-    path_hosts = ares_strdup(channel->hosts_path);
+  if (use_env && !(channel->flags & ARES_FLAG_NOENV)) {
+    env_hosts = ares_getenv("CARES_HOSTS");
+  }
+
+  if (env_hosts) {
+    path_hosts = ares_strdup(env_hosts);
     if (!path_hosts) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-  }
-
-  if (use_env) {
-    if (path_hosts) {
-      ares_free(path_hosts);
-    }
-
-    path_hosts = ares_strdup(getenv("CARES_HOSTS"));
+  } else if (channel->hosts_path) {
+    path_hosts = ares_strdup(channel->hosts_path);
     if (!path_hosts) {
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -880,17 +950,42 @@ static ares_status_t ares_hosts_path(const ares_channel_t *channel,
   if (!path_hosts) {
 #if defined(USE_WINSOCK)
     char  PATH_HOSTS[MAX_PATH] = "";
-    char  tmp[MAX_PATH];
+    char  tmp[MAX_PATH]        = "";
     HKEY  hkeyHosts;
-    DWORD dwLength = sizeof(tmp);
+    DWORD dwLength = sizeof(tmp) - 1;
+    DWORD dwExpanded;
+    LONG  lres;
+    DWORD dwType;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, WIN_NS_NT_KEY, 0, KEY_READ,
                       &hkeyHosts) != ERROR_SUCCESS) {
       return ARES_ENOTFOUND;
     }
-    RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, NULL, (LPBYTE)tmp,
-                     &dwLength);
-    ExpandEnvironmentStringsA(tmp, PATH_HOSTS, MAX_PATH);
+
+    /* The Tcpip parameters key is present on any normal system but the
+     * DatabasePath value under it does not have to be, and a value too long
+     * for the buffer comes back as ERROR_MORE_DATA having written an
+     * unspecified amount.  In either case tmp is not a string on return, so
+     * the result has to be checked before anything reads it.  A byte is also
+     * held back from the length and tmp starts out zeroed because
+     * RegQueryValueExA() is not documented to NUL terminate a REG_SZ or
+     * REG_EXPAND_SZ value.  The value is used as a string, so it also has to
+     * be one, REG_SZ or REG_EXPAND_SZ, and not empty, which would otherwise
+     * end up opening \hosts at the root of the current drive. */
+    lres = RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, &dwType, (LPBYTE)tmp,
+                            &dwLength);
     RegCloseKey(hkeyHosts);
+    if (lres != ERROR_SUCCESS ||
+        (dwType != REG_SZ && dwType != REG_EXPAND_SZ) || tmp[0] == '\0') {
+      return ARES_ENOTFOUND;
+    }
+
+    /* Zero is failure, and anything larger than the buffer is the size that
+     * would have been needed, so neither wrote a usable path. */
+    dwExpanded = ExpandEnvironmentStringsA(tmp, PATH_HOSTS, MAX_PATH);
+    if (dwExpanded == 0 || dwExpanded > (DWORD)MAX_PATH) {
+      return ARES_ENOTFOUND;
+    }
+
     if (strlen(PATH_HOSTS) + strlen(WIN_PATH_HOSTS) >= MAX_PATH) {
       return ARES_ENOTFOUND;
     }
@@ -999,6 +1094,7 @@ static ares_status_t
 {
   struct ares_addrinfo_cname *cname       = NULL;
   struct ares_addrinfo_cname *cnames      = NULL;
+  struct ares_addrinfo_cname *cnametail   = NULL;
   const char                 *primaryhost = ares_llist_first_val(entry->hosts);
   ares_llist_node_t          *node;
   ares_status_t               status;
@@ -1017,7 +1113,7 @@ static ares_status_t
       break; /* LCOV_EXCL_LINE: FallbackCode */
     }
 
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1040,7 +1136,7 @@ static ares_status_t
 
   /* No entries, add only primary */
   if (cnames == NULL) {
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1073,6 +1169,7 @@ ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,
   ares_status_t               status  = ARES_ENOTFOUND;
   struct ares_addrinfo_cname *cnames  = NULL;
   struct ares_addrinfo_node  *ainodes = NULL;
+  struct ares_addrinfo_node  *aitail  = NULL;
   ares_llist_node_t          *node;
 
   switch (family) {
@@ -1108,7 +1205,7 @@ ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,
       continue;
     }
 
-    status = ares_append_ai_node(addr.family, port, 0, ptr, &ainodes);
+    status = ares_append_ai_node(addr.family, port, 0, ptr, &ainodes, &aitail);
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
     }

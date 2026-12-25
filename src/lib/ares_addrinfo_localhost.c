@@ -65,7 +65,8 @@ static ares_bool_t ares_ai_has_family(int                              aftype,
 
 ares_status_t ares_append_ai_node(int aftype, unsigned short port,
                                   unsigned int ttl, const void *adata,
-                                  struct ares_addrinfo_node **nodes)
+                                  struct ares_addrinfo_node **nodes,
+                                  struct ares_addrinfo_node **tail)
 {
   struct ares_addrinfo_node *node;
   struct sockaddr           *sa;
@@ -101,7 +102,7 @@ ares_status_t ares_append_ai_node(int aftype, unsigned short port,
     return ARES_EFORMERR;
   }
 
-  node = ares_append_addrinfo_node(nodes);
+  node = ares_append_addrinfo_node(nodes, tail);
   if (!node) {
     ares_free(sa);      /* LCOV_EXCL_LINE: OutOfMemory */
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -110,14 +111,15 @@ ares_status_t ares_append_ai_node(int aftype, unsigned short port,
   node->ai_addr    = sa;
   node->ai_family  = aftype;
   node->ai_addrlen = salen;
-  node->ai_ttl     = (int)ttl;
+  node->ai_ttl     = ares_dns_ttl_as_int(ttl);
 
   return ARES_SUCCESS;
 }
 
 static ares_status_t
   ares_default_loopback_addrs(int aftype, unsigned short port,
-                              struct ares_addrinfo_node **nodes)
+                              struct ares_addrinfo_node **nodes,
+                              struct ares_addrinfo_node **tail)
 {
   ares_status_t status = ARES_SUCCESS;
 
@@ -125,7 +127,7 @@ static ares_status_t
       !ares_ai_has_family(AF_INET6, *nodes)) {
     struct ares_in6_addr addr6;
     ares_inet_pton(AF_INET6, "::1", &addr6);
-    status = ares_append_ai_node(AF_INET6, port, 0, &addr6, nodes);
+    status = ares_append_ai_node(AF_INET6, port, 0, &addr6, nodes, tail);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -135,7 +137,7 @@ static ares_status_t
       !ares_ai_has_family(AF_INET, *nodes)) {
     struct in_addr addr4;
     ares_inet_pton(AF_INET, "127.0.0.1", &addr4);
-    status = ares_append_ai_node(AF_INET, port, 0, &addr4, nodes);
+    status = ares_append_ai_node(AF_INET, port, 0, &addr4, nodes, tail);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -144,17 +146,50 @@ static ares_status_t
   return status;
 }
 
+static struct ares_addrinfo_node *
+  ares_ai_remove_nonloopback(struct ares_addrinfo_node **nodes)
+{
+  struct ares_addrinfo_node *tail = NULL;
+
+  while (*nodes != NULL) {
+    struct ares_addrinfo_node *node        = *nodes;
+    ares_bool_t                is_loopback = ARES_FALSE;
+
+    if (node->ai_family == AF_INET) {
+      const struct sockaddr_in *addr =
+        CARES_INADDR_CAST(const struct sockaddr_in *, node->ai_addr);
+      is_loopback =
+        ARES_IN_LOOPBACK(ntohl(addr->sin_addr.s_addr)) ? ARES_TRUE : ARES_FALSE;
+    } else if (node->ai_family == AF_INET6) {
+      const struct sockaddr_in6 *addr =
+        CARES_INADDR_CAST(const struct sockaddr_in6 *, node->ai_addr);
+      is_loopback =
+        IN6_IS_ADDR_LOOPBACK(&addr->sin6_addr) ? ARES_TRUE : ARES_FALSE;
+    }
+
+    if (is_loopback) {
+      tail  = node;
+      nodes = &node->ai_next;
+    } else {
+      *nodes        = node->ai_next;
+      node->ai_next = NULL;
+      ares_freeaddrinfo_nodes(node);
+    }
+  }
+
+  return tail;
+}
+
 static ares_status_t
   ares_system_loopback_addrs(int aftype, unsigned short port,
-                             struct ares_addrinfo_node **nodes)
+                             struct ares_addrinfo_node **nodes,
+                             struct ares_addrinfo_node **tail)
 {
 #if defined(USE_WINSOCK) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0600 && \
   !defined(__WATCOMC__)
   PMIB_UNICASTIPADDRESS_TABLE table;
   unsigned int                i;
-  ares_status_t               status = ARES_ENOTFOUND;
-
-  *nodes = NULL;
+  ares_status_t               status = ARES_SUCCESS;
 
   if (GetUnicastIpAddressTable((ADDRESS_FAMILY)aftype, &table) != NO_ERROR) {
     return ARES_ENOTFOUND;
@@ -168,14 +203,14 @@ static ares_status_t
 
     if (table->Table[i].Address.si_family == AF_INET &&
         !ares_ai_has_family(AF_INET, *nodes)) {
-      status =
-        ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
-                            &table->Table[i].Address.Ipv4.sin_addr, nodes);
+      status = ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
+                                   &table->Table[i].Address.Ipv4.sin_addr,
+                                   nodes, tail);
     } else if (table->Table[i].Address.si_family == AF_INET6 &&
                !ares_ai_has_family(AF_INET6, *nodes)) {
-      status =
-        ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
-                            &table->Table[i].Address.Ipv6.sin6_addr, nodes);
+      status = ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
+                                   &table->Table[i].Address.Ipv6.sin6_addr,
+                                   nodes, tail);
     } else {
       /* Ignore any others */
       continue;
@@ -204,6 +239,7 @@ fail:
   (void)aftype;
   (void)port;
   (void)nodes;
+  (void)tail;
   /* Not supported on any other OS at this time */
   return ARES_ENOTFOUND;
 #endif
@@ -213,7 +249,8 @@ ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
                                       const struct ares_addrinfo_hints *hints,
                                       struct ares_addrinfo             *ai)
 {
-  ares_status_t status;
+  ares_status_t              status;
+  struct ares_addrinfo_node *tail = NULL;
 
   /* Validate family */
   switch (hints->ai_family) {
@@ -234,12 +271,38 @@ ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
     goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  status = ares_system_loopback_addrs(hints->ai_family, port, &ai->nodes);
+  /* RFC6761 section 6.3 #3: hosts-file localhost answers must be loopback. */
+  tail = ares_ai_remove_nonloopback(&ai->nodes);
+
+  /* Discard names from hosts entries with no surviving address. */
+  if (ai->nodes == NULL) {
+    ares_freeaddrinfo_cnames(ai->cnames);
+    ai->cnames = NULL;
+  }
+
+  if ((hints->ai_flags & ARES_AI_CANONNAME) && ai->cnames == NULL) {
+    struct ares_addrinfo_cname *cnametail = NULL;
+    struct ares_addrinfo_cname *cname =
+      ares_append_addrinfo_cname(&ai->cnames, &cnametail);
+    if (cname == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    cname->name = ares_strdup(name);
+    if (cname->name == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  status =
+    ares_system_loopback_addrs(hints->ai_family, port, &ai->nodes, &tail);
   if (status != ARES_SUCCESS && status != ARES_ENOTFOUND) {
     goto done;
   }
 
-  status = ares_default_loopback_addrs(hints->ai_family, port, &ai->nodes);
+  status =
+    ares_default_loopback_addrs(hints->ai_family, port, &ai->nodes, &tail);
 
 done:
   return status;

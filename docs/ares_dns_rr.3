@@ -417,7 +417,7 @@ Keys used for handling RR record parameters:
 - URI Record. Weight. Datatype: \fIARES_DATATYPE_U16\fP
 .br
 .B ARES_RR_URI_TARGET
-- URI Record. Target domain. Datatype: \fIARES_DATATYPE_NAME\fP
+- URI Record. Target URI. Datatype: \fIARES_DATATYPE_STR\fP
 .br
 .B ARES_RR_CAA_CRITICAL
 - CAA Record. Critical flag. Datatype: \fIARES_DATATYPE_U8\fP
@@ -613,7 +613,11 @@ parameter, along with the DNS record class in the
 .IR rclass
 parameter, and the Time To Live (TTL) in the
 .IR ttl
-parameter.
+parameter.  The pointer stored in
+.IR rr_out
+is owned by the DNS record, and is only valid until the next call to
+\fIares_dns_record_rr_add(3)\fP or \fIares_dns_record_rr_del(3)\fP for the same
+section, either of which may move or free it.
 
 
 The \fIares_dns_record_rr_get(3)\fP and \fIares_dns_record_rr_get_const(3)\fP
@@ -626,7 +630,9 @@ parameter, for the specified index in the
 .IR idx
 parameter.  The index must be less than \fIares_dns_record_rr_cnt(3)\fP.  The
 former returns a writable pointer to the resource record, while the latter
-returns a read-only pointer to the resource record.
+returns a read-only pointer to the resource record.  Either pointer is only
+valid until the next call to \fIares_dns_record_rr_add(3)\fP or
+\fIares_dns_record_rr_del(3)\fP for the same section.
 
 
 The \fIares_dns_record_rr_del(3)\fP is used to delete a resource record from
@@ -638,7 +644,9 @@ via the
 .IR sect
 parameter, and the index to remove is specified in the
 .IR idx
-parameter.  The index must be less than \fIares_dns_record_rr_cnt(3)\fP.
+parameter.  The index must be less than \fIares_dns_record_rr_cnt(3)\fP.  Any
+resource record pointer previously retrieved for this section is invalidated:
+the removed record is freed and the following records are moved.
 
 
 The \fIares_dns_rr_get_name(3)\fP function is used to retrieve the resource
@@ -776,6 +784,13 @@ enumerations.  The value for the option is always provided in binary form in
 .IR val
 with length provided in
 .IR val_len.
+For \fIARES_REC_TYPE_SVCB\fP and \fIARES_REC_TYPE_HTTPS\fP records the
+parameters are kept sorted by key, as RFC 9460 section 2.2 requires the
+SvcParamKeys to be emitted in increasing numeric order; other option types
+retain insertion order.  An \fIARES_REC_TYPE_OPT\fP record parsed from a
+message may hold an option code more than once (RFC 8914 section 3 allows
+several Extended DNS Errors); setting that option replaces the first occurrence
+and removes the others.
 
 The \fIares_dns_rr_del_opt_byid(3)\fP function is used to delete option/parameter
 keys and values for the resource record when the datatype is
@@ -786,7 +801,8 @@ parameter.  They key/parameter is provided in the
 parameter.  The option/parameter value specific to the resource record is provided
 in the
 .IR opt
-parameter.  This function returns \fIARES_SUCCESS\fP if the record is successfully
+parameter.  Every occurrence of the option is removed.  This function returns
+\fIARES_SUCCESS\fP if the record is successfully
 removed, or \fIARES_ENOTFOUND\fP if the record could not be found.
 
 The \fIares_dns_rr_get_addr(3)\fP function is used to retrieve the IPv4 address
@@ -846,6 +862,9 @@ parameter and the key/parameter to retrieve is provided in the
 .IR key
 parameter, and length is stored into the variable pointed to by
 .IR len.
+When the datatype is \fIARES_DATATYPE_ABINP\fP, the concatenation of all
+stored binary values is returned.  The returned pointer remains valid until
+the resource record is modified or destroyed.
 
 The \fIares_dns_rr_get_abin_cnt(3)\fP function is used to retrieve the count
 of the array of stored binary values from the resource record when the datatype
@@ -888,6 +907,11 @@ parameter.  The value is stored into the variable pointed to by
 .IR val
 and length is stored into the variable pointed to by
 .IR val_len.
+For \fIARES_REC_TYPE_SVCB\fP and \fIARES_REC_TYPE_HTTPS\fP records the index
+order follows the sorted SvcParamKey, not the order the parameters were added.
+For \fIARES_REC_TYPE_OPT\fP records parsed from a message, an option code that
+appears more than once, such as several Extended DNS Errors (RFC 8914
+section 3), is returned once per occurrence, in message order.
 
 The \fIares_dns_rr_get_opt_byid(3)\fP function is used to retrieve binary option data
 from the resource record when the datatype is \fIARES_DATATYPE_OPT\fP for the
@@ -902,6 +926,8 @@ parameter.  The value is stored into the variable pointed to by
 .IR val
 and length is stored into the variable pointed to by
 .IR val_len.
+If the option appears more than once, the first occurrence is returned; use
+\fIares_dns_rr_get_opt(3)\fP to retrieve each of them.
 
 
 .SH RETURN VALUES
