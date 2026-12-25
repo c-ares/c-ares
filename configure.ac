@@ -111,6 +111,10 @@ AC_ARG_ENABLE(fortify-source,
   AS_HELP_STRING([--disable-fortify-source], [Disable _FORTIFY_SOURCE for the library in optimized builds on Linux]),
   [], [enable_fortify_source=yes])
 
+AC_ARG_ENABLE(relro,
+  AS_HELP_STRING([--disable-relro], [Do not link the shared library with full RELRO on Linux]),
+  [], [enable_relro=yes])
+
 AC_ARG_ENABLE(stack-protector,
   AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
   [], [enable_stack_protector=yes])
@@ -307,6 +311,15 @@ esac
 if test "x$CARES_FORTIFY_SOURCE_LEVEL" != "x" ; then
   AC_DEFINE_UNQUOTED([CARES_FORTIFY_SOURCE_LEVEL], [$CARES_FORTIFY_SOURCE_LEVEL], [Value of _FORTIFY_SOURCE for optimized builds, not defined to leave it alone])
 fi
+
+CARES_RELRO_LDFLAG=""
+case "$enable_relro:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    AX_CHECK_LINK_FLAG([[-Wl,-z,relro,-z,now]],
+      [CARES_RELRO_LDFLAG="-Wl,-z,relro,-z,now"])
+    ;;
+esac
+AC_SUBST(CARES_RELRO_LDFLAG)
 
 CARES_STACK_PROTECTOR_CFLAG=""
 case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in

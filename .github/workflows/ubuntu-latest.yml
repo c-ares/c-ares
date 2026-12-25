@@ -50,6 +50,7 @@ jobs:
           nm -D atoolsbld/src/lib/.libs/libcares.so | grep __stack_chk_fail
           grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' atoolsbld/src/lib/ares_config.h
           readelf -n atoolsbld/src/lib/.libs/libcares.so | grep 'IBT, SHSTK'
+          readelf -d atoolsbld/src/lib/.libs/libcares.so | grep BIND_NOW
           ./ci/test.sh
           ./ci/distcheck.sh
       - name: "CMake: (no threads) build and test c-ares"
@@ -100,6 +101,7 @@ jobs:
           nm -D cmakebld/lib/libcares.so | grep __stack_chk_fail
           grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' cmakebld/ares_config.h
           readelf -n cmakebld/lib/libcares.so | grep 'IBT, SHSTK'
+          readelf -d cmakebld/lib/libcares.so | grep BIND_NOW
           sudo ./ci/test.sh
       - name: "CMake: ASAN: build and test c-ares"
         env:
