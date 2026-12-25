@@ -82,22 +82,40 @@ size_t ares_round_up_pow2(size_t n)
 
 size_t ares_log2(size_t n)
 {
-  static const unsigned char tab32[32] = { 0,  1,  28, 2,  29, 14, 24, 3,
-                                           30, 22, 20, 15, 25, 17, 4,  8,
-                                           31, 27, 13, 23, 21, 19, 16, 7,
-                                           26, 12, 18, 6,  11, 5,  10, 9 };
-  static const unsigned char tab64[64] = {
-    63, 0,  58, 1,  59, 47, 53, 2,  60, 39, 48, 27, 54, 33, 42, 3,
-    61, 51, 37, 40, 49, 18, 28, 20, 55, 30, 34, 11, 43, 14, 22, 4,
-    62, 57, 46, 52, 38, 26, 32, 41, 50, 36, 17, 19, 29, 10, 13, 21,
-    56, 45, 25, 31, 35, 16, 9,  12, 44, 24, 15, 8,  23, 7,  6,  5
-  };
+  /* Floor of log2(n), 0 for n == 0.  The previous de Bruijn table
+   * lookup only gave a meaningful answer for powers of two (the sole
+   * caller passes ares_round_up_pow2()) and indexed a raw array, which
+   * kept this file on the -Wunsafe-buffer-usage exemption list.  A
+   * branchy binary search needs no table and defines every input.
+   * Widening to ares_uint64_t keeps the 32-bit shift well-defined on
+   * platforms where size_t is only 32 bits. */
+  ares_uint64_t v      = (ares_uint64_t)n;
+  size_t        result = 0;
 
-  if (!ares_is_64bit()) {
-    return tab32[(n * 0x077CB531) >> 27];
+  if (v >= ((ares_uint64_t)1 << 32)) {
+    result += 32;
+    v >>= 32;
   }
-
-  return tab64[(n * 0x07EDD5E59A4E28C2) >> 58];
+  if (v >= ((ares_uint64_t)1 << 16)) {
+    result += 16;
+    v >>= 16;
+  }
+  if (v >= ((ares_uint64_t)1 << 8)) {
+    result += 8;
+    v >>= 8;
+  }
+  if (v >= ((ares_uint64_t)1 << 4)) {
+    result += 4;
+    v >>= 4;
+  }
+  if (v >= ((ares_uint64_t)1 << 2)) {
+    result += 2;
+    v >>= 2;
+  }
+  if (v >= ((ares_uint64_t)1 << 1)) {
+    result += 1;
+  }
+  return result;
 }
 
 size_t ares_count_hexdigits(size_t n)
@@ -116,13 +134,14 @@ size_t ares_count_hexdigits(size_t n)
 
 unsigned char ares_count_bits_u8(unsigned char x)
 {
-  /* Implementation obtained from:
-   * http://graphics.stanford.edu/~seander/bithacks.html#CountBitsSetTable */
-#define B2(n) n, n + 1, n + 1, n + 2
-#define B4(n) B2(n), B2(n + 1), B2(n + 1), B2(n + 2)
-#define B6(n) B4(n), B4(n + 1), B4(n + 1), B4(n + 2)
-  static const unsigned char lookup[256] = { B6(0), B6(1), B6(1), B6(2) };
-  return lookup[x];
+  /* Parallel bit DP (SWAR) instead of a 256-entry lookup table, so no
+   * raw array indexing remains in this file. */
+  unsigned int v = x;
+
+  v = v - ((v >> 1) & 0x55);
+  v = (v & 0x33) + ((v >> 2) & 0x33);
+  v = (v + (v >> 4)) & 0x0F;
+  return (unsigned char)v;
 }
 
 unsigned char ares_count_bits_u32(unsigned int x)
