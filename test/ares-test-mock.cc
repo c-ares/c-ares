@@ -4691,6 +4691,97 @@ TEST_P(MockUDPSingleTryTest, CancelInSiblingCallbackConnErrorNoUseAfterFree) {
   EXPECT_EQ(ARES_ECANCELLED, result.status_);
 }
 
+// Regression tests for issue #1389: OOM while creating or growing the deferred
+// requeue/endqueue array must neither strand a query without a timeout nor
+// leave a dangling query->conn pointer after process_answer() detaches
+// node_queries_to_conn.
+TEST_P(MockUDPSingleTryTest, TimeoutRequeueAllocFailCompletesQuery)
+{
+  std::vector<byte> nothing;
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReplyData(&server_, nothing));
+
+  const int   kCount = 20;
+  QueryResult results[kCount];
+  for (int ii = 1; ii <= kCount; ii++) {
+    ClearFails();
+    QueryResult *result = &results[ii - 1];
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, result, NULL));
+    SetAllocFail(ii);
+    Process();
+    ClearFails();
+    EXPECT_TRUE(result->done_) << "stranded query on failed alloc #" << ii;
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+      << "active query leaked on failed alloc #" << ii;
+  }
+}
+
+TEST_P(MockUDPChannelTest, TruncatedAnswerRequeueAllocFailNoUAF)
+{
+  DNSPacket tc_reply;
+  tc_reply.set_response().set_aa().set_tc().add_question(
+    new DNSQuestion("www.example.com", T_A));
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &tc_reply));
+
+  const int   kCount = 50;
+  QueryResult results[kCount];
+  for (int ii = 1; ii <= kCount; ii++) {
+    ClearFails();
+    QueryResult *result = &results[ii - 1];
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, result, NULL));
+    SetAllocFail(ii);
+    Process();
+    ClearFails();
+    EXPECT_TRUE(result->done_) << "stranded query on failed alloc #" << ii;
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+      << "active query leaked on failed alloc #" << ii;
+  }
+}
+
+TEST_P(MockUDPSingleTryTest, AnswerEndQueryAllocFailReconfigureSafe)
+{
+  DNSPacket ok_reply;
+  ok_reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 0x0100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &ok_reply));
+
+  char *saved_csv = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, saved_csv);
+
+  const int      kCount = 50;
+  CancelInCbData data[kCount];
+  for (int ii = 1; ii <= kCount; ii++) {
+    ClearFails();
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, saved_csv));
+    data[ii - 1].channel = channel_;
+    data[ii - 1].done    = false;
+    data[ii - 1].cbs     = 0;
+
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, ReconfigureServersCallback,
+                                &data[ii - 1], NULL));
+    SetAllocFail(ii);
+    Process();
+    ClearFails();
+    EXPECT_TRUE(data[ii - 1].done) << "stranded query on failed alloc #" << ii;
+    EXPECT_EQ((size_t)1, data[ii - 1].cbs)
+      << "bad callback count on failed alloc #" << ii;
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+      << "active query leaked on failed alloc #" << ii;
+  }
+
+  ares_free_string(saved_csv);
+}
+
 // The socket-state callback -- registered with ARES_OPT_SOCK_STATE_CB, the
 // usual way c-ares is driven from an event loop -- used to be dispatched from
 // the middle of opening a connection, and ares_open_connection() keeps using

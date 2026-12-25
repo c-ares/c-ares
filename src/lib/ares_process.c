@@ -664,16 +664,18 @@ static ares_status_t
                           ares_query_t *query, ares_server_t *server,
                           ares_status_t status, ares_dns_record_t *dnsrec)
 {
-  ares_requeue_t entry;
+  ares_requeue_t  entry;
+  ares_channel_t *channel;
+  ares_status_t   end_status;
+
+  ares_query_remove_from_conn(query);
 
   if (*requeue == NULL) {
     *requeue = ares_array_create(sizeof(ares_requeue_t), NULL);
     if (*requeue == NULL) {
-      return ARES_ENOMEM;
+      goto oom;
     }
   }
-
-  ares_query_remove_from_conn(query);
 
   entry.type   = type;
   entry.qid    = query->qid;
@@ -681,7 +683,21 @@ static ares_status_t
   entry.server = server;
   entry.status = status;
   entry.dnsrec = dnsrec;
-  return ares_array_insertdata_last(*requeue, &entry);
+  if (ares_array_insertdata_last(*requeue, &entry) == ARES_SUCCESS) {
+    return ARES_SUCCESS;
+  }
+
+oom:
+  /* The query is already detached from its connection and timeout tree and
+   * cannot be placed on the deferred list.  Finish it now so it is never
+   * stranded without a timeout or callback and any owned response record is
+   * freed. */
+  channel    = query->channel;
+  end_status = (type == REQUEUE_ENDQUERY) ? status : ARES_ENOMEM;
+  ares_finish_query(query, end_status, query->timeouts, dnsrec);
+  ares_dns_record_destroy(dnsrec);
+  ares_queue_notify_empty(channel);
+  return ARES_ENOMEM;
 }
 
 ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
@@ -892,6 +908,12 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     status = process_answer(channel, data, data_len, conn, now, &requeue);
     if (status != ARES_SUCCESS) {
       handle_conn_error(conn, ARES_TRUE, status);
+      goto cleanup;
+    }
+
+    /* An OOM fallback in ares_append_requeue_int() may have run a query
+     * callback that reconfigured servers and tore this connection down. */
+    if (conn->flags & ARES_CONN_FLAG_DEAD) {
       goto cleanup;
     }
 
