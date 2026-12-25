@@ -7622,7 +7622,7 @@ TEST_P(MockUDPChannelTest, DNSCookieSpoof) {
   DNSPacket reply_spoof;
   reply_spoof.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
-    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x05, 0x06, 0x07, 0x08}))
     .add_additional(new DNSOptRR(0, 0, 0, 1280, client_cookie, server_cookie, false));
   DNSPacket reply;
   reply.set_response().set_aa()
@@ -7632,16 +7632,26 @@ TEST_P(MockUDPChannelTest, DNSCookieSpoof) {
 
   EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
     .WillOnce(SetReply(&server_, &reply_spoof))
+    .WillOnce(SetReply(&server_, &reply))
+    .WillOnce(SetReply(&server_, &reply_spoof))
     .WillOnce(SetReply(&server_, &reply));
 
   /* This test will return a reply that doesn't have the same client cookie as
-   * was sent, this should result in a drop of the packet alltogether, then
-   * the library will retry and a proper result will be sent. */
-  QueryResult result;
-  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result, NULL);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(1, result.timeouts_);
+   * was sent, as a forwarder does that caches replies with their cookie.  The
+   * reply must be dropped and the query immediately retried over TCP.  The
+   * second query does the same, and starts over UDP again. */
+  for (size_t i = 0; i < 2; i++) {
+    HostResult result;
+    ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(0, result.timeouts_);
+    EXPECT_TRUE(server_.LastRequestTCP());
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  }
 }
 
 TEST_P(MockUDPChannelTest, DNSCookieTCPUpgrade) {
