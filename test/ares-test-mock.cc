@@ -8168,6 +8168,7 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeTimeout) {
 struct CancelProbeCallbackArg {
   ares_channel_t *channel;
   HostResult     *result;
+  bool            probe_received;
 };
 
 static void CancelProbeCallback(void *arg, int status, int timeouts,
@@ -8176,7 +8177,9 @@ static void CancelProbeCallback(void *arg, int status, int timeouts,
   CancelProbeCallbackArg *data = static_cast<CancelProbeCallbackArg *>(arg);
 
   HostCallback(data->result, status, timeouts, hostent);
-  if (status == ARES_SUCCESS) {
+  /* Only cancel once the probe is known to be outstanding on server #0,
+   * otherwise the mock server's request handler cancels when it sees it. */
+  if (status == ARES_SUCCESS && data->probe_received) {
     ares_cancel(data->channel);
   }
 }
@@ -8218,13 +8221,23 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterCancel)
                   (SERVER_FAILOVER_RETRY_DELAY / 10));
 
   // The request succeeds on #1 while an unanswered probe is sent to #0.
-  // Cancelling from the request callback leaves only that probe to cancel.
+  // Cancel once both the request has completed and #0 has received the probe,
+  // so only that probe is left to cancel.  Which happens first depends on the
+  // transport: a UDP probe (or a TCP one sent with TCP Fast Open) is written
+  // immediately, but without TFO the probe waits for its TCP connect to
+  // complete and #1 may answer the request before #0 sees the probe.
+  HostResult             cancel_result;
+  CancelProbeCallbackArg cancel_arg = { channel_, &cancel_result, false };
   EXPECT_CALL(*servers_[1], OnRequest("cancel-probe.example.com", T_A))
     .WillOnce(SetReply(servers_[1].get(), &cancelrsp));
   EXPECT_CALL(*servers_[0], OnRequest("cancel-probe.example.com", T_A))
-    .WillOnce(SetReplyData(servers_[0].get(), nothing));
-  HostResult             cancel_result;
-  CancelProbeCallbackArg cancel_arg = { channel_, &cancel_result };
+    .WillOnce(
+      DoAll(SetReplyData(servers_[0].get(), nothing), InvokeWithoutArgs([&]() {
+              cancel_arg.probe_received = true;
+              if (cancel_result.done_) {
+                ares_cancel(channel_);
+              }
+            })));
   ares_gethostbyname(channel_, "cancel-probe.example.com.", AF_INET,
                      CancelProbeCallback, &cancel_arg);
   Process();
