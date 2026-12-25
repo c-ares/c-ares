@@ -46,9 +46,10 @@ typedef enum {
   ARES_CONN_FLAG_TFO_INITIAL = 1 << 2,
   /*! Connection has been retired: it must not be handed any NEW queries (e.g.
    *  it experienced a query timeout, suggesting packets are being dropped on
-   *  it).  Its in-flight queries continue to drain and it is cleaned up once
-   *  idle.  This is a per-connection signal so that a transient failure does
-   *  not evict otherwise-healthy connections to the same server. */
+   *  it, or it received more datagrams than queries were sent on it).  Its
+   *  in-flight queries continue to drain and it is cleaned up once idle.  This
+   *  is a per-connection signal so that a transient failure does not evict
+   *  otherwise-healthy connections to the same server. */
   ARES_CONN_FLAG_NONEW = 1 << 3,
   /*! Connection has been torn down: unlinked from every lookup structure, its
    *  descriptor closed or handed to a pending notification, and its queries
@@ -66,6 +67,12 @@ typedef enum {
   ARES_CONN_STATE_CONNECTED = 1 << 2, /* This doesn't get a callback */
   ARES_CONN_STATE_CBFLAGS   = ARES_CONN_STATE_READ | ARES_CONN_STATE_WRITE
 } ares_conn_state_flags_t;
+
+/*! Once this many retired UDP connections to a server are still open, no other
+ *  one is retired for surplus datagrams (timeouts still retire connections).
+ *  Bounds the sockets an attacker can make us hold open with forged datagrams.
+ */
+#define ARES_MAX_RETIRED_UDP_CONNS 2
 
 struct ares_conn {
   ares_server_t          *server;
@@ -88,6 +95,10 @@ struct ares_conn {
 
   /* total number of queries run on this connection since it was established */
   size_t                  total_queries;
+
+  /* total number of datagrams received on this connection, whether or not they
+   * matched a query.  UDP only. */
+  size_t                  total_udp_received;
 
   /* list of outstanding queries to this connection */
   ares_llist_t           *queries_to_conn;
@@ -135,17 +146,17 @@ typedef enum {
 typedef struct {
   /*! starts at INITIAL, transitions as needed. */
   ares_cookie_state_t state;
-  /*! randomly-generate client cookie */
-  unsigned char       client[8];
+  /*! Cookie as sent: the 8-byte randomly generated client cookie followed by
+   *  the server cookie last received, if any (RFC 7873 section 4) */
+  unsigned char       value[40];
+  /*! 0 before a client cookie exists, otherwise 8 plus the server cookie
+   *  length */
+  size_t              value_len;
   /*! timestamp client cookie was generated, used for rotation purposes */
   ares_timeval_t      client_ts;
   /*! IP address last used for client to connect to server.  If this changes
    *  The client cookie gets invalidated */
   struct ares_addr    client_ip;
-  /*! Server Cookie last received, 8-32 bytes in length */
-  unsigned char       server[32];
-  /*! Length of server cookie on file. */
-  size_t              server_len;
   /*! Timestamp of last attempt to use cookies, but it was determined that the
    *  server didn't support them */
   ares_timeval_t      unsupported_ts;

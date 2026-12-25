@@ -4,6 +4,9 @@ libgmock.a
 arestest
 aresfuzz
 aresfuzzname
+aresfuzzresponse
+aresfuzzbuild
+aresfuzzconfig
 arestest.log
 arestest.trs
 fuzzcheck.sh.log

@@ -41,8 +41,7 @@ struct search_query {
   ares_dns_record_t   *dnsrec;
 
   /* Search order for names */
-  char               **names;
-  size_t               names_cnt;
+  ares_array_t        *names;
 
   /* State tracking progress through the search query */
   size_t               next_name_idx; /* next name index being attempted */
@@ -55,7 +54,7 @@ static void squery_free(struct search_query *squery)
   if (squery == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
-  ares_strsplit_free(squery->names, squery->names_cnt);
+  ares_array_destroy(squery->names);
   ares_dns_record_destroy(squery->dnsrec);
   ares_free(squery);
 }
@@ -82,12 +81,13 @@ static ares_status_t ares_search_next(ares_channel_t      *channel,
   *skip_cleanup = ARES_FALSE;
 
   /* Misuse check */
-  if (squery->next_name_idx >= squery->names_cnt) {
+  if (squery->next_name_idx >= ares_array_len(squery->names)) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   status = ares_dns_record_query_set_name(
-    squery->dnsrec, 0, squery->names[squery->next_name_idx++]);
+    squery->dnsrec, 0,
+    ares_array_at_str(squery->names, squery->next_name_idx++));
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -129,7 +129,8 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
     case ARES_EREFUSED:
       /* Issue #852, systemd-resolved may return SERVFAIL or REFUSED on a
        * single label domain name. */
-      if (ares_name_label_cnt(squery->names[squery->next_name_idx - 1]) != 1) {
+      if (ares_name_label_cnt(
+            ares_array_at_str(squery->names, squery->next_name_idx - 1)) != 1) {
         end_squery(squery, mystatus, dnsrec);
         return;
       }
@@ -149,7 +150,7 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
     squery->ever_got_nodata = ARES_TRUE;
   }
 
-  if (squery->next_name_idx < squery->names_cnt) {
+  if (squery->next_name_idx < ares_array_len(squery->names)) {
     mystatus = ares_search_next(channel, squery, &skip_cleanup);
     if (mystatus != ARES_SUCCESS && !skip_cleanup) {
       end_squery(squery, mystatus, NULL);
@@ -157,8 +158,10 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
     return;
   }
 
-  /* We have no more domains to search, return an appropriate response. */
-  if (mystatus == ARES_ENOTFOUND && squery->ever_got_nodata) {
+  /* We have no more domains to search, return an appropriate response.  The
+   * last status may also be the SERVFAIL or REFUSED tolerated above for a
+   * single label name, which must not hide an earlier ARES_ENODATA either. */
+  if (squery->ever_got_nodata) {
     end_squery(squery, ARES_ENODATA, NULL);
     return;
   }
@@ -166,15 +169,49 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
   end_squery(squery, mystatus, NULL);
 }
 
+/* Walk a presentation-format name (RFC 1035 section 5.1) the way the query
+ * writer does.  A backslash escapes the next character, and the digits of a
+ * \DDD escape are never '.', so skipping one character after each backslash
+ * finds every label separator.  Returns the number of unescaped dots and, if
+ * is_absolute is not NULL, sets it to whether the name ends in an unescaped
+ * '.' (the root). */
+static size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
+{
+  const char *p;
+  size_t      ndots    = 0;
+  ares_bool_t absolute = ARES_FALSE;
+
+  for (p = name; p != NULL && *p != 0; p++) {
+    absolute = ARES_FALSE;
+    if (*p == '\\') {
+      p++;
+      if (*p == 0) {
+        break;
+      }
+      continue;
+    }
+    if (*p == '.') {
+      ndots++;
+      absolute = ARES_TRUE;
+    }
+  }
+
+  if (is_absolute != NULL) {
+    *is_absolute = absolute;
+  }
+  return ndots;
+}
+
 /* Determine if the domain should be looked up as-is, or if it is eligible
  * for search by appending domains */
 static ares_bool_t ares_search_eligible(const ares_channel_t *channel,
                                         const char           *name)
 {
-  size_t len = ares_strlen(name);
+  ares_bool_t is_absolute = ARES_FALSE;
 
-  /* Name ends in '.', cannot search */
-  if (len && name[len - 1] == '.') {
+  /* Name ends in the root '.', cannot search */
+  ares_name_dot_cnt(name, &is_absolute);
+  if (is_absolute) {
     return ARES_FALSE;
   }
 
@@ -187,47 +224,42 @@ static ares_bool_t ares_search_eligible(const ares_channel_t *channel,
 
 size_t ares_name_label_cnt(const char *name)
 {
-  const char *p;
-  size_t      ndots = 0;
-
   if (name == NULL) {
     return 0;
   }
 
-  for (p = name; p != NULL && *p != 0; p++) {
-    if (*p == '.') {
-      ndots++;
-    }
-  }
-
   /* Label count is 1 greater than ndots */
-  return ndots + 1;
+  return ares_name_dot_cnt(name, NULL) + 1;
 }
 
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
-                                    const char *name, char ***names,
-                                    size_t *names_len)
+                                    const char *name, ares_array_t **names)
 {
   ares_status_t status;
-  char        **list     = NULL;
-  size_t        list_len = 0;
-  char         *alias    = NULL;
+  ares_array_t *list     = NULL;
+  ares_buf_t   *buf      = NULL;
+  char         *entry    = NULL;
   size_t        ndots    = 0;
-  size_t        idx      = 0;
+  size_t        ndomains;
   size_t        i;
 
+  *names = NULL;
+
+  /* The container owns each inserted name until the completed list is
+   * transferred to the caller. */
+  list = ares_array_create(sizeof(char *), ares_free_str_member);
+  if (list == NULL) {
+    return ARES_ENOMEM;
+  }
+
   /* Perform HOSTALIASES resolution */
-  status = ares_lookup_hostaliases(channel, name, &alias);
+  status = ares_lookup_hostaliases(channel, name, &entry);
   if (status == ARES_SUCCESS) {
     /* If hostalias succeeds, there is no searching, it is used as-is */
-    list_len = 1;
-    list     = ares_malloc_zero(sizeof(*list) * list_len);
-    if (list == NULL) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    status = ares_array_insertdata_last(list, &entry);
+    if (status == ARES_SUCCESS) {
+      entry = NULL;
     }
-    list[0] = alias;
-    alias   = NULL;
     goto done;
   } else if (status != ARES_ENOTFOUND) {
     goto done;
@@ -235,18 +267,7 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
   /* See if searching is eligible at all, if not, look up as-is only */
   if (!ares_search_eligible(channel, name)) {
-    list_len = 1;
-    list     = ares_malloc_zero(sizeof(*list) * list_len);
-    if (list == NULL) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-    list[0] = ares_strdup(name);
-    if (list[0] == NULL) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    } else {
-      status = ARES_SUCCESS;
-    }
+    status = ares_array_append_str(&list, name);
     goto done;
   }
 
@@ -256,57 +277,80 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
     ndots--;
   }
 
-  /* Allocate an entry for each search domain, plus one for as-is */
-  list_len = channel->ndomains + 1;
-  list     = ares_malloc_zero(sizeof(*list) * list_len);
-  if (list == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
-  }
+  /* Reserve space for the bare name and all suffixes. Only searches
+   * with suffixes need a scratch buffer. */
+  ndomains = ares_array_len(channel->domains);
+  if (ndomains != 0) {
+    size_t count;
 
-  /* Set status here, its possible there are no search domains at all, so
-   * status may be ARES_ENOTFOUND from ares_lookup_hostaliases(). */
-  status = ARES_SUCCESS;
-
-  /* Try as-is first */
-  if (ndots >= channel->ndots) {
-    list[idx] = ares_strdup(name);
-    if (list[idx] == NULL) {
+    if (ares_size_t_add_overflow(ndomains, 1, &count)) {
       status = ARES_ENOMEM;
       goto done;
     }
-    idx++;
-  }
-
-  /* Append each search suffix to the name */
-  for (i = 0; i < channel->ndomains; i++) {
-    status = ares_cat_domain(name, channel->domains[i], &list[idx]);
+    status = ares_array_set_size(list, count);
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    idx++;
+    buf = ares_buf_create();
+    if (buf == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
+    }
+  }
+
+  /* Try as-is first */
+  if (ndots >= channel->ndots) {
+    status = ares_array_append_str(&list, name);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
+  /* Append each search suffix to the name */
+  for (i = 0; i < ndomains; i++) {
+    status = ares_cat_domain(buf, name, ares_array_at_str(channel->domains, i));
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    if (i + 1 == ndomains) {
+      /* The final entry can take the buffer's storage directly. */
+      entry = ares_buf_finish_str(buf, NULL);
+      buf   = NULL;
+    } else {
+      unsigned char *bytes = NULL;
+
+      /* Consume this candidate without restricting the input character set. */
+      status =
+        ares_buf_fetch_bytes_dup(buf, ares_buf_len(buf), ARES_TRUE, &bytes);
+      if (status != ARES_SUCCESS) {
+        goto done;
+      }
+      entry = (char *)bytes;
+    }
+    status = ares_array_insertdata_last(list, &entry);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    entry = NULL;
   }
 
   /* Try as-is last */
   if (ndots < channel->ndots) {
-    list[idx] = ares_strdup(name);
-    if (list[idx] == NULL) {
-      status = ARES_ENOMEM;
+    status = ares_array_append_str(&list, name);
+    if (status != ARES_SUCCESS) {
       goto done;
     }
-    idx++;
   }
-
 
 done:
   if (status == ARES_SUCCESS) {
-    *names     = list;
-    *names_len = list_len;
-  } else {
-    ares_strsplit_free(list, list_len);
+    *names = list;
+    list   = NULL;
   }
 
-  ares_free(alias);
+  ares_buf_destroy(buf);
+  ares_array_destroy(list);
+  ares_free(entry);
   return status;
 }
 
@@ -318,6 +362,11 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   const char          *name;
   ares_status_t        status       = ARES_SUCCESS;
   ares_bool_t          skip_cleanup = ARES_FALSE;
+  ares_bool_t          is_onion     = ARES_FALSE;
+
+  if (ares_channel_refuses_silently(channel)) {
+    return ARES_EDESTRUCTION;
+  }
 
   /* Extract the name for the search. Note that searches are only supported for
    * DNS records containing a single query.
@@ -333,7 +382,11 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   }
 
   /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
-  if (ares_is_onion_domain(name)) {
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     status = ARES_ENOTFOUND;
     goto fail;
   }
@@ -361,8 +414,7 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   squery->timeouts        = 0;
   squery->ever_got_nodata = ARES_FALSE;
 
-  status =
-    ares_search_name_list(channel, name, &squery->names, &squery->names_cnt);
+  status = ares_search_name_list(channel, name, &squery->names);
   if (status != ARES_SUCCESS) {
     goto fail;
   }
@@ -436,7 +488,15 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
   size_t             max_udp_size;
   ares_dns_flags_t   rd_flag;
   void              *carg = NULL;
+  ares_bool_t        refused;
   if (channel == NULL || name == NULL) {
+    return;
+  }
+
+  ares_channel_lock(channel);
+  refused = ares_channel_refuses_silently(channel);
+  ares_channel_unlock(channel);
+  if (refused) {
     return;
   }
 
@@ -497,25 +557,24 @@ ares_status_t ares_search_dnsrec(ares_channel_t          *channel,
   return status;
 }
 
-/* Concatenate two domains. */
-ares_status_t ares_cat_domain(const char *name, const char *domain, char **s)
+/* Concatenate two domains using the caller's empty scratch buffer. */
+ares_status_t ares_cat_domain(ares_buf_t *buf, const char *name,
+                              const char *domain)
 {
-  size_t nlen = ares_strlen(name);
-  size_t dlen = ares_strlen(domain);
+  ares_status_t status;
 
-  *s = ares_malloc(nlen + 1 + dlen + 1);
-  if (!*s) {
-    return ARES_ENOMEM;
+  status = ares_buf_append_str(buf, name);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
-  memcpy(*s, name, nlen);
-  (*s)[nlen] = '.';
-  if (ares_streq(domain, ".")) {
-    /* Avoid appending the root domain to the separator, which would set *s to
-       an ill-formed value (ending in two consecutive dots). */
-    dlen = 0;
+  status = ares_buf_append_byte(buf, '.');
+  if (status != ARES_SUCCESS) {
+    return status;
   }
-  memcpy(*s + nlen + 1, domain, dlen);
-  (*s)[nlen + 1 + dlen] = 0;
+  /* The separator already supplies the root domain's trailing dot. */
+  if (!ares_streq(domain, ".")) {
+    return ares_buf_append_str(buf, domain);
+  }
   return ARES_SUCCESS;
 }
 
@@ -535,8 +594,9 @@ ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,
 
   *alias = NULL;
 
-  /* Configuration says to not perform alias lookup */
-  if (channel->flags & ARES_FLAG_NOALIASES) {
+  /* Configuration says to not perform alias lookup, or not to consult the
+   * environment, which is where HOSTALIASES comes from */
+  if (channel->flags & (ARES_FLAG_NOALIASES | ARES_FLAG_NOENV)) {
     return ARES_ENOTFOUND;
   }
 
@@ -545,7 +605,7 @@ ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,
     return ARES_ENOTFOUND;
   }
 
-  hostaliases = getenv("HOSTALIASES");
+  hostaliases = ares_getenv("HOSTALIASES");
   if (hostaliases == NULL) {
     status = ARES_ENOTFOUND;
     goto done;

@@ -79,6 +79,10 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
     /* LCOV_EXCL_STOP */
   }
 
+  if (ares_channel_refuses_silently(channel)) {
+    return ARES_EDESTRUCTION;
+  }
+
   if (!(channel->flags & ARES_FLAG_NORECURSE)) {
     flags |= ARES_FLAG_RD;
   }
@@ -138,9 +142,17 @@ ares_status_t ares_query_dnsrec(ares_channel_t *channel, const char *name,
 void ares_query(ares_channel_t *channel, const char *name, int dnsclass,
                 int type, ares_callback callback, void *arg)
 {
-  void *carg = NULL;
+  void       *carg = NULL;
+  ares_bool_t refused;
 
   if (channel == NULL) {
+    return;
+  }
+
+  ares_channel_lock(channel);
+  refused = ares_channel_refuses_silently(channel);
+  ares_channel_unlock(channel);
+  if (refused) {
     return;
   }
 

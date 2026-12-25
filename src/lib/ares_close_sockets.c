@@ -86,7 +86,8 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
     ares_htable_asvp_get_direct(channel->connnode_by_socket, conn->fd));
   ares_htable_asvp_remove(channel->connnode_by_socket, conn->fd);
 
-  if (conn->flags & ARES_CONN_FLAG_TCP) {
+  /* A retired TCP connection may already have been replaced */
+  if (conn->flags & ARES_CONN_FLAG_TCP && server->tcp_conn == conn) {
     server->tcp_conn = NULL;
   }
 

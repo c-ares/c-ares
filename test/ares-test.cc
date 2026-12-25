@@ -41,7 +41,6 @@ extern "C" {
 #include "ares_setup.h"
 #include "ares_inet_net_pton.h"
 #include "ares_data.h"
-#include "str/ares_strsplit.h"
 #include "ares_private.h"
 }
 
@@ -603,7 +602,8 @@ void MockServer::ProcessPacket(ares_socket_t fd, struct sockaddr_storage *addr, 
     std::cerr << "Not a request" << std::endl;
     return;
   }
-  if (DNS_HEADER_OPCODE(data) != O_QUERY) {
+  if (DNS_HEADER_OPCODE(data) != O_QUERY &&
+      DNS_HEADER_OPCODE(data) != O_UPDATE) {
     std::cerr << "Not a query (opcode " << DNS_HEADER_OPCODE(data)
               << ")" << std::endl;
     return;
@@ -776,6 +776,12 @@ void MockServer::SendUnsolicited(const DNSPacket *reply, unsigned short qid) {
   ASSERT_TRUE(last_fd_ == udpfd_ || connfds_.count(last_fd_) != 0)
     << "the most recent requester's connection has closed";
   SendData(last_fd_, &last_addr_, last_addrlen_, qid, reply->data());
+}
+
+void MockServer::SendEmptyDatagram() {
+  ASSERT_NE(ARES_SOCKET_BAD, last_fd_);
+  ASSERT_EQ(udpfd_, last_fd_);
+  SendData(last_fd_, &last_addr_, last_addrlen_, 0, std::vector<byte>());
 }
 
 void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,

@@ -31,7 +31,6 @@
 
 void ares_destroy(ares_channel_t *channel)
 {
-  size_t             i;
   ares_llist_node_t *node = NULL;
 
   if (channel == NULL) {
@@ -143,12 +142,7 @@ void ares_destroy(ares_channel_t *channel)
     ares_event_thread_destroy(channel);
   }
 
-  if (channel->domains) {
-    for (i = 0; i < channel->ndomains; i++) {
-      ares_free(channel->domains[i]);
-    }
-    ares_free(channel->domains);
-  }
+  ares_array_destroy(channel->domains);
 
   ares_llist_destroy(channel->all_queries);
   ares_llist_destroy(channel->queries_being_cancelled);

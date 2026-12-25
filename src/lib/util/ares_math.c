@@ -100,39 +100,6 @@ size_t ares_log2(size_t n)
   return tab64[(n * 0x07EDD5E59A4E28C2) >> 58];
 }
 
-/* x^y */
-size_t ares_pow(size_t x, size_t y)
-{
-  size_t res = 1;
-
-  while (y > 0) {
-    /* If y is odd, multiply x with result */
-    if (y & 1) {
-      res = res * x;
-    }
-
-    /* y must be even now */
-    y = y >> 1; /* y /= 2; */
-    x = x * x;  /* x^2 */
-  }
-
-  return res;
-}
-
-size_t ares_count_digits(size_t n)
-{
-  size_t digits;
-
-  for (digits = 0; n > 0; digits++) {
-    n /= 10;
-  }
-  if (digits == 0) {
-    digits = 1;
-  }
-
-  return digits;
-}
-
 size_t ares_count_hexdigits(size_t n)
 {
   size_t digits;
@@ -158,12 +125,29 @@ unsigned char ares_count_bits_u8(unsigned char x)
   return lookup[x];
 }
 
+unsigned char ares_count_bits_u32(unsigned int x)
+{
+  return (unsigned char)(ares_count_bits_u8((unsigned char)(x & 0xFF)) +
+                         ares_count_bits_u8((unsigned char)((x >> 8) & 0xFF)) +
+                         ares_count_bits_u8((unsigned char)((x >> 16) & 0xFF)) +
+                         ares_count_bits_u8((unsigned char)((x >> 24) & 0xFF)));
+}
+
 ares_bool_t ares_size_t_mul_overflow(size_t a, size_t b, size_t *res)
 {
   if (a > 0 && b > SIZE_MAX / a) {
     return ARES_TRUE;
   }
   *res = a * b;
+  return ARES_FALSE;
+}
+
+ares_bool_t ares_size_t_add_overflow(size_t a, size_t b, size_t *res)
+{
+  if (a > SIZE_MAX - b) {
+    return ARES_TRUE;
+  }
+  *res = a + b;
   return ARES_FALSE;
 }
 

@@ -269,12 +269,10 @@ static void ares_clear_rand_state(ares_rand_state *state)
   }
 }
 
-static void ares_reinit_rand(ares_rand_state *state)
+void ares_rand_state_reinit(ares_rand_state *state)
 {
-  /* LCOV_EXCL_START: UntestablePath */
   ares_clear_rand_state(state);
   ares_init_rand_engine(state);
-  /* LCOV_EXCL_STOP */
 }
 
 void ares_destroy_rand_state(ares_rand_state *state)
@@ -296,25 +294,31 @@ static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
     switch (state->type) {
       case ARES_RAND_OS:
 #ifdef _WIN32
-        RtlGenRandom(buf, (ULONG)len);
-        return;
+        if (RtlGenRandom(buf, (ULONG)len)) {
+          return;
+        }
+        state->bad_backends |= ARES_RAND_OS;
+        break;
 #elif defined(HAVE_ARC4RANDOM_BUF)
         arc4random_buf(buf, len);
         return;
 #elif defined(HAVE_GETRANDOM)
         while (1) {
           size_t  n = len - bytes_read;
-          /* getrandom() on Linux always succeeds and is never
-           * interrupted by a signal when requesting <= 256 bytes.
+          /* Once the entropy pool is initialized, getrandom() requests of <=
+           * 256 bytes are not interrupted by signals, but it can block (and so
+           * return EINTR) before then, so retry on EINTR.  Any other error,
+           * such as EPERM from a seccomp filter or ENOSYS, means getrandom() is
+           * unusable here, so fall back to the next backend.
            */
           ssize_t rv = getrandom(buf + bytes_read, n > 256 ? 256 : n, 0);
           if (rv <= 0) {
-            /* We need to fall back to another backend */
-            if (errno == ENOSYS) {
-              state->bad_backends |= ARES_RAND_OS;
-              break;
+            if (rv < 0 && errno == EINTR) {
+              continue; /* Retry on signal interruption */
             }
-            continue; /* Just retry. */
+            /* We need to fall back to another backend */
+            state->bad_backends |= ARES_RAND_OS;
+            break;
           }
 
           bytes_read += (size_t)rv;
@@ -354,7 +358,7 @@ static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
 
     /* If we didn't return before we got here, that means we had a critical rand
      * failure and need to reinitialized */
-    ares_reinit_rand(state); /* LCOV_EXCL_LINE: UntestablePath */
+    ares_rand_state_reinit(state); /* LCOV_EXCL_LINE: UntestablePath */
   }
 }
 

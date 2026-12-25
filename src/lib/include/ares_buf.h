@@ -108,11 +108,25 @@ CARES_EXTERN ares_status_t ares_buf_append_str(ares_buf_t *buf,
 /*! Append a 16bit Big Endian number to the buffer.
  *
  *  \param[in]  buf     Initialized buffer object
- *  \param[out] u16     16bit integer
+ *  \param[in]  u16     16bit integer
  *  \return ARES_SUCCESS or one of the c-ares error codes
  */
 CARES_EXTERN ares_status_t ares_buf_append_be16(ares_buf_t    *buf,
                                                 unsigned short u16);
+
+/*! Fill an existing two-byte big-endian prefix with the number of bytes
+ *  following it.  Save ares_buf_len() before appending the placeholder.
+ *  Only append between saving the position and filling the prefix.
+ *  This does not allocate or change the length, read position or tag.
+ *
+ *  \param[in] buf  Writable buffer
+ *  \param[in] pos  Prefix position relative to the first unconsumed byte
+ *  \return ARES_SUCCESS, ARES_EFORMERR for an invalid buffer or position,
+ *          or ARES_EBADQUERY if the payload exceeds 65535 bytes.  On
+ *          failure the buffer is unchanged.
+ */
+CARES_EXTERN ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf,
+                                                         size_t      pos);
 
 /*! Append a 32bit Big Endian number to the buffer.
  *
@@ -156,20 +170,28 @@ CARES_EXTERN ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num,
 CARES_EXTERN ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num,
                                                    size_t len);
 
-/*! Sets the current buffer length.  This *may* be used if there is a need to
- *  override a prior position in the buffer, such as if there is a length
- *  prefix that isn't easily predictable, and you must go back and overwrite
- *  that position.
+/*! Append each byte of data as two uppercase hexadecimal digits, the same
+ *  digits ares_buf_append_num_hex(buf, byte, 2) produces.
  *
- *  Only valid on non-const buffers.  Length provided must not exceed current
- *  allocated buffer size, but otherwise there are very few protections on
- *  this function.  Use cautiously.
- *
- *  \param[in]  buf  Initialized buffer object
- *  \param[in]  len  Length to set
- *  \return ARES_SUCCESS or one of the c-ares error codes
+ *  \param[in] buf   Initialized buffer object
+ *  \param[in] data  Bytes to append, may be NULL when len is 0
+ *  \param[in] len   Number of bytes
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR on invalid arguments,
+ *          ARES_ENOMEM on out of memory
  */
-CARES_EXTERN ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len);
+CARES_EXTERN ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
+                                                    const unsigned char *data,
+                                                    size_t               len);
+
+/*! Keep the first len unconsumed bytes and discard the rest.
+ *
+ *  \param[in] buf  Writable buffer
+ *  \param[in] len  Number of bytes to keep, counted from the first
+ *                  unconsumed byte
+ *  \return ARES_SUCCESS, or ARES_EFORMERR if buf is NULL or read-only,
+ *          or if len exceeds ares_buf_len(buf).
+ */
+CARES_EXTERN ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len);
 
 
 /*! Start a dynamic append operation that returns a buffer suitable for
@@ -364,6 +386,22 @@ CARES_EXTERN ares_status_t ares_buf_tag_fetch_strdup(
 CARES_EXTERN ares_status_t ares_buf_tag_fetch_constbuf(const ares_buf_t *buf,
                                                        ares_buf_t **newbuf);
 
+/*! Append the bytes starting from the tagged position up to the _current_
+ *  position to another buffer.  Like the other ares_buf_tag_fetch_*()
+ *  functions, neither the position nor the tag of the source buffer is
+ *  changed.  An empty range (current position equal to the tag) succeeds and
+ *  appends nothing.
+ *
+ *  \param[in]     buf    Initialized buffer object with a tag set
+ *  \param[in,out] dest   Initialized buffer object to append to; must not be
+ *                        the same object as buf
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR if an argument is NULL, buf
+ *          and dest are the same object, or no tag is set, or ARES_ENOMEM on
+ *          allocation failure
+ */
+CARES_EXTERN ares_status_t ares_buf_tag_fetch_into_buf(const ares_buf_t *buf,
+                                                       ares_buf_t       *dest);
+
 /*! Determine if entire remaining buffer is ASCII-printable.  If there are
  *  no remaining bytes, or buf is NULL, returns ARES_FALSE.
  *
@@ -428,7 +466,8 @@ CARES_EXTERN ares_status_t ares_buf_fetch_bytes(ares_buf_t    *buf,
  *  ares_free()'d by the caller.
  *
  *  \param[in]  buf       Initialized buffer object
- *  \param[in]  len       Requested number of bytes (must be > 0)
+ *  \param[in]  len       Requested number of bytes (may be 0 only when
+ *                        null_term is ARES_TRUE)
  *  \param[in]  null_term Even though this is considered binary data, the user
  *                        knows it may be a vald string, so add a null
  *                        terminator.
@@ -536,7 +575,9 @@ CARES_EXTERN size_t ares_buf_consume_last_charset(ares_buf_t          *buf,
  *                                if ARES_FALSE it will simply consume the
  *                                rest of the buffer.  If ARES_TRUE will return
  *                                SIZE_MAX if not found.
- *  \return number of characters consumed
+ *  \return number of characters consumed.  On invalid parameters nothing is
+ *          consumed and 0 (or SIZE_MAX if require_seq is ARES_TRUE) is
+ *          returned.
  */
 CARES_EXTERN size_t ares_buf_consume_until_seq(ares_buf_t          *buf,
                                                const unsigned char *seq,
@@ -676,6 +717,36 @@ CARES_EXTERN ares_status_t ares_buf_split_str(
 CARES_EXTERN ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
                                               const unsigned char *data,
                                               size_t               data_len);
+
+/*! Check the unprocessed buffer to see if it begins with the sequence of
+ *  characters provided, compared case-insensitively.  Only the ASCII letters
+ *  A-Z and a-z are treated as equal to each other; every other byte must
+ *  match exactly.  The position and tag of the buffer are not changed.
+ *
+ *  \param[in] buf          Initialized buffer object
+ *  \param[in] data         Bytes of data to compare.
+ *  \param[in] data_len     Length of data to compare.
+ *  \return ARES_TRUE on match, ARES_FALSE otherwise, including when buf or
+ *          data is NULL, data_len is 0, or data_len is more than the
+ *          unprocessed data remaining.
+ */
+CARES_EXTERN ares_bool_t ares_buf_begins_with_ci(const ares_buf_t    *buf,
+                                                 const unsigned char *data,
+                                                 size_t               data_len);
+
+/*! Check whether the unprocessed data of two buffers is byte-for-byte
+ *  identical.  Only the data from each buffer's current position to its end
+ *  is compared; data already consumed (fetched) is ignored, and neither
+ *  buffer's position or tag is changed.  The comparison is case-sensitive.
+ *
+ *  \param[in] buf    Initialized buffer object
+ *  \param[in] other  Initialized buffer object to compare against
+ *  \return ARES_TRUE if both buffers have the same length of unprocessed data
+ *          (including both having none) and the same bytes, ARES_FALSE
+ *          otherwise or if either buffer is NULL.
+ */
+CARES_EXTERN ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf,
+                                             const ares_buf_t *other);
 
 
 /*! Size of unprocessed remaining data length

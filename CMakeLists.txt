@@ -44,6 +44,10 @@ OPTION (CARES_SYMBOL_HIDING "Hide private symbols in shared libraries"          
 OPTION (CARES_THREADS       "Build with thread-safety support"                                      ON)
 OPTION (CARES_COVERAGE      "Build for code coverage"                                               OFF)
 OPTION (CARES_WERROR        "Treat compiler warnings on the c-ares library as errors"               OFF)
+OPTION (CARES_BRANCH_PROTECTION "Enable CET / PAC and BTI for the library on x86-64 and arm64 Linux" ON)
+OPTION (CARES_FORTIFY_SOURCE "Enable _FORTIFY_SOURCE for the library in optimized builds on Linux" ON)
+OPTION (CARES_STACK_PROTECTOR "Enable strong stack protection for the library on Linux"             ON)
+OPTION (CARES_AUTO_VAR_INIT "Zero uninitialized local variables in the library on Linux"            ON)
 SET    (CARES_RANDOM_FILE "/dev/urandom" CACHE STRING "Suitable File / Device Path for entropy, such as /dev/urandom")
 
 # Tests require static to be enabled on Windows to be able to access otherwise hidden symbols
@@ -82,6 +86,7 @@ ENDFUNCTION ()
 IF (MSVC)
 	# allow linking against the static runtime library in msvc
 	OPTION (CARES_MSVC_STATIC_RUNTIME "Link against the static runtime library" OFF)
+	OPTION (CARES_MSVC_CFG "Enable Control Flow Guard in optimized MSVC library builds" ON)
 	IF (CARES_MSVC_STATIC_RUNTIME)
 		# CMAKE_CONFIGURATION_TYPES is empty on non-IDE generators (Ninja, NMake)
 		# and that's why we also use CMAKE_BUILD_TYPE to cover for those generators.
@@ -159,7 +164,7 @@ IF (APPLE)
 return 0;
 	}
 	"
-	IOS)
+	CARES_IOS)
 
 	CHECK_C_SOURCE_COMPILES ("
 #include <stdio.h>
@@ -171,7 +176,7 @@ return 0;
 return 0;
 	}
 	"
-	IOS_V10)
+	CARES_IOS_V10)
 
 	CHECK_C_SOURCE_COMPILES ("
 #include <stdio.h>
@@ -186,7 +191,7 @@ return 0;
 return 0;
 	}
 	"
-	MACOS_V1012)
+	CARES_MACOS_V1012)
 ENDIF ()
 
 IF (ZOS AND HAVE_LIBRESOLV)
@@ -210,6 +215,7 @@ CHECK_INCLUDE_FILES (AvailabilityMacros.h  HAVE_AVAILABILITYMACROS_H)
 CHECK_INCLUDE_FILES (sys/types.h           HAVE_SYS_TYPES_H)
 CHECK_INCLUDE_FILES (sys/random.h          HAVE_SYS_RANDOM_H)
 CHECK_INCLUDE_FILES (sys/socket.h          HAVE_SYS_SOCKET_H)
+CHECK_INCLUDE_FILES (proto/bsdsocket.h     HAVE_PROTO_BSDSOCKET_H)
 CHECK_INCLUDE_FILES (sys/sockio.h          HAVE_SYS_SOCKIO_H)
 CHECK_INCLUDE_FILES (arpa/inet.h           HAVE_ARPA_INET_H)
 CHECK_INCLUDE_FILES (arpa/nameser_compat.h HAVE_ARPA_NAMESER_COMPAT_H)
@@ -368,6 +374,7 @@ CARES_EXTRAINCLUDE_IFSET (HAVE_SYS_IOCTL_H    sys/ioctl.h)
 CARES_EXTRAINCLUDE_IFSET (HAVE_SYS_RANDOM_H   sys/random.h)
 CARES_EXTRAINCLUDE_IFSET (HAVE_SYS_SELECT_H   sys/select.h)
 CARES_EXTRAINCLUDE_IFSET (HAVE_SYS_SOCKET_H   sys/socket.h)
+CARES_EXTRAINCLUDE_IFSET (HAVE_PROTO_BSDSOCKET_H proto/bsdsocket.h)
 CARES_EXTRAINCLUDE_IFSET (HAVE_SYS_SOCKIO_H	sys/sockio.h)
 CARES_EXTRAINCLUDE_IFSET (HAVE_SYS_TIME_H     sys/time.h)
 CARES_EXTRAINCLUDE_IFSET (HAVE_SYS_STAT_H     sys/stat.h)
@@ -431,7 +438,7 @@ CHECK_SYMBOL_EXISTS (SO_NONBLOCK     "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_SO_NONB
 # say clock_gettime exists, it is a weak symbol that only exists in iOS10/MacOS10.12 and will
 # cause a crash at runtime when running on older versions.  Skip finding CLOCK_MONOTONIC on older
 # OS's.
-IF ((NOT APPLE) OR IOS_V10 OR MACOS_V1012)
+IF ((NOT APPLE) OR CARES_IOS_V10 OR CARES_MACOS_V1012)
 	CHECK_SYMBOL_EXISTS (CLOCK_MONOTONIC "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_CLOCK_GETTIME_MONOTONIC)
 ENDIF ()
 
@@ -447,6 +454,8 @@ CHECK_SYMBOL_EXISTS (fcntl           "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_FCNTL)
 CHECK_SYMBOL_EXISTS (freeaddrinfo    "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_FREEADDRINFO)
 CHECK_SYMBOL_EXISTS (getaddrinfo     "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_GETADDRINFO)
 CHECK_SYMBOL_EXISTS (getenv          "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_GETENV)
+CHECK_SYMBOL_EXISTS (secure_getenv   "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_SECURE_GETENV)
+CHECK_SYMBOL_EXISTS (issetugid       "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_ISSETUGID)
 CHECK_SYMBOL_EXISTS (gethostname     "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_GETHOSTNAME)
 CHECK_SYMBOL_EXISTS (getnameinfo     "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_GETNAMEINFO)
 CHECK_SYMBOL_EXISTS (getrandom       "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_GETRANDOM)
@@ -483,13 +492,7 @@ CHECK_SYMBOL_EXISTS (send            "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_SEND)
 CHECK_SYMBOL_EXISTS (sendto          "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_SENDTO)
 CHECK_SYMBOL_EXISTS (setsockopt      "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_SETSOCKOPT)
 CHECK_SYMBOL_EXISTS (socket          "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_SOCKET)
-CHECK_SYMBOL_EXISTS (strcasecmp      "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STRCASECMP)
-CHECK_SYMBOL_EXISTS (strcmpi         "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STRCMPI)
 CHECK_SYMBOL_EXISTS (strdup          "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STRDUP)
-CHECK_SYMBOL_EXISTS (stricmp         "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STRICMP)
-CHECK_SYMBOL_EXISTS (strncasecmp     "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STRNCASECMP)
-CHECK_SYMBOL_EXISTS (strncmpi        "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STRNCMPI)
-CHECK_SYMBOL_EXISTS (strnicmp        "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STRNICMP)
 CHECK_SYMBOL_EXISTS (writev          "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_WRITEV)
 CHECK_SYMBOL_EXISTS (arc4random_buf  "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_ARC4RANDOM_BUF)
 CHECK_SYMBOL_EXISTS (stat            "${CMAKE_EXTRA_INCLUDE_FILES}" HAVE_STAT)
