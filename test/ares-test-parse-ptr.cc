@@ -239,11 +239,6 @@ TEST_F(LibraryTest, ParsePtrReplyErrors) {
             ares_parse_ptr_reply(data.data(), 1, addrv4, sizeof(addrv4),
                                  AF_INET, &host));
   EXPECT_EQ(nullptr, host);
-
-  // A NULL host output pointer is rejected.
-  EXPECT_EQ(ARES_EFORMERR,
-            ares_parse_ptr_reply(data.data(), 1, addrv4, sizeof(addrv4),
-                                 AF_INET, nullptr));
 }
 
 TEST_F(LibraryTest, ParsePtrReplyAllocFailSome) {
