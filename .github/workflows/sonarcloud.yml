@@ -9,6 +9,8 @@ on:
 #  pull_request:
 #    types: [opened, synchronize, reopened]
 
+permissions: {}
+
 concurrency:
   group: ${{ github.ref }}-sonarcloud
   cancel-in-progress: true
@@ -16,6 +18,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Exchanged for a short-lived SonarQube Cloud token
     env:
       BUILD_WRAPPER_OUT_DIR: build_wrapper_output_directory # Directory where build-wrapper output will be placed
     name: "SonarCloud: Build and analyze"
@@ -25,20 +30,23 @@ jobs:
           fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
       - name: "SonarCloud: Install Build-Wrapper"
         uses: SonarSource/sonarqube-scan-action/install-build-wrapper@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
-      - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: libgmock-dev
-          version: 1.0
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgmock-dev
       - name: Run build-wrapper
         run: |
           mkdir build
           cmake -DCARES_BUILD_TESTS=ON -S . -B build
           build-wrapper-linux-x86-64 --out-dir ${{ env.BUILD_WRAPPER_OUT_DIR }} cmake --build build/ --config Release
-      - name: "SonareCloud: Scan"
+      # Secretless analysis: exchanges the job's GitHub OIDC token for a
+      # short-lived SonarQube Cloud token, exported as SONAR_TOKEN for the scan.
+      - name: "SonarCloud: Authenticate"
+        uses: SonarSource/sonarqube-auth-action@a0aa643acde4162396015b4f12536c1b9c4aab82 # v1.1.0
+      - name: "SonarCloud: Scan"
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >
             --define "sonar.cfamily.compile-commands=${{ env.BUILD_WRAPPER_OUT_DIR }}/compile_commands.json"

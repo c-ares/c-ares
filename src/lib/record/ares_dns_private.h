@@ -64,12 +64,33 @@ ares_status_t ares_dns_rr_set_abin_own(ares_dns_rr_t          *dns_rr,
 ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, unsigned short opt,
                                       unsigned char *val, size_t val_len);
+/*! Append an EDNS option to an OPT RR, even if one with the same code is
+ *  already present: RFC 8914 section 3 lets a message carry several Extended
+ *  DNS Error options.  Takes ownership of val on success.
+ *  \param[in] dns_rr  OPT resource record
+ *  \param[in] opt     Option code
+ *  \param[in] val     Option value, may be NULL if val_len is 0
+ *  \param[in] val_len Length of val
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR on misuse */
+ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
+                                      unsigned char *val, size_t val_len);
 ares_status_t ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
                                           ares_dns_section_t sect, size_t cnt);
 ares_dns_rr_t *ares_dns_get_opt_rr(ares_dns_record_t *rec);
 const ares_dns_rr_t *ares_dns_get_opt_rr_const(const ares_dns_record_t *rec);
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
                                    unsigned int       ttl_decrement);
+
+/*! Parse only the header and the question of a DNS message, ignoring the
+ *  resource records that follow.  Used to attribute a message that
+ *  ares_dns_parse() rejects to the query it answers.
+ *
+ *  \param[in]  buf     DNS message
+ *  \param[in]  buf_len Length of the message
+ *  \param[out] dnsrec  Header and question; free with ares_dns_record_destroy()
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or the parse error */
+ares_status_t ares_dns_parse_question(const unsigned char *buf, size_t buf_len,
+                                      ares_dns_record_t **dnsrec);
 
 /*! State shared by the DNS message writers while serializing one message. */
 typedef struct {

@@ -38,6 +38,18 @@ ares_status_t ares_dns_multistring_del(ares_dns_multistring_t *strs,
                                        size_t                  idx);
 ares_status_t ares_dns_multistring_add_own(ares_dns_multistring_t *strs,
                                            unsigned char *str, size_t len);
+/*! Replace all stored strings with a single new string.  On success the old
+ *  entries are removed and strs takes ownership of str.  On failure the
+ *  existing strings and combined value are unchanged and the caller retains
+ *  ownership of str.
+ *
+ *  \param[in,out] strs Multistring object
+ *  \param[in]     str  New string buffer, ownership transferred on success
+ *  \param[in]     len  Length of new string
+ *  \return ARES_SUCCESS on success, or an error code
+ */
+ares_status_t ares_dns_multistring_replace_own(ares_dns_multistring_t *strs,
+                                               unsigned char *str, size_t len);
 size_t ares_dns_multistring_cnt(const ares_dns_multistring_t *strs);
 const unsigned char *
   ares_dns_multistring_get(const ares_dns_multistring_t *strs, size_t idx,

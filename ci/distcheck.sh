@@ -6,9 +6,15 @@ set -e -x
 OS=`uname -s || true`
 
 if [ "$OS" = "Linux" ]; then
-    # Make distribution tarball
+    # Make distribution tarball.  Configure out-of-tree so the source tree is
+    # not left with autotools-generated headers (src/lib/ares_config.h,
+    # include/ares_build.h) that later in-tree CMake builds would pick up via
+    # #include "ares_config.h" instead of their own generated config.
     autoreconf -fi
-    ./configure
+    rm -rf distbld
+    mkdir distbld
+    cd distbld
+    ../configure
     make dist VERSION=99.98.97
     # Extract distribution tarball for building
     tar xvf c-ares-99.98.97.tar.gz

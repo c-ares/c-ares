@@ -532,7 +532,9 @@ static ares_status_t ares_dns_parse_rr_opt(ares_buf_t *buf, ares_dns_rr_t *rr,
       }
     }
 
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_OPT_OPTIONS, opt, val, len);
+    /* Append rather than set: an option code may repeat, e.g. several
+     * Extended DNS Errors (RFC 8914 section 3), and each must be kept */
+    status = ares_dns_rr_add_opt_own(rr, opt, val, len);
     if (status != ARES_SUCCESS) {
       ares_free(val);
       return status;
@@ -1388,6 +1390,12 @@ static ares_status_t ares_dns_parse_rr(ares_buf_t *buf, unsigned int flags,
   type     = u16;
   raw_type = u16; /* Only used for raw rr data */
 
+  /* RFC 6891 section 6.1.1: OPT belongs only in the additional section.
+   * Keep a misplaced one as a raw record so it cannot change the RCODE. */
+  if (type == ARES_REC_TYPE_OPT && sect != ARES_SECTION_ADDITIONAL) {
+    type = ARES_REC_TYPE_RAW_RR;
+  }
+
   /* Class */
   status = ares_buf_fetch_be16(buf, &u16);
   if (status != ARES_SUCCESS) {
@@ -1476,13 +1484,39 @@ done:
   return status;
 }
 
+/* Parse the header and the question, the part of a message that
+ * ares_dns_parse_buf() and ares_dns_parse_question() have in common.  On
+ * failure the caller must destroy *dnsrec, which may have been set. */
+static ares_status_t
+  ares_dns_parse_header_qd(ares_buf_t *buf, unsigned int flags,
+                           ares_dns_record_t **dnsrec, unsigned short *ancount,
+                           unsigned short *nscount, unsigned short *arcount)
+{
+  ares_status_t  status;
+  unsigned short qdcount;
+
+  status = ares_dns_parse_header(buf, flags, dnsrec, &qdcount, ancount, nscount,
+                                 arcount);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  /* Must have exactly one question.
+   * XXX: this should be controlled by a flag in case we want to allow
+   *      multiple questions.  I think mDNS allows this */
+  if (qdcount != 1) {
+    return ARES_EBADRESP;
+  }
+
+  return ares_dns_parse_qd(buf, *dnsrec);
+}
+
 static ares_status_t ares_dns_parse_buf(ares_buf_t *buf, unsigned int flags,
                                         ares_dns_record_t **dnsrec)
 {
   ares_status_t  status;
   size_t         total_rr_count;
   const size_t   min_rr_wire_len = 11;
-  unsigned short qdcount;
   unsigned short ancount;
   unsigned short nscount;
   unsigned short arcount;
@@ -1514,32 +1548,11 @@ static ares_status_t ares_dns_parse_buf(ares_buf_t *buf, unsigned int flags,
    * +---------------------+
    */
 
-  /* Parse header */
-  status = ares_dns_parse_header(buf, flags, dnsrec, &qdcount, &ancount,
-                                 &nscount, &arcount);
+  /* Parse header and question */
+  status =
+    ares_dns_parse_header_qd(buf, flags, dnsrec, &ancount, &nscount, &arcount);
   if (status != ARES_SUCCESS) {
     goto fail;
-  }
-
-  /* Must have questions */
-  if (qdcount == 0) {
-    status = ARES_EBADRESP;
-    goto fail;
-  }
-
-  /* XXX: this should be controlled by a flag in case we want to allow
-   *      multiple questions.  I think mDNS allows this */
-  if (qdcount > 1) {
-    status = ARES_EBADRESP;
-    goto fail;
-  }
-
-  /* Parse questions */
-  for (i = 0; i < qdcount; i++) {
-    status = ares_dns_parse_qd(buf, *dnsrec);
-    if (status != ARES_SUCCESS) {
-      goto fail;
-    }
   }
 
   total_rr_count = (size_t)ancount + (size_t)nscount + (size_t)arcount;
@@ -1642,6 +1655,41 @@ ares_status_t ares_dns_parse(const unsigned char *buf, size_t buf_len,
   }
 
   status = ares_dns_parse_buf(parser, flags, dnsrec);
+  ares_buf_destroy(parser);
+
+  return status;
+}
+
+ares_status_t ares_dns_parse_question(const unsigned char *buf, size_t buf_len,
+                                      ares_dns_record_t **dnsrec)
+{
+  ares_buf_t    *parser = NULL;
+  ares_status_t  status;
+  unsigned short ancount;
+  unsigned short nscount;
+  unsigned short arcount;
+
+  if (dnsrec == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  *dnsrec = NULL;
+
+  if (buf == NULL || buf_len == 0) {
+    return ARES_EFORMERR;
+  }
+
+  parser = ares_buf_create_const(buf, buf_len);
+  if (parser == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status =
+    ares_dns_parse_header_qd(parser, 0, dnsrec, &ancount, &nscount, &arcount);
+  if (status != ARES_SUCCESS) {
+    ares_dns_record_destroy(*dnsrec);
+    *dnsrec = NULL;
+  }
   ares_buf_destroy(parser);
 
   return status;

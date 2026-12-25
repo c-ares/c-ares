@@ -154,23 +154,24 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
   }
 
   if (channel->optmask & ARES_OPT_DOMAINS) {
+    size_t ndomains  = ares_array_len(channel->domains);
     options->domains = NULL;
-    if (channel->ndomains) {
-      options->domains =
-        ares_malloc_zero_array(channel->ndomains, sizeof(char *));
+    if (ndomains) {
+      options->domains = ares_malloc_zero_array(ndomains, sizeof(char *));
       if (!options->domains) {
         return ARES_ENOMEM;
       }
 
-      for (i = 0; i < channel->ndomains; i++) {
-        options->domains[i] = ares_strdup(channel->domains[i]);
+      for (i = 0; i < ndomains; i++) {
+        options->domains[i] =
+          ares_strdup(ares_array_at_str(channel->domains, i));
         if (!options->domains[i]) {
           options->ndomains = (int)i;
           return ARES_ENOMEM;
         }
       }
     }
-    options->ndomains = (int)channel->ndomains;
+    options->ndomains = (int)ndomains;
   }
 
   if (channel->optmask & ARES_OPT_LOOKUPS) {
@@ -334,7 +335,9 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
     /* Apparently some integrations were passing -1 to tell c-ares to use
      * the default instead of just omitting the optmask */
     if (options->timeout > 0) {
-      /* Convert to milliseconds */
+      /* Convert to milliseconds.  No overflow guard on purpose: wrapping needs
+       * a timeout over ~49 days, which only the caller can set, and each try is
+       * capped at 5s unless maxtimeout is set. */
       optmask          |= ARES_OPT_TIMEOUTMS;
       channel->timeout  = (unsigned int)options->timeout * 1000;
     }
@@ -409,23 +412,22 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
     }
   }
 
-  /* Copy the domains, if given.  Keep channel->ndomains consistent so
-   * we can clean up in case of error.
-   */
+  /* Caller-supplied domains are copied as-is, including duplicates. */
   if (optmask & ARES_OPT_DOMAINS && options->ndomains > 0) {
     size_t ndomains = (size_t)options->ndomains;
     if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
       ndomains = ARES_MAX_SEARCH_DOMAINS;
     }
-    channel->domains = ares_malloc_zero_array(ndomains, sizeof(char *));
-    if (!channel->domains) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    channel->domains = ares_array_create(sizeof(char *), ares_free_str_member);
+    if (channel->domains == NULL ||
+        ares_array_set_size(channel->domains, ndomains) != ARES_SUCCESS) {
+      return ARES_ENOMEM;
     }
-    channel->ndomains = ndomains;
     for (i = 0; i < ndomains; i++) {
-      channel->domains[i] = ares_strdup(options->domains[i]);
-      if (!channel->domains[i]) {
-        return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      ares_status_t status =
+        ares_array_append_str(&channel->domains, options->domains[i]);
+      if (status != ARES_SUCCESS) {
+        return status;
       }
     }
   }

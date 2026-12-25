@@ -529,6 +529,44 @@ ares_bool_t ares_str_caseendswith(const char *str, const char *suffix)
   return ares_strcaseeq(str + str_len - suffix_len, suffix);
 }
 
+ares_bool_t ares_str_casestrip_suffix(char *str, const char *suffix)
+{
+  size_t str_len;
+  size_t suffix_len;
+
+  suffix_len = ares_strlen(suffix);
+  if (str == NULL || suffix_len == 0 || !ares_str_caseendswith(str, suffix)) {
+    return ARES_FALSE;
+  }
+
+  str_len                   = ares_strlen(str);
+  str[str_len - suffix_len] = '\0';
+  return ARES_TRUE;
+}
+
+ares_bool_t ares_str_append(char *dest, const char *src, size_t dest_size)
+{
+  size_t dest_len;
+  size_t src_len;
+
+  if (dest == NULL || dest_size == 0) {
+    return ARES_FALSE;
+  }
+
+  if (src == NULL) {
+    src = "";
+  }
+
+  dest_len = ares_strnlen(dest, dest_size);
+  src_len  = ares_strlen(src);
+  if (dest_len == dest_size || src_len >= dest_size - dest_len) {
+    return ARES_FALSE;
+  }
+
+  memcpy(dest + dest_len, src, src_len + 1);
+  return ARES_TRUE;
+}
+
 ares_bool_t ares_streq(const char *a, const char *b)
 {
   return ares_strcmp(a, b) == 0 ? ARES_TRUE : ARES_FALSE;

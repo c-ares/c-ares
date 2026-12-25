@@ -397,6 +397,66 @@ done:
   return status;
 }
 
+ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
+                                   ares_bool_t allow_bare, ares_bool_t *match)
+{
+  ares_buf_t   *wire    = NULL;
+  size_t        tld_len = ares_strlen(tld);
+  size_t        nlabels = 0;
+  unsigned char len;
+  ares_status_t status;
+
+  if (name == NULL || tld_len == 0 || match == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  *match = ARES_FALSE;
+
+  /* No valid name has a longer escaped presentation form */
+  if (ares_strlen(name) > ARES_MAX_NAME_ESCAPED_LEN) {
+    return ARES_SUCCESS;
+  }
+
+  wire = ares_buf_create();
+  if (wire == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Decode the name exactly as ares_dns_name_write() would put it on the
+   * wire.  A name it can't encode is never sent, so it isn't within any
+   * domain. */
+  status = ares_dns_name_to_wire(wire, ARES_FALSE, name);
+  if (status == ARES_EBADNAME) {
+    status = ARES_SUCCESS;
+    goto done;
+  }
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Walk the length-prefixed labels to the last one */
+  while (ares_buf_fetch_bytes(wire, &len, 1) == ARES_SUCCESS) {
+    nlabels++;
+    if (ares_buf_len(wire) == (size_t)len) {
+      if ((size_t)len == tld_len && (allow_bare || nlabels > 1) &&
+          ares_buf_begins_with_ci(wire, (const unsigned char *)tld, tld_len)) {
+        *match = ARES_TRUE;
+      }
+      break;
+    }
+    status = ares_buf_consume(wire, len);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+  }
+
+  status = ARES_SUCCESS;
+
+done:
+  ares_buf_destroy(wire);
+  return status;
+}
+
 /* Reserved characters for names that need to be escaped */
 static ares_bool_t is_reservedch(int ch)
 {
@@ -421,17 +481,20 @@ static ares_status_t ares_fetch_dnsname_into_buf(ares_buf_t *buf,
                                                  ares_buf_t *dest, size_t len,
                                                  ares_bool_t is_hostname)
 {
-  size_t               remaining_len;
-  const unsigned char *ptr = ares_buf_peek(buf, &remaining_len);
-  ares_status_t        status;
-  size_t               i;
+  ares_status_t status;
+  size_t        i;
 
-  if (buf == NULL || len == 0 || remaining_len < len) {
+  if (buf == NULL || len == 0 || ares_buf_len(buf) < len) {
     return ARES_EBADRESP;
   }
 
   for (i = 0; i < len; i++) {
-    unsigned char c = ptr[i];
+    unsigned char c = 0;
+
+    status = ares_buf_fetch_bytes(buf, &c, 1);
+    if (status != ARES_SUCCESS) {
+      goto fail; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
 
     /* Hostnames have a very specific allowed character set.  Anything outside
      * of that (non-printable and reserved included) are disallowed */
@@ -473,11 +536,11 @@ static ares_status_t ares_fetch_dnsname_into_buf(ares_buf_t *buf,
 
     status = ares_buf_append_byte(dest, c);
     if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
-  return ares_buf_consume(buf, len);
+  return ARES_SUCCESS;
 
 fail:
   return status;

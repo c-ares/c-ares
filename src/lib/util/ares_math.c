@@ -125,6 +125,14 @@ unsigned char ares_count_bits_u8(unsigned char x)
   return lookup[x];
 }
 
+unsigned char ares_count_bits_u32(unsigned int x)
+{
+  return (unsigned char)(ares_count_bits_u8((unsigned char)(x & 0xFF)) +
+                         ares_count_bits_u8((unsigned char)((x >> 8) & 0xFF)) +
+                         ares_count_bits_u8((unsigned char)((x >> 16) & 0xFF)) +
+                         ares_count_bits_u8((unsigned char)((x >> 24) & 0xFF)));
+}
+
 ares_bool_t ares_size_t_mul_overflow(size_t a, size_t b, size_t *res)
 {
   if (a > 0 && b > SIZE_MAX / a) {

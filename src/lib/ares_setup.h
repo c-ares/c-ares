@@ -47,6 +47,15 @@
 #  endif
 #endif /* HAVE_CONFIG_H */
 
+/* Have the C library check the bounds of buffers.  This is not a compiler flag
+ * because it only works, and only comes without a warning, if the compiler
+ * optimizes.  A level that the user or the compiler has set is kept.  It has to
+ * be defined before the first system header. */
+#if defined(CARES_FORTIFY_SOURCE_LEVEL) && defined(__OPTIMIZE__) && \
+  !defined(_FORTIFY_SOURCE)
+#  define _FORTIFY_SOURCE CARES_FORTIFY_SOURCE_LEVEL
+#endif
+
 /*
  * c-ares external interface definitions are also used internally,
  * and might also include required system header files to define them.

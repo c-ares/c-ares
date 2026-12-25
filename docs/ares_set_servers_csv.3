@@ -170,7 +170,9 @@ c-ares library initialization not yet performed.
 .PP
 .B ares_get_servers_csv(3)
 returns a string representing the servers configured which must be freed with
-\fBares_free_string(3)\fP.  If it returns NULL, this is an out of memory condition.
+\fBares_free_string(3)\fP.  It returns NULL if
+.IR channel
+is NULL or on an out of memory condition.
 .SH SEE ALSO
 .BR ares_set_servers (3)
 .SH AVAILABILITY

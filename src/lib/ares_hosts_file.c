@@ -891,11 +891,23 @@ static ares_bool_t ares_hosts_expired(const char              *filename,
    * size, inode, or device (builds that normalize file times, or a symlink
    * retargeted to a different filesystem).  Compare the identity only when
    * it could be read. */
-  if (ident.valid &&
-      (!hf->ident.valid || ident.mtime != hf->ident.mtime ||
-       ident.size != hf->ident.size || ident.ino != hf->ident.ino ||
-       ident.dev != hf->ident.dev)) {
+  if (ident.valid && !hf->ident.valid) {
     return ARES_TRUE;
+  }
+
+  if (ident.valid && hf->ident.valid) {
+    /* Both identities are known, so any change in them means the file was
+     * replaced.  With the identity unchanged, the only edit it can miss is
+     * one made in the same second as the parse that kept the size and
+     * inode, so re-read only then.  Testing for equality rather than "mtime
+     * is not older than the parse" keeps a file dated in the future (clock
+     * skew, a device booted before its clock was set, preserved timestamps)
+     * from being re-read on every lookup. */
+    if (ident.mtime != hf->ident.mtime || ident.size != hf->ident.size ||
+        ident.ino != hf->ident.ino || ident.dev != hf->ident.dev) {
+      return ARES_TRUE;
+    }
+    return (hf->ts == ident.mtime) ? ARES_TRUE : ARES_FALSE;
   }
 
   /* Expire every 60s if we can't get a time */
@@ -938,17 +950,42 @@ static ares_status_t ares_hosts_path(const ares_channel_t *channel,
   if (!path_hosts) {
 #if defined(USE_WINSOCK)
     char  PATH_HOSTS[MAX_PATH] = "";
-    char  tmp[MAX_PATH];
+    char  tmp[MAX_PATH]        = "";
     HKEY  hkeyHosts;
-    DWORD dwLength = sizeof(tmp);
+    DWORD dwLength = sizeof(tmp) - 1;
+    DWORD dwExpanded;
+    LONG  lres;
+    DWORD dwType;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, WIN_NS_NT_KEY, 0, KEY_READ,
                       &hkeyHosts) != ERROR_SUCCESS) {
       return ARES_ENOTFOUND;
     }
-    RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, NULL, (LPBYTE)tmp,
-                     &dwLength);
-    ExpandEnvironmentStringsA(tmp, PATH_HOSTS, MAX_PATH);
+
+    /* The Tcpip parameters key is present on any normal system but the
+     * DatabasePath value under it does not have to be, and a value too long
+     * for the buffer comes back as ERROR_MORE_DATA having written an
+     * unspecified amount.  In either case tmp is not a string on return, so
+     * the result has to be checked before anything reads it.  A byte is also
+     * held back from the length and tmp starts out zeroed because
+     * RegQueryValueExA() is not documented to NUL terminate a REG_SZ or
+     * REG_EXPAND_SZ value.  The value is used as a string, so it also has to
+     * be one, REG_SZ or REG_EXPAND_SZ, and not empty, which would otherwise
+     * end up opening \hosts at the root of the current drive. */
+    lres = RegQueryValueExA(hkeyHosts, DATABASEPATH, NULL, &dwType, (LPBYTE)tmp,
+                            &dwLength);
     RegCloseKey(hkeyHosts);
+    if (lres != ERROR_SUCCESS ||
+        (dwType != REG_SZ && dwType != REG_EXPAND_SZ) || tmp[0] == '\0') {
+      return ARES_ENOTFOUND;
+    }
+
+    /* Zero is failure, and anything larger than the buffer is the size that
+     * would have been needed, so neither wrote a usable path. */
+    dwExpanded = ExpandEnvironmentStringsA(tmp, PATH_HOSTS, MAX_PATH);
+    if (dwExpanded == 0 || dwExpanded > (DWORD)MAX_PATH) {
+      return ARES_ENOTFOUND;
+    }
+
     if (strlen(PATH_HOSTS) + strlen(WIN_PATH_HOSTS) >= MAX_PATH) {
       return ARES_ENOTFOUND;
     }
@@ -1057,6 +1094,7 @@ static ares_status_t
 {
   struct ares_addrinfo_cname *cname       = NULL;
   struct ares_addrinfo_cname *cnames      = NULL;
+  struct ares_addrinfo_cname *cnametail   = NULL;
   const char                 *primaryhost = ares_llist_first_val(entry->hosts);
   ares_llist_node_t          *node;
   ares_status_t               status;
@@ -1075,7 +1113,7 @@ static ares_status_t
       break; /* LCOV_EXCL_LINE: FallbackCode */
     }
 
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1098,7 +1136,7 @@ static ares_status_t
 
   /* No entries, add only primary */
   if (cnames == NULL) {
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1131,6 +1169,7 @@ ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,
   ares_status_t               status  = ARES_ENOTFOUND;
   struct ares_addrinfo_cname *cnames  = NULL;
   struct ares_addrinfo_node  *ainodes = NULL;
+  struct ares_addrinfo_node  *aitail  = NULL;
   ares_llist_node_t          *node;
 
   switch (family) {
@@ -1166,7 +1205,7 @@ ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,
       continue;
     }
 
-    status = ares_append_ai_node(addr.family, port, 0, ptr, &ainodes);
+    status = ares_append_ai_node(addr.family, port, 0, ptr, &ainodes, &aitail);
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
     }

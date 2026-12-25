@@ -108,6 +108,12 @@ done:
   return status;
 }
 
+ares_bool_t ares_channel_refuses_silently(const ares_channel_t *channel)
+{
+  return (!channel->sys_up && channel->in_shutdown_refusal) ? ARES_TRUE
+                                                            : ARES_FALSE;
+}
+
 ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_send_flags_t        flags,
                                const ares_dns_record_t *dnsrec,
@@ -132,7 +138,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
    * whose callback starts a replacement lookup on every invocation would
    * otherwise re-enter here from within the callback without bound and
    * exhaust the stack.  At that depth it is already past the contract
-   * ares_destroy(3) documents. */
+   * ares_destroy(3) documents.  Public lookup functions that allocate state for
+   * a request check ares_channel_refuses_silently() first, as nothing would
+   * release it after a silent refusal. */
   if (!channel->sys_up) {
     if (!channel->in_shutdown_refusal) {
       channel->in_shutdown_refusal = ARES_TRUE;
@@ -336,6 +344,7 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
 {
   ares_dns_record_t *dnsrec = NULL;
   ares_status_t      status;
+  ares_bool_t        refused;
   void              *carg = NULL;
 
   if (channel == NULL) {
@@ -345,6 +354,13 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
   /* Verify that the query is at least long enough to hold the header. */
   if (qlen < HFIXEDSZ || qlen >= (1 << 16)) {
     callback(arg, ARES_EBADQUERY, 0, NULL, 0);
+    return;
+  }
+
+  ares_channel_lock(channel);
+  refused = ares_channel_refuses_silently(channel);
+  ares_channel_unlock(channel);
+  if (refused) {
     return;
   }
 

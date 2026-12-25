@@ -409,6 +409,223 @@ TEST_F(LibraryTest, ParseSingleOpt) {
   ares_dns_record_destroy(dnsrec);
 }
 
+// RFC 8914 section 3: a message may carry several Extended DNS Error options,
+// and the receiver must accept them.  Each occurrence is kept, in order.
+TEST_F(LibraryTest, ParseOptRepeatedOption)
+{
+  DNSOptRR *optrr = new DNSOptRR(0, 0, 0, 1232, {}, {}, false);
+  /* INFO-CODE 3 Stale Answer, an empty name server identifier option, then
+   * INFO-CODE 22 No Reachable Authority */
+  optrr->opts_.push_back({
+    ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+    { 0x00, 0x03 }
+  });
+  optrr->opts_.push_back({ ARES_OPT_PARAM_NSID, {} });
+  optrr->opts_.push_back({
+    ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+    { 0x00, 0x16 }
+  });
+
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_additional(optrr);
+  std::vector<byte>  data = pkt.data();
+
+  ares_dns_record_t *dnsrec = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(data.data(), data.size(), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+
+  /* Writing the record back reproduces the message */
+  unsigned char *buf    = NULL;
+  size_t         buflen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(data, std::vector<byte>(buf, buf + buflen));
+  ares_free_string(buf);
+
+  ares_dns_record_t *dup = ares_dns_record_duplicate(dnsrec);
+  ASSERT_NE(nullptr, dup);
+
+  for (ares_dns_record_t *rec : { dnsrec, dup }) {
+    ares_dns_rr_t *rr = ares_dns_record_rr_get(rec, ARES_SECTION_ADDITIONAL, 0);
+    ASSERT_NE(nullptr, rr);
+    ASSERT_EQ((size_t)3, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+
+    const unsigned char *val     = NULL;
+    size_t               val_len = 0;
+    EXPECT_EQ(ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+              ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &val, &val_len));
+    ASSERT_EQ((size_t)2, val_len);
+    EXPECT_EQ(3, val[1]);
+    EXPECT_EQ(ARES_OPT_PARAM_NSID,
+              ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 1, &val, &val_len));
+    EXPECT_EQ((size_t)0, val_len);
+    EXPECT_EQ(ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+              ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 2, &val, &val_len));
+    ASSERT_EQ((size_t)2, val_len);
+    EXPECT_EQ(22, val[1]);
+
+    /* Lookups by id see the first occurrence (RFC 7873 section 5.3) */
+    EXPECT_TRUE(ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS,
+                                         ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+                                         &val, &val_len));
+    ASSERT_EQ((size_t)2, val_len);
+    EXPECT_EQ(3, val[1]);
+  }
+
+  /* Setting the option leaves it once, in the place of the first occurrence,
+   * with the new value; the other option stays */
+  ares_dns_rr_t *rr =
+    ares_dns_record_rr_get(dnsrec, ARES_SECTION_ADDITIONAL, 0);
+  const unsigned char ede_prohibited[] = { 0x00, 0x12 };
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS,
+                                ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+                                ede_prohibited, sizeof(ede_prohibited)));
+  EXPECT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  const unsigned char *val     = NULL;
+  size_t               val_len = 0;
+  EXPECT_EQ(ARES_OPT_PARAM_EXTENDED_DNS_ERROR,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &val, &val_len));
+  ASSERT_EQ((size_t)2, val_len);
+  EXPECT_EQ(18, val[1]);
+  EXPECT_EQ(ARES_OPT_PARAM_NSID,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 1, &val, &val_len));
+
+  /* Deleting the option removes every occurrence; the other option stays */
+  rr = ares_dns_record_rr_get(dup, ARES_SECTION_ADDITIONAL, 0);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_del_opt_byid(rr, ARES_RR_OPT_OPTIONS,
+                                     ARES_OPT_PARAM_EXTENDED_DNS_ERROR));
+  EXPECT_EQ((size_t)1, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ(ARES_OPT_PARAM_NSID,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &val, &val_len));
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_dns_rr_del_opt_byid(rr, ARES_RR_OPT_OPTIONS,
+                                     ARES_OPT_PARAM_EXTENDED_DNS_ERROR));
+
+  ares_dns_record_destroy(dup);
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, ParseOptInAnswerAsRaw)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSOptRR(1, 0, 0, 1280, {}, {}, false));
+  std::vector<byte>  data = pkt.data();
+
+  ares_dns_record_t *dnsrec = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(data.data(), data.size(), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  EXPECT_EQ(ARES_RCODE_NOERROR, ares_dns_record_get_rcode(dnsrec));
+  ASSERT_EQ((size_t)1, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+
+  const ares_dns_rr_t *rr =
+    ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_REC_TYPE_RAW_RR, ares_dns_rr_get_type(rr));
+  EXPECT_EQ(41, ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE));
+
+  unsigned char *buf    = NULL;
+  size_t         buflen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+
+  ares_dns_record_t *reparsed = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(buf, buflen, 0, &reparsed));
+  ASSERT_NE(nullptr, reparsed);
+  EXPECT_EQ(ARES_RCODE_NOERROR, ares_dns_record_get_rcode(reparsed));
+
+  ares_dns_record_destroy(reparsed);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
+TEST_F(LibraryTest, ParseOptInAuthorityAsRaw)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_auth(new DNSOptRR(1, 0, 0, 1280, {}, {}, false));
+  std::vector<byte>  data = pkt.data();
+
+  ares_dns_record_t *dnsrec = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(data.data(), data.size(), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  EXPECT_EQ(ARES_RCODE_NOERROR, ares_dns_record_get_rcode(dnsrec));
+  ASSERT_EQ((size_t)1, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_AUTHORITY));
+
+  const ares_dns_rr_t *rr =
+    ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_AUTHORITY, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_REC_TYPE_RAW_RR, ares_dns_rr_get_type(rr));
+  EXPECT_EQ(41, ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE));
+
+  unsigned char *buf    = NULL;
+  size_t         buflen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+
+  ares_dns_record_t *reparsed = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(buf, buflen, 0, &reparsed));
+  ASSERT_NE(nullptr, reparsed);
+  EXPECT_EQ(ARES_RCODE_NOERROR, ares_dns_record_get_rcode(reparsed));
+
+  ares_dns_record_destroy(reparsed);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
+// RFC 1035 section 3.2.1: ANY is a query-only wildcard.  A type 255 resource
+// record in a response is not a response RR type c-ares decodes, so it is
+// preserved as a raw record and written back unchanged instead of making the
+// whole response unparseable.
+TEST_F(LibraryTest, ParseAnyRecordAsRaw)
+{
+  const std::vector<byte> data = {
+    0x12, 0x34,                                // ID
+    0x81, 0x80,                                // QR=1, RD=1, RA=1
+    0x00, 0x01,                                // QDCOUNT=1
+    0x00, 0x01,                                // ANCOUNT=1
+    0x00, 0x00,                                // NSCOUNT=0
+    0x00, 0x00,                                // ARCOUNT=0
+    0x07, 'e',  'x',  'a',  'm',  'p',  'l',  'e',
+    0x03, 'c',  'o',  'm',  0x00, 0x00, 0x01,  // QTYPE=A
+    0x00, 0x01,                                // QCLASS=IN
+    0xc0, 0x0c,              // Answer name pointer to example.com
+    0x00, 0xff,              // TYPE=ANY (255)
+    0x00, 0x01,              // CLASS=IN
+    0x00, 0x00, 0x01, 0x2c,  // TTL=300
+    0x00, 0x02,              // RDLENGTH=2
+    0xde, 0xad               // RDATA
+  };
+
+  ares_dns_record_t *dnsrec = NULL;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(data.data(), data.size(), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  ASSERT_EQ((size_t)1, ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER));
+
+  const ares_dns_rr_t *rr =
+    ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, rr);
+  EXPECT_EQ(ARES_REC_TYPE_RAW_RR, ares_dns_rr_get_type(rr));
+  EXPECT_EQ(255, ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE));
+
+  unsigned char *buf    = NULL;
+  size_t         buflen = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(data, std::vector<byte>(buf, buf + buflen));
+
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
 // RFC 6891 6.1.1: more than one OPT record in a message is a format error.
 TEST_F(LibraryTest, ParseMultipleOptRejected) {
   DNSPacket pkt;

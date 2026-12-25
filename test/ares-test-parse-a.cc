@@ -507,5 +507,89 @@ TEST_F(LibraryTest, ParseAReplyAllocFail) {
   }
 }
 
+// Six addresses and five aliases make both hostent lists grow, and only three
+// of the addresses fit into the caller's array.
+TEST_F(LibraryTest, ParseAReplyMany) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSCnameRR("example.com", 300, "c1.example.com"))
+    .add_answer(new DNSCnameRR("c1.example.com", 300, "c2.example.com"))
+    .add_answer(new DNSCnameRR("c2.example.com", 300, "c3.example.com"))
+    .add_answer(new DNSCnameRR("c3.example.com", 300, "c4.example.com"))
+    .add_answer(new DNSCnameRR("c4.example.com", 200, "c5.example.com"))
+    .add_answer(new DNSARR("c5.example.com", 100, {0x02, 0x03, 0x04, 0x01}))
+    .add_answer(new DNSARR("c5.example.com", 500, {0x02, 0x03, 0x04, 0x02}))
+    .add_answer(new DNSARR("c5.example.com", 100, {0x02, 0x03, 0x04, 0x03}))
+    .add_answer(new DNSARR("c5.example.com", 100, {0x02, 0x03, 0x04, 0x04}))
+    .add_answer(new DNSARR("c5.example.com", 100, {0x02, 0x03, 0x04, 0x05}))
+    .add_answer(new DNSARR("c5.example.com", 100, {0x02, 0x03, 0x04, 0x06}));
+  std::vector<byte> data = pkt.data();
+  struct hostent *host = nullptr;
+  struct ares_addrttl info[4];
+  int count = 3;
+
+  memset(info, 0xff, sizeof(info));
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                             &host, info, &count));
+  ASSERT_NE(nullptr, host);
+  std::stringstream ss;
+  ss << HostEnt(host);
+  EXPECT_EQ("{'c5.example.com' aliases=[example.com, c1.example.com, "
+            "c2.example.com, c3.example.com, c4.example.com] "
+            "addrs=[2.3.4.1, 2.3.4.2, 2.3.4.3, 2.3.4.4, 2.3.4.5, 2.3.4.6]}",
+            ss.str());
+  ASSERT_EQ(3, count);
+  EXPECT_EQ("2.3.4.1", AddressToString(&info[0].ipaddr, 4));
+  EXPECT_EQ(100, info[0].ttl);
+  EXPECT_EQ("2.3.4.2", AddressToString(&info[1].ipaddr, 4));
+  EXPECT_EQ(200, info[1].ttl);  // Limited by the CNAME
+  EXPECT_EQ("2.3.4.3", AddressToString(&info[2].ipaddr, 4));
+  EXPECT_EQ(100, info[2].ttl);
+  // Past the requested count
+  EXPECT_EQ(-1, info[3].ttl);
+  EXPECT_EQ("255.255.255.255", AddressToString(&info[3].ipaddr, 4));
+  ares_free_hostent(host);
+}
+
+TEST_F(LibraryTest, ParseAReplyAllocFailMany) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSCnameRR("example.com", 300, "c.example.com"));
+  for (byte ii = 1; ii <= 5; ii++) {
+    pkt.add_answer(new DNSARR("c.example.com", 100, {0x02, 0x03, 0x04, ii}));
+  }
+  std::vector<byte> data = pkt.data();
+  bool succeeded = false;
+
+  for (int ii = 1; ii <= 64; ii++) {
+    struct hostent *host = nullptr;
+    struct ares_addrttl info[5];
+    int count = 5;
+
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_parse_a_reply(data.data(), (int)data.size(), &host, info,
+                                &count);
+    if (rc == ARES_ENOMEM) {
+      EXPECT_EQ(nullptr, host) << ii;
+      EXPECT_EQ(0, count) << ii;
+      continue;
+    }
+    EXPECT_EQ(ARES_SUCCESS, rc) << ii;
+    ASSERT_NE(nullptr, host) << ii;
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'c.example.com' aliases=[example.com] "
+              "addrs=[2.3.4.1, 2.3.4.2, 2.3.4.3, 2.3.4.4, 2.3.4.5]}",
+              ss.str()) << ii;
+    EXPECT_EQ(5, count) << ii;
+    ares_free_hostent(host);
+    succeeded = true;
+  }
+  EXPECT_TRUE(succeeded);
+}
+
 }  // namespace test
 }  // namespace ares
