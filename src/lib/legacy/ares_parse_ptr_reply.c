@@ -209,6 +209,12 @@ int ares_parse_ptr_reply(const unsigned char *abuf, int alen_int,
   ares_dns_record_t *dnsrec = NULL;
   ares_status_t      status;
 
+  if (host == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  *host = NULL;
+
   if (alen_int < 0) {
     return ARES_EBADRESP;
   }
