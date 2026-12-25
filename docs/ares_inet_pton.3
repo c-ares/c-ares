@@ -38,7 +38,8 @@ It returns 1 if the address was valid for the specified address family, or 0
 if the address was not parseable in the specified address family, or -1 if
 the address family is not supported (in which case errno will have been set
 to EAFNOSUPPORT) or memory could not be allocated (in which case errno will
-have been set to ENOMEM).
+have been set to ENOMEM).  On Windows the error is reported by
+WSAGetLastError(), as WSAEAFNOSUPPORT or WSA_NOT_ENOUGH_MEMORY.
 
 .SH SEE ALSO
 .BR ares_init (3),

@@ -4023,6 +4023,28 @@ TEST_F(LibraryTest, HostsAddrInfoOneFamily)
   ares_destroy(channel);
 }
 
+// A directory can't be read as a hosts file, but that is not out of memory
+TEST_F(LibraryTest, HostsPathIsDirectory)
+{
+  ares_channel_t            *channel = nullptr;
+  struct ares_options        opts;
+  struct ares_addrinfo_hints hints;
+  AddrInfoResult             result;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = const_cast<char *>(".");
+  opts.lookups    = const_cast<char *>("f");
+  EXPECT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
+  memset(&hints, 0, sizeof(hints));
+  ares_getaddrinfo(channel, "example.com", nullptr, &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_NE(ARES_ENOMEM, result.status_);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, FreeCorruptData) {
   // ares_free_data(p) expects that there is a type field and a marker
   // field in the memory before p.  Feed it incorrect versions of each.
@@ -7347,12 +7369,13 @@ TEST_F(LibraryTest, BufFetchNumDec)
   };
 
   for (const auto &c : cases) {
-    ares_buf_t *buf = ares_buf_create();
-    size_t      num = 12345;
-
     if (sizeof(size_t) < 8 && std::string(c.in).size() >= 20) {
       continue;
     }
+
+    ares_buf_t *buf = ares_buf_create();
+    size_t      num = 12345;
+
     EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, c.in));
     EXPECT_EQ(c.status, ares_buf_fetch_num_dec(buf, c.max, &num)) << c.in;
     EXPECT_EQ(c.status == ARES_SUCCESS ? c.num : (size_t)12345, num) << c.in;
