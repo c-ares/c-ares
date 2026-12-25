@@ -1716,14 +1716,96 @@ ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
   return ARES_SUCCESS;
 }
 
+/* Append the low cnt hex digits of val, least significant first, each followed
+ * by a dot. */
+static ares_status_t ares_dns_ptr_append_nibbles(ares_buf_t   *buf,
+                                                 unsigned long val, size_t cnt)
+{
+  for (; cnt > 0; cnt--) {
+    unsigned char digit = (unsigned char)(val & 0xF);
+    ares_status_t status;
+
+    status = ares_buf_append_byte(
+      buf, (unsigned char)(digit < 10 ? '0' + digit : 'a' + (digit - 10)));
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    status = ares_buf_append_byte(buf, '.');
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    val >>= 4;
+  }
+
+  return ARES_SUCCESS;
+}
+
+/* RFC 1035 3.5: the address octets in decimal, last octet first, under
+ * in-addr.arpa. */
+static ares_status_t ares_dns_ptr_append_ipv4(ares_buf_t           *buf,
+                                              const struct in_addr *addr4)
+{
+  unsigned long val = ntohl(addr4->s_addr);
+  size_t        i;
+
+  for (i = 0; i < 4; i++) {
+    ares_status_t status;
+
+    status = ares_buf_append_num_dec(buf, (size_t)(val & 0xFF), 0);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    status = ares_buf_append_byte(buf, '.');
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    val >>= 8;
+  }
+
+  return ares_buf_append_str(buf, "in-addr.arpa");
+}
+
+/* RFC 3596 2.5: the address nibbles in hex, last nibble first, under
+ * ip6.arpa. */
+static ares_status_t ares_dns_ptr_append_ipv6(ares_buf_t                 *buf,
+                                              const struct ares_in6_addr *addr6)
+{
+  struct {
+    unsigned int w0;
+    unsigned int w1;
+    unsigned int w2;
+    unsigned int w3;
+  } words;
+
+  ares_status_t status;
+
+  memcpy(&words, addr6, sizeof(words));
+
+  status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w3), 8);
+  if (status == ARES_SUCCESS) {
+    status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w2), 8);
+  }
+  if (status == ARES_SUCCESS) {
+    status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w1), 8);
+  }
+  if (status == ARES_SUCCESS) {
+    status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w0), 8);
+  }
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  return ares_buf_append_str(buf, "ip6.arpa");
+}
+
 char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
 {
-  ares_buf_t                *buf     = NULL;
-  const unsigned char       *ptr     = NULL;
-  size_t                     ptr_len = 0;
-  size_t                     i;
-  ares_status_t              status;
-  static const unsigned char hexbytes[] = "0123456789abcdef";
+  ares_buf_t   *buf = NULL;
+  ares_status_t status;
 
   if (addr->family != AF_INET && addr->family != AF_INET6) {
     goto fail;
@@ -1735,47 +1817,9 @@ char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
   }
 
   if (addr->family == AF_INET) {
-    ptr     = (const unsigned char *)&addr->addr.addr4;
-    ptr_len = 4;
+    status = ares_dns_ptr_append_ipv4(buf, &addr->addr.addr4);
   } else {
-    ptr     = (const unsigned char *)&addr->addr.addr6;
-    ptr_len = 16;
-  }
-
-  for (i = ptr_len; i > 0; i--) {
-    if (addr->family == AF_INET) {
-      status = ares_buf_append_num_dec(buf, (size_t)ptr[i - 1], 0);
-    } else {
-      unsigned char c;
-
-      c      = ptr[i - 1] & 0xF;
-      status = ares_buf_append_byte(buf, hexbytes[c]);
-      if (status != ARES_SUCCESS) {
-        goto fail;
-      }
-
-      status = ares_buf_append_byte(buf, '.');
-      if (status != ARES_SUCCESS) {
-        goto fail;
-      }
-
-      c      = (ptr[i - 1] >> 4) & 0xF;
-      status = ares_buf_append_byte(buf, hexbytes[c]);
-    }
-    if (status != ARES_SUCCESS) {
-      goto fail;
-    }
-
-    status = ares_buf_append_byte(buf, '.');
-    if (status != ARES_SUCCESS) {
-      goto fail;
-    }
-  }
-
-  if (addr->family == AF_INET) {
-    status = ares_buf_append(buf, (const unsigned char *)"in-addr.arpa", 12);
-  } else {
-    status = ares_buf_append(buf, (const unsigned char *)"ip6.arpa", 8);
+    status = ares_dns_ptr_append_ipv6(buf, &addr->addr.addr6);
   }
   if (status != ARES_SUCCESS) {
     goto fail;

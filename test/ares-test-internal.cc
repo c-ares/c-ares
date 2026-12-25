@@ -7450,6 +7450,82 @@ TEST_F(LibraryTest, RawRrTypeTostrFromstrRoundtrip) {
   EXPECT_EQ(ARES_REC_TYPE_RAW_RR, qtype);
 }
 
+TEST_F(LibraryTest, DnsAddrToPtr) {
+  static const struct {
+    int         family;
+    const char *addr;
+    const char *expect;
+  } tests[] = {
+    { AF_INET,  "192.0.2.1",       "1.2.0.192.in-addr.arpa"       },
+    { AF_INET,  "0.0.0.0",         "0.0.0.0.in-addr.arpa"         },
+    { AF_INET,  "255.254.10.9",    "9.10.254.255.in-addr.arpa"    },
+    { AF_INET,  "255.255.255.255", "255.255.255.255.in-addr.arpa" },
+    { AF_INET6, "::",
+      "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0."
+      "ip6.arpa" },
+    // Every byte differs, and every hex digit is used in both positions
+    { AF_INET6, "0123:4567:89ab:cdef:fedc:ba98:7654:3210",
+      "0.1.2.3.4.5.6.7.8.9.a.b.c.d.e.f.f.e.d.c.b.a.9.8.7.6.5.4.3.2.1.0."
+      "ip6.arpa" },
+    // RFC 3596 2.5 example
+    { AF_INET6, "4321:0:1:2:3:4:567:89ab",
+      "b.a.9.8.7.6.5.0.4.0.0.0.3.0.0.0.2.0.0.0.1.0.0.0.0.0.0.0.1.2.3.4."
+      "ip6.arpa" }
+  };
+  struct ares_addr addr;
+
+  for (const auto &t : tests) {
+    memset(&addr, 0, sizeof(addr));
+    addr.family = t.family;
+    ASSERT_EQ(1, ares_inet_pton(t.family, t.addr, &addr.addr)) << t.addr;
+    char *ptr = ares_dns_addr_to_ptr(&addr);
+    EXPECT_STREQ(t.expect, ptr) << t.addr;
+    ares_free(ptr);
+  }
+
+  memset(&addr, 0, sizeof(addr));
+  addr.family = AF_UNSPEC;
+  EXPECT_EQ(nullptr, ares_dns_addr_to_ptr(&addr));
+}
+
+#ifndef CARES_SYMBOL_HIDING
+// RFC 1035 5.1: a byte that isn't printable is presented as \DDD, always three
+// decimal digits, and that must parse back to the same byte.
+TEST_F(LibraryTest, DnsNameEscapeNonPrintable) {
+  for (unsigned int c = 0; c < 256; c++) {
+    if (c >= 0x20 && c <= 0x7e) {
+      continue;
+    }
+
+    const unsigned char wire[] = { 3, 'a', (unsigned char)c, 'b', 0 };
+    char                expect[16];
+    char               *name = NULL;
+    ares_buf_t         *buf  = ares_buf_create_const(wire, sizeof(wire));
+
+    ASSERT_NE(nullptr, buf);
+    snprintf(expect, sizeof(expect), "a\\%03ub", c);
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_name_parse(buf, &name, ARES_FALSE, ARES_FALSE))
+      << c;
+    EXPECT_STREQ(expect, name);
+    ares_buf_destroy(buf);
+
+    if (name == NULL) {
+      continue;
+    }
+
+    buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_name_write(buf, NULL, ARES_FALSE, name));
+    size_t               len  = 0;
+    const unsigned char *data = ares_buf_peek(buf, &len);
+    ASSERT_EQ(sizeof(wire), len) << c;
+    EXPECT_EQ(0, memcmp(wire, data, len)) << c;
+    ares_buf_destroy(buf);
+    ares_free_string(name);
+  }
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
 TEST_F(LibraryTest, BufReplaceNullBuf) {
   EXPECT_EQ(ARES_EFORMERR,
             ares_buf_replace(NULL,
