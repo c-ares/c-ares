@@ -35,6 +35,11 @@ ninja -C build
 ```
 
 - Always filter tests (full suite is slow; `-*Live*` skips network).
+- Warnings as errors: `-DCARES_WERROR=ON`, never `-Werror` in
+  `CFLAGS`/`CMAKE_C_FLAGS` (breaks CMake feature detection).
+- Tests don't fail on leaks.  For memory-ownership changes run them
+  under ASAN or valgrind (Linux), or `leaks --atExit --` on a
+  non-ASAN build (macOS; Apple's ASAN has no leak detection).
 - Both CMake and autotools must keep working; add new files to
   `src/lib/Makefile.inc`.
 - CI is wide: -Werror on modern toolchains, ASAN/UBSAN/valgrind/
@@ -47,7 +52,8 @@ ninja -C build
   headers after, in `#ifdef HAVE_*` guards.
 - Memory: `ares_malloc/ares_malloc_zero/ares_realloc_zero/ares_free/
   ares_strdup` only.  Multiplied allocation sizes must be
-  overflow-checked (`ares_malloc_zero_array`, `ares_realloc_zero_array`,
+  overflow-checked (`ares_malloc_array`, `ares_realloc_array`,
+  `ares_malloc_zero_array`, `ares_realloc_zero_array`, or
   `ares_size_t_mul_overflow`).  Never `malloc(0)`.
 - Errors: return `ares_status_t`; single-exit `goto done` cleanup.
 - Strings/ctype: `ares_str.h` helpers (`ares_streq`, `ares_strcaseeq`,
@@ -73,7 +79,7 @@ ninja -C build
 | Need | Use | Never |
 |---|---|---|
 | Parse/build wire or text data | `ares_buf` (fetch/consume/tag/split/append) | pointer-walking, manual length checks |
-| Strings | `ares_str.h`, `ares_strsplit` | libc `str*`/`strtok`/`atoi` |
+| Strings | `ares_str.h`, `ares_array_strsplit` | libc `str*`/`strtok`/`atoi` |
 | Dynamic array | `ares_array` | `realloc`-grown arrays |
 | List/queue | `ares_llist` | hand-rolled lists |
 | Sorted collection | `ares_slist` (skip list) | sorted-insert loops |

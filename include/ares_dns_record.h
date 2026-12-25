@@ -356,7 +356,7 @@ typedef enum {
   ARES_RR_URI_PRIORITY = (ARES_REC_TYPE_URI * 100) + 1,
   /*! URI Record. Weight. Datatype: U16 */
   ARES_RR_URI_WEIGHT = (ARES_REC_TYPE_URI * 100) + 2,
-  /*! URI Record. Target domain. Datatype: NAME */
+  /*! URI Record. Target URI. Datatype: STR */
   ARES_RR_URI_TARGET = (ARES_REC_TYPE_URI * 100) + 3,
   /*! CAA Record. Critical flag. Datatype: U8 */
   ARES_RR_CAA_CRITICAL = (ARES_REC_TYPE_CAA * 100) + 1,
@@ -1094,7 +1094,8 @@ CARES_EXTERN ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t       *dns_rr,
                                                const unsigned char *val,
                                                size_t               val_len);
 
-/*! Delete the option for the RR by id
+/*! Delete the option for the RR by id.  Every occurrence of the option is
+ *  removed.
  *
  *  \param[in] dns_rr   Pointer to resource record
  *  \param[in] key      DNS Resource Record Key
@@ -1232,7 +1233,8 @@ CARES_EXTERN unsigned short
   ares_dns_rr_get_opt(const ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
                       size_t idx, const unsigned char **val, size_t *val_len);
 
-/*! Retrieve the option for the RR by the option key/id.
+/*! Retrieve the option for the RR by the option key/id.  If the option
+ *  appears more than once, the first occurrence is returned.
  *
  *  \param[in]  dns_rr  Pointer to resource record
  *  \param[in]  key     DNS Resource Record Key

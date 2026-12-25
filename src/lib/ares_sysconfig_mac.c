@@ -153,8 +153,8 @@ static ares_bool_t search_is_duplicate(const ares_sysconfig_t *sysconfig,
                                        const char             *name)
 {
   size_t i;
-  for (i = 0; i < sysconfig->ndomains; i++) {
-    if (ares_strcaseeq(sysconfig->domains[i], name)) {
+  for (i = 0; i < ares_array_len(sysconfig->domains); i++) {
+    if (ares_strcaseeq(ares_array_at_str(sysconfig->domains, i), name)) {
       return ARES_TRUE;
     }
   }
@@ -203,30 +203,17 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
   port = resolver->port;
 
   /* Append search list */
-  if (resolver->n_search > 0) {
-    char **new_domains = ares_realloc_zero(
-      sysconfig->domains, sizeof(*sysconfig->domains) * sysconfig->ndomains,
-      sizeof(*sysconfig->domains) *
-        (sysconfig->ndomains + (size_t)resolver->n_search));
-    if (new_domains == NULL) {
-      return ARES_ENOMEM;
+  for (i = 0; i < resolver->n_search; i++) {
+    const char *search;
+    /* UBSAN: copy pointer using memcpy due to misalignment */
+    memcpy(&search, resolver->search + i, sizeof(search));
+
+    if (search_is_duplicate(sysconfig, search)) {
+      continue;
     }
-    sysconfig->domains = new_domains;
-
-    for (i = 0; i < resolver->n_search; i++) {
-      const char *search;
-      /* UBSAN: copy pointer using memcpy due to misalignment */
-      memcpy(&search, resolver->search + i, sizeof(search));
-
-      /* Skip duplicates */
-      if (search_is_duplicate(sysconfig, search)) {
-        continue;
-      }
-      sysconfig->domains[sysconfig->ndomains] = ares_strdup(search);
-      if (sysconfig->domains[sysconfig->ndomains] == NULL) {
-        return ARES_ENOMEM;
-      }
-      sysconfig->ndomains++;
+    status = ares_array_append_str(&sysconfig->domains, search);
+    if (status != ARES_SUCCESS) {
+      return status;
     }
   }
 

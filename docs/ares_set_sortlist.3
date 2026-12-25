@@ -29,6 +29,8 @@ This function replaces any potentially previously configured address
 sortlist with the ones given in the configuration string. It also
 overrides the sortlist set in
 .B resolv.conf(5).
+A string with no entries, such as an empty string, leaves the channel with
+no sortlist.
 Note that this function does not affect the order of results from
 \fBares_getaddrinfo(3)\fP.
 

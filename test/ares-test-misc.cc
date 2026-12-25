@@ -26,6 +26,10 @@
 #include "ares-test.h"
 #include "dns-proto.h"
 
+#ifdef HAVE_NETDB_H
+#  include <netdb.h>
+#endif
+
 #include <set>
 #include <sstream>
 #include <string>
@@ -50,6 +54,7 @@ TEST_F(DefaultChannelTest, GetServersFailures) {
   SetAllocFail(2);
   EXPECT_EQ(ARES_ENOMEM, ares_get_servers(channel_, &servers));
   EXPECT_EQ(ARES_ENODATA, ares_get_servers(nullptr, &servers));
+  EXPECT_EQ(nullptr, ares_get_servers_csv(nullptr));
 }
 
 TEST_F(DefaultChannelTest, SetServers) {
@@ -221,12 +226,123 @@ TEST_F(LibraryTest, RecordDuplicateNull) {
   EXPECT_EQ(ares_dns_record_duplicate(NULL), nullptr);
 }
 
+TEST_F(LibraryTest, DnsBinOptSetters)
+{
+  ares_dns_record_t   *dnsrec = nullptr;
+  ares_dns_rr_t       *rr     = nullptr;
+  const unsigned char  val[]  = { 'a', 0x00, 'b', 0xFF };
+  const unsigned char *out;
+  size_t               len = 0;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x4242, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+
+  /* BIN setter preserves embedded NUL bytes and explicit length */
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "ds.example.com",
+                            ARES_REC_TYPE_DS, ARES_CLASS_IN, 60));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_bin(rr, ARES_RR_DS_DIGEST, val, sizeof(val)));
+  out = ares_dns_rr_get_bin(rr, ARES_RR_DS_DIGEST, &len);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(sizeof(val), len);
+  EXPECT_EQ(0, memcmp(val, out, sizeof(val)));
+
+  /* Empty BIN value is accepted and reads back as zero length */
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_DS_DIGEST,
+                                              (const unsigned char *)"", 0));
+  out = ares_dns_rr_get_bin(rr, ARES_RR_DS_DIGEST, &len);
+  EXPECT_NE(nullptr, out);
+  EXPECT_EQ((size_t)0, len);
+
+  /* OPT setter round-trips its value; NULL/0 stores an empty option */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_NSID,
+                                val, sizeof(val)));
+  EXPECT_EQ((size_t)1, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ(ARES_OPT_PARAM_NSID,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 0, &out, &len));
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(sizeof(val), len);
+  EXPECT_EQ(0, memcmp(val, out, sizeof(val)));
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS,
+                                ARES_OPT_PARAM_EDNS_CLIENT_SUBNET, nullptr, 0));
+  EXPECT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+  EXPECT_EQ(ARES_OPT_PARAM_EDNS_CLIENT_SUBNET,
+            ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, 1, &out, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, InetNtoP) {
   struct in_addr addr;
   addr.s_addr = htonl(0x01020304);
   char buffer[256];
   EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, &addr, buffer, sizeof(buffer)));
   EXPECT_EQ("1.2.3.4", std::string(buffer));
+
+  /* A buffer of INET_ADDRSTRLEN (16) bytes always fits an IPv4 address, and
+   * an empty buffer never does */
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, &addr, buffer, 16));
+  EXPECT_EQ("1.2.3.4", std::string(buffer));
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET, &addr, buffer, 0));
+
+  /* IPv4 all-zeros and all-ones */
+  const unsigned char v4_zero[4] = { 0, 0, 0, 0 };
+  const unsigned char v4_max[4]  = { 255, 255, 255, 255 };
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, v4_zero, buffer, sizeof(buffer)));
+  EXPECT_EQ("0.0.0.0", std::string(buffer));
+  EXPECT_EQ(buffer, ares_inet_ntop(AF_INET, v4_max, buffer, 16));
+  EXPECT_EQ("255.255.255.255", std::string(buffer));
+
+  /* IPv6 formatting, RFC 5952 zero compression, and IPv4-embedded forms */
+  struct {
+    unsigned char raw[16];
+    const char   *expected;
+  } v6_cases[] = {
+    { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },             "::"            },
+    { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },             "::1"           },
+    { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },             "::2"           },
+    { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 128 },
+     "::ffff:192.0.2.128"                                                             },
+    { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+     "2001:db8::1"                                                                    },
+    { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1 },
+     "2001:db8:0:1::1"                                                                },
+    { { 0x20, 0x01, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1 },
+     "2001::1:0:0:1:1"                                                                },
+    { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 },
+     "2001:db8:0:1:1:1:1:1"                                                           },
+    { { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },       "fe80::"        },
+    { { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff },
+     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"                                        },
+    { { 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0x00, 0xab, 0x0c, 0xde,
+        0x00, 0x0f, 0x10, 0x00 },
+     "abcd:ef01:2345:6789:ab:cde:f:1000"                                              },
+  };
+
+  for (size_t i = 0; i < sizeof(v6_cases) / sizeof(v6_cases[0]); i++) {
+    size_t len = strlen(v6_cases[i].expected);
+    EXPECT_EQ(buffer, ares_inet_ntop(AF_INET6, v6_cases[i].raw, buffer,
+                                     sizeof(buffer)));
+    EXPECT_EQ(std::string(v6_cases[i].expected), std::string(buffer));
+    EXPECT_EQ(buffer, ares_inet_ntop(AF_INET6, v6_cases[i].raw, buffer,
+                                     (ares_socklen_t)(len + 1)));
+    EXPECT_EQ(std::string(v6_cases[i].expected), std::string(buffer));
+    EXPECT_EQ(nullptr, ares_inet_ntop(AF_INET6, v6_cases[i].raw, buffer,
+                                      (ares_socklen_t)len));
+  }
+
+  /* Unsupported address family */
+  EXPECT_EQ(nullptr, ares_inet_ntop(AF_UNSPEC, &addr, buffer, sizeof(buffer)));
 }
 
 TEST_F(LibraryTest, Mkquery) {
@@ -333,6 +449,66 @@ TEST_F(LibraryTest, CreateQueryOnionDomain) {
   EXPECT_EQ(ARES_ENOTFOUND,
             ares_create_query("dontleak.onion", C_IN, T_A, 0x1234, 0,
                               &p, &len, 0));
+}
+
+// The query writer decodes escapes (RFC 1035 5.1): these are x.onion on the
+// wire and must be refused just like it.
+static const char * const escaped_onion_names[] = { "dontleak.\\111nion",
+                                                    "dontleak.onio\\110",
+                                                    "dontleak.\\079NION." };
+
+TEST_F(LibraryTest, CreateQueryOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    byte *p   = nullptr;
+    int   len = 0;
+    EXPECT_EQ(ARES_ENOTFOUND,
+              ares_create_query(name, C_IN, T_A, 0x1234, 0, &p, &len, 0))
+      << name;
+    EXPECT_EQ(nullptr, p);
+  }
+}
+
+TEST_F(DefaultChannelTest, HostByNameOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    HostResult result;
+    ares_gethostbyname(channel_, name, AF_INET, HostCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, GetAddrinfoOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    AddrInfoResult             result;
+    struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+    hints.ai_family                  = AF_UNSPEC;
+    ares_getaddrinfo(channel_, name, NULL, &hints, AddrInfoCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, SearchOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    SearchResult result;
+    ares_search(channel_, name, C_IN, T_A, SearchCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, QueryOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    SearchResult result;
+    ares_query(channel_, name, C_IN, T_A, SearchCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
 }
 
 TEST_F(DefaultChannelTest, HostByNameOnionDomain) {
@@ -444,6 +620,161 @@ TEST_F(DefaultChannelTest, GetAddrinfoNullNameNullService) {
   ares_getaddrinfo(channel_, NULL, NULL, &hints, AddrInfoCallback, &result);
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
+// A textual service is looked up in the services database of the protocol that
+// ai_socktype and ai_protocol ask for.  What the database holds depends on the
+// host, so these tests search for a service name known to one protocol only,
+// and are skipped when the host has none.
+static std::string FindServiceKnownTo(const char *known_to,
+                                      const char *unknown_to) {
+  static const char *const names[] = {
+      "ntp",  "tftp",   "syslog", "snmp", "snmptrap", "bootps",
+      "isakmp", "radius", "ssh",    "http", "https",    "smtp",
+      "ftp",  "telnet", "pop3",   "imap"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+    if (getservbyname(names[i], known_to) != NULL &&
+        getservbyname(names[i], unknown_to) == NULL) {
+      return names[i];
+    }
+  }
+  return "";
+}
+
+static std::string ServiceLoopback(const std::string &service,
+                                   const char *proto) {
+  struct servent *sep = getservbyname(service.c_str(), proto);
+  if (sep == NULL) {
+    return "";
+  }
+  return "127.0.0.1:" + std::to_string(ntohs((unsigned short)sep->s_port));
+}
+
+// A datagram request finds a service that only the "udp" database has.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceSockDgram) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "udp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
+}
+
+// ai_protocol selects the database the same way when no socket type is given.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceIpprotoUdp) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_protocol = IPPROTO_UDP;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "udp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
+}
+
+// POSIX getaddrinfo(): a socket type of zero accepts any type, so a service
+// known to udp only is found.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceAnySocketType) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "udp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
+}
+
+// A stream request does not find a service that only the "udp" database has.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceSockStreamUdpOnly) {
+  std::string service = FindServiceKnownTo("udp", "tcp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to udp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ESERVICE, result.status_);
+}
+
+// A service that is a port number is used as it is for every socket type, and
+// never looked up in a services database.  Windows getservbyname() matches a
+// numeric string against the ports it lists, in network byte order: there
+// "31488" (0x7B00) would give 123, which it lists for ntp over udp only, and
+// "56070" (0xDB06) would give 1755.
+TEST_F(DefaultChannelTest, GetAddrinfoServicePortNumber) {
+  static const char *const services[]  = {"31488", "56070"};
+  static const int         socktypes[] = {0, SOCK_DGRAM, SOCK_STREAM};
+  for (size_t i = 0; i < sizeof(services) / sizeof(*services); i++) {
+    for (size_t j = 0; j < sizeof(socktypes) / sizeof(*socktypes); j++) {
+      SCOPED_TRACE(std::string(services[i]) + ", socket type " +
+                   std::to_string(socktypes[j]));
+      AddrInfoResult             result;
+      struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+      hints.ai_family                  = AF_INET;
+      hints.ai_socktype                = socktypes[j];
+      ares_getaddrinfo(channel_, NULL, services[i], &hints, AddrInfoCallback,
+                       &result);
+      EXPECT_TRUE(result.done_);
+      EXPECT_EQ(ARES_SUCCESS, result.status_);
+      std::set<std::string> expected = {std::string("127.0.0.1:") +
+                                        services[i]};
+      EXPECT_EQ(expected, AddrInfoNodeStrings(result));
+    }
+  }
+}
+
+// A number too large to be a port is not looked up in a services database
+// either.
+TEST_F(DefaultChannelTest, GetAddrinfoServicePortNumberTooLarge) {
+  AddrInfoResult             result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family                  = AF_INET;
+  ares_getaddrinfo(channel_, NULL, "65536", &hints, AddrInfoCallback, &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ESERVICE, result.status_);
+}
+
+// A datagram request still finds a service that only the "tcp" database has,
+// as it did before the "udp" database was consulted.
+TEST_F(DefaultChannelTest, GetAddrinfoServiceSockDgramTcpOnly) {
+  std::string service = FindServiceKnownTo("tcp", "udp");
+  if (service.empty()) {
+    GTEST_SKIP() << "no service known to tcp only in the services database";
+  }
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family   = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  ares_getaddrinfo(channel_, NULL, service.c_str(), &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  std::set<std::string> expected = {ServiceLoopback(service, "tcp")};
+  EXPECT_EQ(expected, AddrInfoNodeStrings(result));
 }
 
 // Interesting question: should tacking on a search domain let the query
@@ -673,6 +1004,20 @@ TEST_F(LibraryTest, ExpandString) {
                                (unsigned char**)&result, &len));
 }
 
+TEST_F(LibraryTest, ExpandEmptyStringAllocFail)
+{
+  const unsigned char wire[]   = { 0 };
+  unsigned char       sentinel = 42;
+  unsigned char      *result   = &sentinel;
+  long                len      = 99;
+
+  SetAllocFail(3);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_expand_string(wire, wire, sizeof(wire), &result, &len));
+  EXPECT_EQ(nullptr, result);
+  EXPECT_EQ(0, len);
+}
+
 TEST_F(LibraryTest, DNSMapping) {
   ares_dns_rec_type_t types[] = {
     ARES_REC_TYPE_A,
@@ -719,6 +1064,46 @@ TEST_F(LibraryTest, DNSMapping) {
   }
 }
 
+TEST_F(LibraryTest, DNSMappingClassRoundTrip)
+{
+  // Every class with a mnemonic parses back from that mnemonic, so the list
+  // behind ares_dns_class_fromstr() and ares_dns_class_tostr() agree.
+  ares_dns_class_t classes[] = { ARES_CLASS_IN, ARES_CLASS_CHAOS,
+                                 ARES_CLASS_HESIOD, ARES_CLASS_NONE,
+                                 ARES_CLASS_ANY };
+  for (size_t i = 0; i < sizeof(classes) / sizeof(*classes); i++) {
+    ares_dns_class_t qclass;
+    const char      *name = ares_dns_class_tostr(classes[i]);
+    EXPECT_NE("UNKNOWN", std::string(name));
+    EXPECT_TRUE(ares_dns_class_fromstr(&qclass, name));
+    EXPECT_EQ(classes[i], qclass);
+  }
+
+  // A name that is not a class, or the placeholder ares_dns_class_tostr()
+  // returns for a value without a mnemonic, does not parse and leaves the
+  // caller's value alone.
+  ares_dns_class_t qclass = ARES_CLASS_IN;
+  EXPECT_FALSE(ares_dns_class_fromstr(&qclass, "NOTACLASS"));
+  EXPECT_EQ(ARES_CLASS_IN, qclass);
+  EXPECT_FALSE(
+    ares_dns_class_fromstr(&qclass, ares_dns_class_tostr((ares_dns_class_t)2)));
+  EXPECT_EQ(ARES_CLASS_IN, qclass);
+  EXPECT_FALSE(ares_dns_class_fromstr(NULL, "IN"));
+  EXPECT_FALSE(ares_dns_class_fromstr(&qclass, NULL));
+}
+
+TEST_F(LibraryTest, DNSMappingURITargetIsString)
+{
+  // RFC 7553 sections 4.4 and 4.5: the target of a URI record is a URI such
+  // as "ftp://ftp1.example.com/public", not a domain name, so a consumer
+  // printing it must not treat it as one (e.g. append the root ".").
+  EXPECT_EQ(ARES_DATATYPE_STR, ares_dns_rr_key_datatype(ARES_RR_URI_TARGET));
+  // The other target fields are domain names.
+  EXPECT_EQ(ARES_DATATYPE_NAME, ares_dns_rr_key_datatype(ARES_RR_SRV_TARGET));
+  EXPECT_EQ(ARES_DATATYPE_NAME,
+            ares_dns_rr_key_datatype(ARES_RR_NAPTR_REPLACEMENT));
+}
+
 TEST_F(LibraryTest, StrError) {
   ares_status_t status[] = {
     ARES_SUCCESS, ARES_ENODATA, ARES_EFORMERR, ARES_ESERVFAIL, ARES_ENOTFOUND,
@@ -743,6 +1128,205 @@ TEST_F(LibraryTest, StrError) {
   EXPECT_EQ("unknown", std::string(str));
 }
 
+// Socket callbacks that never touch a descriptor.  Only aif_nametoindex matters
+// for the test below: it reports every interface name as present, so a link
+// local server with a named interface is kept without a real interface.
+static ares_socket_t StubSocket(int domain, int type, int protocol,
+                                void *user_data)
+{
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  (void)user_data;
+  return ARES_SOCKET_BAD;
+}
+
+static int StubClose(ares_socket_t sock, void *user_data)
+{
+  (void)sock;
+  (void)user_data;
+  return 0;
+}
+
+static int StubSetsockopt(ares_socket_t sock, ares_socket_opt_t opt,
+                          const void *val, ares_socklen_t val_size,
+                          void *user_data)
+{
+  (void)sock;
+  (void)opt;
+  (void)val;
+  (void)val_size;
+  (void)user_data;
+  return 0;
+}
+
+static int StubConnect(ares_socket_t sock, const struct sockaddr *address,
+                       ares_socklen_t address_len, unsigned int flags,
+                       void *user_data)
+{
+  (void)sock;
+  (void)address;
+  (void)address_len;
+  (void)flags;
+  (void)user_data;
+  return -1;
+}
+
+static ares_ssize_t StubRecvfrom(ares_socket_t sock, void *buffer,
+                                 size_t length, int flags,
+                                 struct sockaddr *address,
+                                 ares_socklen_t *address_len, void *user_data)
+{
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  (void)user_data;
+  return -1;
+}
+
+static ares_ssize_t StubSendto(ares_socket_t sock, const void *buffer,
+                               size_t length, int flags,
+                               const struct sockaddr *address,
+                               ares_socklen_t address_len, void *user_data)
+{
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  (void)user_data;
+  return -1;
+}
+
+static unsigned int StubIfNametoindex(const char *ifname, void *user_data)
+{
+  (void)ifname;
+  (void)user_data;
+  return 7;
+}
+
+// ares_set_servers_ports_csv() accepts "-._" in common link local interface
+// names, while ares_get_servers_csv() writes the server through
+// ares_uri_set_host() whenever the UDP and TCP ports differ, and that function
+// previously only accepted letters and digits.  The string came back NULL,
+// which ares_dup() takes for an allocation failure.
+TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  struct ares_options             opts;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.udp_port = 5353;
+  opts.tcp_port = 53;
+  ASSERT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_UDP_PORT | ARES_OPT_TCP_PORT));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  /* A Linux bridge name contains a hyphen, a veth name a dot, an underscore
+   * or a tilde */
+  static const char *ifaces[] = { "brtest0", "br-test0", "veth_1.2",
+                                  "veth~1" };
+  for (size_t i = 0; i < sizeof(ifaces) / sizeof(*ifaces); i++) {
+    SCOPED_TRACE(ifaces[i]);
+    std::string iface    = ifaces[i];
+    std::string expected = "dns://[fe80::1%" + iface + "]:5353?tcpport=53";
+
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(
+                              channel, ("[fe80::1]%" + iface).c_str()));
+    char *csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+    ares_free_string(csv);
+
+    /* The written form parses back into the same server */
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_servers_ports_csv(channel, expected.c_str()));
+    csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+    ares_free_string(csv);
+
+    /* and the channel can be duplicated */
+    ares_channel_t *dup = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+    ASSERT_NE(nullptr, dup);
+    csv = ares_get_servers_csv(dup);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+    ares_free_string(csv);
+    ares_destroy(dup);
+  }
+
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, SetServersCsvLinkLocalDistinctInterfaces)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  ares_channel_t                 *dup     = nullptr;
+  char                           *csv     = nullptr;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  /* Two link-local servers with the same address but different interfaces
+   * are distinct next hops. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel, "[fe80::1]:53%eth0,[fe80::1]:53%eth1"));
+  csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth0,[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+  ASSERT_NE(nullptr, dup);
+  csv = ares_get_servers_csv(dup);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth0,[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ares_destroy(dup);
+
+  /* Changing the interface replaces the server rather than keeping the
+   * old one alongside it. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "[fe80::1]:53%eth1"));
+  csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, UsageErrors) {
   ares_cancel(NULL);
   ares_set_socket_callback(NULL, NULL, NULL);
@@ -756,12 +1340,130 @@ TEST_F(LibraryTest, UsageErrors) {
   ares_gethostbyaddr(NULL, NULL, 0, 0, NULL, NULL);
   ares_getnameinfo(NULL, NULL, 0, 0, NULL, NULL);
   ares_reinit(NULL);
+  ares_reinit_after_restore(NULL);
   ares_dup(NULL, NULL);
   ares_set_local_ip4(NULL, 0);
   ares_set_local_ip6(NULL, NULL);
   ares_set_local_dev(NULL, NULL);
   ares_query_dnsrec(NULL, NULL, ARES_CLASS_IN, ARES_REC_TYPE_A, NULL, NULL, NULL);
   ares_query(NULL, NULL, ARES_CLASS_IN, ARES_REC_TYPE_A, NULL, NULL);
+}
+
+TEST_F(LibraryTest, DnsWriteBinstrMultiChunk)
+{
+  ares_dns_record_t         *dnsrec   = NULL;
+  ares_dns_record_t         *parsed   = NULL;
+  ares_dns_rr_t             *rr       = NULL;
+  const ares_dns_rr_t       *prr      = NULL;
+  unsigned char             *wire     = NULL;
+  size_t                     wire_len = 0;
+  std::vector<unsigned char> p255(255, 'A');
+  std::vector<unsigned char> p256(256, 'B');
+  std::vector<unsigned char> p600(600);
+  size_t                     i;
+  bool                       sweep_done = false;
+
+  for (i = 0; i < p600.size(); i++) {
+    p600[i] = (unsigned char)(i & 0xFF);
+  }
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x4242, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "txt.example.com",
+                                      ARES_REC_TYPE_TXT, ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "txt.example.com",
+                            ARES_REC_TYPE_TXT, ARES_CLASS_IN, 60));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               (const unsigned char *)"", 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               p255.data(), p255.size()));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               p256.data(), p256.size()));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                               p600.data(), p600.size()));
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &wire, &wire_len));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(wire, wire_len, 0, &parsed));
+
+  prr = ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, 0);
+  ASSERT_NE(nullptr, prr);
+  ASSERT_EQ((size_t)7, ares_dns_rr_get_abin_cnt(prr, ARES_RR_TXT_DATA));
+
+  {
+    size_t               len = 99;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 0, &len);
+    EXPECT_NE(nullptr, out);
+    EXPECT_EQ((size_t)0, len);
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 1, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p255.data(), out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 2, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p256.data(), out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 3, &len);
+    ASSERT_EQ((size_t)1, len);
+    EXPECT_EQ('B', out[0]);
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 4, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p600.data(), out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 5, &len);
+    ASSERT_EQ((size_t)255, len);
+    EXPECT_EQ(0, memcmp(p600.data() + 255, out, len));
+  }
+  {
+    size_t               len = 0;
+    const unsigned char *out =
+      ares_dns_rr_get_abin(prr, ARES_RR_TXT_DATA, 6, &len);
+    ASSERT_EQ((size_t)90, len);
+    EXPECT_EQ(0, memcmp(p600.data() + 510, out, len));
+  }
+
+  /* Fail each allocation in turn until ares_dns_write() succeeds, so the
+   * failure paths inside the multi-chunk (> 255 octet) loop are reached */
+  for (int fail = 1; fail <= 64; fail++) {
+    unsigned char *fwire     = NULL;
+    size_t         fwire_len = 0;
+    ares_status_t  st;
+    SetAllocFail(fail);
+    st = ares_dns_write(dnsrec, &fwire, &fwire_len);
+    ClearFails();
+    if (st == ARES_SUCCESS) {
+      ares_free_string(fwire);
+      sweep_done = true;
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, st);
+    EXPECT_EQ(nullptr, fwire);
+  }
+  EXPECT_TRUE(sweep_done);
+
+  ares_free_string(wire);
+  ares_dns_record_destroy(parsed);
+  ares_dns_record_destroy(dnsrec);
 }
 
 

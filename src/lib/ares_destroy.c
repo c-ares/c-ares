@@ -31,7 +31,6 @@
 
 void ares_destroy(ares_channel_t *channel)
 {
-  size_t             i;
   ares_llist_node_t *node = NULL;
 
   if (channel == NULL) {
@@ -71,29 +70,13 @@ void ares_destroy(ares_channel_t *channel)
 
   /* Destroy all queries.
    *
-   * The queries are detached before their callbacks run.  Claiming the node
-   * only unlinks a query from all_queries; it stays in queries_by_qid, on
-   * conn->queries_to_conn and in queries_by_timeout.  A reentrant teardown
-   * from inside the callback -- ares_set_servers_csv(), or a new query
-   * hitting a connection error -- would otherwise still find the query, end
-   * it a second time (invoking the application callback twice for one
-   * lookup) and free it, and the ares_free_query() below would double-free.
-   *
    * The loop re-reads the first node each iteration rather than caching the
    * next one, since a callback can cause other queries in this same list to
    * be ended and their nodes destroyed.  No list swap is needed: sys_up is
    * already cleared above, so ares_send_nolock() refuses new queries and
    * nothing can be added while we drain. */
   while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
-    ares_query_t *query = ares_llist_node_claim(node);
-
-    /* Must come first: node_claim() already destroyed this node, so
-     * ares_detach_query() would otherwise destroy it a second time. */
-    query->node_all_queries = NULL;
-    ares_detach_query(query);
-
-    query->callback(query->arg, ARES_EDESTRUCTION, 0, NULL);
-    ares_free_query(query);
+    ares_finish_query(ares_llist_node_val(node), ARES_EDESTRUCTION, 0, NULL);
   }
 
   ares_queue_notify_empty(channel);
@@ -103,6 +86,7 @@ void ares_destroy(ares_channel_t *channel)
    * so all query lists should be empty now.
    */
   assert(ares_llist_len(channel->all_queries) == 0);
+  assert(ares_llist_len(channel->queries_being_cancelled) == 0);
   assert(ares_htable_szvp_num_keys(channel->queries_by_qid) == 0);
   assert(ares_slist_len(channel->queries_by_timeout) == 0);
 #endif
@@ -142,14 +126,10 @@ void ares_destroy(ares_channel_t *channel)
     ares_event_thread_destroy(channel);
   }
 
-  if (channel->domains) {
-    for (i = 0; i < channel->ndomains; i++) {
-      ares_free(channel->domains[i]);
-    }
-    ares_free(channel->domains);
-  }
+  ares_array_destroy(channel->domains);
 
   ares_llist_destroy(channel->all_queries);
+  ares_llist_destroy(channel->queries_being_cancelled);
   ares_slist_destroy(channel->queries_by_timeout);
   ares_htable_szvp_destroy(channel->queries_by_qid);
   ares_htable_asvp_destroy(channel->connnode_by_socket);

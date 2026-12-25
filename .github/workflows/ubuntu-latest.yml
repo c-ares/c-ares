@@ -23,10 +23,9 @@ jobs:
     name: "Ubuntu (latest)"
     steps:
       - name: Install packages
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: cmake ninja-build autoconf automake libtool g++ libgmock-dev pkg-config clang clang-tools lldb gdb valgrind
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build autoconf automake libtool g++ libgmock-dev pkg-config clang clang-tools lldb gdb valgrind
       - name: Checkout c-ares
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: "Make sure TCP FastOpen is enabled"
@@ -45,7 +44,12 @@ jobs:
           BUILD_TYPE: autotools
           TEST_DEBUGGER: gdb
         run: |
-          ./ci/build.sh
+          CC=clang CXX=clang++ ./ci/build.sh
+          grep -qF 'libcares_la_CFLAGS_EXTRA = -fstack-protector-strong' atoolsbld/src/lib/Makefile
+          grep -A1 '^libcares_la_CFLAGS_EXTRA = ' atoolsbld/src/lib/Makefile | grep -qF -- '-ftrivial-auto-var-init=zero'
+          nm -D atoolsbld/src/lib/.libs/libcares.so | grep __stack_chk_fail
+          grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' atoolsbld/src/lib/ares_config.h
+          readelf -n atoolsbld/src/lib/.libs/libcares.so | grep 'IBT, SHSTK'
           ./ci/test.sh
           ./ci/distcheck.sh
       - name: "CMake: (no threads) build and test c-ares"
@@ -66,6 +70,19 @@ jobs:
         run: |
           ./ci/build.sh
           sudo ./ci/test.sh
+      - name: "CMake: (optimized) build and test c-ares"
+        # Clang, because the GCC of Ubuntu already sets _FORTIFY_SOURCE itself.
+        env:
+          BUILD_TYPE: CMAKE
+          CC: "clang"
+          CXX: "clang++"
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -G Ninja"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
+          TEST_DEBUGGER: gdb
+        run: |
+          ./ci/build.sh
+          nm -D cmakebld/lib/libcares.so | grep '_chk@'
+          sudo ./ci/test.sh
       - name: "CMake: UBSAN: build and test c-ares"
         env:
           BUILD_TYPE: "ubsan"
@@ -78,6 +95,11 @@ jobs:
           TEST_DEBUGGER: "none"
         run: |
           ./ci/build.sh
+          grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
+          grep -qF -- '-ftrivial-auto-var-init=zero' cmakebld/build.ninja
+          nm -D cmakebld/lib/libcares.so | grep __stack_chk_fail
+          grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' cmakebld/ares_config.h
+          readelf -n cmakebld/lib/libcares.so | grep 'IBT, SHSTK'
           sudo ./ci/test.sh
       - name: "CMake: ASAN: build and test c-ares"
         env:
@@ -108,7 +130,7 @@ jobs:
           BUILD_TYPE: "valgrind"
           TEST_WRAP: "valgrind --leak-check=full"
           TEST_FILTER: "--gtest_filter=-*Container*:*LiveSearchANY*:*LiveSearchTXT*"
-          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON -DCARES_AUTO_VAR_INIT=OFF"
           TEST_DEBUGGER: none
         run: |
           sudo sysctl -w net.ipv4.tcp_fastopen=0

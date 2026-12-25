@@ -94,7 +94,9 @@ static void ares_deferred_cb_flush(ares_channel_t *channel)
 {
   /* Only the outermost frame delivers: anything above us on the stack may
    * still be holding the connection a reentrant call from one of these
-   * callbacks could free.
+   * callbacks could free, or lookup state of its own that a callback could
+   * end.  That is why the outermost frame belongs to the public entry point
+   * and never to an internal helper; see ares_deferred_cb_enter().
    *
    * The dispatch below counts as a nesting level of its own.  Without that, a
    * callback that calls back into the library re-enters here through the
@@ -250,14 +252,37 @@ ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
                            (struct sockaddr *)&sa_storage, &salen, read_bytes);
 
 #ifdef HAVE_RECVFROM
+    /* The socket is connect()ed, so the kernel normally drops datagrams from
+     * any other address or port already.  Application-provided socket
+     * functions might not filter on connect, so also check here that the
+     * datagram came from the server's address and UDP port.  RFC 5452
+     * section 9.1 only requires the address to match; matching the port too
+     * keeps one server from answering for another on the same address.
+     * Socket functions that fill in the source address but leave the port 0
+     * predate the port check, so for those only the address is checked.  A
+     * sender cannot use this to skip the port check: the default socket
+     * functions connect() the socket, so the kernel drops a datagram from
+     * port 0, and an unprivileged process on the server's host cannot send
+     * from port 0, while an off-path attacker able to forge port 0 can forge
+     * the server's real port just as easily. */
     if (err == ARES_CONN_ERR_SUCCESS &&
-        !ares_sockaddr_addr_eq((struct sockaddr *)&sa_storage,
-                               &conn->server->addr)) {
+        !ares_sockaddr_addr_port_eq((struct sockaddr *)&sa_storage,
+                                    &conn->server->addr,
+                                    conn->server->udp_port)) {
       err = ARES_CONN_ERR_WOULDBLOCK;
     }
 #endif
   } else {
     err = ares_socket_recv(channel, conn->fd, ARES_TRUE, data, len, read_bytes);
+  }
+
+  /* The receive function is application code and may have reconfigured the
+   * servers, tearing this connection down.  Nothing read from it can be
+   * matched any more -- its queries have moved to the new configuration --
+   * and its descriptor is gone, so it must not be read again. */
+  if (conn->flags & ARES_CONN_FLAG_DEAD) {
+    *read_bytes = 0;
+    return ARES_CONN_ERR_CONNCLOSED;
   }
 
   /* Toggle connected state if needed */
@@ -406,6 +431,19 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
   }
 
 done:
+  /* The send function -- from ares_set_socket_functions_ex() or the legacy
+   * ares_set_socket_functions() -- and on the first TCP Fast Open write the
+   * getsockname function, are application code and may have reconfigured the
+   * servers, tearing this connection down.  Whatever the write returned,
+   * nothing written here can be answered any more, and the descriptor has
+   * already been closed or handed to the close notification, so there is no
+   * socket state left to report.  Say so, so every caller treats it as the
+   * connection failure it is. */
+  if (conn->flags & ARES_CONN_FLAG_DEAD) {
+    *written = 0;
+    return ARES_CONN_ERR_CONNCLOSED;
+  }
+
   if (err == ARES_CONN_ERR_SUCCESS && len == *written) {
     /* Wrote all data, make sure we're not listening for write events unless
      * using TFO, in which case we'll need a write event to know when
@@ -468,6 +506,14 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     }
 
     err = ares_conn_write(conn, data, data_len, &count);
+    if (err == ARES_CONN_ERR_NOBUFS && !(conn->flags & ARES_CONN_FLAG_TCP)) {
+      /* A queue below the socket dropped the datagram.  Linux reports this
+       * only with IP_RECVERR; macOS and the BSDs report it without any option.
+       * Treat it as sent, so the query's own timeout retries it instead of the
+       * connection and every query on it being torn down. */
+      err   = ARES_CONN_ERR_SUCCESS;
+      count = data_len;
+    }
     if (err != ARES_CONN_ERR_SUCCESS) {
       if (err != ARES_CONN_ERR_WOULDBLOCK) {
         status = ARES_ECONNREFUSED;
@@ -500,9 +546,9 @@ done:
       flags |= ARES_CONN_STATE_WRITE;
     }
 
-    /* If using TCP and not all data was written (partial write), that means
-     * we need to also wait on a write event */
-    if (conn->flags & ARES_CONN_FLAG_TCP && ares_buf_len(conn->out_buf)) {
+    /* If data remains queued (a partial TCP write or a UDP datagram the socket
+     * reported as would-block), we need to also wait on a write event */
+    if (ares_buf_len(conn->out_buf)) {
       flags |= ARES_CONN_STATE_WRITE;
     }
 
@@ -640,6 +686,13 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   status = ares_conn_set_self_ip(conn, ARES_TRUE);
   if (status != ARES_SUCCESS) {
     goto done; /* LCOV_EXCL_LINE: UntestablePath */
+  }
+
+  /* The getsockname function is application code as well, and may have
+   * reconfigured the servers the same way. */
+  if (!ares_server_in_channel(channel, server)) {
+    status = ARES_ECONNREFUSED;
+    goto done;
   }
 
   /* TCP connections are thrown to the end as we don't spawn multiple TCP

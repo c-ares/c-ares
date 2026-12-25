@@ -79,6 +79,57 @@ TEST_F(LibraryTest, ParseCaaReplySingleOK) {
   ares_free_data(caa);
 }
 
+TEST_F(LibraryTest, ParseCaaReplyEmptyValueOK)
+{
+  /* RFC 8659 section 4.1 defines Value as the rest of the RDATA with no
+   * minimum length, and an empty issue value is valid under section 4.2
+   * (rdlength = 7: 1 flag + 1 taglen + 5 tag + 0 value). */
+  std::vector<byte> data = { 0x27, 0x86, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01,
+                             0x00, 0x00, 0x00, 0x00, 0x06, 0x67, 0x6F, 0x6F,
+                             0x67, 0x6C, 0x65, 0x03, 0x63, 0x6F, 0x6D, 0x00,
+                             0x01, 0x01, 0x00, 0x01, 0xC0, 0x0C, 0x01, 0x01,
+                             0x00, 0x01, 0x00, 0x01, 0x43, 0xBE, 0x00, 0x07,
+                             0x00, 0x05, 0x69, 0x73, 0x73, 0x75, 0x65 };
+
+  struct ares_caa_reply *caa = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_parse_caa_reply(data.data(), (int)data.size(), &caa));
+  ASSERT_NE(nullptr, caa);
+
+  EXPECT_EQ(caa->critical, (int)0);
+  EXPECT_EQ(caa->plength, (size_t)5);
+  EXPECT_STREQ((char *)caa->property, "issue");
+  EXPECT_EQ(caa->length, (size_t)0);
+  ASSERT_NE(nullptr, caa->value);
+  EXPECT_STREQ((char *)caa->value, "");
+
+  ares_free_data(caa);
+}
+
+/* RFC 8659 section 4.1 limits tags to ASCII letters and digits, but c-ares
+ * accepts any printable tag so that one such record does not fail the whole
+ * response.  Callers ignore tags they do not recognize. */
+TEST_F(LibraryTest, ParseCaaReplyNonAlnumTagOK)
+{
+  std::vector<byte> data = {
+    0x27, 0x86, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x06, 0x67, 0x6F, 0x6F,  //  '............goo
+    0x67, 0x6C, 0x65, 0x03, 0x63, 0x6F, 0x6D, 0x00,
+    0x01, 0x01, 0x00, 0x01, 0xC0, 0x0C, 0x01, 0x01,  //  gle.com.........
+    0x00, 0x01, 0x00, 0x01, 0x43, 0xBE, 0x00, 0x0F,
+    0x00, 0x05, 0x69, 0x73, 0x73, 0x21, 0x65, 0x70,  //  ....C.....iss!ep
+    0x6B, 0x69, 0x2E, 0x67, 0x6F, 0x6F, 0x67         //  ki.goog
+  };
+
+  struct ares_caa_reply *caa = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_parse_caa_reply(data.data(), (int)data.size(), &caa));
+  ASSERT_NE(nullptr, caa);
+  EXPECT_STREQ((char *)caa->property, "iss!e");
+  EXPECT_STREQ((char *)caa->value, "pki.goog");
+  ares_free_data(caa);
+}
+
 TEST_F(LibraryTest, ParseCaaBogusReply1) {
   std::vector<byte> data = {
     0x27, 0x86, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01,  0x00, 0x00, 0x00, 0x00, 0x06, 0x67, 0x6F, 0x6F,  //  '............goo 

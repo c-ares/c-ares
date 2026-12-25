@@ -79,6 +79,21 @@ target_link_libraries(aresfuzzname PRIVATE caresinternal)
 # targets trying to use the same PDB.  /FS does NOT resolve this issue.
 set_target_properties(aresfuzzname PROPERTIES COMPILE_PDB_NAME aresfuzzname.pdb)
 
+add_executable(aresfuzzresponse ${FUZZRESPONSESOURCES})
+target_compile_definitions(aresfuzzresponse PRIVATE CARES_NO_DEPRECATED)
+target_link_libraries(aresfuzzresponse PRIVATE caresinternal)
+set_target_properties(aresfuzzresponse PROPERTIES COMPILE_PDB_NAME aresfuzzresponse.pdb)
+
+add_executable(aresfuzzbuild ${FUZZBUILDSOURCES})
+target_compile_definitions(aresfuzzbuild PRIVATE CARES_NO_DEPRECATED)
+target_link_libraries(aresfuzzbuild PRIVATE caresinternal)
+set_target_properties(aresfuzzbuild PROPERTIES COMPILE_PDB_NAME aresfuzzbuild.pdb)
+
+add_executable(aresfuzzconfig ${FUZZCONFIGSOURCES})
+target_compile_definitions(aresfuzzconfig PRIVATE CARES_NO_DEPRECATED)
+target_link_libraries(aresfuzzconfig PRIVATE caresinternal)
+set_target_properties(aresfuzzconfig PROPERTIES COMPILE_PDB_NAME aresfuzzconfig.pdb)
+
 add_executable(dnsdump ${DUMPSOURCES})
 target_compile_definitions(dnsdump PRIVATE CARES_NO_DEPRECATED)
 target_compile_features(dnsdump PRIVATE cxx_std_14)
@@ -113,4 +128,28 @@ add_test(
   NAME aresfuzzname
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/fuzznames"
   COMMAND $<TARGET_FILE:aresfuzzname> ${FUZZNAMES_FILES}
+)
+
+file(GLOB_RECURSE FUZZRESPONSE_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/fuzzresponse" "fuzzresponse/*")
+add_test(
+  NAME aresfuzzresponse
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/fuzzresponse"
+  COMMAND $<TARGET_FILE:aresfuzzresponse> ${FUZZRESPONSE_FILES}
+)
+
+file(GLOB_RECURSE FUZZBUILD_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/fuzzbuild" "fuzzbuild/*")
+add_test(
+  NAME aresfuzzbuild
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/fuzzbuild"
+  COMMAND $<TARGET_FILE:aresfuzzbuild> ${FUZZBUILD_FILES}
+)
+
+# The config harness writes its resolv.conf/hosts files to the working
+# directory, so run it from the build tree (never the source tree) and
+# hand it absolute seed paths.
+file(GLOB_RECURSE FUZZCONFIG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/fuzzconfig/*")
+add_test(
+  NAME aresfuzzconfig
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  COMMAND $<TARGET_FILE:aresfuzzconfig> ${FUZZCONFIG_FILES}
 )
