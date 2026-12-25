@@ -27,6 +27,16 @@
 
 #include "ares_setup.h"
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  include <proto/exec.h>
+#  include <dos/dos.h>
+
+struct Library *SocketBase = NULL;
+#  ifdef __amigaos4__
+struct SocketIFace *ISocket = NULL;
+#  endif
+#endif
+
 #if !defined(_WIN32) || defined(WATT32)
 #  include <netinet/in.h>
 #  include <arpa/inet.h>
@@ -44,6 +54,10 @@
 
 #include "ares_str.h"
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
+#endif
+
 #define RV_OK     0 /* Success */
 #define RV_SYSERR 1 /* Internal system failure */
 #define RV_MISUSE 2 /* Misuse (command line) */
@@ -57,6 +71,22 @@ static void ai_callback(void *arg, int status, int timeouts,
 static void usage(void);
 static void print_help_info_ahost(void);
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+static void amiga_cleanup(void)
+{
+#  ifdef __amigaos4__
+  if (ISocket) {
+    DropInterface(ISocket);
+    ISocket = NULL;
+  }
+#  endif
+  if (SocketBase) {
+    CloseLibrary(SocketBase);
+    SocketBase = NULL;
+  }
+}
+#endif
+
 int main(int argc, char **argv)
 {
   struct ares_options  options;
@@ -65,6 +95,7 @@ int main(int argc, char **argv)
   int                  status;
   int                  nfds;
   int                  c;
+  int                  i;
   int                  addr_family = AF_UNSPEC;
   fd_set               read_fds;
   fd_set               write_fds;
@@ -79,6 +110,23 @@ int main(int argc, char **argv)
   WORD    wVersionRequested = MAKEWORD(USE_WINSOCK, USE_WINSOCK);
   WSADATA wsaData;
   WSAStartup(wVersionRequested, &wsaData);
+#endif
+
+#if defined(__amigaos__) || defined(__amigaos4__)
+  SocketBase = OpenLibrary("bsdsocket.library", 4);
+
+  if (!SocketBase) {
+    return RETURN_FAIL;
+  }
+
+  atexit(amiga_cleanup);
+
+#  ifdef __amigaos4__
+  ISocket = (struct SocketIFace *)GetInterface(SocketBase, "main", 1, NULL);
+  if (!ISocket) {
+    return RETURN_FAIL;
+  }
+#  endif
 #endif
 
   memset(&options, 0, sizeof(options));
@@ -143,6 +191,14 @@ int main(int argc, char **argv)
   }
 
   status = ares_init_options(&channel, &options, optmask);
+
+  /* ares_init_options() copies the options, so free the domains now, with
+   * the same allocator that created them. */
+  for (i = 0; i < options.ndomains; i++) {
+    free(options.domains[i]);
+  }
+  free(options.domains);
+
   if (status != ARES_SUCCESS) {
     free(servers);
     fprintf(stderr, "ares_init: %s\n", ares_strerror(status));

@@ -95,15 +95,90 @@ static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
   return ARES_FALSE;
 }
 
+/* Fetch an IPv4 address as a host byte order value. */
+static unsigned int ares_addr4_word(const struct in_addr *addr)
+{
+  return (unsigned int)ntohl(addr->s_addr);
+}
+
+/* Fetch 32 bits of an IPv6 address as a host byte order value.  idx is 0 for
+ * the most significant 32 bits through 3 for the least significant. */
+static unsigned int ares_addr6_word(const struct ares_in6_addr *addr,
+                                    size_t                      idx)
+{
+  switch (idx) {
+    case 0:
+      return ((unsigned int)addr->_S6_un._S6_u8[0] << 24) |
+             ((unsigned int)addr->_S6_un._S6_u8[1] << 16) |
+             ((unsigned int)addr->_S6_un._S6_u8[2] << 8) |
+             (unsigned int)addr->_S6_un._S6_u8[3];
+    case 1:
+      return ((unsigned int)addr->_S6_un._S6_u8[4] << 24) |
+             ((unsigned int)addr->_S6_un._S6_u8[5] << 16) |
+             ((unsigned int)addr->_S6_un._S6_u8[6] << 8) |
+             (unsigned int)addr->_S6_un._S6_u8[7];
+    case 2:
+      return ((unsigned int)addr->_S6_un._S6_u8[8] << 24) |
+             ((unsigned int)addr->_S6_un._S6_u8[9] << 16) |
+             ((unsigned int)addr->_S6_un._S6_u8[10] << 8) |
+             (unsigned int)addr->_S6_un._S6_u8[11];
+    default:
+      break;
+  }
+  return ((unsigned int)addr->_S6_un._S6_u8[12] << 24) |
+         ((unsigned int)addr->_S6_un._S6_u8[13] << 16) |
+         ((unsigned int)addr->_S6_un._S6_u8[14] << 8) |
+         (unsigned int)addr->_S6_un._S6_u8[15];
+}
+
+/* Number of leading bits two 32 bit values have in common, 0 to 32. */
+static size_t ares_word_common_prefix_len(unsigned int a, unsigned int b)
+{
+  unsigned int x = a ^ b;
+  size_t       i;
+
+  if (x == 0) {
+    return 32;
+  }
+
+  for (i = 0; !(x & 0x80000000U); i++) {
+    x <<= 1;
+  }
+  return i;
+}
+
+size_t ares_addr_common_prefix_len(const struct ares_addr *a,
+                                   const struct ares_addr *b)
+{
+  size_t i;
+
+  if (a == NULL || b == NULL || a->family != b->family) {
+    return 0;
+  }
+
+  if (a->family == AF_INET) {
+    return ares_word_common_prefix_len(ares_addr4_word(&a->addr.addr4),
+                                       ares_addr4_word(&b->addr.addr4));
+  }
+
+  if (a->family != AF_INET6) {
+    return 0;
+  }
+
+  for (i = 0; i < 4; i++) {
+    size_t len = ares_word_common_prefix_len(
+      ares_addr6_word(&a->addr.addr6, i), ares_addr6_word(&b->addr.addr6, i));
+    if (len != 32) {
+      return i * 32 + len;
+    }
+  }
+  return 128;
+}
+
 ares_bool_t ares_subnet_match(const struct ares_addr *addr,
                               const struct ares_addr *subnet,
                               unsigned char           netmask)
 {
-  const unsigned char *addr_ptr;
-  const unsigned char *subnet_ptr;
-  size_t               len;
-  size_t               i;
-
   if (addr == NULL || subnet == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
@@ -113,18 +188,10 @@ ares_bool_t ares_subnet_match(const struct ares_addr *addr,
   }
 
   if (addr->family == AF_INET) {
-    addr_ptr   = (const unsigned char *)&addr->addr.addr4;
-    subnet_ptr = (const unsigned char *)&subnet->addr.addr4;
-    len        = 4;
-
     if (netmask > 32) {
       return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
   } else if (addr->family == AF_INET6) {
-    addr_ptr   = (const unsigned char *)&addr->addr.addr6;
-    subnet_ptr = (const unsigned char *)&subnet->addr.addr6;
-    len        = 16;
-
     if (netmask > 128) {
       return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
@@ -132,21 +199,8 @@ ares_bool_t ares_subnet_match(const struct ares_addr *addr,
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; i < len && netmask > 0; i++) {
-    unsigned char mask = 0xff;
-    if (netmask < 8) {
-      mask    <<= (8 - netmask);
-      netmask   = 0;
-    } else {
-      netmask -= 8;
-    }
-
-    if ((addr_ptr[i] & mask) != (subnet_ptr[i] & mask)) {
-      return ARES_FALSE;
-    }
-  }
-
-  return ARES_TRUE;
+  return ares_addr_common_prefix_len(addr, subnet) >= netmask ? ARES_TRUE
+                                                              : ARES_FALSE;
 }
 
 ares_bool_t ares_addr_is_linklocal(const struct ares_addr *addr)
@@ -372,7 +426,7 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
   if (ares_buf_begins_with(buf, (const unsigned char *)"%", 1)) {
     const unsigned char iface_charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                           "abcdefghijklmnopqrstuvwxyz"
-                                          "0123456789.-_\\:{}";
+                                          "0123456789.-_~\\:{}";
     /* Consume % */
     ares_buf_consume(buf, 1);
 
@@ -536,6 +590,12 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
   size_t        num;
   size_t        i;
 
+  /* An empty string holds no nameservers.  ares_buf_create_const() rejects
+   * zero-length data, which must not be reported as an allocation failure. */
+  if (ares_strlen(str) == 0) {
+    return ARES_SUCCESS;
+  }
+
   /* On Windows, there may be more than one nameserver specified in the same
    * registry key, so we parse input as a space or comma separated list.
    */
@@ -623,6 +683,10 @@ static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
       continue;
     }
 
+    if (!ares_streq(server->ll_iface, s->ll_iface)) {
+      continue;
+    }
+
     return node;
   }
   return NULL;
@@ -650,6 +714,12 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
 
     if (ares_sconfig_get_port(channel, server, ARES_FALSE) !=
         ares_sconfig_get_port(channel, p, ARES_FALSE)) {
+      continue;
+    }
+
+    if (!ares_streq(server->ll_iface, p->ll_iface)) {
+      /* The same link-local address on two interfaces is two different
+       * servers, RFC 4007 section 6. */
       continue;
     }
 
@@ -732,6 +802,10 @@ static ares_bool_t ares_server_in_newconfig(const ares_server_t *server,
     }
 
     if (server->udp_port != ares_sconfig_get_port(channel, s, ARES_FALSE)) {
+      continue;
+    }
+
+    if (!ares_streq(server->ll_iface, s->ll_iface)) {
       continue;
     }
 
@@ -827,11 +901,9 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
     if (snode != NULL) {
       ares_server_t *server = ares_slist_node_val(snode);
 
-      /* Copy over link-local settings.  Its possible some of this data has
-       * changed, maybe ...  */
+      /* The interface name is part of the match, but its index may have
+       * changed if the interface was recreated under the same name. */
       if (ares_strlen(sconfig->ll_iface)) {
-        ares_strcpy(server->ll_iface, sconfig->ll_iface,
-                    sizeof(server->ll_iface));
         server->ll_scope = sconfig->ll_scope;
       }
 
@@ -1364,6 +1436,10 @@ char *ares_get_servers_csv(const ares_channel_t *channel)
   ares_buf_t        *buf = NULL;
   char              *out = NULL;
   ares_slist_node_t *node;
+
+  if (channel == NULL) {
+    return NULL;
+  }
 
   ares_channel_lock(channel);
 

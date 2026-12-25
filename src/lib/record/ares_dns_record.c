@@ -1098,11 +1098,7 @@ ares_status_t ares_dns_rr_del_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
 ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
                                    const unsigned char *val, size_t len)
 {
-  ares_status_t       status;
-  ares_dns_datatype_t datatype = ares_dns_rr_key_datatype(key);
-  ares_bool_t         is_nullterm =
-    (datatype == ARES_DATATYPE_ABINP) ? ARES_TRUE : ARES_FALSE;
-  size_t                   alloclen;
+  ares_status_t            status;
   unsigned char           *temp;
   ares_dns_multistring_t **strs;
 
@@ -1114,10 +1110,9 @@ ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     return ARES_EFORMERR;
   }
 
-  if (is_nullterm && len == SIZE_MAX) {
+  if (len == SIZE_MAX) {
     return ARES_ENOMEM;
   }
-  alloclen = is_nullterm ? len + 1 : len;
 
   strs = ares_dns_rr_data_ptr(dns_rr, key, NULL);
   if (strs == NULL) {
@@ -1131,18 +1126,16 @@ ares_status_t ares_dns_rr_add_abin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     }
   }
 
-  temp = ares_malloc(alloclen);
+  /* Allocate one extra zeroed byte so the value is always NUL-terminated
+   * without an indexed terminator write, and an empty value never depends
+   * on a zero-size allocation returning non-NULL */
+  temp = ares_malloc_zero(len + 1);
   if (temp == NULL) {
     return ARES_ENOMEM;
   }
 
   if (len != 0) {
     memcpy(temp, val, len);
-  }
-
-  /* NULL-term ABINP */
-  if (is_nullterm) {
-    temp[len] = 0;
   }
 
   status = ares_dns_multistring_add_own(*strs, temp, len);
@@ -1251,6 +1244,10 @@ ares_bool_t ares_dns_rr_get_opt_byid(const ares_dns_rr_t *dns_rr,
     return ARES_FALSE;
   }
 
+  /* An EDNS option code may appear more than once (RFC 8914 section 3).  A
+   * lookup by id returns the first occurrence: RFC 7873 section 5.3 says that
+   * in a reply with multiple COOKIE options "all but the first (the one
+   * closest to the DNS header) are ignored". */
   cnt = ares_array_len(*opts);
   for (i = 0; i < cnt; i++) {
     optptr = ares_array_at(*opts, i);
@@ -1381,6 +1378,7 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
 
   if (ares_dns_rr_key_datatype(key) == ARES_DATATYPE_ABINP) {
     ares_dns_multistring_t **strs = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+
     if (strs == NULL) {
       return ARES_EFORMERR;
     }
@@ -1392,10 +1390,7 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
       }
     }
 
-    /* Clear all existing entries as this is an override */
-    ares_dns_multistring_clear(*strs);
-
-    return ares_dns_multistring_add_own(*strs, val, len);
+    return ares_dns_multistring_replace_own(*strs, val, len);
   }
 
   bin = ares_dns_rr_data_ptr(dns_rr, key, &bin_len);
@@ -1417,12 +1412,7 @@ ares_status_t ares_dns_rr_set_bin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
 {
   ares_status_t       status;
   ares_dns_datatype_t datatype = ares_dns_rr_key_datatype(key);
-  ares_bool_t         is_nullterm =
-    (datatype == ARES_DATATYPE_BINP || datatype == ARES_DATATYPE_ABINP)
-      ? ARES_TRUE
-      : ARES_FALSE;
-  size_t         alloclen;
-  unsigned char *temp;
+  unsigned char      *temp;
 
   if (datatype != ARES_DATATYPE_BIN && datatype != ARES_DATATYPE_BINP &&
       datatype != ARES_DATATYPE_ABINP) {
@@ -1433,24 +1423,20 @@ ares_status_t ares_dns_rr_set_bin(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     return ARES_EFORMERR;
   }
 
-  if (is_nullterm && len == SIZE_MAX) {
+  if (len == SIZE_MAX) {
     return ARES_ENOMEM;
   }
-  alloclen = is_nullterm ? len + 1 : len;
 
-  temp = ares_malloc(alloclen);
-
+  /* Allocate one extra zeroed byte so BINP/ABINP values are always
+   * NUL-terminated without an indexed terminator write, and an empty
+   * value never depends on a zero-size allocation returning non-NULL */
+  temp = ares_malloc_zero(len + 1);
   if (temp == NULL) {
     return ARES_ENOMEM;
   }
 
   if (len != 0) {
     memcpy(temp, val, len);
-  }
-
-  /* NULL-term BINP */
-  if (is_nullterm) {
-    temp[len] = 0;
   }
 
   status = ares_dns_rr_set_bin_own(dns_rr, key, temp, len);
@@ -1546,10 +1532,19 @@ ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
   size_t             idx;
   size_t             cnt;
   ares_status_t      status;
+  ares_bool_t        sorted;
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_OPT) {
     return ARES_EFORMERR;
   }
+
+  /* RFC 9460 section 2.2: SvcParamKeys SHALL appear in increasing numeric
+   * order, so keep SVCB/HTTPS params sorted by key and the writer emits them
+   * in order.  EDNS options have no ordering requirement and keep insertion
+   * order. */
+  sorted = (key == ARES_RR_SVCB_PARAMS || key == ARES_RR_HTTPS_PARAMS)
+             ? ARES_TRUE
+             : ARES_FALSE;
 
   options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
   if (options == NULL) {
@@ -1570,17 +1565,16 @@ ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
     if (optptr == NULL) {
       return ARES_EFORMERR;
     }
+    /* Duplicate entry, replace */
     if (optptr->opt == opt) {
+      goto done;
+    }
+    if (sorted && optptr->opt > opt) {
       break;
     }
   }
 
-  /* Duplicate entry, replace */
-  if (idx != cnt && optptr != NULL) {
-    goto done;
-  }
-
-  status = ares_array_insert_last((void **)&optptr, *options);
+  status = ares_array_insert_at((void **)&optptr, *options, idx);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -1594,29 +1588,85 @@ done:
   return ARES_SUCCESS;
 }
 
+/* Only EDNS options may repeat, SvcParamKeys must be unique (RFC 9460
+ * section 2.2), so this only ever appends to ARES_RR_OPT_OPTIONS */
+ares_status_t ares_dns_rr_add_opt_own(ares_dns_rr_t *dns_rr, unsigned short opt,
+                                      unsigned char *val, size_t val_len)
+{
+  ares_array_t     **options;
+  ares_dns_optval_t *optptr = NULL;
+  ares_status_t      status;
+
+  options = ares_dns_rr_data_ptr(dns_rr, ARES_RR_OPT_OPTIONS, NULL);
+  if (options == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  if (*options == NULL) {
+    *options =
+      ares_array_create(sizeof(ares_dns_optval_t), ares_dns_opt_free_cb);
+    if (*options == NULL) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  status = ares_array_insert_last((void **)&optptr, *options);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  optptr->opt     = opt;
+  optptr->val     = val;
+  optptr->val_len = val_len;
+  return ARES_SUCCESS;
+}
+
+/* Remove every occurrence of option opt, or every one but the first if
+ * keep_first is set.  Returns the number of occurrences found. */
+static size_t ares_dns_opts_remove(ares_array_t *options, unsigned short opt,
+                                   ares_bool_t keep_first)
+{
+  size_t idx   = 0;
+  size_t found = 0;
+
+  while (idx < ares_array_len(options)) {
+    const ares_dns_optval_t *optptr = ares_array_at_const(options, idx);
+
+    if (optptr != NULL && optptr->opt == opt) {
+      found++;
+      if ((!keep_first || found > 1) &&
+          ares_array_remove_at(options, idx) == ARES_SUCCESS) {
+        continue;
+      }
+    }
+    idx++;
+  }
+
+  return found;
+}
+
 ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
                                   unsigned short opt, const unsigned char *val,
                                   size_t val_len)
 {
+  ares_array_t **options;
   unsigned char *temp = NULL;
   ares_status_t  status;
 
   if (val != NULL) {
-    size_t alloclen;
-
     if (val_len == SIZE_MAX) {
       return ARES_ENOMEM;
     }
-    alloclen = val_len + 1;
 
-    temp = ares_malloc(alloclen);
+    /* Allocate one extra zeroed byte so the value is always
+     * NUL-terminated without an indexed terminator write */
+    temp = ares_malloc_zero(val_len + 1);
     if (temp == NULL) {
       return ARES_ENOMEM;
     }
     if (val_len != 0) {
       memcpy(temp, val, val_len);
     }
-    temp[val_len] = 0;
   } else if (val_len != 0) {
     return ARES_EFORMERR;
   }
@@ -1624,19 +1674,24 @@ ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
   status = ares_dns_rr_set_opt_own(dns_rr, key, opt, temp, val_len);
   if (status != ARES_SUCCESS) {
     ares_free(temp);
+    return status;
   }
 
-  return status;
+  /* A parsed message may repeat an EDNS option code (RFC 8914 section 3).
+   * The first occurrence now holds the new value, so drop the others. */
+  options = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+  if (options != NULL && *options != NULL) {
+    ares_dns_opts_remove(*options, opt, ARES_TRUE);
+  }
+
+  return ARES_SUCCESS;
 }
 
 ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
                                        ares_dns_rr_key_t key,
                                        unsigned short    opt)
 {
-  ares_array_t           **options;
-  const ares_dns_optval_t *optptr;
-  size_t                   idx;
-  size_t                   cnt;
+  ares_array_t **options;
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_OPT) {
     return ARES_EFORMERR;
@@ -1649,21 +1704,16 @@ ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
 
   /* No options */
   if (*options == NULL) {
-    return ARES_SUCCESS;
+    return ARES_ENOTFOUND;
   }
 
-  cnt = ares_array_len(*options);
-  for (idx = 0; idx < cnt; idx++) {
-    optptr = ares_array_at_const(*options, idx);
-    if (optptr == NULL) {
-      return ARES_ENOTFOUND;
-    }
-    if (optptr->opt == opt) {
-      return ares_array_remove_at(*options, idx);
-    }
+  /* Remove every occurrence, an EDNS option code may repeat (RFC 8914
+   * section 3) */
+  if (ares_dns_opts_remove(*options, opt, ARES_FALSE) == 0) {
+    return ARES_ENOTFOUND;
   }
 
-  return ARES_ENOTFOUND;
+  return ARES_SUCCESS;
 }
 
 char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
@@ -1775,7 +1825,8 @@ ares_status_t
                                ares_dns_flags_t flags, size_t max_udp_size)
 {
   ares_status_t  status;
-  ares_dns_rr_t *rr = NULL;
+  ares_dns_rr_t *rr       = NULL;
+  ares_bool_t    is_onion = ARES_FALSE;
 
   if (dnsrec == NULL) {
     return ARES_EFORMERR;
@@ -1784,7 +1835,11 @@ ares_status_t
   *dnsrec = NULL;
 
   /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN */
-  if (ares_is_onion_domain(name)) {
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     status = ARES_ENOTFOUND;
     goto done;
   }

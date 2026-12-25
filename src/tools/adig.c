@@ -26,6 +26,16 @@
  */
 #include "ares_setup.h"
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  include <proto/exec.h>
+#  include <dos/dos.h>
+
+struct Library *SocketBase = NULL;
+#  ifdef __amigaos4__
+struct SocketIFace *ISocket = NULL;
+#  endif
+#endif
+
 #ifdef HAVE_NETINET_IN_H
 #  include <netinet/in.h>
 #endif
@@ -52,6 +62,10 @@
 
 #include "limits.h"
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+#  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
+#endif
+
 #ifndef PATH_MAX
 #  define PATH_MAX 1024
 #endif
@@ -76,7 +90,7 @@ typedef struct {
   ares_bool_t    rd_flag;
   /* ares_bool_t do_flag; */
   ares_bool_t    edns;
-  size_t         udp_size;
+  unsigned short udp_size;
   ares_bool_t    primary;
   ares_bool_t    aliases;
   ares_bool_t    stayopen;
@@ -383,33 +397,58 @@ static void print_opt_u32_list(const unsigned char *val, size_t val_len)
   }
 }
 
+/* Write a byte range in the escaped presentation format of RFC 1035 section
+ * 5.1: a non-printable octet becomes a decimal \DDD escape, and a double
+ * quote or backslash gets a backslash in front so it cannot end the
+ * surrounding quoted value early or be mistaken for an escape.  No quoting is
+ * emitted so this can be used inside a larger quoted value. */
+static void print_opt_bin_escaped(const unsigned char *val, size_t val_len)
+{
+  size_t i;
+
+  for (i = 0; i < val_len; i++) {
+    if (val[i] == '"' || val[i] == '\\') {
+      printf("\\%c", val[i]);
+    } else if (ares_isprint(val[i])) {
+      printf("%c", val[i]);
+    } else {
+      printf("\\%03d", val[i]);
+    }
+  }
+}
+
 static void print_opt_str_list(const unsigned char *val, size_t val_len)
 {
-  size_t cnt = 0;
+  ares_buf_t *buf = ares_buf_create_const(val, val_len);
+  size_t      cnt = 0;
+
+  if (buf == NULL) {
+    return; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   printf("\"");
-  while (val_len) {
-    long           read_len = 0;
-    unsigned char *str      = NULL;
-    ares_status_t  status;
+  while (ares_buf_len(buf)) {
+    unsigned char *str     = NULL;
+    size_t         str_len = 0;
 
     if (cnt) {
       printf(",");
     }
 
-    status = (ares_status_t)ares_expand_string(val, val, (int)val_len, &str,
-                                               &read_len);
-    if (status != ARES_SUCCESS) {
+    /* A character-string holds arbitrary octets, so this is not a printable
+     * string and cannot be handed to printf("%s"): that would both stop at an
+     * embedded NUL and pass control bytes through to the terminal. */
+    if (ares_buf_parse_dns_binstr(buf, ares_buf_len(buf), &str, &str_len) !=
+        ARES_SUCCESS) {
       printf("INVALID");
       break;
     }
-    printf("%s", str);
+    print_opt_bin_escaped(str, str_len);
     ares_free_string(str);
-    val_len -= (size_t)read_len;
-    val     += read_len;
     cnt++;
   }
   printf("\"");
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_name(const unsigned char *val, size_t val_len)
@@ -436,25 +475,10 @@ static void print_opt_bin(const unsigned char *val, size_t val_len)
   }
 }
 
-static ares_bool_t adig_isprint(int ch)
-{
-  if (ch >= 0x20 && ch <= 0x7E) {
-    return ARES_TRUE;
-  }
-  return ARES_FALSE;
-}
-
 static void print_opt_binp(const unsigned char *val, size_t val_len)
 {
-  size_t i;
   printf("\"");
-  for (i = 0; i < val_len; i++) {
-    if (adig_isprint(val[i])) {
-      printf("%c", val[i]);
-    } else {
-      printf("\\%03d", val[i]);
-    }
-  }
+  print_opt_bin_escaped(val, val_len);
   printf("\"");
 }
 
@@ -479,8 +503,11 @@ static void print_opts(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
     } else {
       printf("%s", name);
     }
+    /* A zero-length value is valid and carries no data to print, e.g. the
+     * no-default-alpn SvcParamKey of RFC 9460 section 7.1.  Move on to the
+     * next option rather than abandoning the rest of the list. */
     if (val_len == 0) {
-      return;
+      continue;
     }
 
     printf("=");
@@ -569,7 +596,7 @@ static void print_name(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
 static void print_str(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
 {
   const char *str = ares_dns_rr_get_str(rr, key);
-  printf("\"%s\"", str);
+  print_opt_binp((const unsigned char *)str, ares_strlen(str));
 }
 
 static void print_bin(const ares_dns_rr_t *rr, ares_dns_rr_key_t key)
@@ -860,8 +887,7 @@ static ares_status_t enqueue_query(ares_channel_t *channel)
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE,
-                        (unsigned short)global_config.opts.udp_size);
+    ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE, global_config.opts.udp_size);
     ares_dns_rr_set_u8(rr, ARES_RR_OPT_VERSION, 0);
   }
 
@@ -1002,11 +1028,15 @@ static ares_bool_t opt_all_cb(char prefix, const char *name,
 static ares_bool_t opt_edns_cb(char prefix, const char *name,
                                ares_bool_t is_true, const char *value)
 {
+  unsigned int edns_version = 0;
+
   (void)prefix;
   (void)name;
 
   global_config.opts.edns = is_true;
-  if (is_true && value != NULL && atoi(value) > 0) {
+  if (is_true && value != NULL &&
+      (!ares_str_parse_uint(value, UINT_MAX, &edns_version) ||
+       edns_version > 0)) {
     snprintf(global_config.error, sizeof(global_config.error),
              "edns 0 only supported");
     return ARES_FALSE;
@@ -1017,17 +1047,20 @@ static ares_bool_t opt_edns_cb(char prefix, const char *name,
 static ares_bool_t opt_retry_cb(char prefix, const char *name,
                                 ares_bool_t is_true, const char *value)
 {
+  unsigned int retry = 0;
+
   (void)prefix;
   (void)name;
   (void)is_true;
 
-  if (!ares_str_isnum(value)) {
+  /* tries is later cast to int, so cap retry at INT_MAX - 1. */
+  if (!ares_str_parse_uint(value, (unsigned long)INT_MAX - 1, &retry)) {
     snprintf(global_config.error, sizeof(global_config.error),
              "value not numeric");
     return ARES_FALSE;
   }
 
-  global_config.opts.tries = strtoul(value, NULL, 10) + 1;
+  global_config.opts.tries = (size_t)retry + 1;
   return ARES_TRUE;
 }
 
@@ -1120,7 +1153,7 @@ static const struct {
   { '+', "answer",     0,   OPT_TYPE_BOOL,   &global_config.opts.display_answer,     NULL            },
   { '+', "authority",  0,   OPT_TYPE_BOOL,   &global_config.opts.display_authority,
    NULL                                                                                              },
-  { '+', "bufsize",    '=', OPT_TYPE_SIZE_T, &global_config.opts.udp_size,           NULL            },
+  { '+', "bufsize",    '=', OPT_TYPE_U16,    &global_config.opts.udp_size,           NULL            },
   { '+', "cdflag",     0,   OPT_TYPE_BOOL,   &global_config.opts.cd_flag,            NULL            },
   { '+', "class",      0,   OPT_TYPE_BOOL,   &global_config.opts.display_class,      NULL            },
   { '+', "cmd",        0,   OPT_TYPE_BOOL,   &global_config.opts.display_command,    NULL            },
@@ -1150,7 +1183,7 @@ static const struct {
 };
 
 static ares_bool_t read_cmdline(int argc, const char * const *argv,
-                                int start_idx)
+                                int start_idx, ares_bool_t detect_no_rcfile)
 {
   int    arg;
   size_t opt;
@@ -1211,6 +1244,10 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
       if (dig_options[opt].type != OPT_TYPE_BOOL &&
           dig_options[opt].prefix != 0 && dig_options[opt].separator == 0) {
         if (arg == argc - 1) {
+          if (detect_no_rcfile) {
+            option_handled = ARES_TRUE;
+            break;
+          }
           snprintf(global_config.error, sizeof(global_config.error),
                    "insufficient arguments for %c%s", dig_options[opt].prefix,
                    dig_options[opt].name);
@@ -1218,6 +1255,17 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
         }
         arg++;
         value = argv[arg];
+      }
+
+      /* Use the same option matching and argument consumption when checking
+       * for -r, but leave all other validation and side effects to the full
+       * command-line pass. */
+      if (detect_no_rcfile) {
+        if (dig_options[opt].opt == &global_config.no_rcfile) {
+          global_config.no_rcfile = ARES_TRUE;
+        }
+        option_handled = ARES_TRUE;
+        break;
       }
 
       switch (dig_options[opt].type) {
@@ -1269,13 +1317,19 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
                        dig_options[opt].name);
               return ARES_FALSE;
             }
-            if (!ares_str_isnum(value)) {
-              snprintf(global_config.error, sizeof(global_config.error),
-                       "%c%s is not a numeric value", dig_options[opt].prefix,
-                       dig_options[opt].name);
-              return ARES_FALSE;
+            {
+              unsigned int parsed = 0;
+
+              /* All OPT_TYPE_SIZE_T options are later cast to int. */
+              if (!ares_str_parse_uint(value, (unsigned long)INT_MAX,
+                                       &parsed)) {
+                snprintf(global_config.error, sizeof(global_config.error),
+                         "%c%s is not a valid value", dig_options[opt].prefix,
+                         dig_options[opt].name);
+                return ARES_FALSE;
+              }
+              *s = (size_t)parsed;
             }
-            *s = strtoul(value, NULL, 10);
             break;
           }
         case OPT_TYPE_U16:
@@ -1293,13 +1347,17 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
                        dig_options[opt].name);
               return ARES_FALSE;
             }
-            if (!ares_str_isnum(value)) {
-              snprintf(global_config.error, sizeof(global_config.error),
-                       "%c%s is not a numeric value", dig_options[opt].prefix,
-                       dig_options[opt].name);
-              return ARES_FALSE;
+            {
+              unsigned int parsed = 0;
+
+              if (!ares_str_parse_uint(value, 65535UL, &parsed)) {
+                snprintf(global_config.error, sizeof(global_config.error),
+                         "%c%s is not a valid value", dig_options[opt].prefix,
+                         dig_options[opt].name);
+                return ARES_FALSE;
+              }
+              *s = (unsigned short)parsed;
             }
-            *s = (unsigned short)strtoul(value, NULL, 10);
             break;
           }
         case OPT_TYPE_FUNC:
@@ -1318,6 +1376,9 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
     }
 
     if (!option_handled) {
+      if (detect_no_rcfile) {
+        continue;
+      }
       snprintf(global_config.error, sizeof(global_config.error),
                "unrecognized option %s", argv[arg]);
       return ARES_FALSE;
@@ -1397,7 +1458,7 @@ static ares_bool_t read_rcfile(void)
                                   ARES_BUF_SPLIT_TRIM, 0, &rcargv, &rcargc);
 
     if (rcstatus == ARES_SUCCESS) {
-      read_cmdline((int)rcargc, (const char * const *)rcargv, 0);
+      read_cmdline((int)rcargc, (const char * const *)rcargv, 0, ARES_FALSE);
 
     } else {
       snprintf(global_config.error, sizeof(global_config.error),
@@ -1495,6 +1556,22 @@ static void config_opts(void)
   }
 }
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+static void amiga_cleanup(void)
+{
+#  ifdef __amigaos4__
+  if (ISocket) {
+    DropInterface(ISocket);
+    ISocket = NULL;
+  }
+#  endif
+  if (SocketBase) {
+    CloseLibrary(SocketBase);
+    SocketBase = NULL;
+  }
+}
+#endif
+
 int main(int argc, char **argv)
 {
   ares_channel_t *channel = NULL;
@@ -1506,6 +1583,23 @@ int main(int argc, char **argv)
   WSAStartup(wVersionRequested, &wsaData);
 #endif
 
+#if defined(__amigaos__) || defined(__amigaos4__)
+  SocketBase = OpenLibrary("bsdsocket.library", 4);
+
+  if (!SocketBase) {
+    return RETURN_FAIL;
+  }
+
+  atexit(amiga_cleanup);
+
+#  ifdef __amigaos4__
+  ISocket = (struct SocketIFace *)GetInterface(SocketBase, "main", 1, NULL);
+  if (!ISocket) {
+    return RETURN_FAIL;
+  }
+#  endif
+#endif
+
   status = (ares_status_t)ares_library_init(ARES_LIB_INIT_ALL);
   if (status != ARES_SUCCESS) {
     fprintf(stderr, "ares_library_init: %s\n", ares_strerror((int)status));
@@ -1514,15 +1608,17 @@ int main(int argc, char **argv)
 
   config_defaults();
 
-  if (!read_cmdline(argc, (const char * const *)argv, 1)) {
+  (void)read_cmdline(argc, (const char * const *)argv, 1, ARES_TRUE);
+
+  if (!global_config.no_rcfile && !read_rcfile()) {
+    fprintf(stderr, "\n** ERROR: %s\n", global_config.error);
+  }
+
+  if (!read_cmdline(argc, (const char * const *)argv, 1, ARES_FALSE)) {
     printf("\n** ERROR: %s\n\n", global_config.error);
     print_help();
     final_rv = RV_MISUSE;
     goto done;
-  }
-
-  if (global_config.no_rcfile && !read_rcfile()) {
-    fprintf(stderr, "\n** ERROR: %s\n", global_config.error);
   }
 
   if (global_config.is_help) {

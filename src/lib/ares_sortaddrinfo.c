@@ -48,9 +48,6 @@
 #  include <strings.h>
 #endif
 
-#include <assert.h>
-#include <limits.h>
-
 struct addrinfo_sort_elem {
   struct ares_addrinfo_node *ai;
   ares_bool_t                has_src_addr;
@@ -67,17 +64,14 @@ struct addrinfo_sort_elem {
 #define ARES_IPV6_ADDR_SCOPE_ORGLOCAL     0x08
 #define ARES_IPV6_ADDR_SCOPE_GLOBAL       0x0e
 
-#define ARES_IN_LOOPBACK(a) \
-  ((((long unsigned int)(a)) & 0xff000000) == 0x7f000000)
-
 /* RFC 4193. */
 #define ARES_IN6_IS_ADDR_ULA(a) (((a)->s6_addr[0] & 0xfe) == 0xfc)
 
 /* These macros are modelled after the ones in <netinet/in6.h>. */
 /* RFC 4380, section 2.6 */
-#define ARES_IN6_IS_ADDR_TEREDO(a)                             \
-  ((*(const unsigned int *)(const void *)(&(a)->s6_addr[0]) == \
-    ntohl(0x20010000)))
+#define ARES_IN6_IS_ADDR_TEREDO(a)                           \
+  (((a)->s6_addr[0] == 0x20) && ((a)->s6_addr[1] == 0x01) && \
+   ((a)->s6_addr[2] == 0x00) && ((a)->s6_addr[3] == 0x00))
 /* RFC 3056, section 2. */
 #define ARES_IN6_IS_ADDR_6TO4(a) \
   (((a)->s6_addr[0] == 0x20) && ((a)->s6_addr[1] == 0x02))
@@ -205,24 +199,15 @@ static int get_precedence(const struct sockaddr *addr)
 static size_t common_prefix_len(const struct in6_addr *a1,
                                 const struct in6_addr *a2)
 {
-  const unsigned char *p1 = (const unsigned char *)a1;
-  const unsigned char *p2 = (const unsigned char *)a2;
-  size_t               i;
-  for (i = 0; i < sizeof(*a1); ++i) {
-    unsigned char x;
-    size_t        j;
-    if (p1[i] == p2[i]) {
-      continue;
-    }
-    x = p1[i] ^ p2[i];
-    for (j = 0; j < CHAR_BIT; ++j) {
-      if (x & (1 << (CHAR_BIT - 1))) {
-        return i * CHAR_BIT + j;
-      }
-      x <<= 1;
-    }
-  }
-  return sizeof(*a1) * CHAR_BIT;
+  struct ares_addr addr1;
+  struct ares_addr addr2;
+
+  addr1.family = AF_INET6;
+  addr2.family = AF_INET6;
+  memcpy(&addr1.addr.addr6, a1, sizeof(addr1.addr.addr6));
+  memcpy(&addr2.addr.addr6, a2, sizeof(addr2.addr.addr6));
+
+  return ares_addr_common_prefix_len(&addr1, &addr2);
 }
 
 /*
@@ -393,55 +378,74 @@ ares_status_t ares_sortaddrinfo(ares_channel_t            *channel,
                                 struct ares_addrinfo_node *list_sentinel)
 {
   struct ares_addrinfo_node *cur;
+  struct ares_addrinfo_node *prev;
   size_t                     nelem = 0;
   size_t                     i;
-  int                        has_src_addr;
-  struct addrinfo_sort_elem *elems;
+  ares_array_t              *elems;
+  ares_status_t              status;
 
-  cur = list_sentinel->ai_next;
-  while (cur) {
+  for (cur = list_sentinel->ai_next; cur != NULL; cur = cur->ai_next) {
     ++nelem;
-    cur = cur->ai_next;
   }
 
   if (!nelem) {
     return ARES_ENODATA;
   }
 
-  elems = (struct addrinfo_sort_elem *)ares_malloc_array(
-    nelem, sizeof(struct addrinfo_sort_elem));
-  if (!elems) {
+  elems = ares_array_create(sizeof(struct addrinfo_sort_elem), NULL);
+  if (elems == NULL) {
     return ARES_ENOMEM;
+  }
+
+  /* Size the array once so that filling it does not reallocate. */
+  status = ares_array_set_size(elems, nelem);
+  if (status != ARES_SUCCESS) {
+    goto done;
   }
 
   /*
    * Convert the linked list to an array that also contains the candidate
    * source address for each destination address.
    */
-  for (i = 0, cur = list_sentinel->ai_next; i < nelem;
-       ++i, cur   = cur->ai_next) {
-    assert(cur != NULL);
-    elems[i].ai             = cur;
-    elems[i].original_order = i;
-    has_src_addr = find_src_addr(channel, cur->ai_addr, &elems[i].src_addr.sa);
-    if (has_src_addr == -1) {
-      ares_free(elems);
-      return ARES_ENOTFOUND;
+  i = 0;
+  for (cur = list_sentinel->ai_next; cur != NULL; cur = cur->ai_next) {
+    struct addrinfo_sort_elem *elem = NULL;
+    int                        has_src_addr;
+
+    /* Can't fail, the array was sized above */
+    status = ares_array_insert_last((void **)&elem, elems);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
-    elems[i].has_src_addr = (has_src_addr == 1) ? ARES_TRUE : ARES_FALSE;
+
+    elem->ai             = cur;
+    elem->original_order = i++;
+    has_src_addr = find_src_addr(channel, cur->ai_addr, &elem->src_addr.sa);
+    if (has_src_addr == -1) {
+      status = ARES_ENOTFOUND;
+      goto done;
+    }
+    elem->has_src_addr = (has_src_addr == 1) ? ARES_TRUE : ARES_FALSE;
   }
 
   /* Sort the addresses, and rearrange the linked list so it matches the sorted
    * order. */
-  qsort((void *)elems, nelem, sizeof(struct addrinfo_sort_elem),
-        rfc6724_compare);
-
-  list_sentinel->ai_next = elems[0].ai;
-  for (i = 0; i < nelem - 1; ++i) {
-    elems[i].ai->ai_next = elems[i + 1].ai;
+  status = ares_array_sort(elems, rfc6724_compare);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
-  elems[nelem - 1].ai->ai_next = NULL;
 
-  ares_free(elems);
-  return ARES_SUCCESS;
+  prev = list_sentinel;
+  for (i = 0; i < nelem; ++i) {
+    const struct addrinfo_sort_elem *elem =
+      (const struct addrinfo_sort_elem *)ares_array_at_const(elems, i);
+
+    prev->ai_next = elem->ai;
+    prev          = elem->ai;
+  }
+  prev->ai_next = NULL;
+
+done:
+  ares_array_destroy(elems);
+  return status;
 }

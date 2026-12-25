@@ -143,10 +143,14 @@ attack sources.  Many servers will disable query throttling limits when DNS
 Cookies are in use. It only applies to UDP connections.
 
 Since DNS Cookies are optional and learned dynamically, this is an always-on
-feature and will automatically adjust based on the upstream server state.  The
-only potential issue is if a server has once supported DNS Cookies then stops
-supporting them, it must clear a regression timeout of 2 minutes before it can
-accept responses without cookies.  Such a scenario would be exceedingly rare.
+feature and will automatically adjust based on the upstream server state.  If a
+server has once supported DNS Cookies then replies without one, such as a
+forwarder that relays them from only some of its upstream servers, the reply is
+discarded and the query is retried over TCP.  The same is done for a reply with
+the wrong client cookie, such as from a forwarder that caches replies together
+with their cookie.  If that attempt fails, the remaining tries stay on TCP.
+If the server no longer returns cookies at all, UDP responses without cookies
+are accepted again after a regression timeout of 2 minutes.
 
 Interestingly, the large public recursive DNS servers such as provided by
 [Google](https://developers.google.com/speed/public-dns/docs/using),

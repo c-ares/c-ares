@@ -78,7 +78,8 @@
 #  define TFO_SUPPORTED 0
 #endif
 
-#ifndef HAVE_WRITEV
+/* AmigaOS <sys/uio.h> provides struct iovec even without writev() */
+#if !defined(HAVE_WRITEV) && !defined(__amigaos__) && !defined(__amigaos4__)
 /* Structure for scatter/gather I/O. */
 struct iovec {
   void  *iov_base; /* Pointer to data. */
@@ -86,13 +87,28 @@ struct iovec {
 };
 #endif
 
+/* Sockets the channel already opened came from the installed asocket and
+ * must go through the matching callbacks, so the functions cannot change while
+ * any descriptor they opened remains open -- including one whose connection is
+ * already gone but whose close notification has not been delivered yet -- or
+ * while the channel has queries or a pending reinit. */
+static ares_bool_t ares_sock_funcs_in_use(const ares_channel_t *channel)
+{
+  if (channel->sock_open_count != 0 ||
+      ares_llist_len(channel->all_queries) != 0 || channel->reinit_pending) {
+    return ARES_TRUE;
+  }
+  return ARES_FALSE;
+}
+
 ares_status_t
   ares_set_socket_functions_ex(ares_channel_t                        *channel,
                                const struct ares_socket_functions_ex *funcs,
                                void                                  *user_data)
 {
-  unsigned int known_versions[] = { 1 };
-  size_t       i;
+  unsigned int  known_versions[] = { 1 };
+  size_t        i;
+  ares_status_t status = ARES_EFORMERR;
 
   if (channel == NULL || funcs == NULL) {
     return ARES_EFORMERR;
@@ -108,16 +124,25 @@ ares_status_t
     return ARES_EFORMERR;
   }
 
-  memset(&channel->sock_funcs, 0, sizeof(channel->sock_funcs));
-
-  /* Copy individually for ABI compliance.  memcpy() with a sizeof would do
-   * invalid reads */
+  /* Validate the callbacks before changing channel state */
   if (funcs->version >= 1) {
     if (funcs->asocket == NULL || funcs->aclose == NULL ||
         funcs->asetsockopt == NULL || funcs->aconnect == NULL ||
         funcs->arecvfrom == NULL || funcs->asendto == NULL) {
       return ARES_EFORMERR;
     }
+  }
+
+  ares_channel_lock(channel);
+  if (ares_sock_funcs_in_use(channel)) {
+    goto done;
+  }
+
+  memset(&channel->sock_funcs, 0, sizeof(channel->sock_funcs));
+
+  /* Copy individually for ABI compliance.  memcpy() with a sizeof would do
+   * invalid reads */
+  if (funcs->version >= 1) {
     channel->sock_funcs.version         = funcs->version;
     channel->sock_funcs.flags           = funcs->flags;
     channel->sock_funcs.asocket         = funcs->asocket;
@@ -136,14 +161,23 @@ ares_status_t
 
 
   channel->sock_func_cb_data = user_data;
+  status                     = ARES_SUCCESS;
 
-  return ARES_SUCCESS;
+done:
+  ares_channel_unlock(channel);
+  return status;
 }
 
 static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
                            int           nonblock /* TRUE or FALSE */)
 {
-#if defined(HAVE_FCNTL_O_NONBLOCK)
+#if defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
+
+  /* Amiga */
+  long flags = nonblock ? 1L : 0L;
+  return IoctlSocket(sockfd, FIONBIO, &flags);
+
+#elif defined(HAVE_FCNTL_O_NONBLOCK)
 
   /* most recent unix versions */
   int flags;
@@ -169,12 +203,6 @@ static int setsocknonblock(ares_socket_t sockfd, /* operate on this */
   unsigned long flags = nonblock ? 1UL : 0UL;
 #  endif
   return ioctlsocket(sockfd, (long)FIONBIO, &flags);
-
-#elif defined(HAVE_IOCTLSOCKET_CAMEL_FIONBIO)
-
-  /* Amiga */
-  long flags = nonblock ? 1L : 0L;
-  return IoctlSocket(sockfd, FIONBIO, flags);
 
 #elif defined(HAVE_SETSOCKOPT_SO_NONBLOCK)
 
@@ -208,7 +236,25 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
   ares_socket_t s;
   (void)user_data;
 
+#if defined(SOCK_CLOEXEC) && !defined(MSDOS)
+  s = socket(domain, type | SOCK_CLOEXEC, protocol);
+  if (s == ARES_SOCKET_BAD && SOCKERRNO == EINVAL) {
+    s = socket(domain, type, protocol); /* LCOV_EXCL_LINE: FallbackCode */
+  }
+#elif defined(USE_WINSOCK) && defined(WSA_FLAG_NO_HANDLE_INHERIT)
+  /* socket() returns a handle that child processes can inherit.
+   * WSA_FLAG_OVERLAPPED keeps the overlapped attribute that socket() sets
+   * by default.  Windows versions before 7 SP1 reject
+   * WSA_FLAG_NO_HANDLE_INHERIT, so fall back to socket() there. */
+  s = WSASocketW(domain, type, protocol, NULL, 0,
+                 WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  if (s == ARES_SOCKET_BAD &&
+      (SOCKERRNO == WSAEINVAL || SOCKERRNO == WSAEPROTOTYPE)) {
+    s = socket(domain, type, protocol); /* LCOV_EXCL_LINE: FallbackCode */
+  }
+#else
   s = socket(domain, type, protocol);
+#endif
   if (s == ARES_SOCKET_BAD) {
     return s;
   }
@@ -217,7 +263,9 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
     goto fail; /* LCOV_EXCL_LINE */
   }
 
-#if defined(FD_CLOEXEC) && !defined(MSDOS)
+  /* bsdsocket.library sockets on AmigaOS are not C library descriptors */
+#if defined(FD_CLOEXEC) && !defined(MSDOS) && !defined(__amigaos__) && \
+  !defined(__amigaos4__)
   /* Configure the socket fd as close-on-exec. */
   if (fcntl(s, F_SETFD, FD_CLOEXEC) != 0) {
     goto fail; /* LCOV_EXCL_LINE */
@@ -249,6 +297,25 @@ static ares_socket_t default_asocket(int domain, int type, int protocol,
     }
 #endif
   }
+
+#if defined(__linux__) && defined(IP_RECVERR) && defined(IPV6_RECVERR)
+  /* Without IP_RECVERR, Linux passes only some ICMP errors, such as port
+   * unreachable, to a connected UDP socket, and drops network and host
+   * unreachable.  A query to a server behind an unreachable route then waits
+   * for its timeout.  With it, the next read or write on the socket fails as
+   * soon as the ICMP error arrives, and the query moves on to the next
+   * server.  It also makes a send fail with ENOBUFS when a queue below the
+   * socket drops the datagram, which Linux otherwise reports as sent;
+   * ares_conn_flush() treats that as a dropped datagram. */
+  if (type == SOCK_DGRAM) {
+    int on = 1;
+    if (domain == PF_INET6) {
+      (void)setsockopt(s, IPPROTO_IPV6, IPV6_RECVERR, (void *)&on, sizeof(on));
+    } else {
+      (void)setsockopt(s, IPPROTO_IP, IP_RECVERR, (void *)&on, sizeof(on));
+    }
+  }
+#endif
 
 #if defined(IPV6_V6ONLY) && defined(USE_WINSOCK)
   /* Support for IPv4-mapped IPv6 addresses.
@@ -585,7 +652,11 @@ void ares_set_socket_functions(ares_channel_t                     *channel,
     return;
   }
 
-  channel->legacy_sock_funcs         = funcs;
-  channel->legacy_sock_funcs_cb_data = data;
-  ares_set_socket_functions_ex(channel, &legacy_socket_functions, channel);
+  ares_channel_lock(channel);
+  if (!ares_sock_funcs_in_use(channel)) {
+    channel->legacy_sock_funcs         = funcs;
+    channel->legacy_sock_funcs_cb_data = data;
+    ares_set_socket_functions_ex(channel, &legacy_socket_functions, channel);
+  }
+  ares_channel_unlock(channel);
 }

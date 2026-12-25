@@ -141,7 +141,7 @@ unsigned short ares_uri_get_port(const ares_uri_t *uri);
  *  when written.
  *
  *  \param[in] uri  Initialized URI object
- *  \param[in] path Path to set. May be NULL to unset existing path.
+ *  \param[in] path Path to set. May be NULL or empty to unset existing path.
  *  \return ARES_SUCCESS on success
  */
 ares_status_t ares_uri_set_path(ares_uri_t *uri, const char *path);

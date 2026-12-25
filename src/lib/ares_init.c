@@ -184,15 +184,10 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
     }
   }
 
-  if (channel->ndomains == 0) {
-    /* Derive a default domain search list from the kernel hostname,
-     * or set it to empty if the hostname isn't helpful.
-     */
-#ifndef HAVE_GETHOSTNAME
-    channel->ndomains = 0; /* default to none */
-#else
-    size_t len        = 256;
-    channel->ndomains = 0; /* default to none */
+#ifdef HAVE_GETHOSTNAME
+  /* Derive a default search domain from the kernel hostname. */
+  if (ares_array_len(channel->domains) == 0) {
+    size_t len = 256;
 
     hostname = ares_malloc_zero(len);
     if (!hostname) {
@@ -212,21 +207,13 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
 
     dot = strchr(hostname, '.');
     if (dot) {
-      /* a dot was found */
-      channel->domains = ares_malloc(sizeof(char *));
-      if (!channel->domains) {
-        rc = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-        goto error;       /* LCOV_EXCL_LINE: OutOfMemory */
+      rc = ares_array_append_str(&channel->domains, dot + 1);
+      if (rc != ARES_SUCCESS) {
+        goto error;
       }
-      channel->domains[0] = ares_strdup(dot + 1);
-      if (!channel->domains[0]) {
-        rc = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-        goto error;       /* LCOV_EXCL_LINE: OutOfMemory */
-      }
-      channel->ndomains = 1;
     }
-#endif
   }
+#endif
 
   if (channel->nsort == 0) {
     channel->sortlist = NULL;
@@ -445,9 +432,17 @@ ares_status_t ares_reinit(ares_channel_t *channel)
     return ARES_SUCCESS;
   }
   channel->reinit_pending = ARES_TRUE;
-  ares_channel_unlock(channel);
 
   if (ares_threadsafety()) {
+    /* Hold the channel lock across the join/create/store so
+     * channel->reinit_thread cannot be observed or overwritten
+     * concurrently. Joining under the lock is safe here:
+     * reinit_pending was false, which means the prior reinit thread
+     * has already passed its final lock section (it clears
+     * reinit_pending under the lock and never touches the channel
+     * afterwards), so it will not contend for the lock while being
+     * joined. The new thread blocks on the lock when applying its
+     * config until we unlock. */
     /* clean up the prior reinit process's thread.  We know the thread isn't
      * running since reinit_pending was false */
     if (channel->reinit_thread != NULL) {
@@ -461,17 +456,55 @@ ares_status_t ares_reinit(ares_channel_t *channel)
       ares_thread_create(&channel->reinit_thread, ares_reinit_thread, channel);
     if (status != ARES_SUCCESS) {
       /* LCOV_EXCL_START: UntestablePath */
-      ares_channel_lock(channel);
       channel->reinit_pending = ARES_FALSE;
-      ares_channel_unlock(channel);
       /* LCOV_EXCL_STOP */
     }
+    ares_channel_unlock(channel);
   } else {
+    ares_channel_unlock(channel);
     /* Threading support not available, call directly */
     ares_reinit_thread(channel);
   }
 
   return status;
+}
+
+ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
+{
+  ares_slist_node_t *snode;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock(channel);
+
+  ares_rand_state_reinit(channel->rand_state);
+
+  ares_deferred_cb_enter(channel);
+
+  for (snode = ares_slist_node_first(channel->servers); snode != NULL;
+       snode = ares_slist_node_next(snode)) {
+    ares_server_t     *server = ares_slist_node_val(snode);
+    ares_llist_node_t *cnode;
+
+    ares_cookie_reset_client(server);
+
+    /* Every copy shares these source ports: retire them, idle ones close below
+     * and busy ones once their queries finish. */
+    for (cnode = ares_llist_node_first(server->connections); cnode != NULL;
+         cnode = ares_llist_node_next(cnode)) {
+      ares_conn_t *conn  = ares_llist_node_val(cnode);
+      conn->flags       |= ARES_CONN_FLAG_NONEW;
+    }
+    server->tcp_conn = NULL;
+  }
+
+  ares_check_cleanup_conns(channel);
+
+  ares_deferred_cb_leave(channel);
+  ares_channel_unlock(channel);
+  return ARES_SUCCESS;
 }
 
 /* ares_dup() duplicates a channel handle with all its options and returns a
@@ -624,7 +657,8 @@ int ares_set_sortlist(ares_channel_t *channel, const char *sortstr)
   ares_channel_lock(channel);
 
   status = ares_parse_sortlist(&sortlist, &nsort, sortstr);
-  if (status == ARES_SUCCESS && sortlist) {
+  /* A string with no entries replaces the sortlist with an empty one */
+  if (status == ARES_SUCCESS) {
     if (channel->sortlist) {
       ares_free(channel->sortlist);
     }

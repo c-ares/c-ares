@@ -90,6 +90,8 @@ static ares_conn_err_t ares_socket_deref_error(int err)
       return ARES_CONN_ERR_AFNOSUPPORT;
     case EADDRNOTAVAIL:
       return ARES_CONN_ERR_BADADDR;
+    case ENOBUFS:
+      return ARES_CONN_ERR_NOBUFS;
     default:
       break;
   }
@@ -380,6 +382,7 @@ ares_conn_err_t ares_socket_open(ares_socket_t *sock, ares_channel_t *channel,
   }
 
   *sock = s;
+  channel->sock_open_count++;
 
   return ARES_CONN_ERR_SUCCESS;
 }
@@ -419,6 +422,7 @@ void ares_socket_close(ares_channel_t *channel, ares_socket_t s)
   }
 
   channel->sock_funcs.aclose(s, channel->sock_func_cb_data);
+  channel->sock_open_count--;
 }
 
 void ares_set_socket_callback(ares_channel_t           *channel,

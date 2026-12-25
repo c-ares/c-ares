@@ -68,7 +68,7 @@ void ares_timeval_diff(ares_timeval_t *tvdiff, const ares_timeval_t *tvstart,
                        const ares_timeval_t *tvstop)
 {
   tvdiff->sec = tvstop->sec - tvstart->sec;
-  if (tvstop->usec > tvstart->usec) {
+  if (tvstop->usec >= tvstart->usec) {
     tvdiff->usec = tvstop->usec - tvstart->usec;
   } else {
     tvdiff->sec  -= 1;
