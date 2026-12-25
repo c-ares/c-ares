@@ -55,8 +55,6 @@ struct addrinfo_sort_elem {
   size_t                     original_order;
 };
 
-#define ARES_IPV6_ADDR_MC_SCOPE(a) ((a)->s6_addr[1] & 0x0f)
-
 #define ARES_IPV6_ADDR_SCOPE_NODELOCAL    0x01
 #define ARES_IPV6_ADDR_SCOPE_INTFACELOCAL 0x01
 #define ARES_IPV6_ADDR_SCOPE_LINKLOCAL    0x02
@@ -64,36 +62,102 @@ struct addrinfo_sort_elem {
 #define ARES_IPV6_ADDR_SCOPE_ORGLOCAL     0x08
 #define ARES_IPV6_ADDR_SCOPE_GLOBAL       0x0e
 
-/* RFC 4193. */
-#define ARES_IN6_IS_ADDR_ULA(a) (((a)->s6_addr[0] & 0xfe) == 0xfc)
+/* An IPv6 address as four host byte order words, w0 being the most significant.
+ * The tests below are the same as the IN6_IS_ADDR_*() macros of <netinet/in.h>,
+ * which index the raw address and so can't be used under Safe Buffers. */
+typedef struct {
+  unsigned int w0;
+  unsigned int w1;
+  unsigned int w2;
+  unsigned int w3;
+} ares_in6_words_t;
 
-/* These macros are modelled after the ones in <netinet/in6.h>. */
-/* RFC 4380, section 2.6 */
-#define ARES_IN6_IS_ADDR_TEREDO(a)                           \
-  (((a)->s6_addr[0] == 0x20) && ((a)->s6_addr[1] == 0x01) && \
-   ((a)->s6_addr[2] == 0x00) && ((a)->s6_addr[3] == 0x00))
-/* RFC 3056, section 2. */
-#define ARES_IN6_IS_ADDR_6TO4(a) \
-  (((a)->s6_addr[0] == 0x20) && ((a)->s6_addr[1] == 0x02))
+static void ares_in6_words(ares_in6_words_t *w, const struct in6_addr *addr)
+{
+  memcpy(w, addr, sizeof(*w));
+  w->w0 = ntohl(w->w0);
+  w->w1 = ntohl(w->w1);
+  w->w2 = ntohl(w->w2);
+  w->w3 = ntohl(w->w3);
+}
+
+/* RFC 4291 section 2.7, ff00::/8 */
+static ares_bool_t ares_in6_is_multicast(const ares_in6_words_t *w)
+{
+  return (w->w0 >> 24) == 0xff ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 4291 section 2.5.3, ::1 */
+static ares_bool_t ares_in6_is_loopback(const ares_in6_words_t *w)
+{
+  return (w->w0 | w->w1 | w->w2) == 0 && w->w3 == 1 ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 4291 section 2.5.6, fe80::/10 */
+static ares_bool_t ares_in6_is_linklocal(const ares_in6_words_t *w)
+{
+  return (w->w0 & 0xffc00000) == 0xfe800000 ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 4291 section 2.5.7, fec0::/10 */
+static ares_bool_t ares_in6_is_sitelocal(const ares_in6_words_t *w)
+{
+  return (w->w0 & 0xffc00000) == 0xfec00000 ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 4291 section 2.5.5.2, ::ffff:0:0/96 */
+static ares_bool_t ares_in6_is_v4mapped(const ares_in6_words_t *w)
+{
+  return (w->w0 | w->w1) == 0 && w->w2 == 0xffff ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 4291 section 2.5.5.1, ::/96 other than :: and ::1 */
+static ares_bool_t ares_in6_is_v4compat(const ares_in6_words_t *w)
+{
+  return (w->w0 | w->w1 | w->w2) == 0 && w->w3 > 1 ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 4193 section 3.1, fc00::/7 */
+static ares_bool_t ares_in6_is_ula(const ares_in6_words_t *w)
+{
+  return (w->w0 & 0xfe000000) == 0xfc000000 ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 4380 section 2.6, 2001::/32 */
+static ares_bool_t ares_in6_is_teredo(const ares_in6_words_t *w)
+{
+  return w->w0 == 0x20010000 ? ARES_TRUE : ARES_FALSE;
+}
+
+/* RFC 3056 section 2, 2002::/16 */
+static ares_bool_t ares_in6_is_6to4(const ares_in6_words_t *w)
+{
+  return (w->w0 >> 16) == 0x2002 ? ARES_TRUE : ARES_FALSE;
+}
+
 /* 6bone testing address area (3ffe::/16), deprecated in RFC 3701. */
-#define ARES_IN6_IS_ADDR_6BONE(a) \
-  (((a)->s6_addr[0] == 0x3f) && ((a)->s6_addr[1] == 0xfe))
+static ares_bool_t ares_in6_is_6bone(const ares_in6_words_t *w)
+{
+  return (w->w0 >> 16) == 0x3ffe ? ARES_TRUE : ARES_FALSE;
+}
 
 static int get_scope(const struct sockaddr *addr)
 {
   if (addr->sa_family == AF_INET6) {
     const struct sockaddr_in6 *addr6 =
       CARES_INADDR_CAST(const struct sockaddr_in6 *, addr);
-    if (IN6_IS_ADDR_MULTICAST(&addr6->sin6_addr)) {
-      return ARES_IPV6_ADDR_MC_SCOPE(&addr6->sin6_addr);
-    } else if (IN6_IS_ADDR_LOOPBACK(&addr6->sin6_addr) ||
-               IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr)) {
+    ares_in6_words_t w;
+
+    ares_in6_words(&w, &addr6->sin6_addr);
+    if (ares_in6_is_multicast(&w)) {
+      return (int)((w.w0 >> 16) & 0x0f);
+    } else if (ares_in6_is_loopback(&w) || ares_in6_is_linklocal(&w)) {
       /*
        * RFC 4291 section 2.5.3 says loopback is to be treated as having
        * link-local scope.
        */
       return ARES_IPV6_ADDR_SCOPE_LINKLOCAL;
-    } else if (IN6_IS_ADDR_SITELOCAL(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_sitelocal(&w)) {
       return ARES_IPV6_ADDR_SCOPE_SITELOCAL;
     } else {
       return ARES_IPV6_ADDR_SCOPE_GLOBAL;
@@ -130,21 +194,24 @@ static int get_label(const struct sockaddr *addr)
   } else if (addr->sa_family == AF_INET6) {
     const struct sockaddr_in6 *addr6 =
       CARES_INADDR_CAST(const struct sockaddr_in6 *, addr);
-    if (IN6_IS_ADDR_LOOPBACK(&addr6->sin6_addr)) {
+    ares_in6_words_t w;
+
+    ares_in6_words(&w, &addr6->sin6_addr);
+    if (ares_in6_is_loopback(&w)) {
       return 0;
-    } else if (IN6_IS_ADDR_V4MAPPED(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_v4mapped(&w)) {
       return 4;
-    } else if (ARES_IN6_IS_ADDR_6TO4(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_6to4(&w)) {
       return 2;
-    } else if (ARES_IN6_IS_ADDR_TEREDO(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_teredo(&w)) {
       return 5;
-    } else if (ARES_IN6_IS_ADDR_ULA(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_ula(&w)) {
       return 13;
-    } else if (IN6_IS_ADDR_V4COMPAT(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_v4compat(&w)) {
       return 3;
-    } else if (IN6_IS_ADDR_SITELOCAL(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_sitelocal(&w)) {
       return 11;
-    } else if (ARES_IN6_IS_ADDR_6BONE(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_6bone(&w)) {
       return 12;
     } else {
       /* All other IPv6 addresses, including global unicast addresses. */
@@ -170,19 +237,21 @@ static int get_precedence(const struct sockaddr *addr)
   } else if (addr->sa_family == AF_INET6) {
     const struct sockaddr_in6 *addr6 =
       CARES_INADDR_CAST(const struct sockaddr_in6 *, addr);
-    if (IN6_IS_ADDR_LOOPBACK(&addr6->sin6_addr)) {
+    ares_in6_words_t w;
+
+    ares_in6_words(&w, &addr6->sin6_addr);
+    if (ares_in6_is_loopback(&w)) {
       return 50;
-    } else if (IN6_IS_ADDR_V4MAPPED(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_v4mapped(&w)) {
       return 35;
-    } else if (ARES_IN6_IS_ADDR_6TO4(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_6to4(&w)) {
       return 30;
-    } else if (ARES_IN6_IS_ADDR_TEREDO(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_teredo(&w)) {
       return 5;
-    } else if (ARES_IN6_IS_ADDR_ULA(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_ula(&w)) {
       return 3;
-    } else if (IN6_IS_ADDR_V4COMPAT(&addr6->sin6_addr) ||
-               IN6_IS_ADDR_SITELOCAL(&addr6->sin6_addr) ||
-               ARES_IN6_IS_ADDR_6BONE(&addr6->sin6_addr)) {
+    } else if (ares_in6_is_v4compat(&w) || ares_in6_is_sitelocal(&w) ||
+               ares_in6_is_6bone(&w)) {
       return 1;
     } else {
       /* All other IPv6 addresses, including global unicast addresses. */
