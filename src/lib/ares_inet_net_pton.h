@@ -48,11 +48,11 @@
  *  \param[out] dst   Buffer to receive the network, in network byte order.
  *  \param[in]  size  Size of dst in bytes.
  *  \return Prefix length in bits on success.  -1 on failure, with SOCKERRNO
- *          set to ENOENT if src is not a valid network, or EMSGSIZE if it
+ *          set to ENOENT if src is not a valid network, EMSGSIZE if it
  *          does not fit in size bytes or (IPv6) src is too long to be a
- *          network.  On Windows these are the WSA equivalents.  An
- *          unsupported af returns -1 without setting SOCKERRNO.  On failure
- *          dst may be partially written.
+ *          network, or ENOMEM if out of memory.  On Windows these are the
+ *          WSA equivalents.  An unsupported af returns -1 without setting
+ *          SOCKERRNO.  On failure dst may be partially written.
  */
 int ares_inet_net_pton(int af, const char *src, void *dst, size_t size);
 

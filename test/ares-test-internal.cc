@@ -30,6 +30,7 @@
 #include <climits>
 #include <clocale>
 #include <cstdint>
+#include <functional>
 #include <stdio.h>
 
 #ifdef HAVE_UNISTD_H
@@ -3402,6 +3403,679 @@ TEST_F(LibraryTest, InetPtoNRejectsPrefixLength) {
   EXPECT_EQ("1.2.3.4", AddressToString(a4, 4));
 }
 
+// The results below pin the accepted grammar, quirks included (for instance
+// "::1.2" is accepted as ::102:0, and "0x0102030405" is a 40 bit network when
+// the destination has room for it).
+struct InetPtonCase {
+  int         af;
+  const char *src;
+  int         ret;
+  const char *hex;  // dst as hex on success
+};
+
+static std::string InetPtonHex(const unsigned char *data, size_t len)
+{
+  static const char digits[] = "0123456789abcdef";
+  std::string       out;
+  for (size_t i = 0; i < len; i++) {
+    out += digits[data[i] >> 4];
+    out += digits[data[i] & 0xf];
+  }
+  return out;
+}
+
+TEST_F(LibraryTest, InetPtoNTable)
+{
+  static const InetPtonCase cases[] = {
+    { AF_INET,  "",                                                   0, ""                                 },
+    { AF_INET,  "0",                                                  1, "00000000"                         },
+    { AF_INET,  "1",                                                  1, "01000000"                         },
+    { AF_INET,  "10",                                                 1, "0a000000"                         },
+    { AF_INET,  "10.1",                                               1, "0a010000"                         },
+    { AF_INET,  "10.1.2",                                             1, "0a010200"                         },
+    { AF_INET,  "1.2.3.4",                                            1, "01020304"                         },
+    { AF_INET,  "1.2.3.4.5",                                          0, ""                                 },
+    { AF_INET,  "255.255.255.255",                                    1, "ffffffff"                         },
+    { AF_INET,  "256.1.1.1",                                          0, ""                                 },
+    { AF_INET,  "1.2.3.256",                                          0, ""                                 },
+    { AF_INET,  "001.002.003.004",                                    1, "01020304"                         },
+    { AF_INET,  "0000000001.2.3.4",                                   1, "01020304"                         },
+    { AF_INET,  "127.0.0.1",                                          1, "7f000001"                         },
+    { AF_INET,  "128.1",                                              1, "80010000"                         },
+    { AF_INET,  "191.255",                                            1, "bfff0000"                         },
+    { AF_INET,  "192.168.1",                                          1, "c0a80100"                         },
+    { AF_INET,  "192.168.1.0/24",                                     0, ""                                 },
+    { AF_INET,  "223.1.2",                                            1, "df010200"                         },
+    { AF_INET,  "224",                                                1, "e0000000"                         },
+    { AF_INET,  "224.0",                                              1, "e0000000"                         },
+    { AF_INET,  "224.0.0.1",                                          1, "e0000001"                         },
+    { AF_INET,  "239.1",                                              1, "ef010000"                         },
+    { AF_INET,  "240",                                                1, "f0000000"                         },
+    { AF_INET,  "240.1.2.3",                                          1, "f0010203"                         },
+    { AF_INET,  "255",                                                1, "ff000000"                         },
+    { AF_INET,  "10/8",                                               0, ""                                 },
+    { AF_INET,  "10/0",                                               0, ""                                 },
+    { AF_INET,  "10/32",                                              0, ""                                 },
+    { AF_INET,  "10/33",                                              0, ""                                 },
+    { AF_INET,  "10/08",                                              0, ""                                 },
+    { AF_INET,  "10/",                                                0, ""                                 },
+    { AF_INET,  "10/8/8",                                             0, ""                                 },
+    { AF_INET,  "10/8x",                                              0, ""                                 },
+    { AF_INET,  "10.0.0.0/8",                                         0, ""                                 },
+    { AF_INET,  "1.2.3.4/32",                                         0, ""                                 },
+    { AF_INET,  "1.2.3.4/31",                                         0, ""                                 },
+    { AF_INET,  "1.2.3.4/0",                                          0, ""                                 },
+    { AF_INET,  "192.5.5.240/28",                                     0, ""                                 },
+    { AF_INET,  "1.",                                                 0, ""                                 },
+    { AF_INET,  "1..2",                                               0, ""                                 },
+    { AF_INET,  ".1",                                                 0, ""                                 },
+    { AF_INET,  "1.2.3.4.",                                           0, ""                                 },
+    { AF_INET,  "1.2.3.4 ",                                           0, ""                                 },
+    { AF_INET,  " 1.2.3.4",                                           0, ""                                 },
+    { AF_INET,  "1.2.3.a",                                            0, ""                                 },
+    { AF_INET,  "0x",                                                 0, ""                                 },
+    { AF_INET,  "0x1",                                                1, "10000000"                         },
+    { AF_INET,  "0x12",                                               1, "12000000"                         },
+    { AF_INET,  "0x123",                                              1, "12300000"                         },
+    { AF_INET,  "0x01020304",                                         1, "01020304"                         },
+    { AF_INET,  "0X01020304",                                         1, "01020304"                         },
+    { AF_INET,  "0x0102030405",                                       0, ""                                 },
+    { AF_INET,  "0xAbCdEf01",                                         1, "abcdef01"                         },
+    { AF_INET,  "0xfg",                                               0, ""                                 },
+    { AF_INET,  "0x12/8",                                             0, ""                                 },
+    { AF_INET,  "0x12/",                                              0, ""                                 },
+    { AF_INET,  "0x1/0",                                              0, ""                                 },
+    { AF_INET,  "0xF0",                                               1, "f0000000"                         },
+    { AF_INET,  "0xE0",                                               1, "e0000000"                         },
+    { AF_INET,  "0x0a000000/8",                                       0, ""                                 },
+    { AF_INET,  "0x.1",                                               0, ""                                 },
+    { AF_INET,  "00x1",                                               0, ""                                 },
+    { AF_INET,  "xyzzy",                                              0, ""                                 },
+    { AF_INET6, "::",                                                 1, "00000000000000000000000000000000" },
+    { AF_INET6, "::1",                                                1, "00000000000000000000000000000001" },
+    { AF_INET6, "1::",                                                1, "00010000000000000000000000000000" },
+    { AF_INET6, ":",                                                  0, ""                                 },
+    { AF_INET6, ":::",                                                0, ""                                 },
+    { AF_INET6, ":1",                                                 0, ""                                 },
+    { AF_INET6, "1:",                                                 0, ""                                 },
+    { AF_INET6, "::1:",                                               0, ""                                 },
+    { AF_INET6, "1::2::3",                                            0, ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7:8",                                    1, "00010002000300040005000600070008" },
+    { AF_INET6, "1:2:3:4:5:6:7",                                      0, ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7:8:9",                                  0, ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7::",                                    1, "00010002000300040005000600070000" },
+    { AF_INET6, "::2:3:4:5:6:7:8",                                    1, "00000002000300040005000600070008" },
+    { AF_INET6, "1:2:3:4:5:6:7::8",                                   0, ""                                 },
+    { AF_INET6, "1::2:3:4:5:6:7:8",                                   0, ""                                 },
+    { AF_INET6, "12:34::ff",                                          1, "001200340000000000000000000000ff" },
+    { AF_INET6, "FFFF:ffff::AbCd",                                    1, "ffffffff00000000000000000000abcd" },
+    { AF_INET6, "12345::",                                            0, ""                                 },
+    { AF_INET6, "::12345",                                            0, ""                                 },
+    { AF_INET6, "::g",                                                0, ""                                 },
+    { AF_INET6, "2001:db8::1",                                        1, "20010db8000000000000000000000001" },
+    { AF_INET6, "2001:db8::1/64",                                     0, ""                                 },
+    { AF_INET6, "2001:db8::1/128",                                    0, ""                                 },
+    { AF_INET6, "2001:db8::1/129",                                    0, ""                                 },
+    { AF_INET6, "2001:db8::1/0",                                      0, ""                                 },
+    { AF_INET6, "2001:db8::1/00",                                     0, ""                                 },
+    { AF_INET6, "2001:db8::1/064",                                    0, ""                                 },
+    { AF_INET6, "2001:db8::1/",                                       0, ""                                 },
+    { AF_INET6, "2001:db8::1/6 4",                                    0, ""                                 },
+    { AF_INET6, "2001:db8::/32",                                      0, ""                                 },
+    { AF_INET6, "ffff::1/16",                                         0, ""                                 },
+    { AF_INET6, "::/0",                                               0, ""                                 },
+    { AF_INET,  "/64",                                                0, ""                                 },
+    { AF_INET6, "::1/64/64",                                          0, ""                                 },
+    { AF_INET6, "::ffff:1.2.3.4",                                     1, "00000000000000000000ffff01020304" },
+    { AF_INET6, "::ffff:1.2.3.4/96",                                  0, ""                                 },
+    { AF_INET6, "::1.2.3.4",                                          1, "00000000000000000000000001020304" },
+    { AF_INET6, "::1.2",                                              1, "00000000000000000000000001020000" },
+    { AF_INET6, "::1.2.3",                                            1, "00000000000000000000000001020300" },
+    { AF_INET6, "::1.2.3.4.5",                                        0, ""                                 },
+    { AF_INET6, "::1.2.3.256",                                        0, ""                                 },
+    { AF_INET6, "1.2.3.4::",                                          0, ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:1.2.3.4",                                1, "00010002000300040005000601020304" },
+    { AF_INET6, "1:2:3:4:5:6:7:1.2.3.4",                              0, ""                                 },
+    { AF_INET6, "1:2:3:4:5:1.2.3.4",                                  0, ""                                 },
+    { AF_INET6, "::0a.1.2.3",                                         0, ""                                 },
+    { AF_INET6, "::00001.2.3.4",                                      0, ""                                 },
+    { AF_INET6, "::1234.1.1.1",                                       0, ""                                 },
+    { AF_INET6, "::ffff:01.02.03.04",                                 1, "00000000000000000000ffff01020304" },
+    { AF_INET6, "::ffff:1.2.3.4x",                                    0, ""                                 },
+    { AF_INET6, "::1.2.3.4:5",                                        0, ""                                 },
+    { AF_INET6, "12:34::ffff:1.2.3.4",                                1, "00120034000000000000ffff01020304" },
+    { AF_INET6, "fe80::1%eth0",                                       0, ""                                 },
+    { AF_INET6, "[::1]",                                              0, ""                                 },
+    { AF_INET6, "0:0:0:0:0:0:0:0",                                    1, "00000000000000000000000000000000" },
+    { AF_INET6, "0000:0000:0000:0000:0000:0000:0000:0000",            1,
+     "00000000000000000000000000000000"                                                                     },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",        0, ""                                 },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",      1,
+     "ffffffffffffffffffffffffffffffff"                                                                     },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128",  0, ""                                 },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/1280", 0, ""                                 },
+  };
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+    const InetPtonCase &c   = cases[i];
+    size_t              len = (c.af == AF_INET) ? 4 : 16;
+    unsigned char       dst[17];
+
+    memset(dst, 0xA5, sizeof(dst));
+    EXPECT_EQ(c.ret, ares_inet_pton(c.af, c.src, dst)) << c.src;
+    if (c.ret == 1) {
+      EXPECT_EQ(std::string(c.hex), InetPtonHex(dst, len)) << c.src;
+    }
+    // Never writes past the address
+    EXPECT_EQ(0xA5, dst[len]) << c.src;
+  }
+}
+
+TEST_F(LibraryTest, InetPtoNAllocFail)
+{
+  static const struct {
+    int         af;
+    const char *src;
+  } cases[] = {
+    { AF_INET,  "1.2.3.4"   },
+    { AF_INET6, "::1"       },
+    { AF_INET6, "::1.2.3.4" },
+    { AF_INET6, "bogus"     },
+  };
+
+  for (const auto &c : cases) {
+    unsigned char dst[16];
+    int           ret = ares_inet_pton(c.af, c.src, dst);
+
+    // Out of memory is not "not an address"
+    SetAllocFail(1);
+    errno = 0;
+    EXPECT_EQ(-1, ares_inet_pton(c.af, c.src, dst)) << c.src;
+#ifndef _WIN32
+    EXPECT_EQ(ENOMEM, errno) << c.src;
+#endif
+    // There is no second allocation
+    SetAllocFail(2);
+    EXPECT_EQ(ret, ares_inet_pton(c.af, c.src, dst)) << c.src;
+    ClearFails();
+  }
+}
+
+TEST_F(LibraryTest, DnsPtonAllocFail)
+{
+  struct ares_addr addr;
+  size_t           len = 99;
+
+  memset(&addr, 0, sizeof(addr));
+  addr.family = AF_UNSPEC;
+  SetAllocFail(1);
+  errno = 0;
+  EXPECT_EQ(nullptr, ares_dns_pton("::1", &addr, &len));
+#ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#endif
+  EXPECT_EQ((size_t)0, len);
+  // It isn't tried as IPv4 first, so there is no second allocation
+  SetAllocFail(2);
+  EXPECT_NE(nullptr, ares_dns_pton("::1", &addr, &len));
+  EXPECT_EQ((size_t)16, len);
+  ClearFails();
+#ifndef _WIN32
+  // An address of the other family isn't taken for out of memory
+  addr.family = AF_INET;
+  errno       = ENOMEM;
+  EXPECT_EQ(nullptr, ares_dns_pton("::1", &addr, &len));
+  EXPECT_EQ(ENOENT, errno);
+#endif
+}
+
+#ifndef CARES_SYMBOL_HIDING
+struct InetNetPtonCase {
+  int         af;
+  const char *src;
+  size_t      size;
+  int         ret;  // bits
+  const char *hex;  // all size bytes of dst as hex on success
+};
+
+TEST_F(LibraryTest, InetNetPtoNTable)
+{
+  static const InetNetPtonCase cases[] = {
+    { AF_INET,  "",                                                   4,  -1,  ""                                 },
+    { AF_INET,  "0",                                                  4,  8,   "00000000"                         },
+    { AF_INET,  "1",                                                  4,  8,   "01000000"                         },
+    { AF_INET,  "10",                                                 4,  8,   "0a000000"                         },
+    { AF_INET,  "10.1",                                               4,  16,  "0a010000"                         },
+    { AF_INET,  "10.1.2",                                             4,  24,  "0a010200"                         },
+    { AF_INET,  "10.1.2",                                             2,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4",                                            4,  32,  "01020304"                         },
+    { AF_INET,  "1.2.3.4",                                            2,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4.5",                                          4,  -1,  ""                                 },
+    { AF_INET,  "255.255.255.255",                                    4,  32,  "ffffffff"                         },
+    { AF_INET,  "255.255.255.255",                                    2,  -1,  ""                                 },
+    { AF_INET,  "256.1.1.1",                                          4,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.256",                                          4,  -1,  ""                                 },
+    { AF_INET,  "001.002.003.004",                                    4,  32,  "01020304"                         },
+    { AF_INET,  "001.002.003.004",                                    2,  -1,  ""                                 },
+    { AF_INET,  "0000000001.2.3.4",                                   4,  32,  "01020304"                         },
+    { AF_INET,  "0000000001.2.3.4",                                   2,  -1,  ""                                 },
+    { AF_INET,  "127.0.0.1",                                          4,  32,  "7f000001"                         },
+    { AF_INET,  "127.0.0.1",                                          2,  -1,  ""                                 },
+    { AF_INET,  "128.1",                                              4,  16,  "80010000"                         },
+    { AF_INET,  "191.255",                                            4,  16,  "bfff0000"                         },
+    { AF_INET,  "192.168.1",                                          4,  24,  "c0a80100"                         },
+    { AF_INET,  "192.168.1",                                          2,  -1,  ""                                 },
+    { AF_INET,  "192.168.1.0/24",                                     4,  24,  "c0a80100"                         },
+    { AF_INET,  "192.168.1.0/24",                                     2,  -1,  ""                                 },
+    { AF_INET,  "223.1.2",                                            4,  24,  "df010200"                         },
+    { AF_INET,  "223.1.2",                                            2,  -1,  ""                                 },
+    { AF_INET,  "224",                                                4,  4,   "e0000000"                         },
+    { AF_INET,  "224.0",                                              4,  16,  "e0000000"                         },
+    { AF_INET,  "224.0.0.1",                                          4,  32,  "e0000001"                         },
+    { AF_INET,  "224.0.0.1",                                          2,  -1,  ""                                 },
+    { AF_INET,  "239.1",                                              4,  16,  "ef010000"                         },
+    { AF_INET,  "240",                                                4,  32,  "f0000000"                         },
+    { AF_INET,  "240",                                                2,  -1,  ""                                 },
+    { AF_INET,  "240.1.2.3",                                          4,  32,  "f0010203"                         },
+    { AF_INET,  "240.1.2.3",                                          2,  -1,  ""                                 },
+    { AF_INET,  "255",                                                4,  32,  "ff000000"                         },
+    { AF_INET,  "255",                                                2,  -1,  ""                                 },
+    { AF_INET,  "10/8",                                               4,  8,   "0a000000"                         },
+    { AF_INET,  "10/0",                                               4,  0,   "0a000000"                         },
+    { AF_INET,  "10/32",                                              4,  32,  "0a000000"                         },
+    { AF_INET,  "10/32",                                              2,  -1,  ""                                 },
+    { AF_INET,  "10/33",                                              4,  -1,  ""                                 },
+    { AF_INET,  "10/08",                                              4,  8,   "0a000000"                         },
+    { AF_INET,  "10/",                                                4,  -1,  ""                                 },
+    { AF_INET,  "10/8/8",                                             4,  -1,  ""                                 },
+    { AF_INET,  "10/8x",                                              4,  -1,  ""                                 },
+    { AF_INET,  "10.0.0.0/8",                                         4,  8,   "0a000000"                         },
+    { AF_INET,  "10.0.0.0/8",                                         2,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4/32",                                         4,  32,  "01020304"                         },
+    { AF_INET,  "1.2.3.4/32",                                         2,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4/31",                                         4,  31,  "01020304"                         },
+    { AF_INET,  "1.2.3.4/31",                                         2,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4/0",                                          4,  0,   "01020304"                         },
+    { AF_INET,  "1.2.3.4/0",                                          2,  -1,  ""                                 },
+    { AF_INET,  "192.5.5.240/28",                                     4,  28,  "c00505f0"                         },
+    { AF_INET,  "192.5.5.240/28",                                     2,  -1,  ""                                 },
+    { AF_INET,  "1.",                                                 4,  -1,  ""                                 },
+    { AF_INET,  "1..2",                                               4,  -1,  ""                                 },
+    { AF_INET,  ".1",                                                 4,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4.",                                           4,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4 ",                                           4,  -1,  ""                                 },
+    { AF_INET,  " 1.2.3.4",                                           4,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.a",                                            4,  -1,  ""                                 },
+    { AF_INET,  "0x",                                                 4,  -1,  ""                                 },
+    { AF_INET,  "0x1",                                                4,  8,   "10000000"                         },
+    { AF_INET,  "0x12",                                               4,  8,   "12000000"                         },
+    { AF_INET,  "0x123",                                              4,  16,  "12300000"                         },
+    { AF_INET,  "0x01020304",                                         4,  32,  "01020304"                         },
+    { AF_INET,  "0x01020304",                                         2,  -1,  ""                                 },
+    { AF_INET,  "0X01020304",                                         4,  32,  "01020304"                         },
+    { AF_INET,  "0X01020304",                                         2,  -1,  ""                                 },
+    { AF_INET,  "0x0102030405",                                       4,  -1,  ""                                 },
+    { AF_INET,  "0xAbCdEf01",                                         4,  32,  "abcdef01"                         },
+    { AF_INET,  "0xAbCdEf01",                                         2,  -1,  ""                                 },
+    { AF_INET,  "0xfg",                                               4,  -1,  ""                                 },
+    { AF_INET,  "0x12/8",                                             4,  8,   "12000000"                         },
+    { AF_INET,  "0x12/",                                              4,  -1,  ""                                 },
+    { AF_INET,  "0x1/0",                                              4,  0,   "10000000"                         },
+    { AF_INET,  "0xF0",                                               4,  32,  "f0000000"                         },
+    { AF_INET,  "0xF0",                                               2,  -1,  ""                                 },
+    { AF_INET,  "0xE0",                                               4,  4,   "e0000000"                         },
+    { AF_INET,  "0x0a000000/8",                                       4,  8,   "0a000000"                         },
+    { AF_INET,  "0x0a000000/8",                                       2,  -1,  ""                                 },
+    { AF_INET,  "0x.1",                                               4,  -1,  ""                                 },
+    { AF_INET,  "00x1",                                               4,  -1,  ""                                 },
+    { AF_INET,  "xyzzy",                                              4,  -1,  ""                                 },
+    { AF_INET6, "::",                                                 16, 128, "00000000000000000000000000000000" },
+    { AF_INET6, "::",                                                 8,  -1,  ""                                 },
+    { AF_INET6, "::1",                                                16, 128, "00000000000000000000000000000001" },
+    { AF_INET6, "::1",                                                8,  -1,  ""                                 },
+    { AF_INET6, "1::",                                                16, 128, "00010000000000000000000000000000" },
+    { AF_INET6, "1::",                                                8,  -1,  ""                                 },
+    { AF_INET6, ":",                                                  16, -1,  ""                                 },
+    { AF_INET6, ":::",                                                16, -1,  ""                                 },
+    { AF_INET6, ":1",                                                 16, -1,  ""                                 },
+    { AF_INET6, "1:",                                                 16, -1,  ""                                 },
+    { AF_INET6, "::1:",                                               16, -1,  ""                                 },
+    { AF_INET6, "1::2::3",                                            16, -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7:8",                                    16, 128,
+     "00010002000300040005000600070008"                                                                           },
+    { AF_INET6, "1:2:3:4:5:6:7:8",                                    8,  -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7",                                      16, -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7:8:9",                                  16, -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7::",                                    16, 128,
+     "00010002000300040005000600070000"                                                                           },
+    { AF_INET6, "1:2:3:4:5:6:7::",                                    8,  -1,  ""                                 },
+    { AF_INET6, "::2:3:4:5:6:7:8",                                    16, 128,
+     "00000002000300040005000600070008"                                                                           },
+    { AF_INET6, "::2:3:4:5:6:7:8",                                    8,  -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7::8",                                   16, -1,  ""                                 },
+    { AF_INET6, "1::2:3:4:5:6:7:8",                                   16, -1,  ""                                 },
+    { AF_INET6, "12:34::ff",                                          16, 128, "001200340000000000000000000000ff" },
+    { AF_INET6, "12:34::ff",                                          8,  -1,  ""                                 },
+    { AF_INET6, "FFFF:ffff::AbCd",                                    16, 128,
+     "ffffffff00000000000000000000abcd"                                                                           },
+    { AF_INET6, "FFFF:ffff::AbCd",                                    8,  -1,  ""                                 },
+    { AF_INET6, "12345::",                                            16, -1,  ""                                 },
+    { AF_INET6, "::12345",                                            16, -1,  ""                                 },
+    { AF_INET6, "::g",                                                16, -1,  ""                                 },
+    { AF_INET6, "2001:db8::1",                                        16, 128, "20010db8000000000000000000000001" },
+    { AF_INET6, "2001:db8::1",                                        8,  -1,  ""                                 },
+    { AF_INET6, "2001:db8::1/64",                                     16, 64,  "20010db8000000000000000000000000" },
+    { AF_INET6, "2001:db8::1/128",                                    16, 128,
+     "20010db8000000000000000000000001"                                                                           },
+    { AF_INET6, "2001:db8::1/128",                                    8,  -1,  ""                                 },
+    { AF_INET6, "2001:db8::1/129",                                    16, -1,  ""                                 },
+    { AF_INET6, "2001:db8::1/0",                                      16, 0,   "00000000000000000000000000000000" },
+    { AF_INET6, "2001:db8::1/00",                                     16, -1,  ""                                 },
+    { AF_INET6, "2001:db8::1/064",                                    16, -1,  ""                                 },
+    { AF_INET6, "2001:db8::1/",                                       16, -1,  ""                                 },
+    { AF_INET6, "2001:db8::1/6 4",                                    16, -1,  ""                                 },
+    { AF_INET6, "2001:db8::/32",                                      16, 32,  "20010db8000000000000000000000000" },
+    { AF_INET6, "ffff::1/16",                                         16, 16,  "ffff0000000000000000000000000000" },
+    { AF_INET6, "::/0",                                               16, 0,   "00000000000000000000000000000000" },
+    { AF_INET,  "/64",                                                4,  -1,  ""                                 },
+    { AF_INET6, "::1/64/64",                                          16, -1,  ""                                 },
+    { AF_INET6, "::ffff:1.2.3.4",                                     16, 128, "00000000000000000000ffff01020304" },
+    { AF_INET6, "::ffff:1.2.3.4",                                     8,  -1,  ""                                 },
+    { AF_INET6, "::ffff:1.2.3.4/96",                                  16, 96,
+     "00000000000000000000ffff00000000"                                                                           },
+    { AF_INET6, "::ffff:1.2.3.4/96",                                  8,  -1,  ""                                 },
+    { AF_INET6, "::1.2.3.4",                                          16, 128, "00000000000000000000000001020304" },
+    { AF_INET6, "::1.2.3.4",                                          8,  -1,  ""                                 },
+    { AF_INET6, "::1.2",                                              16, 128, "00000000000000000000000001020000" },
+    { AF_INET6, "::1.2",                                              8,  -1,  ""                                 },
+    { AF_INET6, "::1.2.3",                                            16, 128, "00000000000000000000000001020300" },
+    { AF_INET6, "::1.2.3",                                            8,  -1,  ""                                 },
+    { AF_INET6, "::1.2.3.4.5",                                        16, -1,  ""                                 },
+    { AF_INET6, "::1.2.3.256",                                        16, -1,  ""                                 },
+    { AF_INET6, "1.2.3.4::",                                          16, -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:1.2.3.4",                                16, 128,
+     "00010002000300040005000601020304"                                                                           },
+    { AF_INET6, "1:2:3:4:5:6:1.2.3.4",                                8,  -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:6:7:1.2.3.4",                              16, -1,  ""                                 },
+    { AF_INET6, "1:2:3:4:5:1.2.3.4",                                  16, -1,  ""                                 },
+    { AF_INET6, "::0a.1.2.3",                                         16, -1,  ""                                 },
+    { AF_INET6, "::00001.2.3.4",                                      16, -1,  ""                                 },
+    { AF_INET6, "::1234.1.1.1",                                       16, -1,  ""                                 },
+    { AF_INET6, "::ffff:01.02.03.04",                                 16, 128,
+     "00000000000000000000ffff01020304"                                                                           },
+    { AF_INET6, "::ffff:01.02.03.04",                                 8,  -1,  ""                                 },
+    { AF_INET6, "::ffff:1.2.3.4x",                                    16, -1,  ""                                 },
+    { AF_INET6, "::1.2.3.4:5",                                        16, -1,  ""                                 },
+    { AF_INET6, "12:34::ffff:1.2.3.4",                                16, 128,
+     "00120034000000000000ffff01020304"                                                                           },
+    { AF_INET6, "12:34::ffff:1.2.3.4",                                8,  -1,  ""                                 },
+    { AF_INET6, "fe80::1%eth0",                                       16, -1,  ""                                 },
+    { AF_INET6, "[::1]",                                              16, -1,  ""                                 },
+    { AF_INET6, "0:0:0:0:0:0:0:0",                                    16, 128,
+     "00000000000000000000000000000000"                                                                           },
+    { AF_INET6, "0:0:0:0:0:0:0:0",                                    8,  -1,  ""                                 },
+    { AF_INET6, "0000:0000:0000:0000:0000:0000:0000:0000",            16, 128,
+     "00000000000000000000000000000000"                                                                           },
+    { AF_INET6, "0000:0000:0000:0000:0000:0000:0000:0000",            8,  -1,  ""                                 },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",        16, 128,
+     "ffffffffffffffffffffffffffffffff"                                                                           },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",        8,  -1,  ""                                 },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",      16, 128,
+     "ffffffffffffffffffffffffffffffff"                                                                           },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",      8,  -1,  ""                                 },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128",  16, 128,
+     "ffffffffffffffffffffffffffffffff"                                                                           },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128",  8,  -1,
+     ""                                                                                                           },
+    { AF_INET6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/1280", 16, -1,
+     ""                                                                                                           },
+  };
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+    const InetNetPtonCase &c = cases[i];
+    unsigned char          dst[17];
+
+    memset(dst, 0xA5, sizeof(dst));
+    EXPECT_EQ(c.ret, ares_inet_net_pton(c.af, c.src, dst, c.size))
+      << c.src << " size " << c.size;
+    if (c.ret >= 0) {
+      EXPECT_EQ(std::string(c.hex), InetPtonHex(dst, c.size))
+        << c.src << " size " << c.size;
+    }
+    // Never writes past size
+    EXPECT_EQ(0xA5, dst[c.size]) << c.src << " size " << c.size;
+  }
+}
+
+TEST_F(LibraryTest, InetNetPtoNErrno)
+{
+  unsigned char dst[16];
+
+  // A prefix length with no address in front of it
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "/64", dst, sizeof(dst)));
+
+#  ifndef _WIN32
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4.5", dst, 4));
+  EXPECT_EQ(EMSGSIZE, errno);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.x", dst, 4));
+  EXPECT_EQ(ENOENT, errno);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::1/64", dst, 7));
+  EXPECT_EQ(EMSGSIZE, errno);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::1/129", dst, 16));
+  EXPECT_EQ(ENOENT, errno);
+#  endif
+
+  for (const char *src : { "2001:db8::/32", "::ffff:1.2.3.4/32" }) {
+    SetAllocFail(1);
+    errno = 0;
+    EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, src, dst, 16)) << src;
+#  ifndef _WIN32
+    EXPECT_EQ(ENOMEM, errno) << src;
+#  endif
+    // There is no second allocation
+    SetAllocFail(2);
+    EXPECT_EQ(32, ares_inet_net_pton(AF_INET6, src, dst, 16)) << src;
+    ClearFails();
+  }
+  SetAllocFail(1);
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "10/8", dst, 4));
+#  ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#  endif
+  ClearFails();
+}
+
+// Fails each allocation op makes in turn, the ones in the address parsers
+// included.  Every one must end in ARES_ENOMEM: a caller may neither ignore it
+// nor take it for "not an address".
+static void PtonCallerAllocFail(const char                           *what,
+                                const std::function<ares_status_t()> &op)
+{
+  ares_status_t status = ARES_ENOMEM;
+
+  // SetAllocFail() can fail one of the next 64 allocations
+  for (int nth = 1; nth <= 64 && status == ARES_ENOMEM; nth++) {
+    LibraryTest::SetAllocFail(nth);
+    status = op();
+    // Success needs the failure to be still pending, else op ignored it
+    EXPECT_EQ(LibraryTest::AllocFailPending() ? ARES_SUCCESS : ARES_ENOMEM,
+              status)
+      << what << " " << nth;
+    LibraryTest::ClearFails();
+  }
+  EXPECT_EQ(ARES_SUCCESS, status) << what;
+}
+
+TEST_F(LibraryTest, PtonCallerAllocFailLookup)
+{
+  TempFile                   onefile("2001:db8::1 example.com\n");
+  TempFile                   twofile("1.2.3.4 example.com\n"
+                                     "2001:db8::1 example.com\n");
+  ares_channel_t            *channel = nullptr;
+  const ares_hosts_entry_t  *entry   = nullptr;
+  struct ares_options        opts;
+  struct ares_addrinfo_hints hints;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = const_cast<char *>(onefile.filename());
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_flags  = ARES_AI_NOSORT | ARES_AI_NUMERICSERV;
+
+  for (const char *name : { "1.2.3.4", "2001:db8::1" }) {
+    PtonCallerAllocFail(name, [&]() {
+      AddrInfoResult result;
+      ares_getaddrinfo(channel, name, "80", &hints, AddrInfoCallback, &result);
+      ares_cancel(channel);  // Should it have gone on to a DNS query
+      return (ares_status_t)result.status_;
+    });
+  }
+
+  PtonCallerAllocFail("hosts file", [&]() {
+    // Read the hosts file each time
+    ares_hosts_file_destroy(channel->hf);
+    channel->hf = nullptr;
+    return ares_hosts_search_ipaddr(channel, ARES_FALSE, "2001:DB8::1", &entry);
+  });
+  ares_destroy(channel);
+
+  // With two addresses a failure could lose just one of them
+  opts.hosts_path = const_cast<char *>(twofile.filename());
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_hosts_search_host(channel, ARES_FALSE, "example.com", &entry));
+  PtonCallerAllocFail("hosts entry", [&]() {
+    struct ares_addrinfo *ai =
+      (struct ares_addrinfo *)ares_malloc_zero(sizeof(*ai));
+    if (ai == nullptr) {
+      return ARES_ENOMEM;
+    }
+    ares_status_t status = ares_hosts_entry_to_addrinfo(
+      entry, "example.com", AF_UNSPEC, 80, ARES_TRUE, ai);
+    ares_freeaddrinfo(ai);
+    return status;
+  });
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, PtonCallerAllocFailConfig)
+{
+  ares_channel_t *channel = nullptr;
+
+  PtonCallerAllocFail("sortlist", []() {
+    struct apattern *sortlist = nullptr;
+    size_t           nsort    = 0;
+    ares_status_t    status   = ares_parse_sortlist(
+      &sortlist, &nsort, "130.155.160.0/255.255.240.0 2001:db8::/32");
+    ares_free(sortlist);
+    return status;
+  });
+
+  // As from resolv.conf, where an invalid server is ignored
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  PtonCallerAllocFail("servers", [&]() {
+    ares_llist_t *servers = nullptr;
+    ares_status_t status  = ares_sconfig_append_fromstr(
+      channel, &servers, "1.2.3.4:53,[2001:db8::1]:53,dns://5.6.7.8:5353",
+      ARES_TRUE);
+    ares_llist_destroy(servers);
+    return status;
+  });
+  ares_destroy(channel);
+
+  // Parsing normalizes the host, writing puts [ ] around an IPv6 address
+  PtonCallerAllocFail("uri", []() {
+    ares_uri_t   *uri    = nullptr;
+    char         *out    = nullptr;
+    ares_status_t status = ares_uri_parse(&uri, "dns://[2001:DB8::1]:53");
+    if (status == ARES_SUCCESS) {
+      status = ares_uri_write(&out, uri);
+    }
+    ares_free(out);
+    ares_uri_destroy(uri);
+    return status;
+  });
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
+TEST_F(LibraryTest, HostsAddrInfoOneFamily)
+{
+  TempFile        hostsfile("1.2.3.4 example.com\n2001:db8::1 example.com\n");
+  ares_channel_t *channel = nullptr;
+  struct ares_options        opts;
+  struct ares_addrinfo_hints hints;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = const_cast<char *>(hostsfile.filename());
+  opts.lookups    = const_cast<char *>("f");
+  EXPECT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
+  memset(&hints, 0, sizeof(hints));
+  // The address of the other family, first or last, is just skipped
+  for (int family : { AF_INET, AF_INET6 }) {
+    AddrInfoResult result;
+    hints.ai_family = family;
+    ares_getaddrinfo(channel, "example.com", nullptr, &hints, AddrInfoCallback,
+                     &result);
+    EXPECT_EQ(ARES_SUCCESS, result.status_) << family;
+    std::stringstream ss;
+    ss << result.ai_;
+    EXPECT_EQ(family == AF_INET
+                ? "{addr=[1.2.3.4]}"
+                : "{addr=[[2001:0db8:0000:0000:0000:0000:0000:0001]]}",
+              ss.str());
+  }
+  ares_destroy(channel);
+}
+
+// A hostname is not parsed as an IPv6 address, which would allocate, so asking
+// for one takes as many allocations as asking for IPv4
+TEST_F(LibraryTest, HostnameLookupNoIPv6Parse)
+{
+  ares_channel_t            *channel = nullptr;
+  struct ares_options        opts;
+  struct ares_addrinfo_hints hints;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = const_cast<char *>("/does/not/exist");
+  opts.lookups    = const_cast<char *>("f");
+  EXPECT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
+  memset(&hints, 0, sizeof(hints));
+
+  auto allocs = [&](int family) {
+    hints.ai_family = family;
+    // A failure still pending afterwards was past the last allocation
+    for (int nth = 1; nth <= 64; nth++) {
+      AddrInfoResult result;
+      SetAllocFail(nth);
+      ares_getaddrinfo(channel, "example.com", nullptr, &hints,
+                       AddrInfoCallback, &result);
+      bool pending = AllocFailPending();
+      ClearFails();
+      if (pending) {
+        return nth - 1;
+      }
+    }
+    return -1;
+  };
+  int ipv4 = allocs(AF_INET);
+  EXPECT_GT(ipv4, 0);
+  EXPECT_EQ(ipv4, allocs(AF_INET6));
+  EXPECT_EQ(ipv4, allocs(AF_UNSPEC));
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, FreeCorruptData) {
   // ares_free_data(p) expects that there is a type field and a marker
   // field in the memory before p.  Feed it incorrect versions of each.
@@ -6695,6 +7369,105 @@ TEST_F(LibraryTest, BufParseEmptyDnsBinstrAllocFail)
   EXPECT_EQ(&sentinel, out);
   EXPECT_EQ((size_t)99, len);
   EXPECT_EQ((size_t)1, ares_buf_get_position(buf));
+  ares_buf_destroy(buf);
+}
+
+TEST_F(LibraryTest, BufFetchNumDec)
+{
+  static const struct {
+    const char   *in;
+    size_t        max;
+    ares_status_t status;
+    size_t        num;
+    size_t        left;  // bytes not consumed
+  } cases[] = {
+    { "0",                       255,        ARES_SUCCESS, 0,          0  },
+    { "255",                     255,        ARES_SUCCESS, 255,        0  },
+    { "256",                     255,        ARES_EBADSTR, 0,          3  },
+    { "00000255",                255,        ARES_SUCCESS, 255,        0  },
+    { "12.3",                    255,        ARES_SUCCESS, 12,         2  },
+    { "7/8",                     255,        ARES_SUCCESS, 7,          2  },
+    { "",                        255,        ARES_EBADSTR, 0,          0  },
+    { ".1",                      255,        ARES_EBADSTR, 0,          2  },
+    { "x",                       255,        ARES_EBADSTR, 0,          1  },
+    { "9",                       8,          ARES_EBADSTR, 0,          1  },
+    { "8",                       8,          ARES_SUCCESS, 8,          0  },
+    { "0",                       0,          ARES_SUCCESS, 0,          0  },
+    { "1",                       0,          ARES_EBADSTR, 0,          1  },
+    { "18446744073709551615",    (size_t)-1, ARES_SUCCESS, (size_t)-1, 0  },
+    { "18446744073709551616",    (size_t)-1, ARES_EBADSTR, 0,          20 },
+    { "99999999999999999999999", (size_t)-1, ARES_EBADSTR, 0,          23 },
+  };
+
+  for (const auto &c : cases) {
+    if (sizeof(size_t) < 8 && std::string(c.in).size() >= 20) {
+      continue;
+    }
+
+    ares_buf_t *buf = ares_buf_create();
+    size_t      num = 12345;
+
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, c.in));
+    EXPECT_EQ(c.status, ares_buf_fetch_num_dec(buf, c.max, &num)) << c.in;
+    EXPECT_EQ(c.status == ARES_SUCCESS ? c.num : (size_t)12345, num) << c.in;
+    EXPECT_EQ(c.left, ares_buf_len(buf)) << c.in;
+    ares_buf_destroy(buf);
+  }
+
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_dec(nullptr, 1, nullptr));
+}
+
+TEST_F(LibraryTest, XdigitVal)
+{
+  for (unsigned int i = 0; i < 16; i++) {
+    EXPECT_EQ(i, ares_xdigit_val("0123456789abcdef"[i]));
+    EXPECT_EQ(i, ares_xdigit_val("0123456789ABCDEF"[i]));
+  }
+}
+
+TEST_F(LibraryTest, BufFetchNumHex)
+{
+  static const struct {
+    const char   *in;
+    size_t        max_len;
+    ares_status_t status;
+    size_t        num;
+    size_t        left;  // bytes not consumed
+  } cases[] = {
+    { "0",        4, ARES_SUCCESS, 0,          0 },
+    { "ffff",     4, ARES_SUCCESS, 0xffff,     0 },
+    { "AbCd",     4, ARES_SUCCESS, 0xabcd,     0 },
+    { "12345",    4, ARES_EBADSTR, 0,          5 },
+    { "00000",    4, ARES_EBADSTR, 0,          5 },
+    { "db8:1",    4, ARES_SUCCESS, 0xdb8,      2 },
+    { "1.2",      4, ARES_SUCCESS, 1,          2 },
+    { "fg",       4, ARES_SUCCESS, 0xf,        1 },
+    { "",         4, ARES_EBADSTR, 0,          0 },
+    { ":1",       4, ARES_EBADSTR, 0,          2 },
+    { "0x1",      4, ARES_SUCCESS, 0,          2 },
+    { "f",        1, ARES_SUCCESS, 0xf,        0 },
+    { "ff",       1, ARES_EBADSTR, 0,          2 },
+    { "ffffffff", 8, ARES_SUCCESS, 0xffffffff, 0 },
+  };
+
+  for (const auto &c : cases) {
+    ares_buf_t *buf = ares_buf_create();
+    size_t      num = 12345;
+
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, c.in));
+    EXPECT_EQ(c.status, ares_buf_fetch_num_hex(buf, c.max_len, &num)) << c.in;
+    EXPECT_EQ(c.status == ARES_SUCCESS ? c.num : (size_t)12345, num) << c.in;
+    EXPECT_EQ(c.left, ares_buf_len(buf)) << c.in;
+    ares_buf_destroy(buf);
+  }
+
+  ares_buf_t *buf = ares_buf_create_const((const unsigned char *)"1", 1);
+  size_t      num = 0;
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_hex(buf, 0, &num));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_buf_fetch_num_hex(buf, sizeof(size_t) * 2 + 1, &num));
+  EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_hex(nullptr, 4, nullptr));
+  EXPECT_EQ((size_t)1, ares_buf_len(buf));
   ares_buf_destroy(buf);
 }
 

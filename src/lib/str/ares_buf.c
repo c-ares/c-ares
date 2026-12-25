@@ -706,6 +706,62 @@ ares_status_t ares_buf_fetch_be32(ares_buf_t *buf, unsigned int *u32)
   return ares_buf_consume(buf, sizeof(*u32));
 }
 
+ares_status_t ares_buf_fetch_num_dec(ares_buf_t *buf, size_t max, size_t *num)
+{
+  size_t               remaining_len;
+  const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
+  size_t               val = 0;
+  size_t               i;
+
+  if (buf == NULL || num == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  for (i = 0; i < remaining_len && ares_isdigit(ptr[i]); i++) {
+    size_t digit = (size_t)(ptr[i] - '0');
+
+    /* val * 10 + digit > max, without overflowing */
+    if (digit > max || val > (max - digit) / 10) {
+      return ARES_EBADSTR;
+    }
+    val = (val * 10) + digit;
+  }
+
+  if (i == 0) {
+    return ARES_EBADSTR;
+  }
+
+  *num = val;
+  return ares_buf_consume(buf, i);
+}
+
+ares_status_t ares_buf_fetch_num_hex(ares_buf_t *buf, size_t max_len,
+                                     size_t *num)
+{
+  size_t               remaining_len;
+  const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
+  size_t               val = 0;
+  size_t               i;
+
+  if (buf == NULL || num == NULL || max_len == 0 || max_len > sizeof(val) * 2) {
+    return ARES_EFORMERR;
+  }
+
+  for (i = 0; i < remaining_len && ares_isxdigit(ptr[i]); i++) {
+    if (i == max_len) {
+      return ARES_EBADSTR;
+    }
+    val = (val << 4) | ares_xdigit_val(ptr[i]);
+  }
+
+  if (i == 0) {
+    return ARES_EBADSTR;
+  }
+
+  *num = val;
+  return ares_buf_consume(buf, i);
+}
+
 /*! Decode and validate a single UTF-8 sequence.  Rejects truncated and
  *  malformed sequences, overlong encodings, UTF-16 surrogate halves, and
  *  codepoints beyond U+10FFFF so no invalid Unicode scalar value is ever

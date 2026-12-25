@@ -109,7 +109,8 @@ struct addrinfo {
 #endif
 
 /* Defined in inet_net_pton.c for no particular reason. */
-extern const struct ares_in6_addr ares_in6addr_any; /* :: */
+extern const struct ares_in6_addr ares_in6addr_any;      /* :: */
+extern const struct ares_in6_addr ares_in6addr_loopback; /* ::1 */
 
 #define ARES_IN_LOOPBACK(a) \
   ((((long unsigned int)(a)) & 0xff000000) == 0x7f000000)

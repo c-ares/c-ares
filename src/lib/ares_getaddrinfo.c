@@ -272,6 +272,8 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   struct ares_addrinfo_cname *cnametail = NULL;
   ares_status_t               status    = ARES_SUCCESS;
   ares_bool_t                 result    = ARES_FALSE;
+  ares_bool_t                 has_colon = ARES_FALSE;
+  int                         rc        = 0;
   int                         family    = hints->ai_family;
   struct ares_addrinfo_node  *tail      = NULL;
 
@@ -280,16 +282,20 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   }
 
   if (family == AF_INET || family == AF_INET6 || family == AF_UNSPEC) {
-    /* It only looks like an IP address if it's all numbers and dots. */
+    /* It only looks like an IPv4 address if it's all numbers and dots.  Go on
+     * past any other character, a ':' after it means it may be IPv6. */
     size_t      numdots = 0;
     ares_bool_t valid   = ARES_TRUE;
     const char *p;
     for (p = name; *p; p++) {
-      if (!ares_isdigit(*p) && *p != '.') {
-        valid = ARES_FALSE;
+      if (*p == ':') {
+        has_colon = ARES_TRUE;
+        valid     = ARES_FALSE;
         break;
       } else if (*p == '.') {
         numdots++;
+      } else if (!ares_isdigit(*p)) {
+        valid = ARES_FALSE;
       }
     }
 
@@ -300,8 +306,8 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
       result = ARES_FALSE;
     } else {
       struct in_addr addr4;
-      result =
-        ares_inet_pton(AF_INET, name, &addr4) < 1 ? ARES_FALSE : ARES_TRUE;
+      rc     = ares_inet_pton(AF_INET, name, &addr4);
+      result = (rc < 1) ? ARES_FALSE : ARES_TRUE;
       if (result && family == AF_INET6) {
         /* The name is an address literal, so there is nothing to look up, but
          * an IPv4 address is not an answer to a request for AF_INET6.  The
@@ -327,10 +333,12 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     }
   }
 
-  if (!result && (family == AF_INET6 || family == AF_UNSPEC)) {
+  /* An IPv6 address always has a ':'.  Parsing allocates, so don't try it for a
+   * hostname. */
+  if (has_colon && (family == AF_INET6 || family == AF_UNSPEC)) {
     struct ares_in6_addr addr6;
-    result =
-      ares_inet_pton(AF_INET6, name, &addr6) < 1 ? ARES_FALSE : ARES_TRUE;
+    rc     = ares_inet_pton(AF_INET6, name, &addr6);
+    result = (rc < 1) ? ARES_FALSE : ARES_TRUE;
     if (result) {
       status =
         ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
@@ -340,6 +348,13 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
         return ARES_TRUE;                    /* LCOV_EXCL_LINE: OutOfMemory */
       }
     }
+  }
+
+  /* Out of memory, so it isn't known whether name is an address */
+  if (rc < 0) {
+    ares_freeaddrinfo(ai);
+    callback(arg, ARES_ENOMEM, 0, NULL);
+    return ARES_TRUE;
   }
 
   if (!result) {
@@ -644,12 +659,9 @@ static ares_status_t
   }
 
   if (family == AF_INET6 || family == AF_UNSPEC) {
-    struct ares_in6_addr addr6;
-    memset(&addr6, 0, sizeof(addr6)); /* wildcard "::" */
-    if (!passive) {
-      ares_inet_pton(AF_INET6, "::1", &addr6);
-    }
-    status = ares_append_ai_node(AF_INET6, port, 0, &addr6, &ai->nodes, &tail);
+    status = ares_append_ai_node(
+      AF_INET6, port, 0, passive ? &ares_in6addr_any : &ares_in6addr_loopback,
+      &ai->nodes, &tail);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -659,7 +671,7 @@ static ares_status_t
     struct in_addr addr4;
     memset(&addr4, 0, sizeof(addr4)); /* wildcard "0.0.0.0" */
     if (!passive) {
-      ares_inet_pton(AF_INET, "127.0.0.1", &addr4);
+      addr4.s_addr = htonl(INADDR_LOOPBACK);
     }
     status = ares_append_ai_node(AF_INET, port, 0, &addr4, &ai->nodes, &tail);
     if (status != ARES_SUCCESS) {

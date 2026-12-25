@@ -54,8 +54,9 @@ MATCHER_P(IncludesV4Address, address, "") {
   if(!arg)
     return false;
   in_addr addressnum = {};
-  if (!ares_inet_pton(AF_INET, address, &addressnum))
-    return false; // wrong number format?
+  if (ares_inet_pton(AF_INET, address, &addressnum) != 1) {
+    return false;  // wrong number format?
+  }
   for (const ares_addrinfo_node* ai = arg->nodes; ai != NULL; ai = ai->ai_next) {
     if (ai->ai_family != AF_INET)
       continue;
@@ -73,7 +74,7 @@ MATCHER_P(IncludesV6Address, address, "") {
   if(!arg)
     return false;
   in6_addr addressnum = {};
-  if (!ares_inet_pton(AF_INET6, address, &addressnum)) {
+  if (ares_inet_pton(AF_INET6, address, &addressnum) != 1) {
     return false; // wrong number format?
   }
   for (const ares_addrinfo_node* ai = arg->nodes; ai != NULL; ai = ai->ai_next) {

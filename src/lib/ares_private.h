@@ -674,6 +674,18 @@ ares_status_t ares_hosts_search_ipaddr(ares_channel_t *channel,
 ares_status_t ares_hosts_search_host(ares_channel_t *channel,
                                      ares_bool_t use_env, const char *host,
                                      const ares_hosts_entry_t **entry);
+
+/*! Convert an ip address (ipv4 or ipv6) into struct ares_addr.  Like
+ *  ares_dns_pton(), but tells an invalid address from out of memory.
+ *
+ *  \param[in]     ipaddr  ASCII string form of the ip address
+ *  \param[in,out] addr    Must set "family" member to one of AF_UNSPEC,
+ *                         AF_INET, AF_INET6 on input.
+ *  \return ARES_SUCCESS, ARES_EBADSTR if ipaddr is not an address of the
+ *          requested family, or ARES_ENOMEM
+ */
+ares_status_t ares_addr_pton(const char *ipaddr, struct ares_addr *addr);
+
 ares_status_t ares_hosts_entry_to_hostent(const ares_hosts_entry_t *entry,
                                           int family, struct hostent **hostent);
 ares_status_t ares_hosts_entry_to_addrinfo(const ares_hosts_entry_t *entry,

@@ -259,7 +259,6 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   const char   *port;
   char         *ll_scope;
   char          hoststr[256];
-  size_t        addrlen;
 
   memset(sconfig, 0, sizeof(*sconfig));
 
@@ -283,8 +282,8 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
   /* Convert ip address from string to network byte order */
   sconfig->addr.family = AF_UNSPEC;
-  if (ares_dns_pton(hoststr, &sconfig->addr, &addrlen) == NULL) {
-    status = ARES_EBADSTR;
+  status               = ares_addr_pton(hoststr, &sconfig->addr);
+  if (status != ARES_SUCCESS) {
     goto done;
   }
 
@@ -326,7 +325,6 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 {
   ares_status_t status;
   char          ipaddr[INET6_ADDRSTRLEN] = "";
-  size_t        addrlen;
 
   memset(sconfig, 0, sizeof(*sconfig));
 
@@ -391,8 +389,9 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 
   /* Convert ip address from string to network byte order */
   sconfig->addr.family = AF_UNSPEC;
-  if (ares_dns_pton(ipaddr, &sconfig->addr, &addrlen) == NULL) {
-    return ARES_EBADSTR;
+  status               = ares_addr_pton(ipaddr, &sconfig->addr);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   /* Pull off port */
@@ -617,13 +616,15 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
     ares_buf_t    *entry  = *bufptr;
     ares_sconfig_t s;
 
+    /* An allocation failure is not a parse error: don't retry with the legacy
+     * parser, and don't skip the entry as invalid. */
     status = parse_nameserver_uri(entry, &s);
-    if (status != ARES_SUCCESS) {
+    if (status != ARES_SUCCESS && status != ARES_ENOMEM) {
       status = parse_nameserver(entry, &s);
     }
 
     if (status != ARES_SUCCESS) {
-      if (ignore_invalid) {
+      if (ignore_invalid && status != ARES_ENOMEM) {
         continue;
       } else {
         goto done;
