@@ -8,6 +8,63 @@ include(${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake)
 # Write ares_config.h configuration file.  This is used only for the build.
 CONFIGURE_FILE (ares_config.h.cmake ${PROJECT_BINARY_DIR}/ares_config.h)
 
+IF (CARES_BRANCH_PROTECTION AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	# GCC rejects -fcf-protection together with its retpoline options, so the
+	# checks also see the caller's own flags.
+	FOREACH (check "X86_CET;-fcf-protection=full;__x86_64__" "ARM64_PAC_BTI;-mbranch-protection=standard;__aarch64__")
+		LIST (GET check 0 check_name)
+		LIST (GET check 1 check_flag)
+		LIST (GET check 2 check_arch)
+		CMAKE_PUSH_CHECK_STATE (RESET)
+		SET (CMAKE_REQUIRED_FLAGS "${check_flag}")
+		CHECK_C_SOURCE_COMPILES ("
+			#ifndef ${check_arch}
+			#  error other architecture
+			#endif
+			int main(void) { return 0; }"
+		                         CARES_HAVE_${check_name})
+		CMAKE_POP_CHECK_STATE ()
+		IF (CARES_HAVE_${check_name})
+			# Keep explicit toolchain and per-configuration flags last.
+			SET (CMAKE_C_FLAGS "${check_flag} ${CMAKE_C_FLAGS}")
+		ENDIF ()
+	ENDFOREACH ()
+ENDIF ()
+
+IF (CARES_STACK_PROTECTOR AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_FLAGS "-fstack-protector-strong")
+	CHECK_C_SOURCE_COMPILES ("int main(void) { char buf[16]; char *volatile p = buf; return !p; }"
+	                         CARES_HAVE_STACK_PROTECTOR_STRONG)
+	CMAKE_POP_CHECK_STATE ()
+	IF (CARES_HAVE_STACK_PROTECTOR_STRONG)
+		# Keep explicit toolchain and per-configuration flags last.
+		SET (CMAKE_C_FLAGS "-fstack-protector-strong ${CMAKE_C_FLAGS}")
+	ENDIF ()
+ENDIF ()
+
+IF (CARES_AUTO_VAR_INIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_FLAGS "-ftrivial-auto-var-init=zero")
+	# MemorySanitizer can't report variables which the compiler has initialized.
+	CHECK_C_SOURCE_COMPILES ("
+		#if defined(__has_feature)
+		#  if __has_feature(memory_sanitizer)
+		#    error MemorySanitizer
+		#  endif
+		#endif
+		int main(void) { return 0; }"
+	                         CARES_HAVE_AUTO_VAR_INIT_ZERO)
+	CMAKE_POP_CHECK_STATE ()
+	IF (CARES_HAVE_AUTO_VAR_INIT_ZERO)
+		# Keep explicit toolchain and per-configuration flags last.
+		SET (CMAKE_C_FLAGS "-ftrivial-auto-var-init=zero ${CMAKE_C_FLAGS}")
+	ENDIF ()
+ENDIF ()
+
 # Build the dynamic/shared library
 IF (CARES_SHARED)
 	ADD_LIBRARY (${PROJECT_NAME} SHARED ${CSOURCES})

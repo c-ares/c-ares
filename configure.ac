@@ -103,6 +103,18 @@ AC_ARG_ENABLE(symbol-hiding,
   ]
 )
 
+AC_ARG_ENABLE(branch-protection,
+  AS_HELP_STRING([--disable-branch-protection], [Disable CET / PAC and BTI for the library on x86-64 and arm64 Linux]),
+  [], [enable_branch_protection=yes])
+
+AC_ARG_ENABLE(stack-protector,
+  AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
+  [], [enable_stack_protector=yes])
+
+AC_ARG_ENABLE(auto-var-init,
+  AS_HELP_STRING([--disable-auto-var-init], [Disable zeroing of uninitialized local variables in the library on Linux]),
+  [], [enable_auto_var_init=yes])
+
 AC_ARG_ENABLE(tests,
   AS_HELP_STRING([--disable-tests], [disable building of test suite. Built by default if GoogleTest is found.]),
   [ build_tests="$enableval" ],
@@ -242,6 +254,56 @@ fi
 AM_CONDITIONAL(CARES_SYMBOL_HIDING, test "x$symbol_hiding" = "xyes")
 AC_SUBST(CARES_SYMBOL_HIDING_CFLAG)
 
+CARES_BRANCH_PROTECTION_CFLAG=""
+case "$enable_branch_protection:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl GCC rejects -fcf-protection together with its retpoline options, so the
+    dnl checks need a function body and the user's own CFLAGS.
+    AX_CHECK_COMPILE_FLAG([-fcf-protection=full],
+      [CARES_BRANCH_PROTECTION_CFLAG="-fcf-protection=full"], [], [],
+      [AC_LANG_PROGRAM([[
+#ifndef __x86_64__
+#  error other architecture
+#endif
+      ]], [])])
+    AX_CHECK_COMPILE_FLAG([-mbranch-protection=standard],
+      [CARES_BRANCH_PROTECTION_CFLAG="-mbranch-protection=standard"], [], [],
+      [AC_LANG_PROGRAM([[
+#ifndef __aarch64__
+#  error other architecture
+#endif
+      ]], [])])
+    ;;
+esac
+AC_SUBST(CARES_BRANCH_PROTECTION_CFLAG)
+
+CARES_STACK_PROTECTOR_CFLAG=""
+case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl Keep the buffer's address visible even when the compiler optimizes the test.
+    AX_CHECK_LINK_FLAG([-fstack-protector-strong],
+      [CARES_STACK_PROTECTOR_CFLAG="-fstack-protector-strong"], [], [],
+      [AC_LANG_PROGRAM([], [[char buf[16]; char *volatile p = buf; return !p;]])])
+    ;;
+esac
+AC_SUBST(CARES_STACK_PROTECTOR_CFLAG)
+
+CARES_AUTO_VAR_INIT_CFLAG=""
+case "$enable_auto_var_init:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl MemorySanitizer can't report variables which the compiler has initialized.
+    AX_CHECK_COMPILE_FLAG([-ftrivial-auto-var-init=zero],
+      [CARES_AUTO_VAR_INIT_CFLAG="-ftrivial-auto-var-init=zero"], [], [],
+      [AC_LANG_PROGRAM([[
+#if defined(__has_feature)
+#  if __has_feature(memory_sanitizer)
+#    error MemorySanitizer
+#  endif
+#endif
+      ]], [])])
+    ;;
+esac
+AC_SUBST(CARES_AUTO_VAR_INIT_CFLAG)
 
 if test "$enable_warnings" = "yes"; then
   AX_APPEND_COMPILE_FLAGS([-Wall -Wextra -Waggregate-return -Wcast-align -Wcast-qual -Wconversion -Wdeclaration-after-statement -Wdouble-promotion -Wfloat-equal -Wformat-security -Winit-self -Wjump-misses-init -Wlogical-op -Wmissing-braces -Wmissing-declarations -Wmissing-format-attribute -Wmissing-include-dirs -Wmissing-prototypes -Wnested-externs -Wno-coverage-mismatch -Wold-style-definition -Wpacked -Wpedantic -Wpointer-arith -Wredundant-decls -Wshadow -Wsign-conversion -Wstrict-overflow -Wstrict-prototypes -Wtrampolines -Wundef -Wunreachable-code -Wunused -Wvariadic-macros -Wvla -Wwrite-strings -Werror=implicit-int -Werror=implicit-function-declaration -Werror=partial-availability -Wno-long-long ],

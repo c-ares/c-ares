@@ -168,6 +168,191 @@ TEST_P(NoDNS0x20MockTest, Basic) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+// Define a server state callback for testing. The custom userdata should be
+// the expected server string that the callback is invoked with.
+static int server_state_cb_success_count = 0;
+static int server_state_cb_failure_count = 0;
+
+static void ServerStateCallback(const char *server_string, ares_bool_t success,
+                                int flags, void *data)
+{
+  // Increment overall success/failure counts appropriately.
+  if (verbose) {
+    std::cerr << "ServerStateCallback(" << server_string << ", " << success
+              << ", " << flags << ") invoked" << std::endl;
+  }
+  if (success == ARES_TRUE) {
+    server_state_cb_success_count++;
+  } else {
+    server_state_cb_failure_count++;
+  }
+
+  // Check that the server string is as expected.
+  char *exp_server_string = *(char **)(data);
+  EXPECT_STREQ(exp_server_string, server_string);
+
+  // The callback should be invoked with either the UDP flag or the TCP flag,
+  // but not both.
+  ares_bool_t udp = (flags & ARES_SERV_STATE_UDP) ? ARES_TRUE : ARES_FALSE;
+  ares_bool_t tcp = (flags & ARES_SERV_STATE_TCP) ? ARES_TRUE : ARES_FALSE;
+  EXPECT_NE(udp, tcp);
+}
+
+// tries=1, so the first failure ends the query outright instead of retrying it.
+class MockUDPSingleTryTest : public MockChannelOptsTest,
+                             public ::testing::WithParamInterface<int> {
+public:
+  MockUDPSingleTryTest()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_TRIES)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->tries = 1;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+// A reply that does not parse: header and question for 0-0.1-1 A IN, then an A
+// record cut off two bytes into its four bytes of RDATA.  The name has no
+// letters, so DNS 0x20 cannot change its case and the question still matches.
+// flags_hi is the first flags byte of the header: QR, opcode, AA, TC and RD.
+static std::vector<byte> UnparsableReply(byte flags_hi)
+{
+  return { 0x00, 0x00, flags_hi, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+           0x00, 0x00, 0x03,     '0',  '-',  '0',  0x03, '1',  '-',  '1',
+           0x00, 0x00, 0x01,     0x00, 0x01, 0xC0, 0x0C, 0x00, 0x01, 0x00,
+           0x01, 0x00, 0x00,     0x00, 0x3C, 0x00, 0x04, 0x01, 0x02 };
+}
+
+// A UDP datagram that does not parse and cannot be matched to any query is
+// dropped like a reply to an unknown query id.  It used to tear the connection
+// down, which with tries=1 ended every query in flight on it with
+// ARES_EBADRESP and counted a failure against the server.
+TEST_P(MockUDPSingleTryTest, UnattributableMalformedDatagramDropped)
+{
+  /* Too short to be a DNS header, so it fails to parse. */
+  std::vector<byte> malformed = { 0x00, 0x00, 0x00, 0x00 };
+  ON_CALL(server_, OnRequest("www.bad.com", T_A))
+    .WillByDefault(SetReplyData(&server_, malformed));
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+  char *exp_server_string = ares_get_servers_csv(channel_);
+  ares_set_server_state_callback(channel_, ServerStateCallback,
+                                 &exp_server_string);
+  server_state_cb_success_count = 0;
+  server_state_cb_failure_count = 0;
+
+  HostResult bad;
+  ares_gethostbyname(channel_, "www.bad.com.", AF_INET, HostCallback, &bad);
+  HostResult good;
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &good);
+  Process();
+  EXPECT_TRUE(good.done_);
+  EXPECT_EQ(ARES_SUCCESS, good.status_);
+  EXPECT_EQ(0, good.timeouts_);
+  std::stringstream ss;
+  ss << good.host_;
+  EXPECT_EQ("{'www.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  EXPECT_TRUE(bad.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, bad.status_);
+  /* Only the timeout of the bad query counts against the server */
+  EXPECT_EQ(1, server_state_cb_failure_count);
+  ares_free_string(exp_server_string);
+}
+
+// A UDP reply whose header and question match a query in flight, but whose
+// answer does not parse, fails that query with ARES_EBADRESP right away.  The
+// other query on the same connection still gets its answer.
+TEST_P(MockUDPSingleTryTest, AttributableMalformedReplyFailsOnlyItsQuery)
+{
+  std::vector<byte> truncated = UnparsableReply(0x81);
+  ON_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillByDefault(SetReplyData(&server_, truncated));
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+  char *exp_server_string = ares_get_servers_csv(channel_);
+  ares_set_server_state_callback(channel_, ServerStateCallback,
+                                 &exp_server_string);
+  server_state_cb_success_count = 0;
+  server_state_cb_failure_count = 0;
+
+  HostResult bad;
+  ares_gethostbyname(channel_, "0-0.1-1.", AF_INET, HostCallback, &bad);
+  HostResult good;
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &good);
+  Process();
+  EXPECT_TRUE(bad.done_);
+  EXPECT_EQ(ARES_EBADRESP, bad.status_);
+  EXPECT_EQ(0, bad.timeouts_);
+  EXPECT_TRUE(good.done_);
+  EXPECT_EQ(ARES_SUCCESS, good.status_);
+  std::stringstream ss;
+  ss << good.host_;
+  EXPECT_EQ("{'www.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  EXPECT_EQ(1, server_state_cb_failure_count);
+  ares_free_string(exp_server_string);
+}
+
+// A truncated UDP reply can be cut off in the middle of a record, so it does
+// not parse.  When its header and question match the query, it is treated like
+// a truncated reply that parses and the query is retried over TCP.
+TEST_P(MockUDPSingleTryTest, AttributableTruncatedReplyRetriesOverTCP)
+{
+  std::vector<byte> truncated = UnparsableReply(0x83);
+  DNSPacket         rspok;
+  rspok.set_response()
+    .add_question(new DNSQuestion("0-0.1-1", T_A))
+    .add_answer(new DNSARR("0-0.1-1", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillOnce(SetReplyData(&server_, truncated))
+    .WillOnce(SetReply(&server_, &rspok));
+
+  HostResult result;
+  ares_gethostbyname(channel_, "0-0.1-1.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_EQ("{'0-0.1-1' aliases=[] addrs=[1.2.3.4]}", ss.str());
+}
+
+// A message with QR clear is a query, not a response (RFC 1035 section
+// 4.1.1), even when its header and question match a query in flight.  If it
+// does not parse, it is dropped like any other unattributable datagram.
+TEST_P(MockUDPSingleTryTest, MalformedQueryMessageDropped)
+{
+  std::vector<byte> truncated = UnparsableReply(0x01);
+  ON_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillByDefault(SetReplyData(&server_, truncated));
+
+  HostResult result;
+  ares_gethostbyname(channel_, "0-0.1-1.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+}
+
 TEST_P(MockUDPChannelTest, DNS0x20BadReply) {
   std::vector<byte> reply = {
     0x00, 0x00,  // qid
@@ -427,6 +612,41 @@ TEST_P(MockUDPChannelTest, UDPSocketsGetRecvErr)
 }
 #endif
 
+#if defined(USE_WINSOCK) && defined(WSA_FLAG_NO_HANDLE_INHERIT)
+static int SocketInheritCallback(ares_socket_t fd, int type, void *data)
+{
+  std::vector<DWORD> *inherit = (std::vector<DWORD> *)data;
+  DWORD               flags   = HANDLE_FLAG_INHERIT;
+  (void)type;
+  EXPECT_NE(0, GetHandleInformation((HANDLE)fd, &flags));
+  inherit->push_back(flags & HANDLE_FLAG_INHERIT);
+  return ARES_SUCCESS;
+}
+
+// A child process started with handle inheritance does not get the sockets.
+TEST_P(MockChannelTest, SocketsNotInherited)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &rsp));
+
+  std::vector<DWORD> inherit;
+  ares_set_socket_callback(channel_, SocketInheritCallback, &inherit);
+
+  HostResult result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(std::vector<DWORD>({ 0 }), inherit);
+}
+#endif
+
 static int nobufs_send = 0;
 
 // Fails the n-th send with ENOBUFS, as Linux does for a UDP socket with
@@ -604,31 +824,6 @@ TEST_P(MockChannelTest, SockConfigureFailCallback) {
   EXPECT_LT(1, sock_config_cb_count);
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
-}
-
-// Define a server state callback for testing. The custom userdata should be
-// the expected server string that the callback is invoked with.
-static int server_state_cb_success_count = 0;
-static int server_state_cb_failure_count = 0;
-static void ServerStateCallback(const char *server_string,
-                                ares_bool_t success, int flags, void *data) {
-  // Increment overall success/failure counts appropriately.
-  if (verbose) std::cerr << "ServerStateCallback("
-                         << server_string << ", "
-                         << success       << ", "
-                         << flags         << ") invoked" << std::endl;
-  if (success == ARES_TRUE) server_state_cb_success_count++;
-  else server_state_cb_failure_count++;
-
-  // Check that the server string is as expected.
-  char *exp_server_string = *(char **)(data);
-  EXPECT_STREQ(exp_server_string, server_string);
-
-  // The callback should be invoked with either the UDP flag or the TCP flag,
-  // but not both.
-  ares_bool_t udp = (flags & ARES_SERV_STATE_UDP) ? ARES_TRUE: ARES_FALSE;
-  ares_bool_t tcp = (flags & ARES_SERV_STATE_TCP) ? ARES_TRUE: ARES_FALSE;
-  EXPECT_NE(udp, tcp);
 }
 
 TEST_P(MockChannelTest, ServStateCallbackSuccess) {
@@ -3549,6 +3744,8 @@ struct CancelInCbData {
   ares_channel_t *channel;
   bool            done;
   size_t          cbs;
+  ares_status_t   status;
+  size_t          timeouts;
 };
 
 static void CancelChannelCallback(void *arg, ares_status_t status,
@@ -3556,10 +3753,10 @@ static void CancelChannelCallback(void *arg, ares_status_t status,
                                   const ares_dns_record_t *dnsrec)
 {
   CancelInCbData *data = static_cast<CancelInCbData *>(arg);
-  (void)status;
-  (void)timeouts;
   (void)dnsrec;
-  data->done = true;
+  data->done     = true;
+  data->status   = status;
+  data->timeouts = timeouts;
   data->cbs++;
   /* Reentrant cancel from within the callback.  Must not double-free. */
   ares_cancel(data->channel);
@@ -3573,27 +3770,9 @@ static void CancelChannelCallback(void *arg, ares_status_t status,
 // ares_cancel() is immune to the same pattern because it swaps the list head
 // before walking it; ares_destroy() did not.  Two queries are required: with
 // only one in flight there is no next to cache and nothing goes wrong.
-// tries=1 so a teardown ends the query outright instead of retrying it, which
-// is the precondition this family of bugs shares.
-class MockUDPSingleTryTest : public MockChannelOptsTest,
-                             public ::testing::WithParamInterface<int> {
-public:
-  MockUDPSingleTryTest()
-    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
-                          ARES_OPT_TRIES)
-  {
-  }
-
-  static struct ares_options *FillOptions(struct ares_options *opts)
-  {
-    memset(opts, 0, sizeof(struct ares_options));
-    opts->tries = 1;
-    return opts;
-  }
-
-private:
-  struct ares_options opts_;
-};
+// The fixture is MockUDPSingleTryTest, defined above: tries=1 so a teardown
+// ends the query outright instead of retrying it, which is the precondition
+// this family of bugs shares.
 
 // ares_cancel() and ares_destroy() free a query themselves rather than going
 // through end_query().  Both used to invoke the application callback while the
@@ -3646,10 +3825,7 @@ static QueryResult g_replacement_result;
 static void NewQueryOnFailingWriteCallback(void *arg, ares_status_t status,
                                            size_t                   timeouts,
                                            const ares_dns_record_t *dnsrec) {
-  /* ares_set_socket_functions() stores the pointer rather than copying it, so
-   * this must outlive the call. */
-  static ares_socket_functions sock_funcs;
-  CancelInCbData              *data = static_cast<CancelInCbData *>(arg);
+  CancelInCbData *data = static_cast<CancelInCbData *>(arg);
   (void)status;
   (void)timeouts;
   (void)dnsrec;
@@ -3662,9 +3838,6 @@ static void NewQueryOnFailingWriteCallback(void *arg, ares_status_t status,
   }
   data->done = true;
 
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = LibraryTest::ares_sendv_fail;
-  ares_set_socket_functions(data->channel, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   ares_query_dnsrec(data->channel, "www.probe.com", ARES_CLASS_IN,
@@ -3679,6 +3852,11 @@ static void NewQueryOnFailingWriteCallback(void *arg, ares_status_t status,
 // case above: it needs nothing more than a connection error.
 TEST_P(MockUDPSingleTryTest, NewQueryInCancelCallbackConnErrorNoDoubleFree) {
   CancelInCbData data;
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = LibraryTest::ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   data.channel = channel_;
   data.done    = false;
   data.cbs     = 0;
@@ -4114,6 +4292,11 @@ static void PendingWriteNotifyCallback(void *data)
 }
 
 TEST_P(MockTCPSingleTryStayOpenTest, ReconfigureInPendingWriteFailureCallback) {
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -4141,11 +4324,6 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReconfigureInPendingWriteFailureCallback) {
   EXPECT_TRUE(pending);
   EXPECT_FALSE(data.done);
 
-  /* ares_set_socket_functions() stores the pointer rather than copying it. */
-  static ares_socket_functions sock_funcs;
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = ares_sendv_fail;
-  ares_set_socket_functions(channel_, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   ares_process_pending_write(channel_);
@@ -4239,6 +4417,11 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreFlushesPendingWrite) {
 // next ares_process_pending_write() call, never inside
 // ares_reinit_after_restore(), where its callback could re-enter the library.
 TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreDefersPendingWriteFailure) {
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -4261,11 +4444,6 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreDefersPendingWriteFailure
                     QueryCallback, &held, NULL);
   EXPECT_TRUE(pending);
 
-  /* ares_set_socket_functions() stores the pointer rather than copying it. */
-  static ares_socket_functions sock_funcs;
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = ares_sendv_fail;
-  ares_set_socket_functions(channel_, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
@@ -4368,34 +4546,40 @@ TEST_P(MockUDPChannelTest, CancelInDestroyCallbackNoUseAfterFree) {
   EXPECT_EQ((size_t)2, data.cbs);
 }
 
-// Fixture with tries=1 so the first failure ends the query outright instead of
-// retrying it -- that is what drives execution into end_query()'s synchronous
-// (requeue==NULL) branch.
-// The tests below use the MockUDPSingleTryTest fixture defined above: tries=1,
-// so the first failure ends the query outright instead of retrying it, which
-// is what drives execution into end_query()'s synchronous (requeue==NULL)
-// branch.
+// The tests below use the tries=1 fixtures defined above, MockUDPSingleTryTest
+// and MockTCPSingleTryStayOpenTest: the first failure ends the query outright
+// instead of retrying it, which is what drives execution into end_query()'s
+// synchronous (requeue==NULL) branch.
 //
 
 // Connection-teardown route into the synchronous branch.  A malformed reply
 // makes process_answer() return EBADRESP, so handle_conn_error() tears the
 // connection down and ares_close_connection() requeues its queries with a NULL
 // requeue; with tries=1 the query is ended right there.  CVE-2026-33630 fixed
-// the deferred flush path only, so this one still double-freed.
-TEST_P(MockUDPSingleTryTest, CancelInCallbackConnTeardownNoDoubleFree) {
+// the deferred flush path only, so this one still double-freed.  It runs over
+// TCP because an unparsable UDP datagram is dropped instead of tearing the
+// connection down (see UnattributableMalformedDatagramDropped).
+TEST_P(MockTCPSingleTryStayOpenTest, CancelInCallbackConnTeardownNoDoubleFree)
+{
   /* Too short to be a DNS header, so it fails to parse. */
   std::vector<byte> malformed = {0x00, 0x00, 0x00, 0x00};
   ON_CALL(server_, OnRequest("www.google.com", T_A))
     .WillByDefault(SetReplyData(&server_, malformed));
 
   CancelInCbData data;
-  data.channel = channel_;
-  data.done    = false;
-  data.cbs     = 0;
+  data.channel  = channel_;
+  data.done     = false;
+  data.cbs      = 0;
+  data.status   = ARES_SUCCESS;
+  data.timeouts = 0;
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
                     CancelChannelCallback, &data, NULL);
   Process();
   EXPECT_TRUE(data.done);
+  /* Ended by the teardown, not by a timeout */
+  EXPECT_EQ((size_t)1, data.cbs);
+  EXPECT_EQ(ARES_EBADRESP, data.status);
+  EXPECT_EQ((size_t)0, data.timeouts);
 }
 
 // Server-removal route into the same synchronous branch, which the
@@ -4433,6 +4617,11 @@ TEST_P(MockUDPSingleTryTest, CancelInCallbackServerRemovalNoDoubleFree) {
 // that aborts inside handle_conn_error() before control returns here.
 TEST_P(MockUDPSingleTryTest, CancelInSiblingCallbackConnErrorNoUseAfterFree) {
   CancelInCbData data;
+  static ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
   data.channel = channel_;
   data.done    = false;
   data.cbs     = 0;
@@ -4441,10 +4630,6 @@ TEST_P(MockUDPSingleTryTest, CancelInSiblingCallbackConnErrorNoUseAfterFree) {
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
                     CancelChannelCallback, &data, NULL);
 
-  ares_socket_functions sock_funcs;
-  memset(&sock_funcs, 0, sizeof(sock_funcs));
-  sock_funcs.asendv = ares_sendv_fail;
-  ares_set_socket_functions(channel_, &sock_funcs, NULL);
   LibraryTest::SetFailSend();
 
   QueryResult result;
@@ -5056,6 +5241,7 @@ struct FakeSockData {
   size_t             cb_calls;
   size_t             close_calls;
   size_t             send_calls;
+  bool               send_wouldblock_once;
   ares_socket_t      closed_fds[8];
   size_t             n_closed;
   bool               reuse_closed_fd;
@@ -5277,6 +5463,11 @@ static ares_ssize_t FakeSockSendto(ares_socket_t sock, const void *buffer,
     d->stream->sent.insert(d->stream->sent.end(), b, b + length);
     return static_cast<ares_ssize_t>(length);
   }
+  if (d->send_wouldblock_once) {
+    d->send_wouldblock_once = false;
+    FakeSockSetErrno(true);
+    return -1;
+  }
   if (d->recv_tcp_partial_then_close) {
     /* TCP: keep every frame written on the connection, in order. */
     if (d->query_len + length <= sizeof(d->query)) {
@@ -5363,6 +5554,21 @@ static void FakeSockReconfigureCallback(void *arg, ares_status_t status,
   }
 }
 
+static void FakeSockMakeFuncs(struct ares_socket_functions_ex *funcs,
+                              unsigned int                     flags)
+{
+  memset(funcs, 0, sizeof(*funcs));
+  funcs->version      = 1;
+  funcs->flags        = flags;
+  funcs->asocket      = FakeSockSocket;
+  funcs->aclose       = FakeSockClose;
+  funcs->asetsockopt  = FakeSockSetsockopt;
+  funcs->aconnect     = FakeSockConnect;
+  funcs->arecvfrom    = FakeSockRecvfrom;
+  funcs->asendto      = FakeSockSendto;
+  funcs->agetsockname = FakeSockGetsockname;
+}
+
 static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
                          int extra_flags, unsigned int sockfunc_flags,
                          bool sock_state = true)
@@ -5389,17 +5595,214 @@ static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
   data->next_fd             = 100;
   data->getsockname_last_fd = ARES_SOCKET_BAD;
 
-  memset(&funcs, 0, sizeof(funcs));
-  funcs.version      = 1;
-  funcs.flags        = sockfunc_flags;
-  funcs.asocket      = FakeSockSocket;
-  funcs.aclose       = FakeSockClose;
-  funcs.asetsockopt  = FakeSockSetsockopt;
-  funcs.aconnect     = FakeSockConnect;
-  funcs.arecvfrom    = FakeSockRecvfrom;
-  funcs.asendto      = FakeSockSendto;
-  funcs.agetsockname = FakeSockGetsockname;
+  FakeSockMakeFuncs(&funcs, sockfunc_flags);
   EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(*chan, &funcs, data));
+}
+
+TEST_F(LibraryTest, SocketFunctionsSwapFreshChannelAndRefuseInUse)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  FakeSockInit(&chan, &a, 0, 0);
+  b.channel = chan;
+  b.next_fd = 200;
+
+  /* Swapping on a fresh channel works, and the new functions are used. */
+  FakeSockMakeFuncs(&funcs, 0);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &b));
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &b, NULL);
+  EXPECT_FALSE(b.done);
+  EXPECT_GT(ares_queue_active_queries(chan), (size_t)0);
+  EXPECT_GT(b.next_fd, (ares_socket_t)200);
+  EXPECT_GT(b.send_calls, (size_t)0);
+
+  /* Swapping while a query is outstanding is refused. */
+  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &a));
+
+  ares_cancel(chan);
+  EXPECT_TRUE(b.done);
+  EXPECT_EQ(ARES_ECANCELLED, b.status);
+  ares_destroy(chan);
+
+  EXPECT_GT(b.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, a.close_calls);
+  EXPECT_EQ((size_t)0, a.send_calls);
+  EXPECT_EQ((ares_socket_t)100, a.next_fd);
+}
+
+TEST_F(LibraryTest, SocketFunctionsRefusedWithIdleConnection)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  FakeSockInit(&chan, &a, ARES_FLAG_STAYOPEN, 0);
+  b.channel = chan;
+  b.next_fd = 200;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
+
+  /* No query is left, but STAYOPEN keeps the connection, and its
+   * descriptor came from a's asocket, so the swap is still refused. */
+  EXPECT_EQ((size_t)0, a.close_calls);
+  FakeSockMakeFuncs(&funcs, 0);
+  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &b));
+
+  ares_destroy(chan);
+
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
+}
+
+struct LegacySockCounts {
+  unsigned int asocket;
+  unsigned int aclose;
+  unsigned int aconnect;
+  unsigned int arecvfrom;
+  unsigned int asendv;
+};
+
+static ares_socket_t LegacySockAsocket(int domain, int type, int protocol,
+                                       void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  counts->asocket++;
+  return ARES_SOCKET_BAD;
+}
+
+static int LegacySockAclose(ares_socket_t sock, void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  counts->aclose++;
+  return 0;
+}
+
+static int LegacySockAconnect(ares_socket_t          sock,
+                              const struct sockaddr *address,
+                              ares_socklen_t address_len, void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  (void)address;
+  (void)address_len;
+  counts->aconnect++;
+  return 0;
+}
+
+static ares_ssize_t LegacySockArecvfrom(ares_socket_t sock, void *buffer,
+                                        size_t length, int flags,
+                                        struct sockaddr *address,
+                                        ares_socklen_t  *address_len,
+                                        void            *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  counts->arecvfrom++;
+  FakeSockSetErrno(true);
+  return -1;
+}
+
+static ares_ssize_t LegacySockAsendv(ares_socket_t       sock,
+                                     const struct iovec *data, int len,
+                                     void *user_data)
+{
+  LegacySockCounts *counts = static_cast<LegacySockCounts *>(user_data);
+  (void)sock;
+  (void)data;
+  (void)len;
+  counts->asendv++;
+  FakeSockSetErrno(true);
+  return -1;
+}
+
+TEST_F(LibraryTest, LegacySocketFunctionsNoOpWhileInUse)
+{
+  ares_channel_t              *chan = nullptr;
+  FakeSockData                 a;
+  struct LegacySockCounts      counts;
+  struct ares_socket_functions legacy;
+
+  memset(&a, 0, sizeof(a));
+  memset(&counts, 0, sizeof(counts));
+  FakeSockInit(&chan, &a, 0, 0);
+
+  memset(&legacy, 0, sizeof(legacy));
+  legacy.asocket   = LegacySockAsocket;
+  legacy.aclose    = LegacySockAclose;
+  legacy.aconnect  = LegacySockAconnect;
+  legacy.arecvfrom = LegacySockArecvfrom;
+  legacy.asendv    = LegacySockAsendv;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  EXPECT_FALSE(a.done);
+
+  ares_set_socket_functions(chan, &legacy, &counts);
+
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  ares_destroy(chan);
+
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ(0U, counts.asocket);
+  EXPECT_EQ(0U, counts.aclose);
+  EXPECT_EQ(0U, counts.aconnect);
+  EXPECT_EQ(0U, counts.arecvfrom);
+  EXPECT_EQ(0U, counts.asendv);
+}
+
+TEST_F(LibraryTest, SocketFunctionsRejectedCallKeepsInstalled)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  b.next_fd = 100;
+  FakeSockInit(&chan, &a, 0, 0);
+
+  /* Missing required callback: validation must fail before touching state. */
+  FakeSockMakeFuncs(&funcs, 0);
+  funcs.asocket = NULL;
+  EXPECT_EQ(ARES_EFORMERR, ares_set_socket_functions_ex(chan, &funcs, &b));
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  EXPECT_FALSE(a.done);
+  EXPECT_GT(a.next_fd, (ares_socket_t)100);
+  EXPECT_EQ((ares_socket_t)100, b.next_fd);
+
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  ares_destroy(chan);
+
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
 }
 
 // The getsockname function runs for every new connection, after the checks
@@ -5459,6 +5862,42 @@ TEST_F(LibraryTest, ReconfigureInFastOpenGetsocknameNoUseAfterFree) {
   EXPECT_TRUE(data.done);
   EXPECT_EQ(ARES_ECANCELLED, data.status);
   EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  ares_destroy(chan);
+}
+
+// A UDP send that reports EAGAIN leaves the datagram queued on the connection.
+// The caller must be told to watch the socket for writability so the datagram
+// can be flushed once the socket is writable again.
+TEST_F(LibraryTest, UdpWouldBlockKeepsWriteInterest)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+  ares_socket_t   socks[ARES_GETSOCK_MAXNUM];
+  int             bitmask;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, 0);
+  data.send_wouldblock_once = true;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+
+  bitmask = ares_getsock(chan, socks, ARES_GETSOCK_MAXNUM);
+  ASSERT_NE(0, bitmask);
+  EXPECT_NE(0, ARES_GETSOCK_WRITABLE(bitmask, 0));
+
+  // Report the socket writable; the queued datagram is finally written and
+  // write interest is cleared.
+  ares_process_fd(chan, ARES_SOCKET_BAD, socks[0]);
+  EXPECT_NE((size_t)0, data.query_len);
+
+  bitmask = ares_getsock(chan, socks, ARES_GETSOCK_MAXNUM);
+  ASSERT_NE(0, bitmask);
+  EXPECT_EQ(0, ARES_GETSOCK_WRITABLE(bitmask, 0));
+
+  ares_cancel(chan);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_ECANCELLED, data.status);
   ares_destroy(chan);
 }
 
@@ -6768,6 +7207,94 @@ TEST_P(MockUDPChannelTest, DNSCookieSingle) {
   EXPECT_TRUE(memcmp(server_cookie.data(), returned_cookie, len) == 0);
 }
 
+// Once the server has established DNS Cookies, a reply that does not parse
+// cannot have its Cookie checked, so it is dropped even when its header and
+// question match the query (RFC 7873 section 5.3).  It neither fails the query
+// nor counts against the server; the query times out and the retry succeeds.
+TEST_P(MockUDPChannelTest, DNSCookieMalformedReplyDropped)
+{
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  DNSPacket         reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("0-0.1-1", T_A))
+    .add_answer(new DNSARR("0-0.1-1", 0x0100, { 0x01, 0x02, 0x03, 0x04 }))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, {}, server_cookie, false));
+  DNSPacket reply_ensurecookie;
+  reply_ensurecookie.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("0-0.1-1", T_A))
+    .add_answer(new DNSARR("0-0.1-1", 0x0100, { 0x01, 0x02, 0x03, 0x04 }))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, {}, server_cookie, true));
+  std::vector<byte> truncated = UnparsableReply(0x81);
+
+  EXPECT_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillOnce(SetReply(&server_, &reply))
+    .WillOnce(SetReplyData(&server_, truncated))
+    .WillOnce(SetReply(&server_, &reply_ensurecookie));
+
+  /* Establish that the server supports cookies */
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "0-0.1-1", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(0, result1.timeouts_);
+
+  QueryResult result2;
+  ares_query_dnsrec(channel_, "0-0.1-1", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result2, NULL);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  /* The malformed reply was dropped, not taken as a failure */
+  EXPECT_EQ(1, result2.timeouts_);
+}
+
+// Whether a reply needs a Cookie is decided per query, as in
+// ares_cookie_validate(): a request sent without an OPT RR carries no Cookie,
+// so a matching reply that does not parse still fails that query right away,
+// even though the server supports Cookies.
+TEST_P(MockUDPChannelTest, DNSCookieMalformedReplyNoCookieRequest)
+{
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  DNSPacket         reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("0-0.1-1", T_A))
+    .add_answer(new DNSARR("0-0.1-1", 0x0100, { 0x01, 0x02, 0x03, 0x04 }))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, {}, server_cookie, false));
+  std::vector<byte> truncated = UnparsableReply(0x81);
+
+  EXPECT_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillOnce(SetReply(&server_, &reply))
+    .WillRepeatedly(SetReplyData(&server_, truncated));
+
+  /* Establish that the server supports cookies */
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "0-0.1-1", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(0, result1.timeouts_);
+
+  /* A request without an OPT RR, so without a Cookie */
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            dnsrec, "0-0.1-1", ARES_REC_TYPE_A, ARES_CLASS_IN));
+  QueryResult result2;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel_, dnsrec, QueryCallback, &result2, NULL));
+  ares_dns_record_destroy(dnsrec);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_EBADRESP, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
 TEST_P(MockUDPChannelTest, DNSCookieMissingAfterGood) {
   std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
   DNSPacket reply;
@@ -7907,8 +8434,8 @@ TEST_P(ReplyConnMultiMockTest, AnswerOnOtherServerConnectionDropped) {
 
   /* The query goes only to #1, which does not answer.  Meanwhile #0 answers
    * it on #0's own connection.  That answer must be dropped, so the query
-   * times out on #1 and is retried on #0, whose genuine answer is accepted on
-   * the same (still in sync, for TCP) connection. */
+   * times out on #1 and is retried on #0, whose genuine answer is accepted
+   * (for TCP, on the same, still in sync, connection). */
   EXPECT_CALL(*servers_[1], OnRequest("victim.example", T_A))
     .WillOnce(InvokeWithoutArgs([&]() {
       servers_[0]->SendUnsolicited(&forged, qid);
@@ -8002,6 +8529,289 @@ TEST_P(ReplyConnCookieMultiMockTest, CookielessAnswerOnOtherServerDropped) {
 INSTANTIATE_TEST_SUITE_P(TransportModes, ReplyConnMultiMockTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, ReplyConnCookieMultiMockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+
+// A UDP connection that received more datagrams than queries sent is retired:
+// new queries get a new source port, waiting queries stay.  STAYOPEN keeps an
+// idle socket open, so a second socket is only opened when the first one was
+// retired.
+class MockUDPSurplusAnswersTest : public MockChannelOptsTest,
+                                  public ::testing::WithParamInterface<int> {
+public:
+  explicit MockUDPSurplusAnswersTest(bool force_tcp = false)
+    : MockChannelOptsTest(1, GetParam(), force_tcp, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS)
+  {
+    ares_set_socket_callback(channel_, SocketConnectCallback, &sock_cb_rc_);
+    sock_cb_count = 0;
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    /* No DNS 0x20, so the replies built here match the question exactly */
+    opts->flags = ARES_FLAG_STAYOPEN | ARES_FLAG_EDNS;
+    /* A timeout would also retire the connection, so avoid any on slow hosts */
+    opts->timeout = 5000;
+    return opts;
+  }
+
+  static void FillReply(DNSPacket *reply, const char *name)
+  {
+    reply->set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 1, 2, 3, 4 }));
+  }
+
+  // Look up a name.  The server calls before_reply with the query id, then
+  // sends the genuine answer, which must complete the query without a retry.
+  void Lookup(const char                                *name,
+              const std::function<void(unsigned short)> &before_reply)
+  {
+    DNSPacket      genuine;
+    unsigned short qid = 0;
+    QueryResult    result;
+
+    FillReply(&genuine, name);
+    EXPECT_CALL(server_, OnRequest(name, T_A))
+      .WillOnce(InvokeWithoutArgs([&]() {
+        before_reply(qid);
+        server_.SetReply(&genuine);
+      }));
+    ares_query_dnsrec(channel_, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &result, &qid);
+    Process();
+    ASSERT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("1.2.3.4", ReplyConnFirstA(result));
+    EXPECT_EQ(0, (int)result.timeouts_);
+  }
+
+private:
+  struct ares_options opts_;
+  int                 sock_cb_rc_ = ARES_SUCCESS;
+};
+
+// Forged answers retire the connection.  The query already waiting on it is
+// not resent and still accepts its genuine answer there.
+TEST_P(MockUDPSurplusAnswersTest, ForgedAnswersRetireConnection)
+{
+  DNSPacket   wrong_id;
+  DNSPacket   wrong_question;
+  DNSPacket   reply;
+  QueryResult other;
+
+  FillReply(&wrong_id, "waiting.example");
+  FillReply(&wrong_question, "forged.example");
+  FillReply(&reply, "other.example");
+  EXPECT_CALL(server_, OnRequest("other.example", T_A))
+    .WillOnce(SetReply(&server_, &reply));
+
+  Lookup("waiting.example", [&](unsigned short qid) {
+    server_.SendUnsolicited(&wrong_id, (unsigned short)(qid + 1));
+    server_.SendUnsolicited(&wrong_question, qid);
+
+    // Have the client read both while its query is still waiting.  They may
+    // arrive one by one, so read until nothing more comes.
+    while (true) {
+      fd_set         readers;
+      fd_set         writers;
+      struct timeval tv = { 0, 250000 };
+      int            nfds;
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
+        break;
+      }
+      ares_process(channel_, &readers, &writers);
+    }
+    EXPECT_EQ(1, sock_cb_count);
+
+    // A new query does not reuse the source port
+    ares_query_dnsrec(channel_, "other.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &other, NULL);
+    EXPECT_EQ(2, sock_cb_count);
+  });
+  EXPECT_TRUE(other.done_);
+  EXPECT_EQ(ARES_SUCCESS, other.status_);
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+// Answers that arrive after ares_cancel() match no query any more, but there
+// are never more of them than queries sent, so the connection stays in use.
+TEST_P(MockUDPSurplusAnswersTest, LateAnswersKeepConnection)
+{
+  const size_t   nqueries      = 4;
+  size_t         nrequests     = 0;
+  unsigned short qid[nqueries] = { 0 };
+  QueryResult    cancelled[nqueries];
+  DNSPacket      late;
+
+  FillReply(&late, "late.example");
+  EXPECT_CALL(server_, OnRequest("late.example", T_A))
+    .Times((int)nqueries)
+    .WillRepeatedly(InvokeWithoutArgs([&]() {
+      server_.SetReplyData(std::vector<byte>());
+      if (++nrequests == nqueries) {
+        ares_cancel(channel_);
+      }
+    }));
+  for (size_t i = 0; i < nqueries; i++) {
+    ares_query_dnsrec(channel_, "late.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &cancelled[i], &qid[i]);
+  }
+  Process();
+  for (size_t i = 0; i < nqueries; i++) {
+    EXPECT_TRUE(cancelled[i].done_);
+    EXPECT_EQ(ARES_ECANCELLED, cancelled[i].status_);
+  }
+
+  Lookup("next.example", [&](unsigned short) {
+    for (size_t i = 0; i < nqueries; i++) {
+      server_.SendUnsolicited(&late, qid[i]);
+    }
+  });
+  // Every query now has its one answer.  This one is one too many, which shows
+  // that the late answers above did arrive and were counted.
+  Lookup("extra.example",
+         [&](unsigned short) { server_.SendUnsolicited(&late, qid[0]); });
+  EXPECT_EQ(1, sock_cb_count);
+  Lookup("fresh.example", [](unsigned short) {});
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+// An answer duplicated by the network also counts as surplus.  That costs one
+// new socket: no query fails, is resent, or waits longer.
+TEST_P(MockUDPSurplusAnswersTest, DuplicatedAnswerIsHarmless)
+{
+  DNSPacket reply;
+
+  FillReply(&reply, "dup.example");
+  Lookup("dup.example",
+         [&](unsigned short qid) { server_.SendUnsolicited(&reply, qid); });
+  EXPECT_EQ(1, sock_cb_count);
+  Lookup("one.example", [](unsigned short) {});
+  Lookup("two.example", [](unsigned short) {});
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+// An empty datagram is dropped, but it counts.  Otherwise empty probes could
+// find the source port without retiring the connection.
+TEST_P(MockUDPSurplusAnswersTest, EmptyDatagramRetiresConnection)
+{
+  Lookup("probed.example",
+         [&](unsigned short) { server_.SendEmptyDatagram(); });
+  EXPECT_EQ(1, sock_cb_count);
+  Lookup("next.example", [](unsigned short) {});
+  EXPECT_EQ(2, sock_cb_count);
+}
+
+// Forged datagrams for every query must not make each query hold its own
+// socket: only two retired connections may be waiting for answers, then the
+// current one stays in use.
+TEST_P(MockUDPSurplusAnswersTest, ForgedAnswersOpenFewSockets)
+{
+  const size_t             queries = 300;
+  std::vector<QueryResult> results(queries);
+
+  // Never answer, so every query stays in flight
+  EXPECT_CALL(server_, OnRequest(testing::_, T_A))
+    .Times((int)queries)
+    .WillRepeatedly(InvokeWithoutArgs([&]() {
+      server_.SendEmptyDatagram();
+      server_.SendEmptyDatagram();
+    }));
+
+  for (size_t i = 0; i < queries; i++) {
+    std::string    name = "q" + std::to_string(i) + ".example";
+    fd_set         readers;
+    fd_set         writers;
+    struct timeval tv   = { 5, 0 };
+    int            nfds = 0;
+
+    ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &results[i], NULL);
+
+    // Let the server receive the query and send its datagrams
+    FD_ZERO(&readers);
+    for (ares_socket_t fd : fds()) {
+      FD_SET(fd, &readers);
+      if ((int)fd >= nfds) {
+        nfds = (int)fd + 1;
+      }
+    }
+    EXPECT_LT(0, select(nfds, &readers, nullptr, nullptr, &tv));
+    if (HasFailure()) {
+      break;
+    }
+    for (ares_socket_t fd : fds()) {
+      if (FD_ISSET(fd, &readers)) {
+        ProcessFD(fd);
+      }
+    }
+
+    // Let the client read them.  Skip timeouts, as those retire connections
+    // too.
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds = ares_fds(channel_, &readers, &writers);
+    tv   = { 5, 0 };
+    EXPECT_LT(0, select(nfds, &readers, nullptr, nullptr, &tv));
+    if (HasFailure()) {
+      break;
+    }
+    for (ares_socket_t fd = 0; fd < (ares_socket_t)nfds; fd++) {
+      if (FD_ISSET(fd, &readers)) {
+        ares_fd_events_t event = { fd, ARES_FD_EVENT_READ };
+        ares_process_fds(channel_, &event, 1, ARES_PROCESS_FLAG_SKIP_NON_FD);
+      }
+    }
+  }
+
+  // No query has finished, so every socket opened is still open
+  for (const QueryResult &result : results) {
+    EXPECT_FALSE(result.done_);
+  }
+  EXPECT_EQ(3, sock_cb_count);
+
+  // The retired sockets are closed now, so the current one, which also got more
+  // datagrams than queries, is retired with the next answer
+  ares_cancel(channel_);
+  Lookup("next.example", [](unsigned short) {});
+  EXPECT_EQ(3, sock_cb_count);
+  Lookup("fresh.example", [](unsigned short) {});
+  EXPECT_EQ(4, sock_cb_count);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPSurplusAnswersTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+class MockTCPSurplusAnswersTest : public MockUDPSurplusAnswersTest {
+public:
+  MockTCPSurplusAnswersTest() : MockUDPSurplusAnswersTest(true)
+  {
+  }
+};
+
+// Answers are not counted on TCP, so a duplicate does not retire the connection
+TEST_P(MockTCPSurplusAnswersTest, DuplicatedAnswerKeepsConnection)
+{
+  DNSPacket reply;
+
+  FillReply(&reply, "dup.example");
+  Lookup("dup.example",
+         [&](unsigned short qid) { server_.SendUnsolicited(&reply, qid); });
+  Lookup("one.example", [](unsigned short) {});
+  Lookup("two.example", [](unsigned short) {});
+  EXPECT_EQ(1, sock_cb_count);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSurplusAnswersTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 }  // namespace test
 }  // namespace ares

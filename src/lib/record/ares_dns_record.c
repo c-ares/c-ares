@@ -1378,6 +1378,7 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
 
   if (ares_dns_rr_key_datatype(key) == ARES_DATATYPE_ABINP) {
     ares_dns_multistring_t **strs = ares_dns_rr_data_ptr(dns_rr, key, NULL);
+
     if (strs == NULL) {
       return ARES_EFORMERR;
     }
@@ -1389,10 +1390,7 @@ ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
       }
     }
 
-    /* Clear all existing entries as this is an override */
-    ares_dns_multistring_clear(*strs);
-
-    return ares_dns_multistring_add_own(*strs, val, len);
+    return ares_dns_multistring_replace_own(*strs, val, len);
   }
 
   bin = ares_dns_rr_data_ptr(dns_rr, key, &bin_len);
@@ -1706,7 +1704,7 @@ ares_status_t ares_dns_rr_del_opt_byid(ares_dns_rr_t    *dns_rr,
 
   /* No options */
   if (*options == NULL) {
-    return ARES_SUCCESS;
+    return ARES_ENOTFOUND;
   }
 
   /* Remove every occurrence, an EDNS option code may repeat (RFC 8914
@@ -1827,7 +1825,8 @@ ares_status_t
                                ares_dns_flags_t flags, size_t max_udp_size)
 {
   ares_status_t  status;
-  ares_dns_rr_t *rr = NULL;
+  ares_dns_rr_t *rr       = NULL;
+  ares_bool_t    is_onion = ARES_FALSE;
 
   if (dnsrec == NULL) {
     return ARES_EFORMERR;
@@ -1836,7 +1835,11 @@ ares_status_t
   *dnsrec = NULL;
 
   /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN */
-  if (ares_is_onion_domain(name)) {
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     status = ARES_ENOTFOUND;
     goto done;
   }

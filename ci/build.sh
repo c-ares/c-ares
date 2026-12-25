@@ -35,6 +35,17 @@ if [ "$BUILD_TYPE" = "autotools" -o "$BUILD_TYPE" = "coverage" ]; then
     cd ..
 else
     # Use cmake for everything else
+
+    # An in-tree autotools configure leaves generated headers in the source
+    # tree which take precedence over the CMake-generated ones (ares_setup.h
+    # uses #include "ares_config.h"), silently building with the wrong config.
+    for f in src/lib/ares_config.h include/ares_build.h ; do
+        if [ -f "$f" ] ; then
+            echo "ERROR: $f exists in the source tree (left by an in-tree ./configure); run 'make distclean' or remove it before a CMake build" >&2
+            exit 1
+        fi
+    done
+
     rm -rf cmakebld
     mkdir cmakebld
     cd cmakebld

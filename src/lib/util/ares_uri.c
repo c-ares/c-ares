@@ -676,7 +676,7 @@ ares_status_t ares_uri_set_path(ares_uri_t *uri, const char *path)
     return ARES_EBADSTR;
   }
 
-  if (path != NULL) {
+  if (ares_strlen(path) != 0) {
     temp = ares_uri_path_normalize(path);
     if (temp == NULL) {
       return ARES_ENOMEM;
@@ -1085,7 +1085,7 @@ ares_status_t ares_uri_write_buf(const ares_uri_t *uri, ares_buf_t *buf)
 
 done:
   if (status != ARES_SUCCESS) {
-    ares_buf_set_length(buf, orig_len);
+    ares_buf_truncate(buf, orig_len);
   }
   return status;
 }

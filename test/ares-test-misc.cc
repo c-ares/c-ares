@@ -54,6 +54,7 @@ TEST_F(DefaultChannelTest, GetServersFailures) {
   SetAllocFail(2);
   EXPECT_EQ(ARES_ENOMEM, ares_get_servers(channel_, &servers));
   EXPECT_EQ(ARES_ENODATA, ares_get_servers(nullptr, &servers));
+  EXPECT_EQ(nullptr, ares_get_servers_csv(nullptr));
 }
 
 TEST_F(DefaultChannelTest, SetServers) {
@@ -448,6 +449,66 @@ TEST_F(LibraryTest, CreateQueryOnionDomain) {
   EXPECT_EQ(ARES_ENOTFOUND,
             ares_create_query("dontleak.onion", C_IN, T_A, 0x1234, 0,
                               &p, &len, 0));
+}
+
+// The query writer decodes escapes (RFC 1035 5.1): these are x.onion on the
+// wire and must be refused just like it.
+static const char * const escaped_onion_names[] = { "dontleak.\\111nion",
+                                                    "dontleak.onio\\110",
+                                                    "dontleak.\\079NION." };
+
+TEST_F(LibraryTest, CreateQueryOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    byte *p   = nullptr;
+    int   len = 0;
+    EXPECT_EQ(ARES_ENOTFOUND,
+              ares_create_query(name, C_IN, T_A, 0x1234, 0, &p, &len, 0))
+      << name;
+    EXPECT_EQ(nullptr, p);
+  }
+}
+
+TEST_F(DefaultChannelTest, HostByNameOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    HostResult result;
+    ares_gethostbyname(channel_, name, AF_INET, HostCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, GetAddrinfoOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    AddrInfoResult             result;
+    struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+    hints.ai_family                  = AF_UNSPEC;
+    ares_getaddrinfo(channel_, name, NULL, &hints, AddrInfoCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, SearchOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    SearchResult result;
+    ares_search(channel_, name, C_IN, T_A, SearchCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
+}
+
+TEST_F(DefaultChannelTest, QueryOnionDomainEscaped)
+{
+  for (const char *name : escaped_onion_names) {
+    SearchResult result;
+    ares_query(channel_, name, C_IN, T_A, SearchCallback, &result);
+    EXPECT_TRUE(result.done_) << name;
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
+  }
 }
 
 TEST_F(DefaultChannelTest, HostByNameOnionDomain) {
@@ -1212,6 +1273,56 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
     ares_free_string(csv);
     ares_destroy(dup);
   }
+
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, SetServersCsvLinkLocalDistinctInterfaces)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  ares_channel_t                 *dup     = nullptr;
+  char                           *csv     = nullptr;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  /* Two link-local servers with the same address but different interfaces
+   * are distinct next hops. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel, "[fe80::1]:53%eth0,[fe80::1]:53%eth1"));
+  csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth0,[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+  ASSERT_NE(nullptr, dup);
+  csv = ares_get_servers_csv(dup);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth0,[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
+
+  ares_destroy(dup);
+
+  /* Changing the interface replaces the server rather than keeping the
+   * old one alongside it. */
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "[fe80::1]:53%eth1"));
+  csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ("[fe80::1]:53%eth1", std::string(csv));
+  ares_free_string(csv);
 
   ares_destroy(channel);
 }

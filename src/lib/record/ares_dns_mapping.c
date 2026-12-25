@@ -106,10 +106,11 @@ ares_bool_t ares_dns_rec_type_isvalid(ares_dns_rec_type_t type,
     case ARES_REC_TYPE_TLSA:
     case ARES_REC_TYPE_SVCB:
     case ARES_REC_TYPE_HTTPS:
-    case ARES_REC_TYPE_ANY:
     case ARES_REC_TYPE_URI:
     case ARES_REC_TYPE_CAA:
       return ARES_TRUE;
+    case ARES_REC_TYPE_ANY:
+      return is_query ? ARES_TRUE : ARES_FALSE;
     case ARES_REC_TYPE_RAW_RR:
       return is_query ? ARES_FALSE : ARES_TRUE;
     default:

@@ -591,7 +591,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     if (err != ARES_CONN_ERR_SUCCESS) {
       ares_buf_append_finish(conn->in_buf, 0);
       if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-        ares_buf_set_length(conn->in_buf, start_len);
+        ares_buf_truncate(conn->in_buf, start_len);
       }
       break;
     }
@@ -607,25 +607,16 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
       read_again = ARES_TRUE;
     }
 
-    /* If UDP, overwrite length */
-    if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-      /* The read buffer is grown in powers of two, so a single recvfrom() can
-       * return more than the 2-byte length prefix is able to represent.  A
-       * datagram that large can't be a valid DNS message, and writing the
-       * truncated (unsigned short)count would desync the framing of everything
-       * buffered after it, so discard it.  Standard UDP can't actually deliver
-       * a payload this large (max is 65507 IPv4 / 65527 IPv6); the only vector
-       * is IPv6 jumbograms (RFC 2675), which DNS never uses.  This is purely
-       * defense-in-depth. */
-      if (count > 65535) {
-        ares_buf_set_length(conn->in_buf, start_len);
-        break;
-      }
-      len = ares_buf_len(conn->in_buf);
-      ares_buf_set_length(conn->in_buf, start_len);
-      ares_buf_append_be16(conn->in_buf, (unsigned short)count);
-      ares_buf_set_length(conn->in_buf, len);
+    /* Queue UDP datagrams with the same length prefix as TCP.  A read can
+     * use all the available capacity, so discard an unrepresentable length
+     * without disturbing any previously queued messages. */
+    if (!(conn->flags & ARES_CONN_FLAG_TCP) &&
+        ares_buf_backfill_be16_length(conn->in_buf, start_len) !=
+          ARES_SUCCESS) {
+      ares_buf_truncate(conn->in_buf, start_len);
+      break;
     }
+
     /* Try to read again only if *we* set up the socket, otherwise it may be
      * a blocking socket and would cause recvfrom to hang. */
   } while (read_again);
@@ -1082,6 +1073,96 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
   return ARES_FALSE;
 }
 
+/* A UDP datagram that ares_dns_parse() rejected.  RFC 5452 section 9.1: a
+ * response has to match the query id and question before it is acted on.  If
+ * it is a response (RFC 1035 section 4.1.1: QR set) whose header and question
+ * match a query in flight on this connection, treat it as that query's
+ * malformed answer: fail just that query and count it against the server.
+ * If the query expects a DNS Cookie in its reply, a reply without a valid
+ * Cookie is discarded (RFC 7873 section 5.3), and the Cookie of a message that
+ * does not parse cannot be checked, so drop it.  Anything else cannot be
+ * attributed to a query and is dropped like an unknown query id: tearing the
+ * connection down instead would end every other query in flight on it. */
+static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
+                                            const unsigned char *abuf,
+                                            size_t alen, ares_conn_t *conn,
+                                            const ares_timeval_t *now,
+                                            ares_array_t        **requeue)
+{
+  ares_dns_record_t *qrec = NULL;
+  ares_query_t      *query;
+  ares_status_t      status;
+
+  status = ares_dns_parse_question(abuf, alen, &qrec);
+  if (status == ARES_ENOMEM) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (status != ARES_SUCCESS) {
+    return ARES_SUCCESS;
+  }
+
+  if (!(ares_dns_record_get_flags(qrec) & ARES_FLAG_QR)) {
+    status = ARES_SUCCESS;
+    goto done;
+  }
+  query = ares_htable_szvp_get_direct(channel->queries_by_qid,
+                                      ares_dns_record_get_id(qrec));
+  if (query == NULL || query->conn != conn || !same_questions(query, qrec) ||
+      ares_cookie_expected(query, conn)) {
+    status = ARES_SUCCESS;
+    goto done;
+  }
+  /* RFC 2181 section 9: ignore a truncated reply and retry over TCP, as for
+   * a truncated reply that parses.  This one was truncated badly enough not
+   * to parse. */
+  if (ares_dns_record_get_flags(qrec) & ARES_FLAG_TC &&
+      !(channel->flags & ARES_FLAG_IGNTC)) {
+    query->using_tcp = ARES_TRUE;
+    status           = ares_append_requeue(requeue, query, NULL);
+    goto done;
+  }
+
+  /* Count the failure first so the retry is unlikely to pick this server */
+  server_increment_failures(conn->server, ARES_FALSE);
+  if (ares_requeue_query(query, now, ARES_EBADRESP, ARES_TRUE, NULL, requeue) ==
+      ARES_ENOMEM) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  } else {
+    status = ARES_SUCCESS;
+  }
+
+done:
+  ares_dns_record_destroy(qrec);
+  return status;
+}
+
+/* Whether another UDP connection of this server may be retired for surplus
+ * datagrams.  Retired connections stay open until their queries finish, so
+ * without a limit someone who sprays forged datagrams could make us hold one
+ * socket per query in flight. */
+static ares_bool_t ares_udp_can_retire(const ares_server_t *server)
+{
+  ares_llist_node_t *node;
+  size_t             retired = 0;
+
+  for (node = ares_llist_node_first(server->connections); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_conn_t *conn = ares_llist_node_val(node);
+
+    if (conn->flags & ARES_CONN_FLAG_TCP ||
+        !(conn->flags & ARES_CONN_FLAG_NONEW)) {
+      continue;
+    }
+
+    retired++;
+    if (retired >= ARES_MAX_RETIRED_UDP_CONNS) {
+      return ARES_FALSE;
+    }
+  }
+
+  return ARES_TRUE;
+}
+
 /* Handle an answer from a server. This must NEVER cleanup the
  * server connection! Return something other than ARES_SUCCESS to cause
  * the connection to be terminated after this call. */
@@ -1099,6 +1180,22 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_status_t      status;
   ares_bool_t        is_cached = ARES_FALSE;
 
+  /* A server sends one answer per query, so more datagrams than queries means
+   * some are forged, or duplicated by the network.  Retire the connection so
+   * new queries use another source port; queries waiting on it are not
+   * disturbed (RFC 5452 section 9.3 would even allow re-issuing them via TCP).
+   * Late answers to cancelled queries can't trigger this, as those queries were
+   * counted when sent.  Empty datagrams are never an honest answer, so count
+   * them too, before they are dropped below.  If too many retired connections
+   * are still draining, keep using this one. */
+  if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+    conn->total_udp_received++;
+    if (conn->total_udp_received > conn->total_queries &&
+        ares_udp_can_retire(server)) {
+      conn->flags |= ARES_CONN_FLAG_NONEW;
+    }
+  }
+
   /* UDP can have 0-byte messages, drop them to the ground */
   if (alen == 0) {
     return ARES_SUCCESS;
@@ -1106,9 +1203,17 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* Parse the response */
   status = ares_dns_parse(abuf, alen, 0, &rdnsrec);
+  if (status == ARES_ENOMEM) {
+    goto cleanup; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
   if (status != ARES_SUCCESS) {
-    /* Malformations are never accepted */
-    status = ARES_EBADRESP;
+    /* Malformations are never accepted.  Over TCP the message arrived on the
+     * established stream, so the server is failing. */
+    if (conn->flags & ARES_CONN_FLAG_TCP) {
+      status = ARES_EBADRESP;
+      goto cleanup;
+    }
+    status = process_unparsable_udp(channel, abuf, alen, conn, now, requeue);
     goto cleanup;
   }
 

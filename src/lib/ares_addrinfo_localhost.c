@@ -281,7 +281,9 @@ ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
   }
 
   if ((hints->ai_flags & ARES_AI_CANONNAME) && ai->cnames == NULL) {
-    struct ares_addrinfo_cname *cname = ares_append_addrinfo_cname(&ai->cnames);
+    struct ares_addrinfo_cname *cnametail = NULL;
+    struct ares_addrinfo_cname *cname =
+      ares_append_addrinfo_cname(&ai->cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */

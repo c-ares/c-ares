@@ -269,6 +269,8 @@ static ares_status_t ares_gethostbyname_file_int(ares_channel_t *channel,
   ares_status_t             status;
   struct ares_addrinfo      *ai = NULL;
   struct ares_addrinfo_hints hints;
+  ares_bool_t                is_onion     = ARES_FALSE;
+  ares_bool_t                is_localhost = ARES_FALSE;
 
   /* We only take the channel to ensure that ares_init() been called. */
   if (channel == NULL || name == NULL || host == NULL) {
@@ -283,8 +285,17 @@ static ares_status_t ares_gethostbyname_file_int(ares_channel_t *channel,
   *host = NULL;
 
   /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
-  if (ares_is_onion_domain(name)) {
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     return ARES_ENOTFOUND;
+  }
+
+  status = ares_is_localhost(name, &is_localhost);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   memset(&hints, 0, sizeof(hints));
@@ -306,7 +317,7 @@ done:
   /* RFC6761 section 6.3 #3: keep only loopback hosts entries for localhost,
    * then synthesize any missing family, even if reading the hosts file failed.
    * Do not ignore allocation failures. */
-  if (status != ARES_ENOMEM && ares_is_localhost(name)) {
+  if (status != ARES_ENOMEM && is_localhost) {
     status = ares_addrinfo_localhost(name, 0, &hints, ai);
   }
   if (status == ARES_SUCCESS) {

@@ -596,6 +596,17 @@ struct ares_socket_functions {
   ares_ssize_t (*asendv)(ares_socket_t, const struct iovec *, int, void *);
 };
 
+/*! Set legacy socket functions.  Must be called right after the channel is
+ *  created, before any queries are sent and before the channel is shared with
+ *  other threads.  If the channel has open connections, outstanding queries or
+ *  a pending reinit, this function does nothing and the functions already
+ *  installed stay in effect.
+ *
+ *  \param[in] channel   An initialized c-ares channel.
+ *  \param[in] funcs     Structure registering the implementations for the
+ *                       various functions.  This pointer is stored, not copied.
+ *  \param[in] user_data User data thunk passed to each registered callback.
+ */
 CARES_EXTERN CARES_DEPRECATED_FOR(
   ares_set_socket_functions_ex) void ares_set_socket_functions(ares_channel_t
                                                                  *channel,
@@ -657,9 +668,10 @@ struct ares_socket_functions_ex {
    * be opened in non-blocking mode (so that reads and writes never block).
    * Recommended other options would be to disable signals on write errors
    * (SO_NOSIGPIPE), Disable the Nagle algorithm on SOCK_STREAM (TCP_NODELAY),
-   * to automatically close file descriptors on exec (FD_CLOEXEC), and on
-   * Linux to report ICMP errors such as host unreachable on SOCK_DGRAM
-   * (IP_RECVERR, or IPV6_RECVERR for AF_INET6).
+   * to automatically close file descriptors on exec (FD_CLOEXEC, or
+   * WSA_FLAG_NO_HANDLE_INHERIT on Windows), and on Linux to report ICMP errors
+   * such as host unreachable on SOCK_DGRAM (IP_RECVERR, or IPV6_RECVERR for
+   * AF_INET6).
    *
    *  \param[in] domain      Socket domain. Valid values are AF_INET, AF_INET6.
    *  \param[in] type       Socket type. Valid values are SOCK_STREAM (tcp) and
@@ -828,6 +840,11 @@ struct ares_socket_functions_ex {
 /*! Override the native socket functions for the OS with the provided set.
  *  An optional user data thunk may be specified which will be passed to
  *  each registered callback.  Replaces ares_set_socket_functions().
+ *
+ *  Must be called right after the channel is created, before any queries are
+ *  sent and before the channel is shared with other threads.  If the channel
+ *  has open connections, outstanding queries or a pending reinit, ARES_EFORMERR
+ *  is returned and the functions already installed stay in effect.
  *
  *  \param[in] channel   An initialized c-ares channel.
  *  \param[in] funcs     Structure registering the implementations for the

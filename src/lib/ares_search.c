@@ -41,8 +41,7 @@ struct search_query {
   ares_dns_record_t   *dnsrec;
 
   /* Search order for names */
-  char               **names;
-  size_t               names_cnt;
+  ares_array_t        *names;
 
   /* State tracking progress through the search query */
   size_t               next_name_idx; /* next name index being attempted */
@@ -55,7 +54,7 @@ static void squery_free(struct search_query *squery)
   if (squery == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
-  ares_strsplit_free(squery->names, squery->names_cnt);
+  ares_array_destroy(squery->names);
   ares_dns_record_destroy(squery->dnsrec);
   ares_free(squery);
 }
@@ -82,12 +81,13 @@ static ares_status_t ares_search_next(ares_channel_t      *channel,
   *skip_cleanup = ARES_FALSE;
 
   /* Misuse check */
-  if (squery->next_name_idx >= squery->names_cnt) {
+  if (squery->next_name_idx >= ares_array_len(squery->names)) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   status = ares_dns_record_query_set_name(
-    squery->dnsrec, 0, squery->names[squery->next_name_idx++]);
+    squery->dnsrec, 0,
+    ares_array_at_str(squery->names, squery->next_name_idx++));
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -129,7 +129,8 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
     case ARES_EREFUSED:
       /* Issue #852, systemd-resolved may return SERVFAIL or REFUSED on a
        * single label domain name. */
-      if (ares_name_label_cnt(squery->names[squery->next_name_idx - 1]) != 1) {
+      if (ares_name_label_cnt(
+            ares_array_at_str(squery->names, squery->next_name_idx - 1)) != 1) {
         end_squery(squery, mystatus, dnsrec);
         return;
       }
@@ -149,7 +150,7 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
     squery->ever_got_nodata = ARES_TRUE;
   }
 
-  if (squery->next_name_idx < squery->names_cnt) {
+  if (squery->next_name_idx < ares_array_len(squery->names)) {
     mystatus = ares_search_next(channel, squery, &skip_cleanup);
     if (mystatus != ARES_SUCCESS && !skip_cleanup) {
       end_squery(squery, mystatus, NULL);
@@ -230,18 +231,17 @@ size_t ares_name_label_cnt(const char *name)
 }
 
 ares_status_t ares_search_name_list(const ares_channel_t *channel,
-                                    const char *name, char ***names,
-                                    size_t *names_len)
+                                    const char *name, ares_array_t **names)
 {
   ares_status_t status;
   ares_array_t *list     = NULL;
   ares_buf_t   *buf      = NULL;
   char         *entry    = NULL;
   size_t        ndots    = 0;
+  size_t        ndomains;
   size_t        i;
 
-  *names     = NULL;
-  *names_len = 0;
+  *names = NULL;
 
   /* The container owns each inserted name until the completed list is
    * transferred to the caller. */
@@ -265,15 +265,7 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
   /* See if searching is eligible at all, if not, look up as-is only */
   if (!ares_search_eligible(channel, name)) {
-    entry = ares_strdup(name);
-    if (entry == NULL) {
-      status = ARES_ENOMEM;
-      goto done;
-    }
-    status = ares_array_insertdata_last(list, &entry);
-    if (status == ARES_SUCCESS) {
-      entry = NULL;
-    }
+    status = ares_array_append_str(&list, name);
     goto done;
   }
 
@@ -285,10 +277,11 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
   /* Reserve space for the bare name and all suffixes. Only searches
    * with suffixes need a scratch buffer. */
-  if (channel->ndomains != 0) {
+  ndomains = ares_array_len(channel->domains);
+  if (ndomains != 0) {
     size_t count;
 
-    if (ares_size_t_add_overflow(channel->ndomains, 1, &count)) {
+    if (ares_size_t_add_overflow(ndomains, 1, &count)) {
       status = ARES_ENOMEM;
       goto done;
     }
@@ -305,25 +298,19 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
   /* Try as-is first */
   if (ndots >= channel->ndots) {
-    entry = ares_strdup(name);
-    if (entry == NULL) {
-      status = ARES_ENOMEM;
-      goto done;
-    }
-    status = ares_array_insertdata_last(list, &entry);
+    status = ares_array_append_str(&list, name);
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    entry = NULL;
   }
 
   /* Append each search suffix to the name */
-  for (i = 0; i < channel->ndomains; i++) {
-    status = ares_cat_domain(buf, name, channel->domains[i]);
+  for (i = 0; i < ndomains; i++) {
+    status = ares_cat_domain(buf, name, ares_array_at_str(channel->domains, i));
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    if (i + 1 == channel->ndomains) {
+    if (i + 1 == ndomains) {
       /* The final entry can take the buffer's storage directly. */
       entry = ares_buf_finish_str(buf, NULL);
       buf   = NULL;
@@ -347,21 +334,15 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
   /* Try as-is last */
   if (ndots < channel->ndots) {
-    entry = ares_strdup(name);
-    if (entry == NULL) {
-      status = ARES_ENOMEM;
-      goto done;
-    }
-    status = ares_array_insertdata_last(list, &entry);
+    status = ares_array_append_str(&list, name);
     if (status != ARES_SUCCESS) {
       goto done;
     }
-    entry = NULL;
   }
 
 done:
   if (status == ARES_SUCCESS) {
-    *names = ares_array_finish(list, names_len);
+    *names = list;
     list   = NULL;
   }
 
@@ -379,6 +360,7 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   const char          *name;
   ares_status_t        status       = ARES_SUCCESS;
   ares_bool_t          skip_cleanup = ARES_FALSE;
+  ares_bool_t          is_onion     = ARES_FALSE;
 
   if (ares_channel_refuses_silently(channel)) {
     return ARES_EDESTRUCTION;
@@ -398,7 +380,11 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   }
 
   /* Per RFC 7686, reject queries for ".onion" domain names with NXDOMAIN. */
-  if (ares_is_onion_domain(name)) {
+  status = ares_is_onion_domain(name, &is_onion);
+  if (status != ARES_SUCCESS) {
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (is_onion) {
     status = ARES_ENOTFOUND;
     goto fail;
   }
@@ -426,8 +412,7 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
   squery->timeouts        = 0;
   squery->ever_got_nodata = ARES_FALSE;
 
-  status =
-    ares_search_name_list(channel, name, &squery->names, &squery->names_cnt);
+  status = ares_search_name_list(channel, name, &squery->names);
   if (status != ARES_SUCCESS) {
     goto fail;
   }

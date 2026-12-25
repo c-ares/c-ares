@@ -183,6 +183,42 @@ TEST_F(LibraryTest, DefaultQueryCacheNotSaved) {
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, OptionsDomainOwnership)
+{
+  struct ares_options opts      = {};
+  struct ares_options saved     = {};
+  int                 mask      = 0;
+  ares_channel_t     *channel   = nullptr;
+  ares_channel_t     *copy      = nullptr;
+  char                name[]    = "bücher.de";
+  char                other[]   = "Example.Org";
+  char               *domains[] = { name, other, name };
+
+  /* Explicit options bypass system IDNA conversion and deduplication.
+   * Each copy must outlive both the input strings and its source channel. */
+  opts.domains  = domains;
+  opts.ndomains = 3;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_DOMAINS));
+  name[0]    = 'x';
+  other[0]   = 'x';
+  int status = ares_dup(&copy, channel);
+  ares_destroy(channel);
+  ASSERT_EQ(ARES_SUCCESS, status);
+
+  status = ares_save_options(copy, &saved, &mask);
+  ares_destroy(copy);
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_NE(0, mask & ARES_OPT_DOMAINS);
+  EXPECT_EQ(3, saved.ndomains);
+  if (saved.ndomains == 3 && saved.domains != nullptr) {
+    EXPECT_STREQ("bücher.de", saved.domains[0]);
+    EXPECT_STREQ("Example.Org", saved.domains[1]);
+    EXPECT_STREQ("bücher.de", saved.domains[2]);
+    EXPECT_NE(saved.domains[0], saved.domains[2]);
+  }
+  ares_destroy_options(&saved);
+}
+
 // Search domains beyond the cap are ignored rather than failing init.
 TEST_F(LibraryTest, OptionsChannelCapsSearchDomains)
 {
@@ -417,10 +453,19 @@ TEST_F(LibraryTest, EnvInit) {
   ares_destroy(channel);
 }
 
+/* Container tests also run with internal symbols hidden. */
+static const char *ChannelDomainAt(const ares_channel_t *channel, size_t idx)
+{
+  auto entry =
+    static_cast<char * const *>(ares_array_at_const(channel->domains, idx));
+  return entry ? *entry : nullptr;
+}
+
 static bool ChannelHasDomain(const ares_channel_t *channel, const char *domain)
 {
-  for (size_t i = 0; i < channel->ndomains; i++) {
-    if (strcmp(channel->domains[i], domain) == 0) {
+  for (size_t i = 0; i < ares_array_len(channel->domains); i++) {
+    const char *entry = ChannelDomainAt(channel, i);
+    if (entry && strcmp(entry, domain) == 0) {
       return true;
     }
   }
@@ -736,9 +781,9 @@ CONTAINED_TEST_F(LibraryTest, ContainerChannelInit,
   std::string actual = GetNameServers(channel);
   std::string expected = "1.2.3.4:53";
   EXPECT_EQ(expected, actual);
-  EXPECT_EQ(2, channel->ndomains);
-  EXPECT_EQ(std::string("first.com"), std::string(channel->domains[0]));
-  EXPECT_EQ(std::string("second.com"), std::string(channel->domains[1]));
+  EXPECT_EQ(2U, ares_array_len(channel->domains));
+  EXPECT_STREQ("first.com", ChannelDomainAt(channel, 0));
+  EXPECT_STREQ("second.com", ChannelDomainAt(channel, 1));
 
   HostResult result;
   ares_gethostbyname(channel, "ahostname.com", AF_INET, HostCallback, &result);
@@ -810,7 +855,7 @@ CONTAINED_TEST_F(LibraryTest, ContainerEmptySearchInit, "myhostname",
   std::string expected = "1.2.3.4:53";
   EXPECT_EQ(expected, actual);
   EXPECT_EQ(5, channel->ndots);
-  EXPECT_EQ(0, channel->ndomains);
+  EXPECT_EQ(0U, ares_array_len(channel->domains));
 
   ares_destroy(channel);
   return HasFailure();
@@ -828,20 +873,15 @@ CONTAINED_TEST_F(LibraryTest, ContainerIDNResolvInit,
   EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
   /* Fail cleanly rather than crash the container child on a regression
    * (ASSERT_* can't be used in the non-void test body); the nullptr check
-   * must precede any dereference, including the ndomains EXPECT below */
+   * must precede any dereference, including the length check below */
   if (channel == nullptr) {
     return true;
   }
 
-  EXPECT_EQ((size_t)3, channel->ndomains);
-  if (channel->ndomains != 3) {
-    ares_destroy(channel);
-    return true;
-  }
-  EXPECT_EQ(std::string("xn--bcher-kva.de"), std::string(channel->domains[0]));
-  EXPECT_EQ(std::string("first.com"), std::string(channel->domains[1]));
-  EXPECT_EQ(std::string("xn--mnchen-3ya.example"),
-            std::string(channel->domains[2]));
+  EXPECT_EQ((size_t)3, ares_array_len(channel->domains));
+  EXPECT_STREQ("xn--bcher-kva.de", ChannelDomainAt(channel, 0));
+  EXPECT_STREQ("first.com", ChannelDomainAt(channel, 1));
+  EXPECT_STREQ("xn--mnchen-3ya.example", ChannelDomainAt(channel, 2));
 
   ares_destroy(channel);
   return HasFailure();
@@ -1042,8 +1082,8 @@ CONTAINED_TEST_F(LibraryTest, ContainerBlacklistedIpv6,
                          "[ffc0::c001]:53";
   EXPECT_EQ(expected, actual);
 
-  EXPECT_EQ(1, channel->ndomains);
-  EXPECT_EQ(std::string("first.com"), std::string(channel->domains[0]));
+  EXPECT_EQ(1U, ares_array_len(channel->domains));
+  EXPECT_STREQ("first.com", ChannelDomainAt(channel, 0));
 
   ares_destroy(channel);
   return HasFailure();
@@ -1061,8 +1101,8 @@ CONTAINED_TEST_F(LibraryTest, ContainerMultiResolvInit,
   std::string expected = "[1::2]:53";
   EXPECT_EQ(expected, actual);
 
-  EXPECT_EQ(1, channel->ndomains);
-  EXPECT_EQ(std::string("first.com"), std::string(channel->domains[0]));
+  EXPECT_EQ(1U, ares_array_len(channel->domains));
+  EXPECT_STREQ("first.com", ChannelDomainAt(channel, 0));
 
   ares_destroy(channel);
   return HasFailure();
@@ -1092,8 +1132,8 @@ CONTAINED_TEST_F(LibraryTest, ContainerEmptyInit,
   std::string expected = "127.0.0.1:53";
   EXPECT_EQ(expected, actual);
 
-  EXPECT_EQ(1, channel->ndomains);
-  EXPECT_EQ(std::string("domain.org"), std::string(channel->domains[0]));
+  EXPECT_EQ(1U, ares_array_len(channel->domains));
+  EXPECT_STREQ("domain.org", ChannelDomainAt(channel, 0));
   EXPECT_EQ(std::string("fb"), std::string(channel->lookups));
 
   ares_destroy(channel);

@@ -390,15 +390,32 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
 }
 #endif
 
-ares_bool_t ares_is_onion_domain(const char *name)
+ares_status_t ares_is_onion_domain(const char *name, ares_bool_t *is_onion)
 {
-  if (ares_str_caseendswith(name, ".onion")) {
-    return ARES_TRUE;
+  if (is_onion == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  if (ares_str_caseendswith(name, ".onion.")) {
-    return ARES_TRUE;
+  *is_onion = ARES_FALSE;
+
+  if (name == NULL) {
+    return ARES_SUCCESS;
   }
 
-  return ARES_FALSE;
+  /* An escape can change how the name splits into labels, e.g. "x.\111nion"
+   * is sent as "x.onion" while "x\.onion" is the single label "x.onion".  So
+   * a name with an escape is judged only by its decoded form. */
+  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
+                  (const unsigned char *)"\\", 1) != NULL) {
+    return ares_dns_name_in_tld(name, "onion", ARES_FALSE, is_onion);
+  }
+
+  /* RFC 7686 section 2: names ending in ".onion" must not be resolved via
+   * DNS. */
+  if (ares_str_caseendswith(name, ".onion") ||
+      ares_str_caseendswith(name, ".onion.")) {
+    *is_onion = ARES_TRUE;
+  }
+
+  return ARES_SUCCESS;
 }
