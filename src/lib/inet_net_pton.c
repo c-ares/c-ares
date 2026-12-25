@@ -67,19 +67,6 @@ typedef enum {
                           *   caller parses the rest */
 } ares_pton_cidr_t;
 
-/*! Value of an ASCII hexadecimal digit.
- *
- *  \param[in] c  Character for which ares_isxdigit() is true.
- *  \return value 0 to 15
- */
-static unsigned int ares_pton_xdigit_val(unsigned char c)
-{
-  if (ares_isdigit(c)) {
-    return (unsigned int)(c - '0');
-  }
-  return (unsigned int)(ares_tolower(c) - 'a') + 10;
-}
-
 /*! Check for a "0x" or "0X" prefix that is followed by a hexadecimal digit
  *  and, if found, consume the prefix.
  *
@@ -169,12 +156,12 @@ static ares_status_t ares_pton_ipv4_buf(ares_buf_t *buf, unsigned char *dst,
     while (ares_buf_peek_byte(buf, &c) == ARES_SUCCESS && ares_isxdigit(c)) {
       ares_buf_consume(buf, 1);
       if (!have_nybble) {
-        nybble      = ares_pton_xdigit_val(c);
+        nybble      = ares_xdigit_val(c);
         have_nybble = ARES_TRUE;
         continue;
       }
-      if (!ares_pton_put(dst, size, &cnt,
-                         (nybble << 4) | ares_pton_xdigit_val(c), 1)) {
+      if (!ares_pton_put(dst, size, &cnt, (nybble << 4) | ares_xdigit_val(c),
+                         1)) {
         return ARES_EBADRESP;
       }
       have_nybble = ARES_FALSE;

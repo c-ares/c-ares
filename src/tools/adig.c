@@ -872,9 +872,6 @@ static ares_status_t enqueue_query(ares_channel_t *channel)
     if (ares_dns_pton(name, &addr, &len) != NULL) {
       nametemp = ares_dns_addr_to_ptr(&addr);
       name     = nametemp;
-    } else if (errno == ENOMEM) {
-      status = ARES_ENOMEM;
-      goto done;
     }
   }
 

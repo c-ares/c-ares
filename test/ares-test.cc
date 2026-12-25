@@ -372,6 +372,15 @@ void LibraryTest::SetAllocFail(int nth) {
 }
 
 // static
+bool LibraryTest::AllocFailPending()
+{
+  lock_.lock();
+  bool pending = (fails_ != 0);
+  lock_.unlock();
+  return pending;
+}
+
+// static
 void LibraryTest::SetAllocSizeFail(size_t size) {
   lock_.lock();
   size_fails_[size]++;

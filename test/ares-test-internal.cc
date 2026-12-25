@@ -3611,7 +3611,11 @@ TEST_F(LibraryTest, DnsPtonAllocFail)
   memset(&addr, 0, sizeof(addr));
   addr.family = AF_UNSPEC;
   SetAllocFail(1);
+  errno = 0;
   EXPECT_EQ(nullptr, ares_dns_pton("::1", &addr, &len));
+#ifndef _WIN32
+  EXPECT_EQ(ENOMEM, errno);
+#endif
   EXPECT_EQ((size_t)0, len);
   ClearFails();
 }
@@ -3885,101 +3889,66 @@ TEST_F(LibraryTest, InetNetPtoNErrno)
 static void PtonCallerAllocFail(const char                           *what,
                                 const std::function<ares_status_t()> &op)
 {
-  bool done = false;
+  ares_status_t status = ARES_ENOMEM;
 
-  EXPECT_EQ(ARES_SUCCESS, op()) << what;
-  for (int nth = 1; nth <= 60; nth++) {
+  // SetAllocFail() can fail one of the next 64 allocations
+  for (int nth = 1; nth <= 64 && status == ARES_ENOMEM; nth++) {
     LibraryTest::SetAllocFail(nth);
-    ares_status_t status = op();
+    status = op();
+    // Success needs the failure to be still pending, else op ignored it
+    EXPECT_EQ(LibraryTest::AllocFailPending() ? ARES_SUCCESS : ARES_ENOMEM,
+              status)
+      << what << " " << nth;
     LibraryTest::ClearFails();
-    // Success means op makes fewer than nth allocations
-    done = done || status == ARES_SUCCESS;
-    EXPECT_EQ(done ? ARES_SUCCESS : ARES_ENOMEM, status) << what << " " << nth;
   }
+  EXPECT_EQ(ARES_SUCCESS, status) << what;
 }
 
-static void PtonCallerAllocFailLookup(const char *hosts)
+TEST_F(LibraryTest, PtonCallerAllocFailLookup)
 {
-  TempFile                   hostsfile(hosts);
+  TempFile                   hostsfile("2001:db8::1 example.com\n");
   ares_channel_t            *channel = nullptr;
-  const ares_hosts_entry_t  *entry   = nullptr;
   struct ares_options        opts;
   struct ares_addrinfo_hints hints;
+  struct ares_addr           addr;
+  size_t                     len = 0;
 
   memset(&opts, 0, sizeof(opts));
   opts.hosts_path = const_cast<char *>(hostsfile.filename());
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
+  opts.lookups    = const_cast<char *>("fb");
+  EXPECT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
   memset(&hints, 0, sizeof(hints));
   hints.ai_family = AF_UNSPEC;
   hints.ai_flags  = ARES_AI_NOSORT | ARES_AI_NUMERICSERV;
 
   // No name gives the loopback addresses
-  for (const char *name : { "1.2.3.4", "2001:db8::1", (const char *)nullptr }) {
+  for (const char *name : { "1.2.3.4", "2001:db8::1", (const char *)nullptr,
+                            "example.com", "localhost" }) {
     PtonCallerAllocFail(name ? name : "no name", [&]() {
       AddrInfoResult result;
+      // Read the hosts file each time
+      ares_hosts_file_destroy(channel->hf);
+      channel->hf = nullptr;
       ares_getaddrinfo(channel, name, "80", &hints, AddrInfoCallback, &result);
       ares_cancel(channel);  // Should it have gone on to a DNS query
       return (ares_status_t)result.status_;
     });
   }
 
-  PtonCallerAllocFail("hosts file", [&]() {
+  memset(&addr, 0, sizeof(addr));
+  addr.family = AF_INET6;
+  EXPECT_NE(nullptr, ares_dns_pton("2001:db8::1", &addr, &len));
+  PtonCallerAllocFail("gethostbyaddr", [&]() {
+    HostResult result;
     ares_hosts_file_destroy(channel->hf);
     channel->hf = nullptr;
-    return ares_hosts_search_ipaddr(channel, ARES_FALSE, "2001:DB8::1", &entry);
+    ares_gethostbyaddr(channel, &addr.addr.addr6, (int)len, AF_INET6,
+                       HostCallback, &result);
+    ares_cancel(channel);
+    return (ares_status_t)result.status_;
   });
-
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_hosts_search_host(channel, ARES_FALSE, "example.com", &entry));
-  for (bool localhost : { false, true }) {
-    PtonCallerAllocFail(localhost ? "localhost" : "hosts entry", [&]() {
-      struct ares_addrinfo *ai =
-        (struct ares_addrinfo *)ares_malloc_zero(sizeof(*ai));
-      if (ai == nullptr) {
-        return ARES_ENOMEM;
-      }
-      ares_status_t status =
-        localhost ? ares_addrinfo_localhost("localhost", 80, &hints, ai)
-                  : ares_hosts_entry_to_addrinfo(entry, "example.com",
-                                                 AF_UNSPEC, 80, ARES_TRUE, ai);
-      ares_freeaddrinfo(ai);
-      return status;
-    });
-  }
-  ares_destroy(channel);
-}
-
-TEST_F(LibraryTest, PtonCallerAllocFailLookup)
-{
-  // With one address the search that follows reading the file is still within
-  // the allocations that can be failed.  An entry needs two to lose one.
-  PtonCallerAllocFailLookup("2001:db8::1 example.com\n");
-  PtonCallerAllocFailLookup("1.2.3.4 example.com\n2001:db8::1 example.com\n");
-}
-
-TEST_F(LibraryTest, HostsAddrInfoOneFamily)
-{
-  TempFile        hostsfile("1.2.3.4 example.com\n2001:db8::1 example.com\n");
-  ares_channel_t *channel = nullptr;
-  struct ares_options        opts;
-  struct ares_addrinfo_hints hints;
-
-  memset(&opts, 0, sizeof(opts));
-  opts.hosts_path = const_cast<char *>(hostsfile.filename());
-  opts.lookups    = const_cast<char *>("f");
-  EXPECT_EQ(
-    ARES_SUCCESS,
-    ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
-  memset(&hints, 0, sizeof(hints));
-  // The address of the other family, first or last, is just skipped
-  for (int family : { AF_INET, AF_INET6 }) {
-    AddrInfoResult result;
-    hints.ai_family = family;
-    ares_getaddrinfo(channel, "example.com", nullptr, &hints, AddrInfoCallback,
-                     &result);
-    EXPECT_EQ(ARES_SUCCESS, result.status_) << family;
-  }
   ares_destroy(channel);
 }
 
@@ -4022,6 +3991,37 @@ TEST_F(LibraryTest, PtonCallerAllocFailConfig)
   });
 }
 #endif /* !CARES_SYMBOL_HIDING */
+
+TEST_F(LibraryTest, HostsAddrInfoOneFamily)
+{
+  TempFile        hostsfile("1.2.3.4 example.com\n2001:db8::1 example.com\n");
+  ares_channel_t *channel = nullptr;
+  struct ares_options        opts;
+  struct ares_addrinfo_hints hints;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = const_cast<char *>(hostsfile.filename());
+  opts.lookups    = const_cast<char *>("f");
+  EXPECT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
+  memset(&hints, 0, sizeof(hints));
+  // The address of the other family, first or last, is just skipped
+  for (int family : { AF_INET, AF_INET6 }) {
+    AddrInfoResult result;
+    hints.ai_family = family;
+    ares_getaddrinfo(channel, "example.com", nullptr, &hints, AddrInfoCallback,
+                     &result);
+    EXPECT_EQ(ARES_SUCCESS, result.status_) << family;
+    std::stringstream ss;
+    ss << result.ai_;
+    EXPECT_EQ(family == AF_INET
+                ? "{addr=[1.2.3.4]}"
+                : "{addr=[[2001:0db8:0000:0000:0000:0000:0000:0001]]}",
+              ss.str());
+  }
+  ares_destroy(channel);
+}
 
 TEST_F(LibraryTest, FreeCorruptData) {
   // ares_free_data(p) expects that there is a type field and a marker
@@ -7361,6 +7361,14 @@ TEST_F(LibraryTest, BufFetchNumDec)
   }
 
   EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_dec(nullptr, 1, nullptr));
+}
+
+TEST_F(LibraryTest, XdigitVal)
+{
+  for (unsigned int i = 0; i < 16; i++) {
+    EXPECT_EQ(i, ares_xdigit_val("0123456789abcdef"[i]));
+    EXPECT_EQ(i, ares_xdigit_val("0123456789ABCDEF"[i]));
+  }
 }
 
 TEST_F(LibraryTest, BufFetchNumHex)

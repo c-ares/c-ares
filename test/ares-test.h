@@ -141,6 +141,9 @@ public:
   // Set the n-th malloc call (of any size) from the library to fail.
   // (nth == 1 means the next call)
   static void  SetAllocFail(int nth);
+  // Whether a failure armed by SetAllocFail() is still pending, i.e. fewer than
+  // nth allocations have been requested since.
+  static bool AllocFailPending();
   // Set the next malloc call for the given size to fail.
   static void  SetAllocSizeFail(size_t size);
   // Whether a failure armed by SetAllocSizeFail(size) is still pending, i.e.

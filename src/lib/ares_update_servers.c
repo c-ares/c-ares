@@ -616,6 +616,8 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
     ares_buf_t    *entry  = *bufptr;
     ares_sconfig_t s;
 
+    /* An allocation failure is not a parse error: don't retry with the legacy
+     * parser, and don't skip the entry as invalid. */
     status = parse_nameserver_uri(entry, &s);
     if (status != ARES_SUCCESS && status != ARES_ENOMEM) {
       status = parse_nameserver(entry, &s);

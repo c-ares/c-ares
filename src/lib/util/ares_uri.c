@@ -1123,11 +1123,6 @@ ares_status_t ares_uri_write(char **out, const ares_uri_t *uri)
   return ARES_SUCCESS;
 }
 
-#define xdigit_val(x)     \
-  ((x >= '0' && x <= '9') \
-     ? (x - '0')          \
-     : ((x >= 'A' && x <= 'F') ? (x - 'A' + 10) : (x - 'a' + 10)))
-
 static ares_status_t ares_uri_decode_buf(ares_buf_t *src, ares_bool_t is_query,
                                          ares_bool_t must_be_printable,
                                          char      **out)
@@ -1174,7 +1169,7 @@ static ares_status_t ares_uri_decode_buf(ares_buf_t *src, ares_bool_t is_query,
       goto done;
     }
 
-    val = (unsigned char)((xdigit_val(h1) << 4) | xdigit_val(h2));
+    val = (unsigned char)((ares_xdigit_val(h1) << 4) | ares_xdigit_val(h2));
 
     if (must_be_printable && !ares_isprint((char)val)) {
       status = ARES_EBADSTR;

@@ -116,6 +116,10 @@ CARES_EXTERN ares_bool_t ares_str_isprint(const char *str, size_t len);
    (((unsigned char)x) >= 'a' && ((unsigned char)x) <= 'f') || \
    (((unsigned char)x) >= 'A' && ((unsigned char)x) <= 'F'))
 
+/*! Value, 0 to 15, of a character for which ares_isxdigit() is true */
+#define ares_xdigit_val(x) \
+  ((unsigned int)(ares_isdigit(x) ? ((x) - '0') : (((x) | 0x20) - 'a' + 10)))
+
 #define ares_isupper(x) (((unsigned char)x) >= 'A' && ((unsigned char)x) <= 'Z')
 
 #define ares_islower(x) (((unsigned char)x) >= 'a' && ((unsigned char)x) <= 'z')

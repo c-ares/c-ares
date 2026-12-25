@@ -748,17 +748,10 @@ ares_status_t ares_buf_fetch_num_hex(ares_buf_t *buf, size_t max_len,
   }
 
   for (i = 0; i < remaining_len && ares_isxdigit(ptr[i]); i++) {
-    unsigned char c = ptr[i];
-
     if (i == max_len) {
       return ARES_EBADSTR;
     }
-    if (ares_isdigit(c)) {
-      c = (unsigned char)(c - '0');
-    } else {
-      c = (unsigned char)(ares_tolower(c) - 'a' + 10);
-    }
-    val = (val << 4) | c;
+    val = (val << 4) | ares_xdigit_val(ptr[i]);
   }
 
   if (i == 0) {

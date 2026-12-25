@@ -490,6 +490,8 @@ done:
 
 static void next_lookup(struct host_query *hquery, ares_status_t status)
 {
+  ares_status_t file_status;
+
   switch (*hquery->remaining_lookups) {
     case 'b':
       /* RFC6761 section 6.3 #3 says "Name resolution APIs SHOULD NOT send
@@ -505,9 +507,11 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
       break;
 
     case 'f':
-      /* Host file lookup */
-      if (file_lookup(hquery) == ARES_SUCCESS) {
-        end_hquery(hquery, ARES_SUCCESS);
+      /* Host file lookup.  Out of memory is not "not found", so it ends the
+       * query too. */
+      file_status = file_lookup(hquery);
+      if (file_status == ARES_SUCCESS || file_status == ARES_ENOMEM) {
+        end_hquery(hquery, file_status);
         break;
       }
       hquery->remaining_lookups++;
