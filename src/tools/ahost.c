@@ -95,6 +95,7 @@ int main(int argc, char **argv)
   int                  status;
   int                  nfds;
   int                  c;
+  int                  i;
   int                  addr_family = AF_UNSPEC;
   fd_set               read_fds;
   fd_set               write_fds;
@@ -190,7 +191,14 @@ int main(int argc, char **argv)
   }
 
   status = ares_init_options(&channel, &options, optmask);
-  ares_destroy_options(&options);
+
+  /* ares_init_options() copies the options, so free the domains now, with
+   * the same allocator that created them. */
+  for (i = 0; i < options.ndomains; i++) {
+    free(options.domains[i]);
+  }
+  free(options.domains);
+
   if (status != ARES_SUCCESS) {
     free(servers);
     fprintf(stderr, "ares_init: %s\n", ares_strerror(status));

@@ -77,6 +77,11 @@ the number of searches.  This limitation should not be a concern for most
 implementations and c-ares may implement queuing in future releases to lift this
 limitation.
 
+The library copies everything it needs from \fIoptions\fP, so the caller
+keeps ownership of the structure and must free anything it allocated itself.
+\fBares_destroy_options(3)\fP is only for structures filled in by
+\fBares_save_options(3)\fP.
+
 The \fIoptmask\fP parameter generally specifies which fields in the structure pointed to
 by \fIoptions\fP are set, as follows:
 .TP 18
