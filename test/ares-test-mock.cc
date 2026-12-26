@@ -6269,8 +6269,9 @@ TEST_F(LibraryTest, UDPReplyWithUnknownQueryIdNotParsed)
   ClearFails();
 
   /* The same message with the right id is accepted, on the same connection */
-  data.query[0]    = (unsigned char)(qid >> 8);
-  data.query[1]    = (unsigned char)(qid & 0xff);
+  reply.set_qid(qid);
+  bytes = reply.data();
+  memcpy(data.query, bytes.data(), bytes.size());
   data.recv_answer = true;
   ares_process_fd(chan, 100, ARES_SOCKET_BAD);
   EXPECT_TRUE(data.done);

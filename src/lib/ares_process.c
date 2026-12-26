@@ -888,7 +888,7 @@ static void udp_count_datagram(ares_conn_t *conn)
 
 /* Check whether the next message in the connection's buffer, a UDP datagram of
  * msg_len bytes, carries the query id of a query in flight on this connection.
- * Leaves the read position as it was. */
+ * Leaves the read position as it was, but replaces any tag the caller set. */
 static ares_bool_t udp_query_id_matches(ares_conn_t *conn, size_t msg_len)
 {
   const ares_channel_t *channel = conn->server->channel;
@@ -1188,6 +1188,8 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
     status = ARES_SUCCESS;
     goto done;
   }
+  /* read_answers() has already matched the query id and the connection, so the
+   * first two checks are only a guard */
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(qrec));
   if (query == NULL || query->conn != conn || !same_questions(query, qrec) ||
