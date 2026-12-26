@@ -1327,6 +1327,18 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalDistinctInterfaces)
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, InitOptionsFailureClearsChannel)
+{
+  struct ares_options opts;
+  ares_channel_t     *channel = reinterpret_cast<ares_channel_t *>(0x1);
+
+  memset(&opts, 0, sizeof(opts));
+  EXPECT_NE(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_EVENT_THREAD | ARES_OPT_SOCK_STATE_CB));
+  EXPECT_EQ(nullptr, channel);
+}
+
 TEST_F(LibraryTest, UsageErrors) {
   ares_cancel(NULL);
   ares_set_socket_callback(NULL, NULL, NULL);
