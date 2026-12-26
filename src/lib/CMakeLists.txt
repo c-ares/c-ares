@@ -44,7 +44,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_addrinfo2hostent.c
 	ares_addrinfo_localhost.c
 	ares_android.c
-	ares_conn.c
 	ares_data.c
 	ares_getaddrinfo.c
 	ares_gethostbyname.c
