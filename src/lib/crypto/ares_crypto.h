@@ -89,6 +89,10 @@ typedef struct ares_tls ares_tls_t;
 ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
                               ares_conn_t *conn);
 
+#ifdef CARES_USE_CRYPTO
+/* Only built with crypto support: nothing can reach these without a
+ * dns+tls:// server, which cannot be configured otherwise. */
+
 /*! Add trusted CA certificate(s) in PEM form to the certificate
  *  verification store, supplementing the system roots loaded at context
  *  initialization.  Used for custom-CA configuration and by the test
@@ -98,8 +102,8 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
  *  \param[in] pem        PEM data containing one or more certificates
  *  \param[in] len        Length of pem data in bytes
  *  \return ARES_SUCCESS if at least one certificate was added,
- *          ARES_EBADSTR if none could be parsed, ARES_ENOTIMP if built
- *          without crypto support, otherwise an ares_status_t error
+ *          ARES_EBADSTR if none could be parsed, otherwise an ares_status_t
+ *          error
  */
 ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
                                   const unsigned char *pem, size_t len);
@@ -114,6 +118,7 @@ ares_status_t ares_tls_session_remove(ares_crypto_ctx_t *crypto_ctx,
                                       void              *sess);
 /*! Look up a cached resumable session for a connection, or NULL if none. */
 void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn);
+#endif /* CARES_USE_CRYPTO */
 
 
 /*! \addtogroup ares_crypto_provider Cryptographic Provider Implementation
@@ -137,10 +142,13 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx);
 /*! Release backend thread-local state for the calling thread (see
  *  ares_crypto_thread_cleanup()); a no-op for backends with none. */
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
+#ifdef CARES_USE_CRYPTO
 /*! Add trusted CA certificate(s) in PEM form to the backend trust store.
+ *  Not needed (and not provided) without crypto support.
  *  \return ARES_SUCCESS if at least one was added, else an error. */
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len);
+#endif
 
 
 /*! Create a backend TLS session object for a connection. */
@@ -187,8 +195,11 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls);
 /*! Drive the TLS handshake toward established. \return ARES_CONN_ERR_SUCCESS
  *  once established, WOULDBLOCK while in progress, else an error. */
 ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls);
-/*! Release a cached session object (value destructor for the session cache). */
+#ifdef CARES_USE_CRYPTO
+/*! Release a cached session object (value destructor for the session cache).
+ *  Not needed (and not provided) without crypto support. */
 void ares_tlsimp_session_free(void *arg);
+#endif
 
 /*! @} */
 

@@ -47,15 +47,6 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
   (void)ctx;
 }
 
-ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
-                                     const unsigned char *pem, size_t len)
-{
-  (void)ctx;
-  (void)pem;
-  (void)len;
-  return ARES_ENOTIMP;
-}
-
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
                                  ares_conn_t          *conn)
@@ -139,11 +130,6 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
 {
   (void)tls;
   return ARES_CONN_ERR_NOTIMP;
-}
-
-void ares_tlsimp_session_free(void *arg)
-{
-  (void)arg;
 }
 
 #endif

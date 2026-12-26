@@ -95,13 +95,19 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
   ares_cryptoimp_thread_cleanup(ctx->imp_ctx);
 }
 
+/* Everything below up to ares_tls_create() is reachable only when a dns+tls://
+ * server can be configured, which parse_nameserver_uri() refuses without
+ * crypto support.  Only the context lifecycle and ares_tls_create() need
+ * definitions in every build, for linking. */
+#ifdef CARES_USE_CRYPTO
+
 /* Resolve DEFAULT to the effective mode (strict with an auth name,
  * opportunistic otherwise).  Shared by the session-cache key and both backend
  * enforcement paths so the "no unverified session resumed under strict"
  * guarantee can't drift from what the backends actually enforce.  MUST stay in
  * lockstep with ares_tls_fold_verify() in ares_update_servers.c (server-
- * identity dedup), which folds the same way but can't share code -- this file
- * is absent from non-crypto builds. */
+ * identity dedup), which folds the same way but can't share code -- this
+ * function is absent from non-crypto builds. */
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
 {
   ares_tls_verify_t verify = conn->server->tls_verify;
@@ -207,15 +213,15 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
   if (crypto_ctx->sess_fwd == NULL) {
     crypto_ctx->sess_fwd = ares_htable_strvp_create(ares_tlsimp_session_free);
     if (crypto_ctx->sess_fwd == NULL) {
-      ares_free(key);
-      return ARES_ENOMEM;
+      ares_free(key);     /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
   if (crypto_ctx->sess_rev == NULL) {
     crypto_ctx->sess_rev = ares_htable_vpstr_create();
     if (crypto_ctx->sess_rev == NULL) {
-      ares_free(key);
-      return ARES_ENOMEM;
+      ares_free(key);     /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
@@ -282,6 +288,8 @@ ares_status_t ares_tls_session_remove(ares_crypto_ctx_t *crypto_ctx, void *sess)
   return ARES_SUCCESS;
 }
 
+#endif /* CARES_USE_CRYPTO */
+
 ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
                               ares_conn_t *conn)
 {
@@ -299,6 +307,7 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
   return ares_tlsimp_create(tls, crypto_ctx->imp_ctx, conn);
 }
 
+#ifdef CARES_USE_CRYPTO
 ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
                                   const unsigned char *pem, size_t len)
 {
@@ -337,3 +346,5 @@ void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn)
 
   return sess;
 }
+
+#endif /* CARES_USE_CRYPTO */

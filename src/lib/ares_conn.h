@@ -48,11 +48,18 @@ typedef enum {
   ARES_TLS_VERIFY_OPPORTUNISTIC = 2
 } ares_tls_verify_t;
 
+#ifdef CARES_USE_CRYPTO
 /*! Resolve a connection's configured verify mode to the effective mode:
  *  ARES_TLS_VERIFY_DEFAULT becomes strict when an authentication name is
  *  configured, opportunistic otherwise (RFC 8310).  Shared by the session
- *  cache key and both crypto backends so enforcement can't drift. */
+ *  cache key and both crypto backends so enforcement can't drift.  Only
+ *  built with crypto support.
+ *
+ *  \param[in] conn  Connection to a dns+tls:// server
+ *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
+ */
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn);
+#endif
 
 typedef enum {
   /*! No flags */
