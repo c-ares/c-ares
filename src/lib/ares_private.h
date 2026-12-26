@@ -349,6 +349,11 @@ struct ares_channeldata {
   ares_bool_t                         reinit_pending;
   ares_thread_t                      *reinit_thread;
 
+  /* TRUE if ares_reinit() was called while a reinit was already pending.  The
+   * pending one may have read the system configuration before the change that
+   * call was made for, so it reads it again before it finishes. */
+  ares_bool_t                         reinit_again;
+
   /* Whether the system is up or not.  This is mainly to prevent deadlocks
    * and access violations during the cleanup process.  Some things like
    * system config changes might get triggered and we need a flag to make
