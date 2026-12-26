@@ -2905,6 +2905,42 @@ TEST_F(LibraryTest, BufTruncate)
   ares_buf_destroy(buf);
 }
 
+TEST_F(LibraryTest, BufPeekOffset)
+{
+  size_t      len = 99;
+  ares_buf_t *buf = ares_buf_create();
+  ASSERT_NE(nullptr, buf);
+  EXPECT_EQ(nullptr, ares_buf_peek_offset(nullptr, 0, &len));
+  EXPECT_EQ(0U, len);
+  EXPECT_EQ(nullptr, ares_buf_peek_offset(buf, 0, nullptr));
+  len = 99;
+  EXPECT_EQ(nullptr, ares_buf_peek_offset(buf, 0, &len));
+  EXPECT_EQ(0U, len);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, "abcde"));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 1));
+
+  const unsigned char *data = ares_buf_peek_offset(buf, 0, &len);
+  ASSERT_NE(nullptr, data);
+  ASSERT_EQ(4U, len);
+  EXPECT_EQ(0, memcmp(data, "bcde", len));
+
+  data = ares_buf_peek_offset(buf, 3, &len);
+  ASSERT_NE(nullptr, data);
+  ASSERT_EQ(1U, len);
+  EXPECT_EQ('e', data[0]);
+
+  /* Offset at or past the end of the unprocessed data */
+  len = 99;
+  EXPECT_EQ(nullptr, ares_buf_peek_offset(buf, 4, &len));
+  EXPECT_EQ(0U, len);
+  EXPECT_EQ(nullptr, ares_buf_peek_offset(buf, SIZE_MAX, &len));
+
+  /* Position is unchanged */
+  EXPECT_EQ(1U, ares_buf_get_position(buf));
+  EXPECT_EQ(4U, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+}
+
 TEST_F(LibraryTest, BufBackfillBE16Length)
 {
   const unsigned char bytes[]    = { 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3 };

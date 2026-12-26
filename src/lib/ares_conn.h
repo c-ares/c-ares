@@ -240,8 +240,18 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
                                    ares_server_t *server, ares_bool_t is_tcp);
 
-ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
-                                size_t *written);
+/*! Write data to a connection, through the TLS layer when the connection
+ *  uses TLS.
+ *
+ *  \param[in]  conn     Connection to write to
+ *  \param[in]  buf      Buffer holding the data at its current position; the
+ *                       position is not changed
+ *  \param[in]  len      Number of bytes at the current position to write
+ *  \param[out] written  Number of bytes written
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ */
+ares_conn_err_t ares_conn_write(ares_conn_t *conn, const ares_buf_t *buf,
+                                size_t len, size_t *written);
 ares_status_t ares_conn_flush(ares_conn_t *conn);
 ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
                                size_t *read_bytes);
@@ -258,10 +268,19 @@ ares_conn_err_t ares_conn_write_raw(ares_conn_t *conn, const void *data,
  *  that won't refire a socket read event; the read loop must keep reading
  *  while true.  Returns ARES_FALSE for non-TLS connections. */
 ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn);
-ares_status_t ares_conn_interpret_events(ares_fd_events_t      **out,
-                                         ares_channel_t         *channel,
-                                         const ares_fd_events_t *events,
-                                         size_t                 *nevents);
+
+/*! Translate the socket events reported for a connection into the logical
+ *  events the connection layer should process.  While an operation is
+ *  blocked inside the TLS layer its want-flags redirect events (e.g. a
+ *  logical write that needs a readable socket during a handshake).
+ *
+ *  \param[in] conn    Connection the events were reported for
+ *  \param[in] events  Bitmask of ares_fd_eventflag_t reported for the socket
+ *  \return Bitmask of ares_fd_eventflag_t to process; the input unchanged for
+ *          a non-TLS connection, possibly ARES_FD_EVENT_NONE for a TLS one
+ */
+unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
+                                           unsigned int       events);
 ares_conn_t *ares_conn_from_fd(const ares_channel_t *channel, ares_socket_t fd);
 
 /*! Queue the "stop watching this descriptor" notification for a connection

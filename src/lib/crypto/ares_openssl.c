@@ -714,7 +714,7 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   err = SSL_get_error(tls->ssl, rv);
   /* Progressing the handshake requires the indicated socket direction no
    * matter which logical operation the caller attempts next, so publish
-   * both read and write want-flags for ares_conn_interpret_events() */
+   * both read and write want-flags for ares_conn_tls_interpret_event() */
   if (err == SSL_ERROR_WANT_READ) {
     tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
     return ARES_CONN_ERR_WOULDBLOCK;

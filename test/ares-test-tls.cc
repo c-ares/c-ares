@@ -195,6 +195,9 @@ public:
     CloseFd(0);
     CloseFd(1);
     if (channel_ != NULL) {
+      if (in_deferred_scope_) {
+        ares_deferred_cb_leave(channel_);
+      }
       ares_destroy(channel_);
     }
     if (srv_cert_ != NULL) {
@@ -235,6 +238,13 @@ public:
     if (ares_init(&channel_) != ARES_SUCCESS) {
       return false;
     }
+
+    /* The fake conn is driven directly rather than through a library entry
+     * point, so hold the deferred-callback scope those entry points would
+     * (connection state notifications are queued within one) for the
+     * harness lifetime. */
+    ares_deferred_cb_enter(channel_);
+    in_deferred_scope_ = true;
 
     if (trust_ca) {
       BIO  *bio = BIO_new(BIO_s_mem());
@@ -530,8 +540,9 @@ public:
     }
   }
 
-  ares_channel_t *channel_ = nullptr;
-  ares_tls_t     *tls_     = nullptr;
+  ares_channel_t *channel_           = nullptr;
+  bool            in_deferred_scope_ = false;
+  ares_tls_t     *tls_               = nullptr;
   ares_server_t   server_;
   ares_conn_t     conn_;
   int             sv_[2]    = { -1, -1 };
@@ -683,7 +694,7 @@ TEST_F(LibraryTest, CryptoTLSInterpretEvents)
   ev.events = ARES_FD_EVENT_READ;
   n         = 1;
   ASSERT_EQ(ARES_SUCCESS,
-            ares_conn_interpret_events(&out, h.channel_, &ev, &n));
+            ares_process_interpret_events(&out, h.channel_, &ev, &n));
   ASSERT_EQ((size_t)1, n);
   EXPECT_EQ(h.conn_.fd, out[0].fd);
   EXPECT_EQ((unsigned int)(ARES_FD_EVENT_READ | ARES_FD_EVENT_WRITE),
@@ -696,7 +707,7 @@ TEST_F(LibraryTest, CryptoTLSInterpretEvents)
   ev.events = ARES_FD_EVENT_WRITE;
   n         = 1;
   ASSERT_EQ(ARES_SUCCESS,
-            ares_conn_interpret_events(&out, h.channel_, &ev, &n));
+            ares_process_interpret_events(&out, h.channel_, &ev, &n));
   EXPECT_EQ((size_t)0, n);
   ares_free(out);
   out = NULL;
@@ -707,7 +718,7 @@ TEST_F(LibraryTest, CryptoTLSInterpretEvents)
   ev.events = ARES_FD_EVENT_READ;
   n         = 1;
   ASSERT_EQ(ARES_SUCCESS,
-            ares_conn_interpret_events(&out, h.channel_, &ev, &n));
+            ares_process_interpret_events(&out, h.channel_, &ev, &n));
   EXPECT_EQ(nullptr, out);
   EXPECT_EQ((size_t)1, n);
 
@@ -717,7 +728,7 @@ TEST_F(LibraryTest, CryptoTLSInterpretEvents)
   ev.events     = ARES_FD_EVENT_READ;
   n             = 1;
   ASSERT_EQ(ARES_SUCCESS,
-            ares_conn_interpret_events(&out, h.channel_, &ev, &n));
+            ares_process_interpret_events(&out, h.channel_, &ev, &n));
   EXPECT_EQ(nullptr, out);
   EXPECT_EQ((size_t)1, n);
   h.conn_.flags = (ares_conn_flags_t)(ARES_CONN_FLAG_TCP | ARES_CONN_FLAG_TLS);

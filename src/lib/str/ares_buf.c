@@ -1508,6 +1508,24 @@ const unsigned char *ares_buf_peek(const ares_buf_t *buf, size_t *len)
   return ares_buf_fetch(buf, len);
 }
 
+const unsigned char *ares_buf_peek_offset(const ares_buf_t *buf, size_t offset,
+                                          size_t *len)
+{
+  size_t               remaining_len = 0;
+  const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
+
+  if (len != NULL) {
+    *len = 0;
+  }
+
+  if (ptr == NULL || len == NULL || offset >= remaining_len) {
+    return NULL;
+  }
+
+  *len = remaining_len - offset;
+  return ptr + offset;
+}
+
 ares_status_t ares_buf_replace(ares_buf_t *buf, const unsigned char *srch,
                                size_t srch_size, const unsigned char *rplc,
                                size_t rplc_size)

@@ -523,35 +523,44 @@ ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
   return err;
 }
 
-/* Whether a TCP-framed DNS message is a standard QUERY (opcode 0).  DoT is
- * TCP-framed, so `data` begins with the 2-byte length prefix; the DNS header
- * flags high byte (QR + 4-bit opcode + ...) is at offset 4 (2 length + 2 ID)
- * and the opcode is bits 3-6 of it.  A short buffer is treated as not-a-QUERY
- * (fail safe -- it simply won't ride 0-RTT). */
-static ares_bool_t ares_conn_framed_is_query(const unsigned char *data,
-                                             size_t               len)
+/* Whether the TCP-framed DNS message at the current position of buf is a
+ * standard QUERY (opcode 0).  DoT is TCP-framed, so the data begins with the
+ * 2-byte length prefix (RFC 7766 section 8); the DNS header flags high byte
+ * (QR + 4-bit opcode + ...) is at offset 4 (2 length + 2 ID) and the opcode is
+ * bits 3-6 of it (RFC 1035 section 4.1.1).  A short buffer is treated as
+ * not-a-QUERY (fail safe -- it simply won't ride 0-RTT). */
+static ares_bool_t ares_conn_framed_is_query(const ares_buf_t *buf)
 {
-  if (len < 5) {
+  size_t               avail = 0;
+  const unsigned char *flags = ares_buf_peek_offset(buf, 4, &avail);
+
+  if (flags == NULL) {
     return ARES_FALSE;
   }
-  return (((data[4] >> 3) & 0x0F) == (unsigned char)ARES_OPCODE_QUERY)
+  return (((*flags >> 3) & 0x0F) == (unsigned char)ARES_OPCODE_QUERY)
            ? ARES_TRUE
            : ARES_FALSE;
 }
 
-ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
-                                size_t *written)
+ares_conn_err_t ares_conn_write(ares_conn_t *conn, const ares_buf_t *buf,
+                                size_t len, size_t *written)
 {
-  ares_conn_err_t  err;
-  ares_tls_state_t state;
-  size_t           accepted = 0;
-  size_t           w;
+  ares_conn_err_t      err;
+  ares_tls_state_t     state;
+  size_t               accepted = 0;
+  size_t               w;
+  size_t               avail = 0;
+  const unsigned char *data  = ares_buf_peek(buf, &avail);
+
+  *written = 0;
+
+  if (len > avail) {
+    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
   if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
     return ares_conn_write_raw(conn, data, len, written);
   }
-
-  *written = 0;
 
   /* TLSv1.3 Early Data (0-RTT): while the handshake is still in progress and
    * the resumed session advertises early-data capacity, feed the pending
@@ -571,18 +580,18 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
    * post-handshake flight instead. */
   state = ares_tlsimp_get_state(conn->tls);
   if ((state == ARES_TLS_STATE_INIT || state == ARES_TLS_STATE_EARLYDATA) &&
-      ares_conn_framed_is_query((const unsigned char *)data, len)) {
+      ares_conn_framed_is_query(buf)) {
     size_t budget = ares_tlsimp_get_earlydata_size(conn->tls);
     if (budget > conn->tls_earlydata_sent && len > conn->tls_earlydata_sent) {
-      size_t off = conn->tls_earlydata_sent;
-      size_t ew  = len - off;
+      size_t               off = conn->tls_earlydata_sent;
+      size_t               ew  = len - off;
+      const unsigned char *ed  = ares_buf_peek_offset(buf, off, &avail);
 
       if (ew > budget - off) {
         ew = budget - off;
       }
 
-      err = ares_tlsimp_earlydata_write(conn->tls,
-                                        (const unsigned char *)data + off, &ew);
+      err = ares_tlsimp_earlydata_write(conn->tls, ed, &ew);
       if (err == ARES_CONN_ERR_SUCCESS) {
         conn->tls_earlydata_sent += ew;
       } else if (err == ARES_CONN_ERR_WOULDBLOCK) {
@@ -615,9 +624,9 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  w = len - accepted;
-  err =
-    ares_tlsimp_write(conn->tls, (const unsigned char *)data + accepted, &w);
+  w   = len - accepted;
+  err = ares_tlsimp_write(conn->tls,
+                          ares_buf_peek_offset(buf, accepted, &avail), &w);
   if (err != ARES_CONN_ERR_SUCCESS) {
     /* If early data was delivered but the remainder blocked, report the
      * delivered prefix so it is consumed and the rest retried from the
@@ -636,12 +645,11 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
 
 ares_status_t ares_conn_flush(ares_conn_t *conn)
 {
-  const unsigned char *data;
-  size_t               data_len;
-  size_t               count;
-  ares_conn_err_t      err;
-  ares_status_t        status;
-  ares_bool_t          tfo = ARES_FALSE;
+  size_t          data_len;
+  size_t          count;
+  ares_conn_err_t err;
+  ares_status_t   status;
+  ares_bool_t     tfo = ARES_FALSE;
 
   if (conn == NULL) {
     return ARES_EFORMERR;
@@ -658,7 +666,8 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     }
 
     if (conn->flags & ARES_CONN_FLAG_TCP) {
-      data = ares_buf_peek(conn->out_buf, &data_len);
+      data_len = ares_buf_len(conn->out_buf);
+      err      = ares_conn_write(conn, conn->out_buf, data_len, &count);
     } else {
       unsigned short msg_len;
 
@@ -669,17 +678,18 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
       if (status != ARES_SUCCESS) {
         return status;
       }
-      data = ares_buf_peek(conn->out_buf, &data_len);
-      ares_buf_tag_rollback(conn->out_buf);
 
-      if (data_len < msg_len) {
+      if (ares_buf_len(conn->out_buf) < msg_len) {
+        ares_buf_tag_rollback(conn->out_buf);
         status = ARES_EFORMERR;
         goto done;
       }
       data_len = msg_len;
+
+      err = ares_conn_write(conn, conn->out_buf, data_len, &count);
+      ares_buf_tag_rollback(conn->out_buf);
     }
 
-    err = ares_conn_write(conn, data, data_len, &count);
     if (err == ARES_CONN_ERR_NOBUFS && !(conn->flags & ARES_CONN_FLAG_TCP)) {
       /* A queue below the socket dropped the datagram.  Linux reports this
        * only with IP_RECVERR; macOS and the BSDs report it without any option.
@@ -1004,106 +1014,53 @@ ares_conn_t *ares_conn_from_fd(const ares_channel_t *channel, ares_socket_t fd)
   return ares_llist_node_val(node);
 }
 
-ares_status_t ares_conn_interpret_events(ares_fd_events_t      **out,
-                                         ares_channel_t         *channel,
-                                         const ares_fd_events_t *events,
-                                         size_t                 *nevents)
+unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
+                                           unsigned int       events)
 {
-  size_t      i;
-  size_t      orig_events;
-  size_t      cnt     = 0;
-  ares_bool_t has_tls = ARES_FALSE;
+  ares_tls_stateflag_t sf;
+  unsigned int         out = ARES_FD_EVENT_NONE;
 
-  if (nevents == NULL || events == NULL || out == NULL) {
-    return ARES_EFORMERR;
+  if (conn == NULL || !(conn->flags & ARES_CONN_FLAG_TLS)) {
+    return events;
   }
 
-  orig_events = *nevents;
-  if (orig_events == 0) {
-    return ARES_EFORMERR;
-  }
-
-  *out = NULL;
-
-  /* Common case: no TLS connections are involved, so the events apply
-   * as-is -- indicated by a NULL out with success -- and the hot event
-   * path performs no allocation */
-  for (i = 0; i < orig_events; i++) {
-    ares_conn_t *conn = ares_conn_from_fd(channel, events[i].fd);
-    if (conn != NULL && (conn->flags & ARES_CONN_FLAG_TLS)) {
-      has_tls = ARES_TRUE;
-      break;
+  /* Want-flags redirect events while an operation is blocked inside the
+   * TLS layer (e.g. a logical write needing a readable socket during a
+   * handshake).  When an operation's want-group is empty the TLS layer
+   * has no opinion and the event passes through with its natural
+   * meaning, so pending upper-layer work (like a queued query right
+   * after the handshake completes) still gets dispatched. */
+  sf = ares_tlsimp_get_stateflag(conn->tls);
+  if (events & ARES_FD_EVENT_READ) {
+    if (sf & ARES_TLS_SF_READ_WANTREAD || !(sf & ARES_TLS_SF_READ)) {
+      out |= ARES_FD_EVENT_READ;
+    }
+    if (sf & ARES_TLS_SF_WRITE_WANTREAD) {
+      out |= ARES_FD_EVENT_WRITE;
     }
   }
-  if (!has_tls) {
-    return ARES_SUCCESS;
-  }
-
-  *out = ares_malloc_zero_array(orig_events, sizeof(**out));
-  if (*out == NULL) {
-    return ARES_ENOMEM;
-  }
-
-  for (i = 0; i < orig_events; i++) {
-    ares_tls_stateflag_t sf;
-    ares_conn_t         *conn = ares_conn_from_fd(channel, events[i].fd);
-
-    if (conn == NULL || events[i].events == ARES_FD_EVENT_NONE) {
-      continue;
+  if (events & ARES_FD_EVENT_WRITE) {
+    if (sf & ARES_TLS_SF_READ_WANTWRITE) {
+      out |= ARES_FD_EVENT_READ;
     }
-
-    (*out)[cnt].fd = events[i].fd;
-    if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
-      (*out)[cnt].events = events[i].events;
-      cnt++;
-      continue;
-    }
-
-    /* Want-flags redirect events while an operation is blocked inside the
-     * TLS layer (e.g. a logical write needing a readable socket during a
-     * handshake).  When an operation's want-group is empty the TLS layer
-     * has no opinion and the event passes through with its natural
-     * meaning, so pending upper-layer work (like a queued query right
-     * after the handshake completes) still gets dispatched. */
-    sf = ares_tlsimp_get_stateflag(conn->tls);
-    if (events[i].events & ARES_FD_EVENT_READ) {
-      if (sf & ARES_TLS_SF_READ_WANTREAD || !(sf & ARES_TLS_SF_READ)) {
-        (*out)[cnt].events |= ARES_FD_EVENT_READ;
-      }
-      if (sf & ARES_TLS_SF_WRITE_WANTREAD) {
-        (*out)[cnt].events |= ARES_FD_EVENT_WRITE;
-      }
-    }
-    if (events[i].events & ARES_FD_EVENT_WRITE) {
-      if (sf & ARES_TLS_SF_READ_WANTWRITE) {
-        (*out)[cnt].events |= ARES_FD_EVENT_READ;
-      }
-      if (sf & ARES_TLS_SF_WRITE_WANTWRITE || !(sf & ARES_TLS_SF_WRITE)) {
-        (*out)[cnt].events |= ARES_FD_EVENT_WRITE;
-      }
-    }
-
-    /* Before the socket is connected a write event is the connect
-     * notification -- with TCP FastOpen, the ack of the SYN that already
-     * carried the ClientHello.  The want-flag remapping above can map it to
-     * nothing when the just-started handshake is already blocked on read,
-     * which would swallow the notification: process_write() would never run to
-     * mark the connection connected and re-derive the socket wait-set, so the
-     * write event stays armed on a persistently-writable socket and the event
-     * loop busy-spins.  Pass a connect-time write event through so the
-     * connection makes progress and the wait-set is recomputed. */
-    if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED) &&
-        (events[i].events & ARES_FD_EVENT_WRITE)) {
-      (*out)[cnt].events |= ARES_FD_EVENT_WRITE;
-    }
-
-    /* Only keep the entry if the want-flag remapping produced actual event
-     * bits; a zero-events entry would inflate nevents for no reason. */
-    if ((*out)[cnt].events != ARES_FD_EVENT_NONE) {
-      cnt++;
+    if (sf & ARES_TLS_SF_WRITE_WANTWRITE || !(sf & ARES_TLS_SF_WRITE)) {
+      out |= ARES_FD_EVENT_WRITE;
     }
   }
 
-  *nevents = cnt;
-  return ARES_SUCCESS;
+  /* Before the socket is connected a write event is the connect
+   * notification -- with TCP FastOpen, the ack of the SYN that already
+   * carried the ClientHello.  The want-flag remapping above can map it to
+   * nothing when the just-started handshake is already blocked on read,
+   * which would swallow the notification: process_write() would never run to
+   * mark the connection connected and re-derive the socket wait-set, so the
+   * write event stays armed on a persistently-writable socket and the event
+   * loop busy-spins.  Pass a connect-time write event through so the
+   * connection makes progress and the wait-set is recomputed. */
+  if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED) &&
+      (events & ARES_FD_EVENT_WRITE)) {
+    out |= ARES_FD_EVENT_WRITE;
+  }
+
+  return out;
 }

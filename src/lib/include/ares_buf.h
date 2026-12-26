@@ -779,6 +779,20 @@ CARES_EXTERN ares_status_t ares_buf_len_utf8(const ares_buf_t *buf,
 CARES_EXTERN const unsigned char *ares_buf_peek(const ares_buf_t *buf,
                                                 size_t           *len);
 
+/*! Retrieve a pointer to the unprocessed data starting a given number of
+ *  bytes past the current position, without moving forward.  Same caveats as
+ *  ares_buf_peek(): the returned pointer may be invalidated by any future
+ *  ares_buf_*() calls.
+ *
+ *  \param[in]  buf     Initialized buffer object
+ *  \param[in]  offset  Number of unprocessed bytes to skip
+ *  \param[out] len     Length of available data after \p offset
+ *  \return Pointer to the data after \p offset, or NULL if fewer than
+ *          \p offset + 1 bytes are available
+ */
+CARES_EXTERN const unsigned char *
+  ares_buf_peek_offset(const ares_buf_t *buf, size_t offset, size_t *len);
+
 /*! Retrieve the next byte in the buffer without moving forward.
  *
  *  \param[in]  buf  Initialized buffer object

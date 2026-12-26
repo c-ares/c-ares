@@ -270,6 +270,70 @@ ares_bool_t ares_timedout(const ares_timeval_t *now,
            : ARES_FALSE;
 }
 
+ares_status_t ares_process_interpret_events(ares_fd_events_t      **out,
+                                            const ares_channel_t   *channel,
+                                            const ares_fd_events_t *events,
+                                            size_t                 *nevents)
+{
+  size_t      i;
+  size_t      orig_events;
+  size_t      cnt     = 0;
+  ares_bool_t has_tls = ARES_FALSE;
+
+  if (nevents == NULL || events == NULL || out == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  orig_events = *nevents;
+  if (orig_events == 0) {
+    return ARES_EFORMERR;
+  }
+
+  *out = NULL;
+
+  /* Common case: no TLS connections are involved, so the events apply
+   * as-is -- indicated by a NULL out with success -- and the hot event
+   * path performs no allocation */
+  for (i = 0; i < orig_events; i++) {
+    const ares_conn_t *conn = ares_conn_from_fd(channel, events[i].fd);
+    if (conn != NULL && (conn->flags & ARES_CONN_FLAG_TLS)) {
+      has_tls = ARES_TRUE;
+      break;
+    }
+  }
+  if (!has_tls) {
+    return ARES_SUCCESS;
+  }
+
+  *out = ares_malloc_zero_array(orig_events, sizeof(**out));
+  if (*out == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  for (i = 0; i < orig_events; i++) {
+    const ares_conn_t *conn = ares_conn_from_fd(channel, events[i].fd);
+    unsigned int       ev;
+
+    if (conn == NULL || events[i].events == ARES_FD_EVENT_NONE) {
+      continue;
+    }
+
+    /* Only keep the entry if the remapping produced actual event bits; a
+     * zero-events entry would inflate nevents for no reason. */
+    ev = ares_conn_tls_interpret_event(conn, events[i].events);
+    if (ev == ARES_FD_EVENT_NONE) {
+      continue;
+    }
+
+    (*out)[cnt].fd     = events[i].fd;
+    (*out)[cnt].events = ev;
+    cnt++;
+  }
+
+  *nevents = cnt;
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
                                       const ares_fd_events_t *events,
                                       size_t nevents, unsigned int flags)
@@ -290,7 +354,7 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
      * On allocation failure fall back to the raw events too: a spurious
      * read/write attempt on a TLS connection is harmless, a dropped event
      * is not. */
-    status = ares_conn_interpret_events(&evs, channel, events, &nevents);
+    status = ares_process_interpret_events(&evs, channel, events, &nevents);
     if (status == ARES_SUCCESS && evs != NULL) {
       events = evs;
     }
