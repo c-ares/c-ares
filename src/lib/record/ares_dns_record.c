@@ -1009,6 +1009,10 @@ const unsigned char *ares_dns_rr_get_bin(const ares_dns_rr_t *dns_rr,
   unsigned char * const *bin     = NULL;
   size_t const          *bin_len = NULL;
 
+  if (len != NULL) {
+    *len = 0;
+  }
+
   if ((ares_dns_rr_key_datatype(key) != ARES_DATATYPE_BIN &&
        ares_dns_rr_key_datatype(key) != ARES_DATATYPE_BINP &&
        ares_dns_rr_key_datatype(key) != ARES_DATATYPE_ABINP) ||
@@ -1065,6 +1069,10 @@ const unsigned char *ares_dns_rr_get_abin(const ares_dns_rr_t *dns_rr,
                                           size_t *len)
 {
   ares_dns_multistring_t * const *strs;
+
+  if (len != NULL) {
+    *len = 0;
+  }
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_ABINP) {
     return NULL;
