@@ -72,9 +72,14 @@ typedef struct {
   unsigned int w3;
 } ares_in6_words_t;
 
+/* Fails to compile if the words don't overlay the 16 byte address exactly, such
+ * as on a platform where int isn't 32 bits. */
+typedef char ares_in6_words_size_check
+  [sizeof(ares_in6_words_t) == sizeof(struct in6_addr) ? 1 : -1];
+
 static void ares_in6_words(ares_in6_words_t *w, const struct in6_addr *addr)
 {
-  memcpy(w, addr, sizeof(*w));
+  memcpy(w, addr, sizeof(*addr));
   w->w0 = ntohl(w->w0);
   w->w1 = ntohl(w->w1);
   w->w2 = ntohl(w->w2);
