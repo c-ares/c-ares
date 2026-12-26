@@ -112,6 +112,15 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
     return;
   }
 
+  /* Invalid flag combination: numeric host and name required at the same
+   * time.  Validate before the service-only shortcut so the result does not
+   * depend on which lookup flags were requested. */
+  if ((flags & (ARES_NI_NUMERICHOST | ARES_NI_NAMEREQD)) ==
+      (ARES_NI_NUMERICHOST | ARES_NI_NAMEREQD)) {
+    callback(arg, ARES_EBADFLAGS, 0, NULL, NULL);
+    return;
+  }
+
   /* If neither, assume they want a host */
   if (!(flags & ARES_NI_LOOKUPSERVICE) && !(flags & ARES_NI_LOOKUPHOST)) {
     flags |= ARES_NI_LOOKUPHOST;
@@ -137,13 +146,6 @@ static void ares_getnameinfo_int(ares_channel_t        *channel,
       char *service = NULL;
       ipbuf[0]      = 0;
 
-      /* Specifying not to lookup a host, but then saying a host
-       * is required has to be illegal.
-       */
-      if (flags & ARES_NI_NAMEREQD) {
-        callback(arg, ARES_EBADFLAGS, 0, NULL, NULL);
-        return;
-      }
       if (sa->sa_family == AF_INET6) {
         ares_inet_ntop(AF_INET6, &addr6->sin6_addr, ipbuf, IPBUFSIZ);
         /* If the system supports scope IDs, use it */

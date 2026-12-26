@@ -3608,6 +3608,17 @@ TEST_P(MockChannelTest, GetNameInfoNumericAndService)
     EXPECT_TRUE(result.done_);
     EXPECT_EQ(ARES_EBADFLAGS, result.status_);
   }
+  /* Invalid flag combination: numeric host and name required at the same
+   * time.  Validated regardless of the lookup flags requested. */
+  {
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICHOST |
+                       ARES_NI_NAMEREQD,
+                     NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_EBADFLAGS, result.status_);
+  }
   {
     NameInfoResult result;
     ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, 1,
