@@ -1101,6 +1101,39 @@ TEST_F(LibraryTest, URITerminalDotSegments)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URIPathEncodedSegments)
+{
+  struct {
+    const char *uri;
+    const char *path;
+    const char *written;
+  } tests[] = {
+    { "https://www.example.com/a%2Fb", "/a/b",
+      "https://www.example.com/a%2Fb" },
+    { "https://www.example.com/a/%2E%2E/b", "/a/../b",
+      "https://www.example.com/a/%2E%2E/b" },
+    { "https://www.example.com/a/%2e%2e/%2e%2e/etc", "/a/../../etc",
+      "https://www.example.com/a/%2e%2e/%2e%2e/etc" },
+    { "https://www.example.com/a%20b/c/..", "/a b/",
+      "https://www.example.com/a%20b/" },
+    { "https://www.example.com/a/../b", "/b", "https://www.example.com/b" },
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+    ares_uri_t *uri = nullptr;
+    char       *out = nullptr;
+    SCOPED_TRACE(tests[i].uri);
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, tests[i].uri));
+    ASSERT_NE(nullptr, uri);
+    EXPECT_STREQ(tests[i].path, ares_uri_get_path(uri));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+    EXPECT_STREQ(tests[i].written, out);
+    ares_free(out);
+    ares_uri_destroy(uri);
+  }
+}
+
 TEST_F(LibraryTest, URI) {
   struct {
     ares_bool_t success;

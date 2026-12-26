@@ -37,7 +37,8 @@ struct ares_uri {
   char               *password;
   unsigned short      port;
   char                host[256];
-  char               *path;
+  char               *path;         /* decoded path, returned by getters */
+  char               *path_encoded; /* normalized path written to URIs */
   ares_htable_dict_t *query;
   char               *fragment;
 };
@@ -262,6 +263,7 @@ void ares_uri_destroy(ares_uri_t *uri)
   ares_free(uri->username);
   ares_free(uri->password);
   ares_free(uri->path);
+  ares_free(uri->path_encoded);
   ares_free(uri->fragment);
   ares_htable_dict_destroy(uri->query);
   ares_free(uri);
@@ -664,9 +666,15 @@ done:
   return ares_buf_finish_str(outpath, NULL);
 }
 
+static ares_status_t ares_uri_encode_buf(ares_buf_t *buf, const char *str,
+                                         ares_bool_t (*ischr)(char));
+
 ares_status_t ares_uri_set_path(ares_uri_t *uri, const char *path)
 {
-  char *temp = NULL;
+  char         *temp         = NULL;
+  char         *temp_encoded = NULL;
+  ares_buf_t   *buf          = NULL;
+  ares_status_t status       = ARES_SUCCESS;
 
   if (uri == NULL) {
     return ARES_EFORMERR;
@@ -681,12 +689,38 @@ ares_status_t ares_uri_set_path(ares_uri_t *uri, const char *path)
     if (temp == NULL) {
       return ARES_ENOMEM;
     }
+
+    buf = ares_buf_create();
+    if (buf == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
+    }
+
+    status = ares_uri_encode_buf(buf, temp, ares_uri_chis_path);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+
+    temp_encoded = ares_buf_finish_str(buf, NULL);
+    if (temp_encoded == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    buf = NULL;
   }
 
   ares_free(uri->path);
-  uri->path = temp;
+  ares_free(uri->path_encoded);
+  uri->path         = temp;
+  uri->path_encoded = temp_encoded;
+  temp              = NULL;
+  temp_encoded      = NULL;
 
-  return ARES_SUCCESS;
+done:
+  ares_buf_destroy(buf);
+  ares_free(temp);
+  ares_free(temp_encoded);
+  return status;
 }
 
 const char *ares_uri_get_path(const ares_uri_t *uri)
@@ -942,23 +976,20 @@ static ares_status_t ares_uri_write_path(const ares_uri_t *uri, ares_buf_t *buf)
 {
   ares_status_t status;
 
-  if (ares_strlen(uri->path) == 0) {
+  if (ares_strlen(uri->path_encoded) == 0) {
     return ARES_SUCCESS;
   }
 
-  if (*uri->path != '/') {
+  if (*uri->path_encoded != '/') {
     status = ares_buf_append_byte(buf, '/');
     if (status != ARES_SUCCESS) {
       return status;
     }
   }
 
-  status = ares_uri_encode_buf(buf, uri->path, ares_uri_chis_path);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
+  status = ares_buf_append_str(buf, uri->path_encoded);
 
-  return ARES_SUCCESS;
+  return status;
 }
 
 static ares_status_t ares_uri_write_query(const ares_uri_t *uri,
@@ -1470,8 +1501,12 @@ static ares_status_t ares_uri_parse_path(ares_uri_t *uri, ares_buf_t *buf)
 {
   unsigned char b;
   ares_buf_t   *pathbuf = NULL;
+  ares_buf_t   *rawbuf  = NULL;
+  ares_buf_t   *decbuf  = NULL;
+  char         *raw     = NULL;
+  char         *encoded = NULL;
   char         *path    = NULL;
-  ares_status_t status;
+  ares_status_t status  = ARES_SUCCESS;
 
   if (ares_buf_len(buf) == 0) {
     return ARES_SUCCESS;
@@ -1500,18 +1535,59 @@ static ares_status_t ares_uri_parse_path(ares_uri_t *uri, ares_buf_t *buf)
     goto done;
   }
 
-  status = ares_uri_decode_buf(pathbuf, ARES_FALSE, ARES_TRUE, &path);
+  rawbuf = ares_buf_create();
+  if (rawbuf == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  status =
+    ares_buf_fetch_bytes_into_buf(pathbuf, rawbuf, ares_buf_len(pathbuf));
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  status = ares_uri_set_path(uri, path);
+  raw = ares_buf_finish_str(rawbuf, NULL);
+  if (raw == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  rawbuf = NULL;
+
+  /* RFC 3986 section 2.4: do not percent-decode a path before splitting it
+   * into segments.  Normalize dot-segments while the path is still encoded
+   * so "%2F" is not treated as "/" and "%2E%2E" is not treated as "..". */
+  encoded = ares_uri_path_normalize(raw);
+  if (encoded == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  decbuf =
+    ares_buf_create_const((const unsigned char *)encoded, ares_strlen(encoded));
+  if (decbuf == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
+  status = ares_uri_decode_buf(decbuf, ARES_FALSE, ARES_TRUE, &path);
   if (status != ARES_SUCCESS) {
     goto done;
   }
+
+  ares_free(uri->path);
+  ares_free(uri->path_encoded);
+  uri->path         = path;
+  uri->path_encoded = encoded;
+  path              = NULL;
+  encoded           = NULL;
 
 done:
   ares_buf_destroy(pathbuf);
+  ares_buf_destroy(rawbuf);
+  ares_buf_destroy(decbuf);
+  ares_free(raw);
+  ares_free(encoded);
   ares_free(path);
   return status;
 }
