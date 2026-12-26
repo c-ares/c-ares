@@ -6141,6 +6141,117 @@ TEST_F(LibraryTest, DNSWriteBufTCPLargePrefixKeepsCompression)
   ares_buf_destroy(buf);
   ares_dns_record_destroy(dnsrec);
 }
+
+/* The datagrams a UDP connection sends, or none while the socket is blocked */
+struct DatagramSink {
+  bool                                    blocked;
+  std::vector<std::vector<unsigned char>> sent;
+};
+
+static ares_ssize_t DatagramSendto(ares_socket_t sock, const void *buffer,
+                                   size_t length, int flags,
+                                   const struct sockaddr *address,
+                                   ares_socklen_t address_len, void *user_data)
+{
+  DatagramSink        *sink = (DatagramSink *)user_data;
+  const unsigned char *data = (const unsigned char *)buffer;
+  (void)sock;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+
+  if (sink->blocked) {
+#  ifdef _WIN32
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EWOULDBLOCK;
+#  endif
+    return -1;
+  }
+  sink->sent.push_back(std::vector<unsigned char>(data, data + length));
+  return (ares_ssize_t)length;
+}
+
+static ares_status_t DatagramQueue(ares_conn_t *conn, unsigned short len,
+                                   const std::vector<unsigned char> &msg)
+{
+  ares_status_t status = ares_buf_append_be16(conn->out_buf, len);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+  return ares_buf_append(conn->out_buf, msg.data(), msg.size());
+}
+
+/* A message waits in the buffer of its connection behind its 2 byte length.
+ * Over UDP every message is sent in its own datagram, without the length, and
+ * a message that is shorter than its length must not be sent. */
+TEST_F(LibraryTest, ConnFlushUDPLength)
+{
+  const std::vector<unsigned char> msg1 = { 1, 2, 3 };
+  const std::vector<unsigned char> msg2 = { 4, 5, 6, 7, 8 };
+  struct ares_socket_functions_ex  funcs;
+  DatagramSink                     sink;
+  struct ares_options              opts;
+  ares_channel_t                  *channel = nullptr;
+  ares_conn_t                     *conn;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version = 1;
+  funcs.asocket = [](int, int, int, void *) -> ares_socket_t { return 100; };
+  funcs.aclose  = [](ares_socket_t, void *) -> int { return 0; };
+  funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                         ares_socklen_t, void *) -> int { return 0; };
+  funcs.aconnect    = [](ares_socket_t, const struct sockaddr *, ares_socklen_t,
+                         unsigned int, void *) -> int { return 0; };
+  funcs.arecvfrom = [](ares_socket_t, void *, size_t, int, struct sockaddr *,
+                       ares_socklen_t *, void *) -> ares_ssize_t { return -1; };
+  funcs.asendto   = DatagramSendto;
+  sink.blocked    = false;
+
+  /* Sending a query opens the connection */
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_NOSEARCH;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_FLAGS));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(channel, &funcs, &sink));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1"));
+  ares_query_dnsrec(
+    channel, "example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+    [](void *, ares_status_t, size_t, const ares_dns_record_t *) {}, NULL,
+    NULL);
+  conn = ares_conn_from_fd(channel, 100);
+  ASSERT_NE(nullptr, conn);
+  EXPECT_EQ((size_t)1, sink.sent.size());
+  EXPECT_EQ((size_t)0, ares_buf_len(conn->out_buf));
+  sink.sent.clear();
+
+  /* The library only flushes a connection inside one of its public calls */
+  ares_deferred_cb_enter(channel);
+
+  /* Everything stays in the buffer, lengths included, while it can't be sent */
+  sink.blocked = true;
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 3, msg1));
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 5, msg2));
+  EXPECT_EQ(ARES_SUCCESS, ares_conn_flush(conn));
+  EXPECT_EQ((size_t)12, ares_buf_len(conn->out_buf));
+  sink.blocked = false;
+  EXPECT_EQ(ARES_SUCCESS, ares_conn_flush(conn));
+  EXPECT_EQ((size_t)0, ares_buf_len(conn->out_buf));
+  ASSERT_EQ((size_t)2, sink.sent.size());
+  EXPECT_EQ(msg1, sink.sent[0]);
+  EXPECT_EQ(msg2, sink.sent[1]);
+  sink.sent.clear();
+
+  /* The second message is one byte shorter than its length */
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 3, msg1));
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 6, msg2));
+  EXPECT_EQ(ARES_EFORMERR, ares_conn_flush(conn));
+  EXPECT_EQ((size_t)7, ares_buf_len(conn->out_buf));
+  ASSERT_EQ((size_t)1, sink.sent.size());
+  EXPECT_EQ(msg1, sink.sent[0]);
+
+  ares_deferred_cb_leave(channel);
+  ares_destroy(channel);
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 #ifndef CARES_SYMBOL_HIDING
