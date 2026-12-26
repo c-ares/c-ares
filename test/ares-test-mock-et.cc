@@ -1055,8 +1055,35 @@ TEST_P(MockEventThreadTest, DupDestroySource) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[2.3.4.5]}", ss.str());
 }
 
+// The unanswered AAAA query must still be outstanding when PartialQueryCancel
+// cancels, so give it a timeout no runner stall will reach.  The fixture
+// default of 250ms is not enough: once the A answer arrives the AAAA query is
+// not retried, so its first timeout completes the lookup successfully.
+class MockLongTimeoutEventThreadTest
+  : public MockEventThreadOptsTest,
+    public ::testing::WithParamInterface<std::tuple<ares_evsys_t, int, bool>> {
+public:
+  MockLongTimeoutEventThreadTest()
+    : MockEventThreadOptsTest(1, std::get<0>(GetParam()),
+                              std::get<1>(GetParam()), std::get<2>(GetParam()),
+                              FillOptions(&opts_), ARES_OPT_TIMEOUTMS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->timeout = 30000;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
 // Test case for Issue #662
-TEST_P(MockEventThreadTest, PartialQueryCancel) {
+TEST_P(MockLongTimeoutEventThreadTest, PartialQueryCancel)
+{
   std::vector<byte> nothing;
   DNSPacket reply;
   reply.set_response().set_aa()
@@ -1071,9 +1098,11 @@ TEST_P(MockEventThreadTest, PartialQueryCancel) {
 
   HostResult result;
   ares_gethostbyname(channel_, "www.google.com.", AF_UNSPEC, HostCallback, &result);
-  // After 100ms, issues ares_cancel(), this should be enough time for the A
-  // record reply, but before the timeout on the AAAA record.
-  Process(100);
+  EXPECT_EQ(2, (int)ares_queue_active_queries(channel_));
+  // Cancel once the A reply has been processed, while the AAAA query is still
+  // outstanding, rather than after a fixed delay that a runner stall can push
+  // past the AAAA timeout.
+  ProcessCancelWhen([&]() { return ares_queue_active_queries(channel_) == 1; });
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ECANCELLED, result.status_);
 }
@@ -1958,6 +1987,10 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPEventThreadTest, ::testing::Val
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPEventThreadStayOpenTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockExtraOptsEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families_modes), ares::test::PrintEvsysFamilyMode);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockLongTimeoutEventThreadTest,
+                         ::testing::ValuesIn(ares::test::evsys_families_modes),
+                         ares::test::PrintEvsysFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockNoCheckRespEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families_modes), ares::test::PrintEvsysFamilyMode);
 
