@@ -242,6 +242,38 @@ static ares_bool_t ares_server_blacklisted(const struct ares_addr *addr)
   return ARES_FALSE;
 }
 
+/* Check that every query parameter of a dns+tls:// URI is one this
+ * implementation knows, with a value.  The TLS settings are fail-closed, so a
+ * misspelled key (verfiy=strict) or a valueless one (?verify) must not be
+ * silently dropped: either would leave the server at the default verification
+ * mode instead of the one asked for.  Counting the known keys that carry a
+ * value and comparing against the total catches both. */
+static ares_status_t ares_uri_tls_query_keys_check(const ares_uri_t *uri)
+{
+  size_t num   = 0;
+  size_t known = 0;
+  char **keys;
+
+  if (ares_uri_get_query_key(uri, "hostname") != NULL) {
+    known++;
+  }
+  if (ares_uri_get_query_key(uri, "verify") != NULL) {
+    known++;
+  }
+  /* Documented as accepted and ignored until domain-specific servers exist */
+  if (ares_uri_get_query_key(uri, "domain") != NULL) {
+    known++;
+  }
+
+  keys = ares_uri_get_query_keys(uri, &num);
+  if (keys == NULL && known > 0) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  ares_free_array(keys, num, ares_free);
+
+  return num == known ? ARES_SUCCESS : ARES_EBADSTR;
+}
+
 static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
                                           ares_sconfig_t *sconfig)
 {
@@ -308,6 +340,11 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   if (sconfig->use_tls) {
     const char *hostname = ares_uri_get_query_key(uri, "hostname");
     const char *verify   = ares_uri_get_query_key(uri, "verify");
+
+    status = ares_uri_tls_query_keys_check(uri);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
 
     if (hostname != NULL) {
       struct ares_addr ip;
@@ -743,8 +780,8 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
  * is strict when an authentication name is present, opportunistic otherwise).
  * This MUST stay in lockstep with ares_tls_effective_verify() in
  * ares_crypto.c, which folds the same way for the session-cache key and backend
- * enforcement -- the two live in separate translation units (crypto.c is absent
- * from non-crypto builds) so they can't be merged.  Comparing the effective
+ * enforcement -- that one is only built with crypto support, while this dedup
+ * runs in every build, so they can't be merged.  Comparing the effective
  * mode keeps server-identity dedup consistent with the cache key -- e.g.
  * verify=strict and verify=default+hostname, which behave identically, are the
  * same server rather than two entries sharing one cache identity. */

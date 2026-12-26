@@ -101,6 +101,12 @@ implemented, this will mark the server as a domain-specific server so that
 queries for the given domain are routed to it.
 .RE
 
+.PP
+For \fIdns+tls://\fP, any query parameter other than \fIhostname\fP,
+\fIverify\fP and \fIdomain\fP, or one of those given without a value, is
+rejected with \fIARES_EBADSTR\fP rather than ignored, so a misspelled
+parameter cannot silently weaken certificate verification.
+
 \fIURI\fP format Examples:
 .nf
 

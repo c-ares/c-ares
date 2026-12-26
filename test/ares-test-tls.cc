@@ -102,6 +102,32 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   /* Bad verify mode is rejected */
   EXPECT_NE(ARES_SUCCESS,
             ares_set_servers_csv(channel, "dns+tls://1.2.3.4?verify=bogus"));
+
+  /* Unknown or valueless parameters are rejected rather than ignored: a
+   * misspelled verify= would otherwise silently fall back to the default
+   * (here opportunistic) verification mode */
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_servers_csv(channel, "dns+tls://1.2.3.4?verfiy=strict"));
+  EXPECT_EQ(
+    ARES_EBADSTR,
+    ares_set_servers_csv(
+      channel, "dns+tls://1.2.3.4?hostname=one.example&verify=strict&bogus=1"));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_servers_csv(
+              channel, "dns+tls://1.2.3.4?hostname=one.example&verify"));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_servers_csv(channel, "dns+tls://1.2.3.4?hostname"));
+
+  /* Known keys match case-insensitively, and domain= is accepted (ignored) */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(
+              channel, "dns+tls://1.2.3.4?HOSTNAME=one.example&Verify=strict"
+                       "&domain=example"));
+  char *csv4 = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv4);
+  EXPECT_NE(nullptr, strstr(csv4, "hostname=one.example"));
+  EXPECT_NE(nullptr, strstr(csv4, "verify=strict"));
+  ares_free_string(csv4);
 #else
   /* Without crypto support, TLS server configuration is rejected up front */
   EXPECT_NE(ARES_SUCCESS, ares_set_servers_csv(channel, "dns+tls://1.2.3.4"));
