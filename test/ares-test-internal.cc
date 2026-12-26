@@ -8020,8 +8020,9 @@ TEST_F(DefaultChannelTest, SaveInvalidChannel) {
   ares_slist_t *saved = channel_->servers;
   channel_->servers = NULL;
   struct ares_options opts;
-  int optmask = 0;
+  int optmask = 0x1234;
   EXPECT_EQ(ARES_ENODATA, ares_save_options(channel_, &opts, &optmask));
+  EXPECT_EQ(0, optmask);
   channel_->servers = saved;
 }
 
