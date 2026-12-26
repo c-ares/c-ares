@@ -2440,6 +2440,30 @@ TEST_F(LibraryTest, SysConfigOptionsNdotsMissingValue) {
   EXPECT_EQ((size_t)0, sysconfig.ndots);
 }
 
+TEST_F(LibraryTest, SysConfigOptionsNdotsRange) {
+  ares_sysconfig_t sysconfig;
+
+  /* The documented range is 0-15; larger values must be ignored. */
+  memset(&sysconfig, 0, sizeof(sysconfig));
+  sysconfig.ndots = 5;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig, "ndots:16"));
+  EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig, "ndots:4294967295"));
+  EXPECT_EQ((size_t)5, sysconfig.ndots);
+
+  /* The inclusive boundaries remain valid. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig, "ndots:15"));
+  EXPECT_EQ((size_t)15, sysconfig.ndots);
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_sysconfig_set_options(&sysconfig, "ndots:0"));
+  EXPECT_EQ((size_t)0, sysconfig.ndots);
+}
+
 TEST_F(LibraryTest, BufCharset) {
   struct {
     ares_bool_t ascii_ok;

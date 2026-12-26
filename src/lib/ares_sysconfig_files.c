@@ -480,6 +480,12 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
       status = ARES_EBADSTR;
       goto done;
     }
+    /* Documented range is 0-15; ignore out-of-range values like other
+     * invalid options. */
+    if (valint > 15) {
+      status = ARES_EFORMERR;
+      goto done;
+    }
     sysconfig->ndots = valint;
   } else if (ares_streq(key, "retrans") || ares_streq(key, "timeout")) {
     if (valint == 0) {

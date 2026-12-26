@@ -528,6 +528,69 @@ TEST_F(LibraryTest, EnvInitBogusAttempts)
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, EnvInitBogusNdots)
+{
+  static const char *values[] = { "options ndots:16",
+                                  "options ndots:4294967295" };
+  size_t             i;
+
+  for (i = 0; i < sizeof(values) / sizeof(*values); i++) {
+    SCOPED_TRACE(values[i]);
+    ares_channel_t *channel = nullptr;
+    EnvValue        v1("RES_OPTIONS", values[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+    /* Out-of-range ndots must be ignored rather than applied. */
+    EXPECT_LT(channel->ndots, (size_t)16);
+    ares_destroy(channel);
+  }
+
+  /* The upper boundary is accepted. */
+  {
+    ares_channel_t *channel = nullptr;
+    EnvValue        v1("RES_OPTIONS", "options ndots:15");
+    EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+    EXPECT_EQ((size_t)15, channel->ndots);
+    ares_destroy(channel);
+  }
+}
+
+TEST_F(LibraryTest, InitOptionsNdotsRange)
+{
+  struct ares_options opts;
+  ares_channel_t     *channel = nullptr;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.ndots = 16;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_NDOTS));
+  /* Out-of-range ndots is ignored and not marked as configured. */
+  EXPECT_LT(channel->ndots, (size_t)16);
+  {
+    struct ares_options saved;
+    int                 optmask = 0;
+    memset(&saved, 0, sizeof(saved));
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &optmask));
+    EXPECT_EQ(0, optmask & ARES_OPT_NDOTS);
+    ares_destroy_options(&saved);
+  }
+  ares_destroy(channel);
+  channel = nullptr;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.ndots = 15;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_NDOTS));
+  EXPECT_EQ((size_t)15, channel->ndots);
+  {
+    struct ares_options saved;
+    int                 optmask = 0;
+    memset(&saved, 0, sizeof(saved));
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &optmask));
+    EXPECT_NE(0, optmask & ARES_OPT_NDOTS);
+    EXPECT_EQ(15, saved.ndots);
+    ares_destroy_options(&saved);
+  }
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, EnvInitModernOptions) {
   ares_channel_t *channel = nullptr;
   EnvValue v1("LOCALDOMAIN", "this.is.local");

@@ -354,7 +354,7 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
   }
 
   if (optmask & ARES_OPT_NDOTS) {
-    if (options->ndots < 0) {
+    if (options->ndots < 0 || options->ndots > 15) {
       optmask &= ~(ARES_OPT_NDOTS);
     } else {
       channel->ndots = (size_t)options->ndots;
