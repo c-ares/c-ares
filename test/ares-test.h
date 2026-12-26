@@ -724,6 +724,9 @@ public:
   }
 };
 
+// Set a file's access and modification times to mtime (seconds since epoch).
+int SetFileMtime(const char *filename, time_t mtime);
+
 #ifdef _WIN32
 extern "C" {
 
