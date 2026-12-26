@@ -852,6 +852,25 @@ IF (CARES_INSTALL)
 		SET (CARES_PRIVATE_LIBS "${CARES_PRIVATE_LIBS} ${LIB}")
 	ENDFOREACH ()
 
+	# The crypto libraries are linked with TARGET_LINK_LIBRARIES rather than
+	# through CARES_DEPENDENT_LIBS (the loop above would turn an imported
+	# target such as OpenSSL::SSL into -lOpenSSL::SSL), so add them here for
+	# static consumers.  pkg-config is not used with MSVC, whose OpenSSL
+	# libraries are not named for -l either.
+	IF (CARES_CRYPTO_OPENSSL AND NOT MSVC)
+		GET_FILENAME_COMPONENT (CARES_OPENSSL_LIBDIR "${OPENSSL_CRYPTO_LIBRARY}" DIRECTORY)
+		SET (CARES_PRIVATE_LIBS "${CARES_PRIVATE_LIBS} -L${CARES_OPENSSL_LIBDIR} -lssl -lcrypto")
+	ENDIF ()
+	IF (CARES_CRYPTO_SCHANNEL)
+		SET (CARES_PRIVATE_LIBS "${CARES_PRIVATE_LIBS} -lsecur32")
+	ENDIF ()
+	IF (CARES_USE_CRYPTO AND WIN32)
+		SET (CARES_PRIVATE_LIBS "${CARES_PRIVATE_LIBS} -lcrypt32")
+	ENDIF ()
+	IF (CARES_USE_CRYPTO AND APPLE)
+		SET (CARES_PRIVATE_LIBS "${CARES_PRIVATE_LIBS} -framework CoreFoundation -framework Security")
+	ENDIF ()
+
 	CONFIGURE_FILE("libcares.pc.cmake" "libcares.pc" @ONLY)
 	INSTALL (FILES "${CMAKE_CURRENT_BINARY_DIR}/libcares.pc" COMPONENT Devel DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 ENDIF ()

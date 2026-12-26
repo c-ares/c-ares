@@ -3,6 +3,14 @@
 
 @PACKAGE_INIT@
 
+# A static library links OpenSSL privately, which CMake still records in the
+# exported link interface as $<LINK_ONLY:OpenSSL::SSL>, so the imported targets
+# must exist before the targets file is included.
+include(CMakeFindDependencyMacro)
+if("@CARES_CRYPTO_OPENSSL@" AND "@CARES_STATIC@")
+	find_dependency(OpenSSL)
+endif()
+
 set_and_check(c-ares_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
 
 include("${CMAKE_CURRENT_LIST_DIR}/c-ares-config-version.cmake")

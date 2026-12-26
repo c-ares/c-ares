@@ -985,7 +985,9 @@ if test "${CARES_THREADS}" = "yes" ; then
   AC_DEFINE([CARES_THREADS], [ 1 ], [Threading enabled])
 fi
 
-CARES_PRIVATE_LIBS="$LIBS"
+dnl The crypto libraries are linked through libcares_la_LIBADD rather than
+dnl $LIBS, so static pkg-config consumers need them added here too.
+CARES_PRIVATE_LIBS="$LIBS $CARES_CRYPTO_LIBS"
 AC_SUBST(CARES_PRIVATE_LIBS)
 
 BUILD_SUBDIRS="include src docs"
