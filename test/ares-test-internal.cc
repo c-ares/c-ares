@@ -5124,6 +5124,49 @@ TEST_F(LibraryTest, DNSRecordRrAddAnyRejected)
   ares_dns_record_destroy(dnsrec);
 }
 
+TEST_F(LibraryTest, DNSRecordInvalidArgsClearOutputs)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  const char        *name   = "stale";
+  ares_dns_rec_type_t qtype = ARES_REC_TYPE_A;
+  ares_dns_class_t    qclass = ARES_CLASS_IN;
+  ares_dns_rr_t      *rr;
+
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_dns_record_query_get(NULL, 0, &name, &qtype, &qclass));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, (int)qtype);
+  EXPECT_EQ(0, (int)qclass);
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+
+  name   = "stale";
+  qtype  = ARES_REC_TYPE_A;
+  qclass = ARES_CLASS_IN;
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_dns_record_query_get(dnsrec, 0, &name, &qtype, &qclass));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, (int)qtype);
+  EXPECT_EQ(0, (int)qclass);
+
+  /* ANY is rejected for a resource record, but the output must be cleared. */
+  rr = reinterpret_cast<ares_dns_rr_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, "example.com",
+                            ARES_REC_TYPE_ANY, ARES_CLASS_IN, 300));
+  EXPECT_EQ(nullptr, rr);
+
+  rr = reinterpret_cast<ares_dns_rr_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_record_rr_add(
+                            &rr, dnsrec, ARES_SECTION_ANSWER, nullptr,
+                            ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+  EXPECT_EQ(nullptr, rr);
+
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSRecordDelOptNotFound)
 {
   ares_dns_record_t *dnsrec = NULL;

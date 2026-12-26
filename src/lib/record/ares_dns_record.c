@@ -358,6 +358,17 @@ ares_status_t ares_dns_record_query_get(const ares_dns_record_t *dnsrec,
                                         ares_dns_class_t    *qclass)
 {
   const ares_dns_qd_t *qd;
+
+  if (name != NULL) {
+    *name = NULL;
+  }
+  if (qtype != NULL) {
+    *qtype = 0;
+  }
+  if (qclass != NULL) {
+    *qclass = 0;
+  }
+
   if (dnsrec == NULL || idx >= ares_array_len(dnsrec->qd)) {
     return ARES_EFORMERR;
   }
@@ -436,14 +447,17 @@ ares_status_t ares_dns_record_rr_add(ares_dns_rr_t    **rr_out,
   ares_status_t  status;
   size_t         idx;
 
-  if (dnsrec == NULL || name == NULL || rr_out == NULL ||
-      !ares_dns_section_isvalid(sect) ||
-      !ares_dns_rec_type_isvalid(type, ARES_FALSE) ||
-      !ares_dns_class_isvalid(rclass, type, ARES_FALSE)) {
+  if (rr_out == NULL) {
     return ARES_EFORMERR;
   }
 
   *rr_out = NULL;
+
+  if (dnsrec == NULL || name == NULL || !ares_dns_section_isvalid(sect) ||
+      !ares_dns_rec_type_isvalid(type, ARES_FALSE) ||
+      !ares_dns_class_isvalid(rclass, type, ARES_FALSE)) {
+    return ARES_EFORMERR;
+  }
 
   switch (sect) {
     case ARES_SECTION_ANSWER:
