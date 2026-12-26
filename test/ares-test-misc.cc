@@ -222,6 +222,13 @@ TEST_F(DefaultChannelTest, TimeoutValue) {
   Process();
 }
 
+TEST_F(LibraryTest, DupNullSourceClearsDest)
+{
+  ares_channel_t *dest = reinterpret_cast<ares_channel_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dup(&dest, nullptr));
+  EXPECT_EQ(nullptr, dest);
+}
+
 TEST_F(LibraryTest, RecordDuplicateNull) {
   EXPECT_EQ(ares_dns_record_duplicate(NULL), nullptr);
 }
