@@ -1793,20 +1793,29 @@ static ares_status_t ares_dns_ptr_append_ipv6(ares_buf_t                 *buf,
   memcpy(&words, addr6, sizeof(*addr6));
 
   status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w3), 8);
-  if (status == ARES_SUCCESS) {
-    status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w2), 8);
-  }
-  if (status == ARES_SUCCESS) {
-    status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w1), 8);
-  }
-  if (status == ARES_SUCCESS) {
-    status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w0), 8);
-  }
   if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  return ares_buf_append_str(buf, "ip6.arpa");
+  status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w2), 8);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w1), 8);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_ptr_append_nibbles(buf, ntohl(words.w0), 8);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_append_str(buf, "ip6.arpa");
+
+done:
+  return status;
 }
 
 char *ares_dns_addr_to_ptr(const struct ares_addr *addr)
