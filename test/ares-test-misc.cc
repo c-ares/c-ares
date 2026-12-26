@@ -511,6 +511,34 @@ TEST_F(DefaultChannelTest, QueryOnionDomainEscaped)
   }
 }
 
+TEST_F(DefaultChannelTest, DnsrecFailureClearsQid)
+{
+  unsigned short qid = 0x1234;
+  QueryResult    result;
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_query_dnsrec(channel_, "dontleak.onion", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, &qid));
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+  EXPECT_EQ(0, qid);
+
+  ares_dns_record_t *rec = NULL;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0x1234, ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "bad..name", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  QueryResult send_result;
+  qid = 0x1234;
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_send_dnsrec(channel_, rec, QueryCallback, &send_result, &qid));
+  EXPECT_TRUE(send_result.done_);
+  EXPECT_EQ(ARES_EBADNAME, send_result.status_);
+  EXPECT_EQ(0, qid);
+  ares_dns_record_destroy(rec);
+}
+
 TEST_F(DefaultChannelTest, HostByNameOnionDomain) {
   HostResult result;
   ares_gethostbyname(channel_, "dontleak.onion", AF_INET, HostCallback, &result);
