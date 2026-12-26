@@ -176,9 +176,11 @@ TEST_F(LibraryTest, ParseMalformedAReply) {
   EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), 42,
                                               &host, info, &count));
 
-  // Negative length
+  // Negative length: the count output is cleared too.
+  count = 2;
   EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), -1,
                                               &host, info, &count));
+  EXPECT_EQ(0, count);
 }
 
 TEST_F(LibraryTest, ParseAReplyTtlClamp) {

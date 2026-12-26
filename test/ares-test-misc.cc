@@ -49,6 +49,19 @@ TEST_F(DefaultChannelTest, GetServersFailures) {
   EXPECT_EQ(ARES_SUCCESS,
             ares_set_servers_csv(channel_, "1.2.3.4,2.3.4.5"));
   struct ares_addr_node* servers = nullptr;
+
+  struct ares_addr_node sentinel;
+  servers = &sentinel;
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers(nullptr, &servers));
+  EXPECT_EQ(nullptr, servers);
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers(channel_, nullptr));
+
+  struct ares_addr_port_node sentinel_ports;
+  struct ares_addr_port_node *servers_ports = &sentinel_ports;
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers_ports(nullptr, &servers_ports));
+  EXPECT_EQ(nullptr, servers_ports);
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers_ports(channel_, nullptr));
+
   SetAllocFail(1);
   EXPECT_EQ(ARES_ENOMEM, ares_get_servers(channel_, &servers));
   SetAllocFail(2);

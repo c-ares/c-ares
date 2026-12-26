@@ -60,6 +60,9 @@ int ares_parse_a_reply(const unsigned char *abuf, int alen,
   }
 
   if (alen < 0) {
+    if (naddrttls) {
+      *naddrttls = 0;
+    }
     return ARES_EBADRESP;
   }
 
