@@ -515,11 +515,15 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
   ares_status_t       rc;
   int                 optmask;
 
-  if (dest == NULL || src == NULL) {
+  if (dest == NULL) {
     return ARES_EFORMERR;
   }
 
   *dest = NULL; /* in case of failure return NULL explicitly */
+
+  if (src == NULL) {
+    return ARES_EFORMERR;
+  }
 
   /* First get the options supported by the old ares_save_options() function,
    * which is most of them.  ares_save_options() takes the src channel lock
