@@ -31,6 +31,7 @@
 #include <clocale>
 #include <cstdint>
 #include <stdio.h>
+#include <vector>
 
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
@@ -41,6 +42,10 @@
 #include <fcntl.h>
 #ifdef HAVE_SYS_IOCTL_H
 #  include <sys/ioctl.h>
+#endif
+#ifdef __linux__
+#  include <sys/resource.h>
+#  include <sys/select.h>
 #endif
 extern "C" {
 // Remove command-line defines of package variables for the test project...
@@ -3287,6 +3292,64 @@ TEST_F(LibraryTest, HostAliasIgnoredWithNoEnv)
   EXPECT_EQ(ARES_ENOTFOUND, ares_lookup_hostaliases(channel, "www", &alias));
   EXPECT_EQ(nullptr, alias);
 
+  ares_destroy(channel);
+}
+#  endif
+
+#  if defined(__linux__) && !defined(__ANDROID__) && defined(HAVE_PIPE) && \
+    defined(CARES_THREADS)
+TEST_F(LibraryTest, EventConfigChgRefused)
+{
+  ares_channel_t         *channel   = nullptr;
+  ares_event_configchg_t *configchg = nullptr;
+  ares_event_thread_t    *e;
+  struct ares_options     opts;
+  struct rlimit           rlim;
+  std::vector<int>        fds;
+  bool                    pending = true;
+  int                     fd;
+  int                     i;
+
+  /* select() can't watch a descriptor at or above FD_SETSIZE, so this needs to
+   * be able to open that many. */
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &rlim));
+  if (rlim.rlim_cur < (rlim_t)FD_SETSIZE + 16) {
+    rlim.rlim_cur = (rlim_t)FD_SETSIZE + 16;
+    if (setrlimit(RLIMIT_NOFILE, &rlim) != 0) {
+      GTEST_SKIP() << "cannot raise RLIMIT_NOFILE above " << FD_SETSIZE;
+    }
+  }
+
+  memset(&opts, 0, sizeof(opts));
+  opts.evsys = ARES_EVSYS_SELECT;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_EVENT_THREAD));
+  e = static_cast<ares_event_thread_t *>(channel->sock_state_cb_data);
+
+  /* Take every descriptor select() could watch, then start another monitor.
+   * The event thread refuses its descriptor and frees it. */
+  do {
+    fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      fds.push_back(fd);
+    }
+  } while (fd >= 0 && fd < (int)FD_SETSIZE);
+  EXPECT_GE(fd, (int)FD_SETSIZE);
+  EXPECT_EQ(ARES_SUCCESS, ares_event_configchg_init(&configchg, e));
+  for (int used : fds) {
+    close(used);
+  }
+
+  for (i = 0; i < 500 && pending; i++) {
+    ares_sleep_time(10);
+    ares_thread_mutex_lock(e->mutex);
+    pending = ares_llist_len(e->ev_updates) != 0;
+    ares_thread_mutex_unlock(e->mutex);
+  }
+  EXPECT_FALSE(pending);
+
+  /* Must not touch what the event thread already freed */
+  ares_event_configchg_destroy(configchg);
   ares_destroy(channel);
 }
 #  endif
