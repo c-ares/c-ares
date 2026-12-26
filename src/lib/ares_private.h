@@ -934,7 +934,7 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec);
  *  \param[in] query    Query the response answers.  Its cache key, derived
  *                      when the query was created, becomes the entry key; a
  *                      NULL key means caching is switched off.
- *  \param[in] dnsrec   Response to cache.  Duplicated internally; the caller
+ *  \param[in] dnsrec   Response to cache.  Copied internally; the caller
  *                      retains ownership.
  *  \return ARES_SUCCESS if cached, ARES_ENOTIMP if caching is off or the
  *          response is not cacheable, otherwise another status.

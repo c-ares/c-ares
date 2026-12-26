@@ -1234,11 +1234,6 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
       status =
         ares_buf_append_be16(buf, (unsigned short)ares_dns_rr_get_class(rr));
       ttl = ares_dns_rr_get_ttl(rr);
-      if (rr->parent->ttl_decrement > ttl) {
-        ttl = 0;
-      } else {
-        ttl -= rr->parent->ttl_decrement;
-      }
     }
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1481,8 +1476,26 @@ ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
                                    unsigned int       ttl_decrement)
 {
+  size_t sect;
+
   if (dnsrec == NULL) {
     return;
   }
-  dnsrec->ttl_decrement = ttl_decrement;
+
+  for (sect = ARES_SECTION_ANSWER; sect <= ARES_SECTION_ADDITIONAL; sect++) {
+    size_t i;
+    for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, (ares_dns_section_t)sect);
+         i++) {
+      ares_dns_rr_t *rr =
+        ares_dns_record_rr_get(dnsrec, (ares_dns_section_t)sect, i);
+      unsigned int ttl = ares_dns_rr_get_ttl(rr);
+
+      /* RFC 6891 6.1.3.  OPT carries EDNS metadata in TTL. */
+      if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_OPT) {
+        continue;
+      }
+
+      ares_dns_rr_set_ttl(rr, ttl > ttl_decrement ? ttl - ttl_decrement : 0);
+    }
+  }
 }
