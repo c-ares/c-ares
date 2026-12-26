@@ -250,9 +250,10 @@ int ares_init_options(ares_channel_t           **channelptr,
     return ARES_ENOTINITIALIZED; /* LCOV_EXCL_LINE: n/a on non-WinSock */
   }
 
+  *channelptr = NULL;
+
   channel = ares_malloc_zero(sizeof(*channel));
   if (!channel) {
-    *channelptr = NULL;
     return ARES_ENOMEM;
   }
 
