@@ -3073,7 +3073,7 @@ static void QcacheInsertTxt(ares_channel_t *channel, const ares_timeval_t *now,
             ares_dns_record_rr_add(&rr, resp, ARES_SECTION_ANSWER, name.c_str(),
                                    ARES_REC_TYPE_TXT, ARES_CLASS_IN, ttl));
   while (data_len > 0) {
-    size_t len = std::min(data_len, sizeof(data));
+    size_t len = data_len < sizeof(data) ? data_len : sizeof(data);
     ASSERT_EQ(ARES_SUCCESS,
               ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA, data, len));
     data_len -= len;
