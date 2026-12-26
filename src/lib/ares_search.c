@@ -344,8 +344,9 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
 
 done:
   /* RFC 7686 section 2: a search suffix or a HOSTALIASES entry can turn a
-   * name into a .onion name; never send those candidates.  A resolver library
-   * that does not resolve such names through Tor must answer NXDOMAIN. */
+   * name into a .onion name; never send those candidates.  Leave an empty
+   * list to the caller so ares_getaddrinfo() can still consult the hosts
+   * file. */
   for (i = 0; status == ARES_SUCCESS && i < ares_array_len(list);) {
     ares_bool_t is_onion = ARES_FALSE;
 
@@ -355,9 +356,6 @@ done:
     } else {
       i++;
     }
-  }
-  if (status == ARES_SUCCESS && ares_array_len(list) == 0) {
-    status = ARES_ENOTFOUND;
   }
 
   if (status == ARES_SUCCESS) {
@@ -433,6 +431,10 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
 
   status = ares_search_name_list(channel, name, &squery->names);
   if (status != ARES_SUCCESS) {
+    goto fail;
+  }
+  if (ares_array_len(squery->names) == 0) {
+    status = ARES_ENOTFOUND;
     goto fail;
   }
 
