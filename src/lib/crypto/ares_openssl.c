@@ -183,16 +183,12 @@ static ares_bool_t file_exists(const char *path, ares_bool_t is_directory)
 #    else
 #      error "Need stat() function for crypto subsystem with OpenSSL."
 #    endif
+  /* The file type is a field selected by S_IFMT, not independent bits: a
+   * socket (S_IFSOCK) has both the S_IFDIR and S_IFREG bits set */
   if (is_directory) {
-    if (st.st_mode & S_IFDIR) {
-      return ARES_TRUE;
-    }
-    return ARES_FALSE;
+    return ((st.st_mode & S_IFMT) == S_IFDIR) ? ARES_TRUE : ARES_FALSE;
   }
-  if (st.st_mode & S_IFREG) {
-    return ARES_TRUE;
-  }
-  return ARES_FALSE;
+  return ((st.st_mode & S_IFMT) == S_IFREG) ? ARES_TRUE : ARES_FALSE;
 }
 
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
