@@ -59,19 +59,16 @@ int ares_parse_a_reply(const unsigned char *abuf, int alen,
     *host = NULL;
   }
 
-  if (alen < 0) {
-    if (naddrttls) {
-      *naddrttls = 0;
-    }
-    return ARES_EBADRESP;
-  }
-
   if (naddrttls) {
     /* A negative requested count would wrap to SIZE_MAX. */
     if (*naddrttls > 0) {
       req_naddrttls = (size_t)*naddrttls;
     }
     *naddrttls = 0;
+  }
+
+  if (alen < 0) {
+    return ARES_EBADRESP;
   }
 
   memset(&ai, 0, sizeof(ai));
