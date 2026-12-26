@@ -1177,6 +1177,65 @@ TEST_F(LibraryTest, DNSMappingClassRoundTrip)
   EXPECT_FALSE(ares_dns_class_fromstr(&qclass, NULL));
 }
 
+// Both name lists are searched with bsearch(), so an entry out of order can't be
+// found.  Walk every value the library has a name for, rather than a copy of the
+// names, so that a new entry is always covered.
+TEST_F(LibraryTest, DNSMappingFromStrAllNames)
+{
+  auto lower = [](std::string str) {
+    for (char &c : str) {
+      if (c >= 'A' && c <= 'Z') {
+        c = (char)(c - 'A' + 'a');
+      }
+    }
+    return str;
+  };
+  size_t types   = 0;
+  size_t classes = 0;
+
+  for (int i = 0; i <= ARES_REC_TYPE_RAW_RR; i++) {
+    std::string name = ares_dns_rec_type_tostr((ares_dns_rec_type_t)i);
+    if (name == "UNKNOWN") {
+      continue;
+    }
+    types++;
+    for (const std::string &str : { name, lower(name) }) {
+      ares_dns_rec_type_t type = (ares_dns_rec_type_t)0;
+      EXPECT_TRUE(ares_dns_rec_type_fromstr(&type, str.c_str())) << str;
+      EXPECT_EQ(i, (int)type) << str;
+    }
+  }
+
+  for (int i = 0; i <= 65535; i++) {
+    std::string name = ares_dns_class_tostr((ares_dns_class_t)i);
+    if (name == "UNKNOWN") {
+      continue;
+    }
+    classes++;
+    for (const std::string &str : { name, lower(name) }) {
+      ares_dns_class_t qclass = (ares_dns_class_t)0;
+      EXPECT_TRUE(ares_dns_class_fromstr(&qclass, str.c_str())) << str;
+      EXPECT_EQ(i, (int)qclass) << str;
+    }
+  }
+
+  // The walk did find names to check
+  EXPECT_NE((size_t)0, types);
+  EXPECT_NE((size_t)0, classes);
+
+  // Near misses, and names sorting before the first and after the last entry
+  for (const char *name : { "", "0", "AA", "AAA", "AAAAA", "NSEC3PARA",
+                            "NSEC3PARAMS", "RAW", "RAW_RR ", "UR", "URIS",
+                            "ZZZ", "\xff" }) {
+    ares_dns_rec_type_t type   = ARES_REC_TYPE_MX;
+    ares_dns_class_t    qclass = ARES_CLASS_HESIOD;
+    EXPECT_FALSE(ares_dns_rec_type_fromstr(&type, name)) << name;
+    EXPECT_EQ(ARES_REC_TYPE_MX, type) << name;
+    EXPECT_FALSE(ares_dns_class_fromstr(&qclass, name)) << name;
+    EXPECT_EQ(ARES_CLASS_HESIOD, qclass) << name;
+  }
+}
+
 TEST_F(LibraryTest, DNSMappingURITargetIsString)
 {
   // RFC 7553 sections 4.4 and 4.5: the target of a URI record is a URI such
