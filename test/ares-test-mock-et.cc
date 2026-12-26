@@ -1412,6 +1412,19 @@ TEST_P(MockEventThreadTest, HostAlias) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+TEST_P(MockEventThreadTest, HostAliasOnionNotSent) {
+  EXPECT_CALL(server_, OnRequest("secret.onion", T_A)).Times(0);
+
+  TempFile aliases("secret secret.onion\n");
+  EnvValue with_env("HOSTALIASES", aliases.filename());
+
+  SearchResult result;
+  ares_search(channel_, "secret", C_IN, T_A, SearchCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
 TEST_P(MockEventThreadTest, HostAliasMissing) {
   DNSPacket yesfirst;
   yesfirst.set_response().set_aa()
