@@ -94,7 +94,7 @@ public:
     /* Deterministic: no search domains, short timeout, no query cache */
     opts.ndomains        = 0;
     optmask             |= ARES_OPT_DOMAINS;
-    opts.timeout          = (int)timeout_ms;
+    opts.timeout         = (int)timeout_ms;
     optmask             |= ARES_OPT_TIMEOUTMS;
     opts.tries           = 2;
     optmask             |= ARES_OPT_TRIES;
@@ -689,6 +689,8 @@ TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
   EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
+#  ifdef CARES_THREADS
+/* The event thread does not exist when threading is disabled */
 namespace {
 const char *DoTEvsysName(ares_evsys_t evsys)
 {
@@ -849,6 +851,7 @@ TEST_P(MockDoTEventThreadTest, Query)
 INSTANTIATE_TEST_SUITE_P(EventBackends, MockDoTEventThreadTest,
                          ::testing::ValuesIn(ares::test::evsys_families),
                          DoTPrintEvsysFamily);
+#  endif /* CARES_THREADS */
 
 /* Opt-in live tests against real public DoT resolvers.  DISABLED_ so they
  * never run (or flake) in CI -- they need outbound TCP/853 and the system
