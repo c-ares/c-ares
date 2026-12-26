@@ -2039,6 +2039,42 @@ public:
     ares_array_destroy(sysconfig.domains);
     return out;
   }
+
+  /* The DNS servers the library finds on the adapters of this machine.  The
+   * allocation number alloc_fail fails while it reads them, 0 for none. */
+  std::vector<std::string> Servers(int alloc_fail, ares_status_t *status)
+  {
+    std::vector<std::string> out;
+    ares_sysconfig_t         sysconfig;
+
+    memset(&sysconfig, 0, sizeof(sysconfig));
+    if (alloc_fail > 0) {
+      SetAllocFail(alloc_fail);
+    }
+    *status = ares_init_sysconfig_windows(channel_, &sysconfig);
+    ClearFails();
+
+    if (ares_llist_len(sysconfig.sconfig) > 0) {
+      std::string csv;
+      size_t      start = 0;
+      char       *str;
+
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_servers_update(channel_, sysconfig.sconfig, ARES_FALSE));
+      str = ares_get_servers_csv(channel_);
+      csv = std::string(str) + ",";
+      ares_free_string(str);
+      while (start < csv.size()) {
+        size_t end = csv.find(',', start);
+        out.push_back(csv.substr(start, end - start));
+        start = end + 1;
+      }
+    }
+
+    ares_llist_destroy(sysconfig.sconfig);
+    ares_array_destroy(sysconfig.domains);
+    return out;
+  }
 };
 
 TEST_F(SysConfigWindowsTest, SearchListString)
@@ -2098,6 +2134,31 @@ TEST_F(SysConfigWindowsTest, SearchListNotAString)
     registry.SetSearchList(types[i], list, sizeof(list));
     EXPECT_EQ("", SearchDomains());
   }
+}
+
+/* When there is no memory for a DNS server it is left out, or reading them
+ * fails.  Nothing that isn't one of the servers can come back. */
+TEST_F(SysConfigWindowsTest, ServersAllocFail)
+{
+  RegistryOverride               registry;
+  ares_status_t                  status;
+  const std::vector<std::string> all = Servers(0, &status);
+
+  EXPECT_EQ(ARES_SUCCESS, status);
+
+  for (int i = 1; i <= 64; i++) {
+    SCOPED_TRACE(i);
+    const std::vector<std::string> found = Servers(i, &status);
+
+    EXPECT_TRUE(status == ARES_SUCCESS || status == ARES_ENOMEM);
+    EXPECT_LE(found.size(), all.size());
+    for (const std::string &server : found) {
+      EXPECT_NE(all.end(), std::find(all.begin(), all.end(), server)) << server;
+    }
+  }
+
+  EXPECT_EQ(all, Servers(0, &status));
+  EXPECT_EQ(ARES_SUCCESS, status);
 }
 #  endif
 
