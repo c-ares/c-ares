@@ -43,6 +43,19 @@ static unsigned short generate_unique_qid(ares_channel_t *channel)
   return id;
 }
 
+/*! Is every query ID on the channel held by an outstanding query?
+ *
+ *  \param[in] channel  Initialized channel
+ *  \return ARES_TRUE if generate_unique_qid() would never return
+ */
+static ares_bool_t qids_exhausted(const ares_channel_t *channel)
+{
+  /* RFC 1035 section 4.1.1 gives the query ID 16 bits. */
+  return (ares_htable_szvp_num_keys(channel->queries_by_qid) >= 65536)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
 /* https://datatracker.ietf.org/doc/html/draft-vixie-dnsext-dns0x20-00 */
 static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
                                         ares_dns_record_t *dnsrec)
@@ -123,7 +136,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   ares_query_t      *query;
   ares_timeval_t     now;
   ares_status_t      status;
-  unsigned short     id          = generate_unique_qid(channel);
+  unsigned short     id;
   ares_dns_record_t *dnsrec_resp = NULL;
   char              *qcache_key  = NULL;
 
@@ -183,8 +196,18 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
        * failure, all result in termination */
       ares_free(qcache_key);
       /* The cached record carries the ID of the original response; report
-       * this request's unique ID instead, as the network path does. */
+       * this request's unique ID instead, as the network path does.
+       *
+       * A cache hit is still answered when every ID is held by an outstanding
+       * query; with that many in flight, many can be served from the cache.
+       * It then gets a random ID that some outstanding query also holds.
+       * That is harmless: a cache hit never enters queries_by_qid, so no
+       * answer or cancellation can be matched to it, and the record and *qid
+       * carry the same ID, which is all ares_getaddrinfo()'s
+       * terminate_retries() relies on to find its sibling query. */
       if (dnsrec_resp != NULL) {
+        id = qids_exhausted(channel) ? ares_generate_new_id(channel->rand_state)
+                                     : generate_unique_qid(channel);
         ares_dns_record_set_id(dnsrec_resp, id);
         if (qid) {
           *qid = id;
@@ -195,6 +218,15 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
       return status;
     }
   }
+
+  /* RFC 1035 section 4.1.1 gives the query ID 16 bits.  Once every ID is held
+   * by an outstanding query, generate_unique_qid() would never return. */
+  if (qids_exhausted(channel)) {
+    ares_free(qcache_key);
+    callback(arg, ARES_ENOMEM, 0, NULL);
+    return ARES_ENOMEM;
+  }
+  id = generate_unique_qid(channel);
 
   /* Allocate space for query and allocated fields. */
   query = ares_malloc(sizeof(ares_query_t));

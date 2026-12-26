@@ -54,6 +54,11 @@ extern "C" {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#  include <sys/utime.h>
+#else
+#  include <utime.h>
+#endif
 
 #include <functional>
 #include <sstream>
@@ -1356,6 +1361,21 @@ TransientFile::TransientFile(const std::string& filename,
 
 TransientFile::~TransientFile() {
   unlink(filename_.c_str());
+}
+
+int SetFileMtime(const char *filename, time_t mtime)
+{
+#ifdef _WIN32
+  struct _utimbuf tb;
+  tb.actime  = mtime;
+  tb.modtime = mtime;
+  return _utime(filename, &tb);
+#else
+  struct utimbuf tb;
+  tb.actime  = mtime;
+  tb.modtime = mtime;
+  return utime(filename, &tb);
+#endif
 }
 
 std::string TempNam(const char *dir, const char *prefix) {

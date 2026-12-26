@@ -295,6 +295,10 @@ struct ares_channeldata {
 
   struct ares_socket_functions_ex     sock_funcs;
   void                               *sock_func_cb_data;
+  /*! Descriptors currently open through sock_funcs.  A descriptor stays
+   *  counted after its connection is unlinked until its close notification
+   *  has been delivered and the descriptor is closed. */
+  size_t                              sock_open_count;
   const struct ares_socket_functions *legacy_sock_funcs;
   void                               *legacy_sock_funcs_cb_data;
 
@@ -393,6 +397,11 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
  */
 ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
                                   ares_server_t *server);
+
+/*! Count unescaped label-separator dots in a presentation-format domain name
+ *  (RFC 1035 section 5.1) and optionally report whether it ends in an unescaped
+ *  trailing root '.'. */
+size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute);
 
 /*! Count the number of labels (dots+1) in a domain */
 size_t ares_name_label_cnt(const char *name);

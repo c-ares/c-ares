@@ -46,6 +46,7 @@ OPTION (CARES_COVERAGE      "Build for code coverage"                           
 OPTION (CARES_WERROR        "Treat compiler warnings on the c-ares library as errors"               OFF)
 OPTION (CARES_BRANCH_PROTECTION "Enable CET / PAC and BTI for the library on x86-64 and arm64 Linux" ON)
 OPTION (CARES_FORTIFY_SOURCE "Enable _FORTIFY_SOURCE for the library in optimized builds on Linux" ON)
+OPTION (CARES_RELRO         "Link the shared library with full RELRO on Linux"                      ON)
 OPTION (CARES_STACK_PROTECTOR "Enable strong stack protection for the library on Linux"             ON)
 OPTION (CARES_AUTO_VAR_INIT "Zero uninitialized local variables in the library on Linux"            ON)
 SET    (CARES_RANDOM_FILE "/dev/urandom" CACHE STRING "Suitable File / Device Path for entropy, such as /dev/urandom")
