@@ -4487,7 +4487,11 @@ TEST_F(LibraryTest, GetAddrInfoFilesOnlyAndEmptyLookupsNotFound)
 
 TEST_F(LibraryTest, FileLookupOOMPropagates)
 {
-  TempFile                   hostsfile("192.0.2.1 present.example alias1\n");
+  TempFile hostsfile("192.0.2.1 present.example alias1\n");
+  /* Backdate the hosts file so ares_hosts_expired()'s same-second re-parse
+   * check does not invalidate the cache after the warm-up lookup. */
+  ASSERT_EQ(0, SetFileMtime(hostsfile.filename(), time(NULL) - 10));
+
   struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
   hints.ai_family                  = AF_INET;
   hints.ai_flags                   = ARES_AI_CANONNAME;
@@ -4513,8 +4517,8 @@ TEST_F(LibraryTest, FileLookupOOMPropagates)
 
     /* OOM during localhost file/fallback lookup must report ARES_ENOMEM, not
      * ARES_ECONNREFUSED. */
-    bool lh_ok = false;
-    for (int ii = 1; ii <= 64 && !lh_ok; ii++) {
+    int lh_ok_at = 0;
+    for (int ii = 1; ii <= 64 && lh_ok_at == 0; ii++) {
       AddrInfoResult lh_res = {};
       ClearFails();
       SetAllocFail(ii);
@@ -4523,17 +4527,22 @@ TEST_F(LibraryTest, FileLookupOOMPropagates)
       ClearFails();
       EXPECT_TRUE(lh_res.done_);
       if (lh_res.status_ == ARES_SUCCESS) {
-        lh_ok = true;
+        lh_ok_at = ii;
       } else {
         EXPECT_EQ(ARES_ENOMEM, lh_res.status_) << "localhost alloc #" << ii;
       }
     }
-    EXPECT_TRUE(lh_ok);
+    if (verbose) {
+      std::cerr << "localhost first succeeded at alloc #" << lh_ok_at
+                << std::endl;
+    }
+    EXPECT_GT(lh_ok_at, 1);
+    EXPECT_LT(lh_ok_at, 40);
 
     /* Reverse hosts-file lookup OOM in ares_getnameinfo() must propagate
      * ARES_ENOMEM instead of degrading to a numeric IP via ARES_ENOTFOUND. */
-    bool ni_ok = false;
-    for (int ii = 1; ii <= 64 && !ni_ok; ii++) {
+    int ni_ok_at = 0;
+    for (int ii = 1; ii <= 64 && ni_ok_at == 0; ii++) {
       NameInfoResult ni_res = {};
       ClearFails();
       SetAllocFail(ii);
@@ -4544,12 +4553,17 @@ TEST_F(LibraryTest, FileLookupOOMPropagates)
       if (ni_res.status_ == ARES_SUCCESS) {
         EXPECT_EQ("present.example", ni_res.node_)
           << "getnameinfo alloc #" << ii;
-        ni_ok = true;
+        ni_ok_at = ii;
       } else {
         EXPECT_EQ(ARES_ENOMEM, ni_res.status_) << "getnameinfo alloc #" << ii;
       }
     }
-    EXPECT_TRUE(ni_ok);
+    if (verbose) {
+      std::cerr << "getnameinfo first succeeded at alloc #" << ni_ok_at
+                << std::endl;
+    }
+    EXPECT_GT(ni_ok_at, 1);
+    EXPECT_LT(ni_ok_at, 40);
 
     ares_destroy(ch);
   }
@@ -4567,8 +4581,8 @@ TEST_F(LibraryTest, FileLookupOOMPropagates)
     /* On a "fb" channel with no DNS servers, an OOM while converting a matched
      * hosts entry must fail with ARES_ENOMEM rather than falling through to
      * DNS ('b' -> ARES_ENOSERVER). */
-    bool fb_ok = false;
-    for (int ii = 1; ii <= 64 && !fb_ok; ii++) {
+    int fb_ok_at = 0;
+    for (int ii = 1; ii <= 64 && fb_ok_at == 0; ii++) {
       AddrInfoResult fb_res = {};
       ClearFails();
       SetAllocFail(ii);
@@ -4577,18 +4591,23 @@ TEST_F(LibraryTest, FileLookupOOMPropagates)
       ClearFails();
       EXPECT_TRUE(fb_res.done_);
       if (fb_res.status_ == ARES_SUCCESS) {
-        fb_ok = true;
+        fb_ok_at = ii;
       } else {
         EXPECT_EQ(ARES_ENOMEM, fb_res.status_)
           << "fb getaddrinfo alloc #" << ii;
       }
     }
-    EXPECT_TRUE(fb_ok);
+    if (verbose) {
+      std::cerr << "fb getaddrinfo first succeeded at alloc #" << fb_ok_at
+                << std::endl;
+    }
+    EXPECT_GT(fb_ok_at, 1);
+    EXPECT_LT(fb_ok_at, 40);
 
     /* Reverse hosts-file lookup OOM in ares_gethostbyaddr() must propagate
      * ARES_ENOMEM instead of falling through to DNS. */
-    bool h_ok = false;
-    for (int ii = 1; ii <= 64 && !h_ok; ii++) {
+    int h_ok_at = 0;
+    for (int ii = 1; ii <= 64 && h_ok_at == 0; ii++) {
       HostResult h_res;
       ClearFails();
       SetAllocFail(ii);
@@ -4597,13 +4616,18 @@ TEST_F(LibraryTest, FileLookupOOMPropagates)
       ClearFails();
       EXPECT_TRUE(h_res.done_);
       if (h_res.status_ == ARES_SUCCESS) {
-        h_ok = true;
+        h_ok_at = ii;
       } else {
         EXPECT_EQ(ARES_ENOMEM, h_res.status_)
           << "fb gethostbyaddr alloc #" << ii;
       }
     }
-    EXPECT_TRUE(h_ok);
+    if (verbose) {
+      std::cerr << "fb gethostbyaddr first succeeded at alloc #" << h_ok_at
+                << std::endl;
+    }
+    EXPECT_GT(h_ok_at, 1);
+    EXPECT_LT(h_ok_at, 40);
 
     ares_destroy(ch);
   }
