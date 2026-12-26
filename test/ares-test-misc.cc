@@ -1018,6 +1018,63 @@ TEST_F(LibraryTest, ExpandEmptyStringAllocFail)
   EXPECT_EQ(0, len);
 }
 
+TEST_F(LibraryTest, ExpandInvalidArgsClearOutputs)
+{
+  byte  data   = 0;
+  char *name   = reinterpret_cast<char *>(0x1);
+  long  enclen = 99;
+  EXPECT_EQ(ARES_EBADNAME, ares_expand_name(&data, &data, 0, &name, &enclen));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, enclen);
+
+  unsigned char *s   = reinterpret_cast<unsigned char *>(0x1);
+  long           len = 99;
+  EXPECT_EQ(ARES_EBADRESP, ares_expand_string(&data, &data, 0, &s, &len));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_EQ(0, len);
+
+  /* encoded at the end of abuf, as when walking a truncated reply */
+  const byte reply[] = { 0x01, 'a' };
+  name               = reinterpret_cast<char *>(0x1);
+  enclen             = 99;
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_expand_name(reply + sizeof(reply), reply, (int)sizeof(reply),
+                             &name, &enclen));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, enclen);
+
+  s   = reinterpret_cast<unsigned char *>(0x1);
+  len = 99;
+  EXPECT_EQ(ARES_EBADSTR, ares_expand_string(reply + sizeof(reply), reply,
+                                             (int)sizeof(reply), &s, &len));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_EQ(0, len);
+}
+
+TEST_F(LibraryTest, DnsParseWriteInvalidArgsClearOutputs)
+{
+  byte               data = 0;
+
+  ares_dns_record_t *rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(&data, 0, 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  std::vector<byte> big(65536);
+  rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(big.data(), big.size(), 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(nullptr, 1, 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  unsigned char *wire     = reinterpret_cast<unsigned char *>(0x1);
+  size_t         wire_len = 99;
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(nullptr, &wire, &wire_len));
+  EXPECT_EQ(nullptr, wire);
+  EXPECT_EQ(0, wire_len);
+}
+
 TEST_F(LibraryTest, DNSMapping) {
   ares_dns_rec_type_t types[] = {
     ARES_REC_TYPE_A,
