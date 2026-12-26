@@ -3052,6 +3052,114 @@ TEST_F(LibraryTest, QcacheKeyEscapedTrailingDot)
   EXPECT_NE(CalcSingleQueryCacheKey("\\."), CalcSingleQueryCacheKey("."));
 }
 
+/* Cache a response for name holding data_len bytes of TXT data */
+static void QcacheInsertTxt(ares_channel_t *channel, const ares_timeval_t *now,
+                            const std::string &name, size_t data_len,
+                            unsigned int ttl)
+{
+  static const unsigned char data[255] = { 0 };
+  ares_dns_record_t         *resp      = nullptr;
+  ares_dns_rr_t             *rr        = nullptr;
+  std::string                key       = name;
+  ares_query_t               query;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&resp, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(resp, name.c_str(), ARES_REC_TYPE_TXT,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, resp, ARES_SECTION_ANSWER, name.c_str(),
+                                   ARES_REC_TYPE_TXT, ARES_CLASS_IN, ttl));
+  while (data_len > 0) {
+    size_t len = data_len < sizeof(data) ? data_len : sizeof(data);
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA, data, len));
+    data_len -= len;
+  }
+
+  memset(&query, 0, sizeof(query));
+  query.qcache_key = &key[0];
+  EXPECT_EQ(ARES_SUCCESS, ares_qcache_insert(channel, now, &query, resp));
+  ares_dns_record_destroy(resp);
+}
+
+static bool QcacheHas(ares_channel_t *channel, const ares_timeval_t *now,
+                      const std::string &name)
+{
+  ares_dns_record_t *resp = nullptr;
+  ares_status_t      status =
+    ares_qcache_fetch(channel, now, name.c_str(), &resp);
+
+  EXPECT_EQ(status == ARES_SUCCESS, resp != nullptr);
+  ares_dns_record_destroy(resp);
+  return status == ARES_SUCCESS;
+}
+
+/* The cache must not grow without limit while entries are still fresh.  When
+ * it is full, the entries closest to expiring make room for new ones. */
+TEST_F(LibraryTest, QcacheMemoryLimit)
+{
+  const size_t        data_len = 60000;
+  const size_t        cnt      = 300;
+  const size_t        limit    = 8 * 1024 * 1024;
+  size_t              hits     = 0;
+  bool                found    = false;
+  ares_channel_t     *channel  = nullptr;
+  ares_timeval_t      now      = { 1000, 0 };
+  struct ares_options opts;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.qcache_max_ttl = 3600;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_QUERY_CACHE));
+
+  /* The oldest entry lives longest, so age alone must not pick the victim */
+  QcacheInsertTxt(channel, &now, "longest.example.com", data_len, 3600);
+  for (size_t i = 0; i < cnt; i++) {
+    QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
+                    (unsigned int)(100 + i));
+  }
+
+  EXPECT_TRUE(QcacheHas(channel, &now, "longest.example.com"));
+  for (size_t i = 0; i < cnt; i++) {
+    bool hit = QcacheHas(channel, &now, std::to_string(i) + ".example.com");
+    /* Everything expiring after the first survivor must have survived too */
+    EXPECT_TRUE(hit || !found) << i;
+    found = found || hit;
+    hits += hit ? 1 : 0;
+  }
+  EXPECT_LE((hits + 1) * data_len, limit);
+  /* ... and the room there is must be used */
+  EXPECT_GT((hits + 2) * (data_len + 1024), limit);
+
+  /* A new entry is cached even if it is the next one to expire */
+  QcacheInsertTxt(channel, &now, "short.example.com", data_len, 1);
+  EXPECT_TRUE(QcacheHas(channel, &now, "short.example.com"));
+
+  /* Replacing an entry over and over must not use up any room */
+  for (size_t i = 0; i < cnt; i++) {
+    QcacheInsertTxt(channel, &now, "short.example.com", data_len, 1);
+  }
+  EXPECT_TRUE(QcacheHas(channel, &now, "longest.example.com"));
+  EXPECT_TRUE(QcacheHas(channel, &now, std::to_string(cnt - 1) + ".example.com"));
+
+  /* Expired and flushed entries give their room back */
+  now.sec += 3600;
+  EXPECT_FALSE(QcacheHas(channel, &now, "longest.example.com"));
+  QcacheInsertTxt(channel, &now, "first.example.com", data_len, 1);
+  ares_qcache_flush(channel->qcache);
+  QcacheInsertTxt(channel, &now, "first.example.com", data_len, 1);
+  for (size_t i = 0; i < limit / (data_len + 1024) - 1; i++) {
+    QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
+                    100);
+  }
+  EXPECT_TRUE(QcacheHas(channel, &now, "first.example.com"));
+
+  ares_destroy(channel);
+}
+
 #if !defined(_WIN32) && defined(HAVE_UNISTD_H)
 /* A child created by fork() holds a copy of the parent's random byte cache,
  * exactly like a process restored from a snapshot.  Without a reinit, both
