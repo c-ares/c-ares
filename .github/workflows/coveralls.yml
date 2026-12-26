@@ -19,12 +19,14 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y lcov libgmock-dev ninja-build
+          sudo apt-get install -y lcov libgmock-dev ninja-build libssl-dev
       - name: Build
         run: |
           mkdir build
           cd build
-          cmake -DCMAKE_BUILD_TYPE=DEBUG -DCARES_BUILD_CONTAINER_TESTS=ON -DCARES_COVERAGE=ON -DCARES_BUILD_TOOLS=OFF -G Ninja ..
+          # Crypto on so the DoT code (OpenSSL backend and the TLS connection
+          # paths) is measured; ubuntu-22.04 ships OpenSSL 3.0
+          cmake -DCMAKE_BUILD_TYPE=DEBUG -DCARES_BUILD_CONTAINER_TESTS=ON -DCARES_COVERAGE=ON -DCARES_BUILD_TOOLS=OFF -DCARES_CRYPTO=ON -G Ninja ..
           ninja
       - name: Test
         shell: bash
