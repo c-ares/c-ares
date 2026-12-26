@@ -61,7 +61,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
 	ares_sysconfig_pase.c
-	ares_sysconfig_win.c
 	ares_update_servers.c
 	dsa/ares_array.c
 	dsa/ares_htable.c

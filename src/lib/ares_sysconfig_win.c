@@ -329,12 +329,8 @@ static ares_bool_t get_DNS_Windows(char **outptr)
   int                            trying    = IPAA_MAX_TRIES;
   ULONG                          res;
 
-  /* The capacity of addresses, in elements. */
-  size_t                         addressesSize;
-  /* The number of elements in addresses. */
-  size_t                         addressesIndex = 0;
-  /* The addresses we will sort. */
-  Address                       *addresses;
+  /* The addresses we will sort.  Type is Address. */
+  ares_array_t                  *addresses;
 
   union {
     struct sockaddr     *sa;
@@ -349,13 +345,8 @@ static ares_bool_t get_DNS_Windows(char **outptr)
     return ARES_FALSE;
   }
 
-  /* Start with enough room for a few DNS server addresses and we'll grow it
-   * as we encounter more.
-   */
-  addressesSize = 4;
-  addresses     = (Address *)ares_malloc_array(addressesSize, sizeof(Address));
+  addresses = ares_array_create(sizeof(Address), NULL);
   if (addresses == NULL) {
-    /* We need room for at least some addresses to function. */
     ares_free(ipaa);
     return ARES_FALSE;
   }
@@ -397,7 +388,8 @@ static ares_bool_t get_DNS_Windows(char **outptr)
      */
     for (ipaDNSAddr = ipaaEntry->FirstDnsServerAddress; ipaDNSAddr != NULL;
          ipaDNSAddr = ipaDNSAddr->Next) {
-      char ipaddr[INET6_ADDRSTRLEN] = "";
+      Address *address                  = NULL;
+      char     ipaddr[INET6_ADDRSTRLEN] = "";
 
       namesrvr.sa = ipaDNSAddr->Address.lpSockaddr;
 
@@ -407,16 +399,15 @@ static ares_bool_t get_DNS_Windows(char **outptr)
           continue;
         }
 
-        /* Allocate room for another address, if necessary, else skip. */
-        if (addressesIndex == addressesSize) {
-          const size_t    newSize = addressesSize + 4;
-          Address * const newMem =
-            (Address *)ares_realloc_array(addresses, newSize, sizeof(Address));
-          if (newMem == NULL) {
-            continue;
-          }
-          addresses     = newMem;
-          addressesSize = newSize;
+        if (!ares_inet_ntop(AF_INET, &namesrvr.sa4->sin_addr, ipaddr,
+                            sizeof(ipaddr))) {
+          continue;
+        }
+
+        /* Skip the address if there is no memory for it. */
+        if (ares_array_insert_last((void **)&address, addresses) !=
+            ARES_SUCCESS) {
+          continue;
         }
 
 #  if defined(HAVE_GETBESTROUTE2) && !defined(__WATCOMC__)
@@ -428,24 +419,18 @@ static ares_bool_t get_DNS_Windows(char **outptr)
          * Windows SDK with OpenWatcom in the future, though this may be fixed
          * in OpenWatcom 2.0.
          */
-        addresses[addressesIndex].metric = getBestRouteMetric(
+        address->metric = getBestRouteMetric(
           &ipaaEntry->Luid, (SOCKADDR_INET *)((void *)(namesrvr.sa)),
           ipaaEntry->Ipv4Metric);
 #  else
-        addresses[addressesIndex].metric = (ULONG)-1;
+        address->metric = (ULONG)-1;
 #  endif
 
         /* Record insertion index to make qsort stable */
-        addresses[addressesIndex].orig_idx = addressesIndex;
+        address->orig_idx = ares_array_len(addresses) - 1;
 
-        if (!ares_inet_ntop(AF_INET, &namesrvr.sa4->sin_addr, ipaddr,
-                            sizeof(ipaddr))) {
-          continue;
-        }
-        snprintf(addresses[addressesIndex].text,
-                 sizeof(addresses[addressesIndex].text), "[%s]:%u", ipaddr,
+        snprintf(address->text, sizeof(address->text), "[%s]:%u", ipaddr,
                  ntohs(namesrvr.sa4->sin_port));
-        ++addressesIndex;
       } else if (namesrvr.sa->sa_family == AF_INET6) {
         unsigned int     ll_scope = 0;
         struct ares_addr addr;
@@ -455,16 +440,15 @@ static ares_bool_t get_DNS_Windows(char **outptr)
           continue;
         }
 
-        /* Allocate room for another address, if necessary, else skip. */
-        if (addressesIndex == addressesSize) {
-          const size_t    newSize = addressesSize + 4;
-          Address * const newMem =
-            (Address *)ares_realloc_array(addresses, newSize, sizeof(Address));
-          if (newMem == NULL) {
-            continue;
-          }
-          addresses     = newMem;
-          addressesSize = newSize;
+        if (!ares_inet_ntop(AF_INET6, &namesrvr.sa6->sin6_addr, ipaddr,
+                            sizeof(ipaddr))) {
+          continue;
+        }
+
+        /* Skip the address if there is no memory for it. */
+        if (ares_array_insert_last((void **)&address, addresses) !=
+            ARES_SUCCESS) {
+          continue;
         }
 
         /* See if its link-local */
@@ -476,31 +460,23 @@ static ares_bool_t get_DNS_Windows(char **outptr)
         }
 
 #  if defined(HAVE_GETBESTROUTE2) && !defined(__WATCOMC__)
-        addresses[addressesIndex].metric = getBestRouteMetric(
+        address->metric = getBestRouteMetric(
           &ipaaEntry->Luid, (SOCKADDR_INET *)((void *)(namesrvr.sa)),
           ipaaEntry->Ipv6Metric);
 #  else
-        addresses[addressesIndex].metric = (ULONG)-1;
+        address->metric = (ULONG)-1;
 #  endif
 
         /* Record insertion index to make qsort stable */
-        addresses[addressesIndex].orig_idx = addressesIndex;
-
-        if (!ares_inet_ntop(AF_INET6, &namesrvr.sa6->sin6_addr, ipaddr,
-                            sizeof(ipaddr))) {
-          continue;
-        }
+        address->orig_idx = ares_array_len(addresses) - 1;
 
         if (ll_scope) {
-          snprintf(addresses[addressesIndex].text,
-                   sizeof(addresses[addressesIndex].text), "[%s]:%u%%%u",
-                   ipaddr, ntohs(namesrvr.sa6->sin6_port), ll_scope);
+          snprintf(address->text, sizeof(address->text), "[%s]:%u%%%u", ipaddr,
+                   ntohs(namesrvr.sa6->sin6_port), ll_scope);
         } else {
-          snprintf(addresses[addressesIndex].text,
-                   sizeof(addresses[addressesIndex].text), "[%s]:%u", ipaddr,
+          snprintf(address->text, sizeof(address->text), "[%s]:%u", ipaddr,
                    ntohs(namesrvr.sa6->sin6_port));
         }
-        ++addressesIndex;
       } else {
         /* Skip non-IPv4/IPv6 addresses completely. */
         continue;
@@ -510,25 +486,27 @@ static ares_bool_t get_DNS_Windows(char **outptr)
 
   /* Sort all of the textual addresses by their metric (and original index if
    * metrics are equal). */
-  qsort(addresses, addressesIndex, sizeof(*addresses), compareAddresses);
+  ares_array_sort(addresses, compareAddresses);
 
   /* Join them all into a single string, removing duplicates. */
   {
     size_t      i;
     ares_buf_t *buf = ares_buf_create();
 
-    for (i = 0; buf != NULL && i < addressesIndex; ++i) {
-      size_t j;
+    for (i = 0; buf != NULL && i < ares_array_len(addresses); ++i) {
+      const Address *address = ares_array_at_const(addresses, i);
+      size_t         j;
       /* Look for this address text appearing previously in the results. */
       for (j = 0; j < i; ++j) {
-        if (strcmp(addresses[j].text, addresses[i].text) == 0) {
+        const Address *prev = ares_array_at_const(addresses, j);
+        if (ares_streq(prev->text, address->text)) {
           break;
         }
       }
       /* Iff we didn't emit this address already, emit it now. */
       if (j == i) {
         /* Add that to buf (if we can). */
-        if (sysconfig_commajoin(buf, addresses[i].text) != ARES_SUCCESS) {
+        if (sysconfig_commajoin(buf, address->text) != ARES_SUCCESS) {
           ares_buf_destroy(buf);
           buf = NULL;
           break;
@@ -545,7 +523,7 @@ static ares_bool_t get_DNS_Windows(char **outptr)
   }
 
 done:
-  ares_free(addresses);
+  ares_array_destroy(addresses);
 
   if (ipaa) {
     ares_free(ipaa);
