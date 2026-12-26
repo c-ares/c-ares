@@ -6232,6 +6232,53 @@ TEST_F(LibraryTest, ReconfigureInRecvDropsBufferedAnswer) {
   ares_destroy(chan);
 }
 
+// A UDP datagram that does not carry the id of a query in flight on the
+// connection it arrived on is dropped without being parsed, however expensive
+// its records would be.  The query is still answered by a later reply.
+TEST_F(LibraryTest, UDPReplyWithUnknownQueryIdNotParsed)
+{
+  ares_channel_t   *chan = nullptr;
+  FakeSockData      data;
+  unsigned short    qid = 0;
+  const std::string txt(201, 'x');
+  DNSPacket         reply;
+  std::vector<byte> bytes;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  ares_query_dnsrec(chan, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_TXT,
+                    FakeSockQueryCallback, &data, &qid);
+
+  reply.set_response()
+    .set_aa()
+    .set_qid(qid ^ 1)
+    .add_question(new DNSQuestion("www.example.com", T_TXT))
+    .add_answer(new DNSTxtRR("www.example.com", 100, { txt }));
+  bytes = reply.data();
+  ASSERT_LE(bytes.size(), sizeof(data.query));
+  memcpy(data.query, bytes.data(), bytes.size());
+  data.query_len   = bytes.size();
+  data.recv_answer = true;
+
+  /* Parsing the TXT record would copy its string and add a NUL terminator */
+  SetAllocSizeFail(txt.size() + 1);
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_FALSE(data.recv_answer);
+  EXPECT_TRUE(AllocSizeFailPending(txt.size() + 1));
+  EXPECT_FALSE(data.done);
+  ClearFails();
+
+  /* The same message with the right id is accepted, on the same connection */
+  data.query[0]    = (unsigned char)(qid >> 8);
+  data.query[1]    = (unsigned char)(qid & 0xff);
+  data.recv_answer = true;
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_SUCCESS, data.status);
+
+  ares_destroy(chan);
+}
+
 // A read pass that delivers an answer and then reports ECONNREFUSED on the
 // same connection must apply the deferred error after the answer callback
 // runs: the connection is closed and the other query is resent.  Before the

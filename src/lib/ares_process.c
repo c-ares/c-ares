@@ -842,6 +842,73 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
   return status;
 }
 
+/* Whether another UDP connection of this server may be retired for surplus
+ * datagrams.  Retired connections stay open until their queries finish, so
+ * without a limit someone who sprays forged datagrams could make us hold one
+ * socket per query in flight. */
+static ares_bool_t ares_udp_can_retire(const ares_server_t *server)
+{
+  ares_llist_node_t *node;
+  size_t             retired = 0;
+
+  for (node = ares_llist_node_first(server->connections); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_conn_t *conn = ares_llist_node_val(node);
+
+    if (conn->flags & ARES_CONN_FLAG_TCP ||
+        !(conn->flags & ARES_CONN_FLAG_NONEW)) {
+      continue;
+    }
+
+    retired++;
+    if (retired >= ARES_MAX_RETIRED_UDP_CONNS) {
+      return ARES_FALSE;
+    }
+  }
+
+  return ARES_TRUE;
+}
+
+/* A server sends one answer per query, so more datagrams than queries means
+ * some are forged, or duplicated by the network.  Retire the connection so
+ * new queries use another source port; queries waiting on it are not
+ * disturbed (RFC 5452 section 9.3 would even allow re-issuing them via TCP).
+ * Late answers to cancelled queries can't trigger this, as those queries were
+ * counted when sent.  Empty datagrams are never an honest answer, so count
+ * them too.  If too many retired connections are still draining, keep using
+ * this one. */
+static void udp_count_datagram(ares_conn_t *conn)
+{
+  conn->total_udp_received++;
+  if (conn->total_udp_received > conn->total_queries &&
+      ares_udp_can_retire(conn->server)) {
+    conn->flags |= ARES_CONN_FLAG_NONEW;
+  }
+}
+
+/* Check whether the next message in the connection's buffer, a UDP datagram of
+ * msg_len bytes, carries the query id of a query in flight on this connection.
+ * Leaves the read position as it was. */
+static ares_bool_t udp_query_id_matches(ares_conn_t *conn, size_t msg_len)
+{
+  const ares_channel_t *channel = conn->server->channel;
+  const ares_query_t   *query;
+  unsigned short        id = 0;
+
+  /* Too short to hold an id, and what follows is the next datagram */
+  if (msg_len < sizeof(id)) {
+    return ARES_FALSE;
+  }
+
+  ares_buf_tag(conn->in_buf);
+  /* Can't fail, the whole message is buffered */
+  ares_buf_fetch_be16(conn->in_buf, &id);
+  ares_buf_tag_rollback(conn->in_buf);
+
+  query = ares_htable_szvp_get_direct(channel->queries_by_qid, id);
+  return query != NULL && query->conn == conn ? ARES_TRUE : ARES_FALSE;
+}
+
 static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
 {
   ares_status_t   status;
@@ -877,6 +944,19 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
        * as above, this is not an error. */
       status = ARES_SUCCESS;
       break;
+    }
+
+    /* Drop a UDP datagram unparsed unless it has the id of a query it could
+     * answer (RFC 5452 section 9.1); process_answer() still makes all of its
+     * own checks.  Over TCP, a message that does not parse means the server is
+     * failing. */
+    if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+      udp_count_datagram(conn);
+      if (!udp_query_id_matches(conn, dns_len)) {
+        ares_buf_consume(conn->in_buf, dns_len);
+        ares_buf_tag_clear(conn->in_buf);
+        continue;
+      }
     }
 
     /* The whole response is buffered.  Move the tag past the 2 byte length
@@ -1139,33 +1219,6 @@ done:
   return status;
 }
 
-/* Whether another UDP connection of this server may be retired for surplus
- * datagrams.  Retired connections stay open until their queries finish, so
- * without a limit someone who sprays forged datagrams could make us hold one
- * socket per query in flight. */
-static ares_bool_t ares_udp_can_retire(const ares_server_t *server)
-{
-  ares_llist_node_t *node;
-  size_t             retired = 0;
-
-  for (node = ares_llist_node_first(server->connections); node != NULL;
-       node = ares_llist_node_next(node)) {
-    const ares_conn_t *conn = ares_llist_node_val(node);
-
-    if (conn->flags & ARES_CONN_FLAG_TCP ||
-        !(conn->flags & ARES_CONN_FLAG_NONEW)) {
-      continue;
-    }
-
-    retired++;
-    if (retired >= ARES_MAX_RETIRED_UDP_CONNS) {
-      return ARES_FALSE;
-    }
-  }
-
-  return ARES_TRUE;
-}
-
 /* Handle an answer from a server. This must NEVER cleanup the
  * server connection! Return something other than ARES_SUCCESS to cause
  * the connection to be terminated after this call. */
@@ -1183,23 +1236,8 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_status_t      status;
   ares_bool_t        is_cached = ARES_FALSE;
 
-  /* A server sends one answer per query, so more datagrams than queries means
-   * some are forged, or duplicated by the network.  Retire the connection so
-   * new queries use another source port; queries waiting on it are not
-   * disturbed (RFC 5452 section 9.3 would even allow re-issuing them via TCP).
-   * Late answers to cancelled queries can't trigger this, as those queries were
-   * counted when sent.  Empty datagrams are never an honest answer, so count
-   * them too, before they are dropped below.  If too many retired connections
-   * are still draining, keep using this one. */
-  if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-    conn->total_udp_received++;
-    if (conn->total_udp_received > conn->total_queries &&
-        ares_udp_can_retire(server)) {
-      conn->flags |= ARES_CONN_FLAG_NONEW;
-    }
-  }
-
-  /* UDP can have 0-byte messages, drop them to the ground */
+  /* A TCP frame can have a length of 0, drop it to the ground.  An empty UDP
+   * datagram was already dropped by the caller. */
   if (alen == 0) {
     return ARES_SUCCESS;
   }
