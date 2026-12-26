@@ -810,7 +810,8 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   hquery->remaining_lookups = hquery->lookups;
 
   /* Start performing lookups according to channel->lookups. */
-  next_lookup(hquery, ARES_ECONNREFUSED /* initial error code */);
+  next_lookup(hquery, ares_array_len(hquery->names) == 0 ? ARES_ENOTFOUND
+                                                         : ARES_ECONNREFUSED);
 }
 
 void ares_getaddrinfo(ares_channel_t *channel, const char *name,
