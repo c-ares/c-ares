@@ -531,22 +531,50 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t         *channel,
     }
   }
 
-  if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
-    /* Make sure we duplicate first then replace so even if there is
-     * ARES_ENOMEM, the channel stays in a good state */
-    size_t ndomains = sysconfig->ndomains;
-    char **temp;
-    if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
-      ndomains = ARES_MAX_SEARCH_DOMAINS;
-    }
-    temp = ares_strsplit_duplicate(sysconfig->domains, ndomains);
-    if (temp == NULL) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  /* Replace the channel's search list with whatever system configuration
+   * produced, unless the application passed ARES_OPT_DOMAINS.  This also
+   * clears a list from an earlier configuration when the search directive
+   * was removed (sysconfig->domains is NULL and domains_set is not set). */
+  if (!(channel->optmask & ARES_OPT_DOMAINS)) {
+    if (sysconfig->domains_set || sysconfig->domains != NULL) {
+      /* Make sure we duplicate first then replace so even if there is
+       * ARES_ENOMEM, the channel stays in a good state */
+      size_t ndomains = sysconfig->ndomains;
+      char **temp     = NULL;
+      if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
+        ndomains = ARES_MAX_SEARCH_DOMAINS;
+      }
+      if (sysconfig->domains != NULL && ndomains > 0) {
+        temp = ares_strsplit_duplicate(sysconfig->domains, ndomains);
+        if (temp == NULL) {
+          return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+        }
+      } else {
+        ndomains = 0;
+      }
+
+      ares_strsplit_free(channel->domains, channel->ndomains);
+      channel->domains  = temp;
+      channel->ndomains = ndomains;
+      /* A search directive was seen, even if it was empty (e.g.
+       * LOCALDOMAIN="").  Remember the list came from system configuration
+       * so reinit replaces it and init does not add the hostname fallback. */
+      channel->domains_from_sysconfig = ARES_TRUE;
+    } else {
+      /* No search directive at all: drop any list left from an earlier
+       * configuration rather than keeping stale suffixes. */
+      ares_strsplit_free(channel->domains, channel->ndomains);
+      channel->domains                = NULL;
+      channel->ndomains               = 0;
+      channel->domains_from_sysconfig = ARES_FALSE;
     }
 
-    ares_strsplit_free(channel->domains, channel->ndomains);
-    channel->domains  = temp;
-    channel->ndomains = ndomains;
+    /* Re-derive the hostname fallback when no search list is present so an
+     * initial init and a reinit agree, including on empty overrides. */
+    status = ares_init_domains_by_default(channel);
+    if (status != ARES_SUCCESS) {
+      return status;
+    }
   }
 
   if (sysconfig->lookups && !(channel->optmask & ARES_OPT_LOOKUPS)) {
