@@ -348,11 +348,12 @@ done:
     list   = NULL;
   }
 
-  /* RFC 6761 section 6.3: a search suffix or a HOSTALIASES entry can turn
-   * a non-localhost name into a localhost name; never send those
-   * candidates.  Keep the list intact when the caller asked for a localhost
-   * name already so ares_getaddrinfo() can still answer the loopback
-   * address. */
+  /* RFC 6761 section 6.3 says name resolution APIs SHOULD NOT send queries
+   * for localhost names to their configured caching DNS server(s).  A
+   * search suffix or a HOSTALIASES entry can turn a non-localhost name into
+   * a localhost name; drop those candidates.  Keep the list intact when the
+   * caller asked for a localhost name already so ares_getaddrinfo() can
+   * still return the loopback address. */
   if (status == ARES_SUCCESS) {
     ares_bool_t input_is_localhost = ARES_FALSE;
 
