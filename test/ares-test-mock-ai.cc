@@ -736,6 +736,29 @@ TEST_P(MockChannelTestAI, NumericHostRejectsPrefixLength) {
               IncludesV6Address("0000:0000:0000:0000:0000:0000:0000:0001"));
 }
 
+TEST_P(MockChannelTestAI, NumericHostRejectsHostname) {
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_flags  = ARES_AI_NUMERICHOST | ARES_AI_NOSORT;
+
+  /* AI_NUMERICHOST must reject a hostname without issuing a DNS query. */
+  AddrInfoResult result;
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);  // Immediate return, no lookup
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+  EXPECT_EQ(nullptr, result.ai_.get());
+
+  /* A numeric host literal is still accepted. */
+  AddrInfoResult result2;
+  ares_getaddrinfo(channel_, "127.0.0.1", NULL, &hints, AddrInfoCallback,
+                   &result2);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_THAT(result2.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result2.ai_, IncludesV4Address("127.0.0.1"));
+}
+
 // Test case for Issue #662
 TEST_P(MockChannelTestAI, PartialQueryCancel) {
   std::vector<byte> nothing;

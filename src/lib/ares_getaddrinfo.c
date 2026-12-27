@@ -767,6 +767,15 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;
   }
 
+  /* RFC 3493 section 6.1: with AI_NUMERICHOST a non-NULL name must be a
+   * numeric host address string, otherwise EAI_NONAME (ARES_ENOTFOUND), and
+   * no name resolution (hosts file or DNS) may be invoked. */
+  if (hints->ai_flags & ARES_AI_NUMERICHOST) {
+    ares_freeaddrinfo(ai);
+    callback(arg, ARES_ENOTFOUND, 0, NULL);
+    return;
+  }
+
   /* Allocate and fill in the host query structure. */
   hquery = ares_malloc_zero(sizeof(*hquery));
   if (!hquery) {
