@@ -533,26 +533,30 @@ static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
   return 0;
 }
 
-static int ares_ossl_bio_write_ex(BIO *b, const char *buf, size_t len,
-                                  size_t *written)
+/* The classic BIO write callback rather than the _ex one, so that a fatal
+ * transport error can be reported as -1: the OpenSSL 3.2 to 3.6 record layer
+ * treats a BIO_write() of 0 without a retry flag -- all an _ex callback can
+ * report -- as success, so a failed write would be reported as sent and the
+ * failure only noticed on the next one. */
+static int ares_ossl_bio_write(BIO *b, const char *buf, int len)
 {
-  ares_tls_t *tls = BIO_get_data(b);
+  ares_tls_t *tls     = BIO_get_data(b);
+  size_t      written = 0;
   /* Clear any sticky retry bit from a prior WOULDBLOCK: if this write hits a
-   * fatal transport error (returns 0 with no retry bit set), a stale
+   * fatal transport error (returns -1 with no retry bit set), a stale
    * BIO_set_retry_write() would make OpenSSL report SSL_ERROR_WANT_WRITE and
    * defer the failure to a timeout instead of failing promptly.  OpenSSL's own
    * sock_write clears at the top of every write for this reason. */
   BIO_clear_retry_flags(b);
 
-  *written = 0;
-
-  if (tls == NULL) {
-    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (tls == NULL || len < 0) {
+    return -1; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  tls->last_io_error = ares_conn_write_raw(tls->conn, buf, len, written);
+  tls->last_io_error =
+    ares_conn_write_raw(tls->conn, buf, (size_t)len, &written);
   if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
-    return 1;
+    return (int)written;
   }
 
   if (tls->last_io_error == ARES_CONN_ERR_WOULDBLOCK) {
@@ -560,7 +564,7 @@ static int ares_ossl_bio_write_ex(BIO *b, const char *buf, size_t len,
     BIO_set_retry_write(b);
   }
 
-  return 0;
+  return -1;
 }
 
 static long ares_ossl_bio_ctrl(BIO *b, int cmd, long num, void *ptr)
@@ -620,7 +624,7 @@ static BIO_METHOD *ares_ossl_create_bio_method(void)
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  BIO_meth_set_write_ex(bio_method, ares_ossl_bio_write_ex);
+  BIO_meth_set_write(bio_method, ares_ossl_bio_write);
   BIO_meth_set_read_ex(bio_method, ares_ossl_bio_read_ex);
   BIO_meth_set_ctrl(bio_method, ares_ossl_bio_ctrl);
   BIO_meth_set_create(bio_method, ares_ossl_bio_create);

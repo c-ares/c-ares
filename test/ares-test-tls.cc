@@ -1009,8 +1009,9 @@ TEST_F(LibraryTest, CryptoTLSShutdownBlockedThenFails)
             ares_tlsimp_get_state(h.tls_));
 }
 
-/* Writing to a peer that has gone away is a hard error.  (OpenSSL 3 may
- * report the write that hit the error as successful and fail the next.) */
+/* Writing to a peer that has gone away is a hard error, reported by the
+ * write that hits it (OpenSSL 3.2 to 3.6 would report it as successful if the
+ * transport BIO reported the failure as 0 rather than -1) */
 TEST_F(LibraryTest, CryptoTLSWritePeerGone)
 {
   TLSHarness h;
@@ -1019,11 +1020,8 @@ TEST_F(LibraryTest, CryptoTLSWritePeerGone)
 
   h.CloseFd(1);
   unsigned char   q[] = { 0x00, 0x01, 'x' };
-  ares_conn_err_t err = ARES_CONN_ERR_SUCCESS;
-  for (int i = 0; i < 10 && err == ARES_CONN_ERR_SUCCESS; i++) {
-    size_t ql = sizeof(q);
-    err       = ares_tlsimp_write(h.tls_, q, &ql);
-  }
+  size_t          ql  = sizeof(q);
+  ares_conn_err_t err = ares_tlsimp_write(h.tls_, q, &ql);
   EXPECT_NE(ARES_CONN_ERR_SUCCESS, err);
   EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, err);
   EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
