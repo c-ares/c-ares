@@ -757,8 +757,9 @@ done:
 /*! Set the DNS name the peer certificate must match.  OpenSSL 4.0 deprecated
  *  SSL_set1_host() (which accepted either a DNS name or an IP literal) in favor
  *  of SSL_set1_dnsname(), which accepts only a DNS name.  Config validation
- *  already rejects IP literals, so both configure the same check, including
- *  the SSL_set_hostflags() flags. */
+ *  only accepts LDH hostnames of two or more labels (never IP literals), which
+ *  both accept, so both configure the same check, including the
+ *  SSL_set_hostflags() flags. */
 static int ares_ossl_set_peer_dnsname(SSL *ssl, const char *name)
 {
 #  if OPENSSL_VERSION_NUMBER >= 0x40000000L
@@ -809,7 +810,7 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
 
   /* SNI and peer hostname verification from the server's authentication
    * name, when configured.  Config validation (ares_update_servers.c) requires
-   * this to be a DNS hostname and rejects IP literals, so it is safe to use as
+   * this to be an LDH hostname and rejects IP literals, so it is safe to use as
    * both an SNI value (RFC 6066 3 forbids an IP-literal SNI) and a dNSName
    * reference identity. */
   if (ares_strlen(conn->server->tls_hostname) > 0) {
@@ -824,9 +825,9 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
     if (SSL_set_tlsext_host_name(state->ssl, conn->server->tls_hostname) != 1 ||
         ares_ossl_set_peer_dnsname(state->ssl, conn->server->tls_hostname) !=
           1) {
-      ERR_clear_error();
-      status = ARES_ESERVFAIL;
-      goto done;
+      ERR_clear_error();       /* LCOV_EXCL_LINE: DefensiveCoding */
+      status = ARES_ESERVFAIL; /* LCOV_EXCL_LINE: DefensiveCoding */
+      goto done;               /* LCOV_EXCL_LINE: DefensiveCoding */
     }
   }
 

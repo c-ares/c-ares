@@ -410,6 +410,26 @@ CARES_EXTERN ares_status_t ares_buf_tag_fetch_into_buf(const ares_buf_t *buf,
  */
 CARES_EXTERN ares_bool_t ares_buf_isprint(const ares_buf_t *buf);
 
+/*! Determine if the entire remaining buffer is a hostname in the LDH
+ *  (letters, digits, hyphen) syntax of RFC 952 as updated by RFC 1123
+ *  section 2.1: one or more labels separated by '.', each 1 to 63 ASCII
+ *  letters, digits or hyphens, neither beginning nor ending with a hyphen,
+ *  at most 253 characters in total.  A trailing '.' (an empty root label) is
+ *  not accepted; strip it first if a fully-qualified name is allowed.
+ *  Characters outside that set, such as '_', '*' or '/', are rejected; use
+ *  ares_is_hostname() for the more permissive DNS name character set.  Case
+ *  is not significant and is not checked.  Nothing is consumed.
+ *
+ *  \param[in]  buf         Initialized buffer object
+ *  \param[out] num_labels  Optional.  Set to the number of labels when the
+ *                          name is valid, 0 otherwise.
+ *  \return ARES_TRUE if the remaining data is a valid LDH hostname,
+ *          ARES_FALSE otherwise, including when there are no remaining bytes
+ *          or buf is NULL.
+ */
+CARES_EXTERN ares_bool_t ares_buf_is_ldh_hostname(const ares_buf_t *buf,
+                                                  size_t           *num_labels);
+
 /*! Consume the given number of bytes without reading them.
  *
  *  \param[in] buf    Initialized buffer object

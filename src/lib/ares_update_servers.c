@@ -349,11 +349,12 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     if (hostname != NULL) {
       struct ares_addr ip;
       size_t           len = ares_strlen(hostname);
+      size_t           num_labels = 0;
+      ares_buf_t      *hbuf;
+      ares_bool_t      valid;
 
       ip.family = AF_UNSPEC;
-      /* A leading dot is an empty first label, never a hostname */
-      if (len == 0 || len >= sizeof(sconfig->tls_hostname) ||
-          !ares_is_hostname(hostname) || hostname[0] == '.') {
+      if (len == 0 || len >= sizeof(sconfig->tls_hostname)) {
         status = ARES_EBADSTR;
         goto done;
       }
@@ -364,12 +365,28 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
        * without: the SNI host_name is sent without a trailing dot (RFC 6066
        * section 3), and certificate dNSName entries carry none, so it would
        * otherwise never match.  Only one dot is stripped; anything left
-       * ending in a dot has an empty label. */
+       * ending in a dot has an empty label and is rejected below. */
       if (sconfig->tls_hostname[len - 1] == '.') {
         len--;
         sconfig->tls_hostname[len] = 0;
       }
-      if (len == 0 || sconfig->tls_hostname[len - 1] == '.') {
+
+      /* The authentication domain name (RFC 7858, RFC 8310 section 8) must be
+       * an LDH hostname (RFC 1123 section 2.1, RFC 952) of at least two
+       * labels.  OpenSSL 4's SSL_set1_dnsname() rejects anything
+       * else (single label, leading hyphen, '/', wildcard), so checking here
+       * makes configuration behave the same on every backend and fails early
+       * with a clear error instead of failing every connection.  The name is
+       * kept as given: verification is case-insensitive. */
+      hbuf = ares_buf_create_const((const unsigned char *)sconfig->tls_hostname,
+                                   len);
+      if (hbuf == NULL && len != 0) {
+        status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+        goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      valid = ares_buf_is_ldh_hostname(hbuf, &num_labels);
+      ares_buf_destroy(hbuf);
+      if (!valid || num_labels < 2) {
         status = ARES_EBADSTR;
         goto done;
       }

@@ -163,6 +163,57 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
 }
 
 #ifdef CARES_USE_CRYPTO
+/* hostname= must be an LDH hostname of at least two labels.  OpenSSL 4 would
+ * reject the other names when the session is created, so they are rejected
+ * when parsing the configuration, on every backend and version. */
+TEST_F(LibraryTest, CryptoTLSReferenceNameRejected)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  std::string label64(64, 'a');
+  std::string name254 = std::string(63, 'a') + "." + std::string(63, 'b') +
+                        "." + std::string(63, 'c') + "." + std::string(62, 'd');
+  EXPECT_EQ((size_t)254, name254.size());
+
+  std::string bad[] = { "x",          "myresolver",         "-a.example",
+                        "a-.example", "a/b.example",        "*.example.com",
+                        "a..b",       label64 + ".example", name254 };
+  for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+    std::string csv = "dns+tls://1.2.3.4?hostname=" + bad[i];
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv.c_str()))
+      << bad[i];
+  }
+
+  /* The name is kept as given (verification is case-insensitive), less a
+   * single trailing dot */
+  struct {
+    const char *in;
+    const char *out;
+  } good[] = {
+    { "dot.example.com",       "hostname=dot.example.com"       },
+    { "dot.example.com.",      "hostname=dot.example.com"       },
+    { "Dot.Example.COM",       "hostname=Dot.Example.COM"       },
+    { "a-b.example",           "hostname=a-b.example"           },
+    { "xn--bcher-kva.example", "hostname=xn--bcher-kva.example" }
+  };
+
+  for (size_t i = 0; i < sizeof(good) / sizeof(*good); i++) {
+    std::string csv = std::string("dns+tls://1.2.3.4?hostname=") + good[i].in;
+    /* Start from a different server: an existing one with a name differing
+     * only in case is the same server and would be kept as-is */
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "dns://5.6.7.8"));
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv.c_str()))
+      << good[i].in;
+    char *out = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, out);
+    EXPECT_NE(nullptr, strstr(out, good[i].out)) << out;
+    ares_free_string(out);
+  }
+
+  ares_destroy(channel);
+}
+
 /* The legacy server getters and ares_save_options() can't represent DoT, so
  * they leave dns+tls:// servers out.  Feeding their output back in must drop
  * the DoT server, never turn it into a plaintext server at the same address. */
@@ -971,28 +1022,6 @@ TEST_F(LibraryTest, CryptoTLSCreateNoMemory)
             ares_tls_create(&tls, h.channel_->crypto_ctx, &h.conn_));
   ClearFails();
   EXPECT_EQ(nullptr, tls);
-}
-
-/* OpenSSL 4 validates the reference identity it is given and rejects some
- * names configuration accepts (e.g. one with a '/'); creating the session
- * then fails instead of connecting with a check that can never pass.
- * OpenSSL 3 accepts any such name. */
-TEST_F(LibraryTest, CryptoTLSReferenceNameRejected)
-{
-  TLSHarness  h;
-  ares_tls_t *tls = nullptr;
-  ASSERT_TRUE(h.Init(true));
-
-  ares_strcpy(h.server_.tls_hostname, "a/b", sizeof(h.server_.tls_hostname));
-  ares_status_t status =
-    ares_tls_create(&tls, h.channel_->crypto_ctx, &h.conn_);
-#  if OPENSSL_VERSION_NUMBER >= 0x40000000L
-  EXPECT_EQ(ARES_ESERVFAIL, status);
-  EXPECT_EQ(nullptr, tls);
-#  else
-  EXPECT_EQ(ARES_SUCCESS, status);
-#  endif
-  ares_tlsimp_destroy(tls);
 }
 
 TEST_F(LibraryTest, CryptoTLSInterpretEvents)

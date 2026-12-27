@@ -3121,6 +3121,93 @@ TEST_F(LibraryTest, BufCodepoint) {
     EXPECT_EQ(ARES_FALSE, ares_buf_isprint(buf));
     ares_buf_destroy(buf);
   }
+
+  /* ares_buf_is_ldh_hostname() */
+  {
+    struct {
+      const char *name;
+      ares_bool_t valid;
+      size_t      labels;
+    } cases[] = {
+      { "x",                     ARES_TRUE,  1 },
+      { "dot.example.com",       ARES_TRUE,  3 },
+      { "Dot.Example.COM",       ARES_TRUE,  3 },
+      { "a-b.example",           ARES_TRUE,  2 },
+      { "xn--bcher-kva.example", ARES_TRUE,  2 },
+      { "1.2.3.4",               ARES_TRUE,  4 },
+      { "0a.9z",                 ARES_TRUE,  2 },
+      { "dot.example.com.",      ARES_FALSE, 0 },
+      { ".example",              ARES_FALSE, 0 },
+      { ".",                     ARES_FALSE, 0 },
+      { "a..b",                  ARES_FALSE, 0 },
+      { "-a.example",            ARES_FALSE, 0 },
+      { "a-.example",            ARES_FALSE, 0 },
+      { "a.example-",            ARES_FALSE, 0 },
+      { "a.-example",            ARES_FALSE, 0 },
+      { "a/b.example",           ARES_FALSE, 0 },
+      { "*.example.com",         ARES_FALSE, 0 },
+      { "_srv.example",          ARES_FALSE, 0 },
+      { "a b.example",           ARES_FALSE, 0 },
+      { "a:b",                   ARES_FALSE, 0 },
+      { "caf\xc3\xa9.example",   ARES_FALSE, 0 }
+    };
+
+    size_t      i;
+    size_t      labels;
+    ares_buf_t *buf;
+
+    for (i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+      buf = ares_buf_create_const((const unsigned char *)cases[i].name,
+                                  strlen(cases[i].name));
+      ASSERT_NE(nullptr, buf);
+      labels = 99;
+      EXPECT_EQ(cases[i].valid, ares_buf_is_ldh_hostname(buf, &labels))
+        << cases[i].name;
+      EXPECT_EQ(cases[i].labels, labels) << cases[i].name;
+      EXPECT_EQ(cases[i].valid, ares_buf_is_ldh_hostname(buf, NULL));
+      ares_buf_destroy(buf);
+    }
+
+    /* Label length limit is 63, total length limit is 253 */
+    std::string label63(63, 'a');
+    std::string label64(64, 'a');
+    std::string name253 =
+      label63 + "." + label63 + "." + label63 + "." + std::string(61, 'b');
+    std::string name254 = name253 + "b";
+    EXPECT_EQ((size_t)253, name253.size());
+
+    std::string ok[]  = { label63 + ".example", name253 };
+    std::string bad[] = { label64 + ".example", "example." + label64, name254 };
+    for (i = 0; i < sizeof(ok) / sizeof(*ok); i++) {
+      buf = ares_buf_create_const((const unsigned char *)ok[i].c_str(),
+                                  ok[i].size());
+      ASSERT_NE(nullptr, buf);
+      EXPECT_EQ(ARES_TRUE, ares_buf_is_ldh_hostname(buf, NULL)) << ok[i];
+      ares_buf_destroy(buf);
+    }
+    for (i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+      buf = ares_buf_create_const((const unsigned char *)bad[i].c_str(),
+                                  bad[i].size());
+      ASSERT_NE(nullptr, buf);
+      labels = 99;
+      EXPECT_EQ(ARES_FALSE, ares_buf_is_ldh_hostname(buf, &labels)) << bad[i];
+      EXPECT_EQ((size_t)0, labels);
+      ares_buf_destroy(buf);
+    }
+
+    /* Only the remaining (unconsumed) data is checked, nothing is consumed */
+    buf = ares_buf_create_const((const unsigned char *)"-.a.example", 11);
+    ASSERT_NE(nullptr, buf);
+    EXPECT_EQ(ARES_FALSE, ares_buf_is_ldh_hostname(buf, NULL));
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 2));
+    EXPECT_EQ(ARES_TRUE, ares_buf_is_ldh_hostname(buf, &labels));
+    EXPECT_EQ((size_t)2, labels);
+    EXPECT_EQ((size_t)9, ares_buf_len(buf));
+    /* No remaining data */
+    EXPECT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 9));
+    EXPECT_EQ(ARES_FALSE, ares_buf_is_ldh_hostname(buf, &labels));
+    ares_buf_destroy(buf);
+  }
 }
 
 // The cache key must distinguish requests whose answers are not
@@ -8020,6 +8107,7 @@ TEST_F(LibraryTest, BufMisuse) {
   EXPECT_NE(ARES_SUCCESS, ares_buf_fetch_codepoint(NULL, NULL));
   EXPECT_NE(ARES_SUCCESS, ares_buf_len_utf8(NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_buf_isprint(NULL));
+  EXPECT_EQ(ARES_FALSE, ares_buf_is_ldh_hostname(NULL, NULL));
   EXPECT_EQ((size_t)0,
             ares_buf_consume_last_charset(NULL, NULL, 0, ARES_FALSE));
   EXPECT_EQ(SIZE_MAX, ares_buf_consume_last_charset(NULL, NULL, 0, ARES_TRUE));

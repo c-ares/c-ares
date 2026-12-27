@@ -657,6 +657,61 @@ ares_bool_t ares_buf_isprint(const ares_buf_t *buf)
   return ares_str_isprint((const char *)data, len);
 }
 
+ares_bool_t ares_buf_is_ldh_hostname(const ares_buf_t *buf, size_t *num_labels)
+{
+  size_t               len       = 0;
+  const unsigned char *data      = ares_buf_fetch(buf, &len);
+  size_t               labels    = 0;
+  size_t               label_len = 0;
+  size_t               i;
+
+  if (num_labels != NULL) {
+    *num_labels = 0;
+  }
+
+  /* RFC 1123 section 2.1: a hostname is at most 255 octets on the wire, which
+   * is 253 characters in text form without the trailing dot */
+  if (data == NULL || len == 0 || len > 253) {
+    return ARES_FALSE;
+  }
+
+  for (i = 0; i < len; i++) {
+    unsigned char c = data[i];
+
+    if (c == '.') {
+      /* Empty label, or one ending in a hyphen */
+      if (label_len == 0 || data[i - 1] == '-') {
+        return ARES_FALSE;
+      }
+      labels++;
+      label_len = 0;
+      continue;
+    }
+
+    if (!ares_isalpha(c) && !ares_isdigit(c) && c != '-') {
+      return ARES_FALSE;
+    }
+
+    /* A label may not begin with a hyphen (RFC 952), and is at most 63
+     * characters (RFC 1035 section 2.3.4) */
+    if ((c == '-' && label_len == 0) || label_len == 63) {
+      return ARES_FALSE;
+    }
+    label_len++;
+  }
+
+  /* Last label: empty (trailing dot) or ending in a hyphen */
+  if (label_len == 0 || data[len - 1] == '-') {
+    return ARES_FALSE;
+  }
+  labels++;
+
+  if (num_labels != NULL) {
+    *num_labels = labels;
+  }
+  return ARES_TRUE;
+}
+
 ares_status_t ares_buf_consume(ares_buf_t *buf, size_t len)
 {
   size_t remaining_len;

@@ -182,8 +182,10 @@ dns+tls://1.1.1.1?hostname=one.one.one.one&verify=strict
 ```
 
 The `hostname` query parameter supplies the authentication name used for SNI
-and certificate name verification.  The `verify` parameter selects the
-verification mode (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310)):
+and certificate name verification.  It must be a hostname of at least two
+labels (letters, digits and hyphens, RFC 1123; no wildcards or IP literals); an
+invalid name is rejected when the servers are configured.  The `verify`
+parameter selects the verification mode (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310)):
 
 - `strict` — verify the certificate chain and the authentication name
   (`hostname` is required); fail the connection otherwise.
