@@ -1454,6 +1454,38 @@ TEST_P(MockEventThreadTest, HostAliasOnionNotSent) {
   EXPECT_EQ(ARES_ENOTFOUND, result.status_);
 }
 
+TEST_P(MockEventThreadTest, HostAliasLocalhostNotSent) {
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.localhost\n");
+  EnvValue with_env("HOSTALIASES", aliases.filename());
+
+  SearchResult result;
+  ares_search(channel_, "secret", C_IN, T_A, SearchCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
+// A name that is already a localhost name is not filtered: ares_search()
+// still sends it as given.
+TEST_P(MockEventThreadTest, SearchLocalhostInputStillSent)
+{
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("localhost", T_A))
+    .add_answer(new DNSARR("localhost", 100, { 127, 0, 0, 1 }));
+  EXPECT_CALL(server_, OnRequest("localhost", T_A))
+    .WillOnce(SetReply(&server_, &reply));
+
+  SearchResult result;
+  ares_search(channel_, "localhost.", C_IN, T_A, SearchCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
 TEST_P(MockEventThreadTest, HostAliasMissing) {
   DNSPacket yesfirst;
   yesfirst.set_response().set_aa()
