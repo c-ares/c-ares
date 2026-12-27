@@ -3530,6 +3530,40 @@ TEST_F(LibraryTest, EventConfigChgRefused)
 }
 #  endif
 
+/* Without a monotonic clock a query can look like it started in the future */
+TEST_F(LibraryTest, MetricsClockSetBack)
+{
+  ares_dns_record_t *dnsrec = nullptr;
+  ares_server_t      server;
+  ares_query_t       query;
+  int                i;
+
+  memset(&server, 0, sizeof(server));
+  memset(&query, 0, sizeof(query));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+
+  ares_tvnow(&query.ts);
+  query.ts.sec += 60;
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+  for (i = 0; i < ARES_METRIC_COUNT; i++) {
+    EXPECT_EQ((ares_uint64_t)0, server.metrics[i].total_count);
+    EXPECT_EQ((ares_uint64_t)0, server.metrics[i].total_ms);
+    EXPECT_EQ((unsigned int)0, server.metrics[i].latency_max_ms);
+  }
+
+  /* The next good sample is recorded as usual */
+  ares_tvnow(&query.ts);
+  ares_metrics_record(&query, &server, ARES_SUCCESS, dnsrec);
+  for (i = 0; i < ARES_METRIC_COUNT; i++) {
+    EXPECT_EQ((ares_uint64_t)1, server.metrics[i].total_count);
+    EXPECT_LT(server.metrics[i].latency_max_ms, (unsigned int)60000);
+  }
+
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, BufAppendNumDecAndHexBounds)
 {
   ares_buf_t *buf;
