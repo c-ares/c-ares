@@ -348,6 +348,32 @@ done:
     list   = NULL;
   }
 
+  /* RFC 6761 section 6.3: a search suffix or a HOSTALIASES entry can turn
+   * a non-localhost name into a localhost name; never send those
+   * candidates.  Keep the list intact when the caller asked for a localhost
+   * name already so ares_getaddrinfo() can still answer the loopback
+   * address. */
+  if (status == ARES_SUCCESS) {
+    ares_bool_t input_is_localhost = ARES_FALSE;
+
+    status = ares_is_localhost(name, &input_is_localhost);
+    for (i = 0; status == ARES_SUCCESS && !input_is_localhost &&
+                i < ares_array_len(*names);) {
+      ares_bool_t is_localhost = ARES_FALSE;
+
+      status = ares_is_localhost(ares_array_at_str(*names, i), &is_localhost);
+      if (status == ARES_SUCCESS && is_localhost) {
+        status = ares_array_remove_at(*names, i);
+      } else {
+        i++;
+      }
+    }
+    if (status != ARES_SUCCESS) {
+      ares_array_destroy(*names);
+      *names = NULL;
+    }
+  }
+
   ares_buf_destroy(buf);
   ares_array_destroy(list);
   ares_free(entry);
