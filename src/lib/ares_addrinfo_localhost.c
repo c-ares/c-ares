@@ -188,6 +188,9 @@ static ares_status_t
 #if defined(USE_WINSOCK) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0600 && \
   !defined(__WATCOMC__)
   PMIB_UNICASTIPADDRESS_TABLE table;
+  ares_buf_t                 *buf;
+  MIB_UNICASTIPADDRESS_ROW    row;
+  unsigned int                num_entries;
   unsigned int                i;
   ares_status_t               status = ARES_SUCCESS;
 
@@ -195,21 +198,38 @@ static ares_status_t
     return ARES_ENOTFOUND;
   }
 
-  for (i = 0; i < table->NumEntries; i++) {
-    if (table->Table[i].InterfaceLuid.Info.IfType !=
+  num_entries = table->NumEntries;
+buf         = ares_buf_create_const(
+  (const unsigned char *)table,
+  offsetof(MIB_UNICASTIPADDRESS_TABLE, Table) +
+    (num_entries * sizeof(MIB_UNICASTIPADDRESS_ROW)));
+if (buf == NULL) {
+  status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  goto fail;
+}
+status = ares_buf_consume(buf, offsetof(MIB_UNICASTIPADDRESS_TABLE, Table));
+if (status != ARES_SUCCESS) {
+  goto fail; /* LCOV_EXCL_LINE: DefensiveCoding */
+}
+for (i = 0; i < num_entries; i++) {
+  status = ares_buf_fetch_bytes(buf, (unsigned char *)&row, sizeof(row));
+  if (status != ARES_SUCCESS) {
+    goto fail; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+    if (row.InterfaceLuid.Info.IfType !=
         IF_TYPE_SOFTWARE_LOOPBACK) {
       continue;
     }
 
-    if (table->Table[i].Address.si_family == AF_INET &&
+    if (row.Address.si_family == AF_INET &&
         !ares_ai_has_family(AF_INET, *nodes)) {
-      status = ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
-                                   &table->Table[i].Address.Ipv4.sin_addr,
+      status = ares_append_ai_node(row.Address.si_family, port, 0,
+                                   &row.Address.Ipv4.sin_addr,
                                    nodes, tail);
-    } else if (table->Table[i].Address.si_family == AF_INET6 &&
+    } else if (row.Address.si_family == AF_INET6 &&
                !ares_ai_has_family(AF_INET6, *nodes)) {
-      status = ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
-                                   &table->Table[i].Address.Ipv6.sin6_addr,
+      status = ares_append_ai_node(row.Address.si_family, port, 0,
+                                   &row.Address.Ipv6.sin6_addr,
                                    nodes, tail);
     } else {
       /* Ignore any others */
@@ -226,6 +246,7 @@ static ares_status_t
   }
 
 fail:
+  ares_buf_destroy(buf);
   FreeMibTable(table);
 
   if (status != ARES_SUCCESS) {
