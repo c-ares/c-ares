@@ -197,6 +197,17 @@ CARES_EXTERN ares_status_t ares_array_insertdata_last(ares_array_t *arr,
 CARES_EXTERN ares_status_t ares_array_insertdata_first(ares_array_t *arr,
                                                        const void   *data_ptr);
 
+/*! Append zeroed members to the end of the array.  Useful for an array whose
+ *  members are all accessed by index, rather than being inserted in order.
+ *
+ *  \param[in]  arr  Initialized array object.
+ *  \param[in]  cnt  Number of members to append, must not be 0.
+ *  \return ARES_SUCCESS on success, ARES_EFORMERR on misuse, ARES_ENOMEM on out
+ *    of memory.  The array is not changed on failure.
+ */
+CARES_EXTERN ares_status_t ares_array_append_zero(ares_array_t *arr,
+                                                  size_t        cnt);
+
 /*! Fetch a pointer to the given element in the array
  *  \param[in]  arr    Initialized array object
  *  \param[in]  idx    Index to fetch

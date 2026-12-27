@@ -30,6 +30,7 @@
 #include <climits>
 #include <clocale>
 #include <cstdint>
+#include <set>
 #include <stdio.h>
 #include <vector>
 
@@ -1054,6 +1055,210 @@ TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ(NULL, ares_htable_get(NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_remove(NULL, NULL));
   EXPECT_EQ((size_t)0, ares_htable_num_keys(NULL));
+}
+
+TEST_F(LibraryTest, ArrayAppendZero)
+{
+  ares_array_t *arr = NULL;
+  unsigned int  val = 0xFFFFFFFF;
+  size_t        i;
+
+  EXPECT_EQ(ARES_EFORMERR, ares_array_append_zero(NULL, 1));
+
+  arr = ares_array_create(sizeof(val), NULL);
+  ASSERT_NE(nullptr, arr);
+  EXPECT_EQ(ARES_EFORMERR, ares_array_append_zero(arr, 0));
+
+  /* Leave stale data on both sides of what is still in use */
+  for (i = 0; i < 8; i++) {
+    EXPECT_EQ(ARES_SUCCESS, ares_array_insertdata_last(arr, &val));
+  }
+  for (i = 0; i < 3; i++) {
+    EXPECT_EQ(ARES_SUCCESS, ares_array_remove_first(arr));
+    EXPECT_EQ(ARES_SUCCESS, ares_array_remove_last(arr));
+  }
+  ASSERT_EQ((size_t)2, ares_array_len(arr));
+
+  /* Fits behind the members in use, then only by moving them to the front,
+   * then only by growing */
+  const size_t append[] = { 3, 3, 100 };
+  size_t       expect   = 2;
+  for (size_t cnt : append) {
+    EXPECT_EQ(ARES_SUCCESS, ares_array_append_zero(arr, cnt));
+    expect += cnt;
+    ASSERT_EQ(expect, ares_array_len(arr));
+    for (i = 0; i < expect; i++) {
+      const unsigned int *ptr =
+        (const unsigned int *)ares_array_at_const(arr, i);
+      ASSERT_NE(nullptr, ptr);
+      EXPECT_EQ(i < 2 ? val : 0, *ptr) << i << " of " << expect;
+    }
+    EXPECT_EQ(nullptr, ares_array_at_const(arr, expect));
+  }
+
+  /* Failures leave the array as it was */
+  EXPECT_EQ(ARES_ENOMEM, ares_array_append_zero(arr, SIZE_MAX));
+  EXPECT_EQ(ARES_ENOMEM, ares_array_append_zero(arr, SIZE_MAX - expect));
+  EXPECT_EQ(expect, ares_array_len(arr));
+
+  ares_array_destroy(arr);
+}
+
+/* Every key hashes to itself, so the test decides which bucket it lands in */
+typedef struct {
+  unsigned int key;
+  size_t      *freed;
+} htable_test_bucket_t;
+
+static unsigned int htable_test_hash(const void *key, unsigned int seed)
+{
+  (void)seed;
+  return *((const unsigned int *)key);
+}
+
+static const void *htable_test_key(const void *bucket)
+{
+  return &((const htable_test_bucket_t *)bucket)->key;
+}
+
+static void htable_test_free(void *bucket)
+{
+  htable_test_bucket_t *b = (htable_test_bucket_t *)bucket;
+  (*b->freed)++;
+  ares_free(b);
+}
+
+static ares_bool_t htable_test_eq(const void *key1, const void *key2)
+{
+  return *((const unsigned int *)key1) == *((const unsigned int *)key2)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+/* step picks the collisions: 1 has none, 16 puts everything in one bucket of
+ * the initial table and splits it on each expansion, 1 << 24 is past the
+ * largest table so that every key always shares a bucket */
+TEST_F(LibraryTest, HtableCollisions)
+{
+  const unsigned int steps[] = { 1, 3, 16, 48, 1U << 24 };
+  const unsigned int nkeys   = 200;
+
+  for (unsigned int step : steps) {
+    size_t         freed = 0;
+    size_t         num   = 0;
+    unsigned int   i;
+    ares_htable_t *h = ares_htable_create(htable_test_hash, htable_test_key,
+                                          htable_test_free, htable_test_eq);
+    ASSERT_NE(nullptr, h);
+    EXPECT_EQ(nullptr, ares_htable_all_buckets(h, &num));
+    EXPECT_EQ((size_t)0, num);
+
+    for (i = 0; i < nkeys; i++) {
+      htable_test_bucket_t *b =
+        (htable_test_bucket_t *)ares_malloc_zero(sizeof(*b));
+      ASSERT_NE(nullptr, b);
+      b->key   = i * step;
+      b->freed = &freed;
+      ASSERT_TRUE(ares_htable_insert(h, b));
+      /* Everything inserted so far is still found after each expansion */
+      for (unsigned int j = 0; j <= i; j++) {
+        unsigned int                key = j * step;
+        const htable_test_bucket_t *found =
+          (const htable_test_bucket_t *)ares_htable_get(h, &key);
+        ASSERT_NE(nullptr, found) << key;
+        EXPECT_EQ(key, found->key);
+      }
+    }
+    EXPECT_EQ((size_t)nkeys, ares_htable_num_keys(h));
+
+    const void **all = ares_htable_all_buckets(h, &num);
+    ASSERT_NE(nullptr, all);
+    EXPECT_EQ((size_t)nkeys, num);
+    std::set<unsigned int> seen;
+    for (size_t n = 0; n < num; n++) {
+      seen.insert(((const htable_test_bucket_t *)all[n])->key);
+    }
+    EXPECT_EQ((size_t)nkeys, seen.size());
+    ares_free(all);
+
+    /* Replacing frees the old entry only */
+    htable_test_bucket_t *b =
+      (htable_test_bucket_t *)ares_malloc_zero(sizeof(*b));
+    ASSERT_NE(nullptr, b);
+    b->key   = 5 * step;
+    b->freed = &freed;
+    EXPECT_TRUE(ares_htable_insert(h, b));
+    EXPECT_EQ((size_t)1, freed);
+    EXPECT_EQ((size_t)nkeys, ares_htable_num_keys(h));
+    EXPECT_EQ(b, ares_htable_get(h, &b->key));
+
+    for (i = 0; i < nkeys; i += 2) {
+      unsigned int key = i * step;
+      EXPECT_TRUE(ares_htable_remove(h, &key));
+      EXPECT_FALSE(ares_htable_remove(h, &key));
+      EXPECT_EQ(nullptr, ares_htable_get(h, &key));
+    }
+    EXPECT_EQ((size_t)nkeys / 2, ares_htable_num_keys(h));
+    EXPECT_EQ((size_t)nkeys / 2 + 1, freed);
+
+    ares_htable_destroy(h);
+    EXPECT_EQ((size_t)nkeys + 1, freed);
+  }
+}
+
+/* An allocation failure at any point of an insert, expansion included, must
+ * leave the table as it was */
+TEST_F(LibraryTest, HtableInsertAllocFail)
+{
+  size_t         freed    = 0;
+  size_t         failures = 0;
+  unsigned int   i;
+  ares_htable_t *h = ares_htable_create(htable_test_hash, htable_test_key,
+                                        htable_test_free, htable_test_eq);
+  ASSERT_NE(nullptr, h);
+
+  for (i = 0; i < 60; i++) {
+    /* Three keys to a bucket in the initial table */
+    unsigned int          key = (i / 3) + ((i % 3) * 16);
+    htable_test_bucket_t *b =
+      (htable_test_bucket_t *)ares_malloc_zero(sizeof(*b));
+    ASSERT_NE(nullptr, b);
+    b->key   = key * 2 + 1;
+    b->freed = &freed;
+    key      = b->key;
+    if (ares_htable_get(h, &key) != NULL) {
+      ares_free(b);
+      continue;
+    }
+
+    size_t before = ares_htable_num_keys(h);
+    for (int nth = 1;; nth++) {
+      ClearFails();
+      SetAllocFail(nth);
+      ares_bool_t ok = ares_htable_insert(h, b);
+      ClearFails();
+      if (ok) {
+        break;
+      }
+      failures++;
+      ASSERT_EQ(before, ares_htable_num_keys(h));
+      EXPECT_EQ(nullptr, ares_htable_get(h, &key));
+      size_t       num = 0;
+      const void **all = ares_htable_all_buckets(h, &num);
+      EXPECT_EQ(before, num);
+      for (size_t n = 0; n < num; n++) {
+        EXPECT_EQ(all[n], ares_htable_get(h, htable_test_key(all[n])));
+      }
+      ares_free(all);
+    }
+    EXPECT_EQ(b, ares_htable_get(h, &key));
+  }
+  EXPECT_LT((size_t)60, failures);
+  EXPECT_EQ((size_t)0, freed);
+
+  size_t total = ares_htable_num_keys(h);
+  ares_htable_destroy(h);
+  EXPECT_EQ(total, freed);
 }
 
 TEST_F(LibraryTest, URISetEmptyPath)

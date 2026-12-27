@@ -266,6 +266,42 @@ ares_status_t ares_array_insert_first(void **elem_ptr, ares_array_t *arr)
   return ares_array_insert_at(elem_ptr, arr, 0);
 }
 
+ares_status_t ares_array_append_zero(ares_array_t *arr, size_t cnt)
+{
+  ares_status_t status;
+
+  if (arr == NULL || cnt == 0) {
+    return ARES_EFORMERR;
+  }
+
+  if (cnt > SIZE_MAX - arr->cnt) {
+    return ARES_ENOMEM;
+  }
+
+  /* Allocate more if needed */
+  status = ares_array_set_size(arr, arr->cnt + cnt);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  /* Shift if we have memory but not enough room at the end */
+  if (arr->cnt + cnt > arr->alloc_cnt - arr->offset) {
+    status = ares_array_move(arr, 0, arr->offset);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+    arr->offset = 0;
+  }
+
+  /* Members removed earlier may have left data behind */
+  memset((unsigned char *)arr->arr +
+           ((arr->cnt + arr->offset) * arr->member_size),
+         0, cnt * arr->member_size);
+  arr->cnt += cnt;
+
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_array_insertdata_at(ares_array_t *arr, size_t idx,
                                        const void *data_ptr)
 {

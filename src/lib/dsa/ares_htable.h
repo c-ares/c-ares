@@ -146,29 +146,6 @@ void *ares_htable_get(const ares_htable_t *htable, const void *key);
  */
 ares_bool_t ares_htable_remove(ares_htable_t *htable, const void *key);
 
-/*! FNV1a hash algorithm.  Can be used as underlying primitive for building
- *  a wrapper hashtable.
- *
- *  \param[in] key      pointer to key
- *  \param[in] key_len  Length of key
- *  \param[in] seed     Seed for generating hash
- *  \return hash value
- */
-unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
-                                    unsigned int seed);
-
-/*! FNV1a hash algorithm, but converts all characters to lowercase before
- *  hashing to make the hash case-insensitive. Can be used as underlying
- *  primitive for building a wrapper hashtable.  Used on string-based keys.
- *
- *  \param[in] key      pointer to key
- *  \param[in] key_len  Length of key
- *  \param[in] seed     Seed for generating hash
- *  \return hash value
- */
-unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
-                                            size_t key_len, unsigned int seed);
-
 /*! @} */
 
 #endif /* __ARES__HTABLE_H */

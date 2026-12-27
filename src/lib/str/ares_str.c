@@ -577,6 +577,37 @@ ares_bool_t ares_streq_max(const char *a, const char *b, size_t n)
   return ares_strncmp(a, b, n) == 0 ? ARES_TRUE : ARES_FALSE;
 }
 
+unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
+                                    unsigned int seed)
+{
+  unsigned int hv = seed ^ 2166136261U;
+  size_t       i;
+
+  for (i = 0; i < key_len; i++) {
+    hv ^= (unsigned int)key[i];
+    /* hv *= 16777619 (0x01000193) */
+    hv += (hv << 1) + (hv << 4) + (hv << 7) + (hv << 8) + (hv << 24);
+  }
+
+  return hv;
+}
+
+/* Case insensitive version, meant for ASCII strings */
+unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
+                                            size_t key_len, unsigned int seed)
+{
+  unsigned int hv = seed ^ 2166136261U;
+  size_t       i;
+
+  for (i = 0; i < key_len; i++) {
+    hv ^= (unsigned int)ares_tolower(key[i]);
+    /* hv *= 16777619 (0x01000193) */
+    hv += (hv << 1) + (hv << 4) + (hv << 7) + (hv << 8) + (hv << 24);
+  }
+
+  return hv;
+}
+
 void ares_free_array(void *arrp, size_t nmembers, void (*freefunc)(void *))
 {
   size_t i;

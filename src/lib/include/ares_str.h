@@ -91,6 +91,30 @@ CARES_EXTERN ares_bool_t ares_memeq(const unsigned char *ptr,
                                     const unsigned char *val, size_t len);
 CARES_EXTERN ares_bool_t ares_memeq_ci(const unsigned char *ptr,
                                        const unsigned char *val, size_t len);
+
+/*! FNV1a hash algorithm.  Can be used as underlying primitive for building
+ *  a wrapper hashtable.
+ *
+ *  \param[in] key      pointer to key
+ *  \param[in] key_len  Length of key
+ *  \param[in] seed     Seed for generating hash
+ *  \return hash value
+ */
+unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
+                                    unsigned int seed);
+
+/*! FNV1a hash algorithm, but converts all characters to lowercase before
+ *  hashing to make the hash case-insensitive. Can be used as underlying
+ *  primitive for building a wrapper hashtable.  Used on string-based keys.
+ *
+ *  \param[in] key      pointer to key
+ *  \param[in] key_len  Length of key
+ *  \param[in] seed     Seed for generating hash
+ *  \return hash value
+ */
+unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
+                                            size_t key_len, unsigned int seed);
+
 CARES_EXTERN ares_bool_t ares_is_hostname(const char *str);
 
 /*! Validate the string provided is printable.  The length specified must be
