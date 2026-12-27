@@ -164,11 +164,11 @@ ares_status_t ares_init_domains_by_default(ares_channel_t *channel)
      * are ok if gethostname doesn't even exist */
     *hostname = '\0';
   }
-  hostname[len - 1] = '\0';
+  ARES_UNSAFE_BUFFERS(hostname[len - 1]) = '\0';
 
   dot = strchr(hostname, '.');
   if (dot) {
-    rc = ares_array_append_str(&channel->domains, dot + 1);
+    rc = ares_array_append_str(&channel->domains, ARES_UNSAFE_BUFFERS(dot + 1));
   }
 
   ares_free(hostname);
@@ -675,7 +675,8 @@ void ares_set_local_dev(ares_channel_t *channel, const char *local_dev_name)
   ares_channel_lock(channel);
   ares_strcpy(channel->local_dev_name, local_dev_name,
               sizeof(channel->local_dev_name));
-  channel->local_dev_name[sizeof(channel->local_dev_name) - 1] = 0;
+  ARES_UNSAFE_BUFFERS(
+    channel->local_dev_name[sizeof(channel->local_dev_name) - 1]) = 0;
   ares_channel_unlock(channel);
 }
 

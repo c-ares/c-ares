@@ -236,7 +236,7 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
       if (gethostname(buf, (GETHOSTNAME_TYPE_ARG2)sizeof(buf)) != 0) {
         buf[0] = '\0';
       }
-      buf[sizeof(buf) - 1] = '\0';
+      ARES_UNSAFE_BUFFERS(buf[sizeof(buf) - 1]) = '\0';
       /* Our domain is everything from the first dot of our own name on */
       domain = ares_memmem((const unsigned char *)buf, ares_strlen(buf),
                            (const unsigned char *)".", 1);
@@ -377,7 +377,7 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
 
 #  ifdef HAVE_IF_INDEXTONAME
   is_ll   = IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr);
-  is_mcll = IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr);
+  is_mcll = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr));
   if ((flags & ARES_NI_NUMERICSCOPE) || (!is_ll && !is_mcll)) {
     snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   } else {
@@ -390,7 +390,7 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
   snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   (void)flags;
 #  endif
-  scope[IF_NAMESIZE] = '\0';
+  ARES_UNSAFE_BUFFERS(scope[IF_NAMESIZE]) = '\0';
 
   ares_str_append(tmpbuf, scope, sizeof(tmpbuf));
   /* Only append the scope id if all of it fits in the target buffer */

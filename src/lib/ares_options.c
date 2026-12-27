@@ -41,7 +41,7 @@ void ares_destroy_options(struct ares_options *options)
   ares_free(options->servers);
 
   for (i = 0; options->domains && i < options->ndomains; i++) {
-    ares_free(options->domains[i]);
+    ares_free(ARES_UNSAFE_BUFFERS(options->domains[i]));
   }
 
   ares_free(options->domains);
@@ -76,7 +76,8 @@ static struct in_addr *ares_save_opt_servers(const ares_channel_t *channel,
       continue;
     }
 
-    memcpy(&out[*nservers], &server->addr.addr.addr4, sizeof(*out));
+    memcpy(ARES_UNSAFE_BUFFERS(&out[*nservers]), &server->addr.addr.addr4,
+           sizeof(*out));
     (*nservers)++;
   }
 
@@ -165,9 +166,9 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
       }
 
       for (i = 0; i < ndomains; i++) {
-        options->domains[i] =
+        ARES_UNSAFE_BUFFERS(options->domains[i]) =
           ares_strdup(ares_array_at_str(channel->domains, i));
-        if (!options->domains[i]) {
+        if (!ARES_UNSAFE_BUFFERS(options->domains[i])) {
           options->ndomains = (int)i;
           return ARES_ENOMEM;
         }
@@ -192,7 +193,8 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
         return ARES_ENOMEM;
       }
       for (i = 0; i < channel->nsort; i++) {
-        options->sortlist[i] = channel->sortlist[i];
+        ARES_UNSAFE_BUFFERS(options->sortlist[i]) =
+          ARES_UNSAFE_BUFFERS(channel->sortlist[i]);
       }
     }
     options->nsort = (int)channel->nsort;
@@ -426,8 +428,8 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       return ARES_ENOMEM;
     }
     for (i = 0; i < ndomains; i++) {
-      ares_status_t status =
-        ares_array_append_str(&channel->domains, options->domains[i]);
+      ares_status_t status = ares_array_append_str(
+        &channel->domains, ARES_UNSAFE_BUFFERS(options->domains[i]));
       if (status != ARES_SUCCESS) {
         return status;
       }
@@ -455,7 +457,8 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
     for (i = 0; i < (size_t)options->nsort; i++) {
-      channel->sortlist[i] = options->sortlist[i];
+      ARES_UNSAFE_BUFFERS(channel->sortlist[i]) =
+        ARES_UNSAFE_BUFFERS(options->sortlist[i]);
     }
   }
 
