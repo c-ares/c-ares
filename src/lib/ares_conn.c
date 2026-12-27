@@ -662,8 +662,9 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
   if (err != ARES_CONN_ERR_SUCCESS) {
     /* If early data was delivered but the remainder blocked, report the
      * delivered prefix so it is consumed and the rest retried from the
-     * correct offset. */
-    if (accepted > 0) {
+     * correct offset.  Any other error is a connection failure and is
+     * reported as such. */
+    if (accepted > 0 && err == ARES_CONN_ERR_WOULDBLOCK) {
       *written = accepted;
       return ARES_CONN_ERR_SUCCESS;
     }

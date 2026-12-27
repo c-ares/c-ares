@@ -1307,6 +1307,94 @@ TEST_F(LibraryTest, CryptoTLSEarlyDataBlockedThenFails)
   EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
 }
 
+/* Resume a session with a QUERY followed by an UPDATE queued: only the QUERY
+ * rides as early data, which the server accepts.  Leaves the client
+ * established with conn_.tls_earlydata_sent covering the QUERY and returns the
+ * queued buffer (QUERY length in *query_len). */
+static ares_buf_t *TlsTestEarlyQueryThenUpdate(TLSHarness *h, size_t *query_len)
+{
+  /* TCP-framed 12-byte headers (RFC 7766 section 8): a QUERY (opcode 0) and an
+   * UPDATE (opcode 5), which may not ride 0-RTT */
+  static const unsigned char msgs[] = { 0x00, 0x0c, 0x12, 0x34, 0x01, 0x00, 0,
+                                        0,    0,    0,    0,    0,    0,    0,
+                                        0x00, 0x0c, 0x56, 0x78, 0x28, 0x00, 0,
+                                        0,    0,    0,    0,    0,    0,    0 };
+  unsigned char              m[]    = { 't' };
+  unsigned char              rbuf[16];
+  size_t                     rlen = sizeof(rbuf);
+  size_t                     written;
+  std::string                early;
+  ares_buf_t                *buf;
+
+  *query_len = 14;
+  if (h->PumpHandshake() != ARES_CONN_ERR_SUCCESS ||
+      !h->ServerWrite(m, sizeof(m)) ||
+      h->ClientRead(rbuf, &rlen) != ARES_CONN_ERR_SUCCESS ||
+      !h->Reconnect(false)) {
+    return nullptr;
+  }
+
+  buf = ares_buf_create();
+  if (buf == nullptr ||
+      ares_buf_append(buf, msgs, sizeof(msgs)) != ARES_SUCCESS) {
+    ares_buf_destroy(buf);
+    return nullptr;
+  }
+
+  /* Sends the QUERY as early data; the handshake is still in flight */
+  if (ares_conn_write(&h->conn_, buf, sizeof(msgs), &written) !=
+        ARES_CONN_ERR_WOULDBLOCK ||
+      h->conn_.tls_earlydata_sent != *query_len ||
+      h->PumpEarlyHandshake(&early) != ARES_CONN_ERR_SUCCESS ||
+      early.size() != *query_len || !ares_tlsimp_earlydata_accepted(h->tls_)) {
+    ares_buf_destroy(buf);
+    return nullptr;
+  }
+  return buf;
+}
+
+/* Accepted early data whose remainder can't be written yet: the accepted
+ * prefix is reported written so the rest is retried from the right offset */
+TEST_F(LibraryTest, CryptoTLSEarlyDataAcceptedRemainderBlocks)
+{
+  TLSHarness h;
+  size_t     qlen;
+  size_t     written = 0;
+  ASSERT_TRUE(h.Init(true, 16384));
+
+  ares_buf_t *buf = TlsTestEarlyQueryThenUpdate(&h, &qlen);
+  ASSERT_NE(nullptr, buf);
+
+  TlsTestFillSendBuffer(h.sv_[0]);
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS,
+            ares_conn_write(&h.conn_, buf, ares_buf_len(buf), &written));
+  EXPECT_EQ(qlen, written);
+  EXPECT_EQ((size_t)0, h.conn_.tls_earlydata_sent);
+  ares_buf_destroy(buf);
+}
+
+/* Accepted early data whose remainder fails to write: the connection error
+ * must surface, not be hidden behind the accepted prefix */
+TEST_F(LibraryTest, CryptoTLSEarlyDataAcceptedRemainderFails)
+{
+  TLSHarness h;
+  size_t     qlen;
+  size_t     written = 1;
+  ASSERT_TRUE(h.Init(true, 16384));
+
+  ares_buf_t *buf = TlsTestEarlyQueryThenUpdate(&h, &qlen);
+  ASSERT_NE(nullptr, buf);
+
+  /* Every further write on the client socket fails (EPIPE) */
+  ASSERT_EQ(0, shutdown(h.sv_[0], SHUT_WR));
+  ares_conn_err_t err =
+    ares_conn_write(&h.conn_, buf, ares_buf_len(buf), &written);
+  EXPECT_NE(ARES_CONN_ERR_SUCCESS, err);
+  EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, err);
+  EXPECT_EQ((size_t)0, written);
+  ares_buf_destroy(buf);
+}
+
 TEST_F(LibraryTest, CryptoTLSEarlyDataReject)
 {
   TLSHarness h;
