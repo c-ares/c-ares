@@ -288,11 +288,13 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
 
   /* Process write events */
   for (i = 0; i < nevents; i++) {
-    if (events[i].fd == ARES_SOCKET_BAD ||
-        !(events[i].events & ARES_FD_EVENT_WRITE)) {
+    const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
+
+    if (event->fd == ARES_SOCKET_BAD ||
+        !(event->events & ARES_FD_EVENT_WRITE)) {
       continue;
     }
-    status = process_write(channel, events[i].fd);
+    status = process_write(channel, event->fd);
     /* We only care about ENOMEM, anything else is handled via connection
      * retries, etc */
     if (status == ARES_ENOMEM) {
@@ -302,11 +304,12 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
 
   /* Process read events */
   for (i = 0; i < nevents; i++) {
-    if (events[i].fd == ARES_SOCKET_BAD ||
-        !(events[i].events & ARES_FD_EVENT_READ)) {
+    const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
+
+    if (event->fd == ARES_SOCKET_BAD || !(event->events & ARES_FD_EVENT_READ)) {
       continue;
     }
-    status = process_read(channel, events[i].fd, &now);
+    status = process_read(channel, event->fd, &now);
     if (status == ARES_ENOMEM) {
       goto done;
     }
@@ -356,7 +359,8 @@ void ares_process_fd(ares_channel_t *channel, ares_socket_t read_fd,
 
   memset(events, 0, sizeof(events));
 
-  /* Only constant indexes into events[], so the compiler can check them */
+  /* Only constant indexes into events[], so the compiler can check them.
+   * clang 18 still warns about events[1], clang 19 and later don't. */
   if (read_fd != ARES_SOCKET_BAD) {
     events[0].fd     = read_fd;
     events[0].events = ARES_FD_EVENT_READ;
@@ -371,9 +375,9 @@ void ares_process_fd(ares_channel_t *channel, ares_socket_t read_fd,
       events[0].events = ARES_FD_EVENT_WRITE;
       nevents          = 1;
     } else {
-      events[1].fd     = write_fd;
-      events[1].events = ARES_FD_EVENT_WRITE;
-      nevents          = 2;
+      ARES_UNSAFE_BUFFERS(events[1].fd)     = write_fd;
+      ARES_UNSAFE_BUFFERS(events[1].events) = ARES_FD_EVENT_WRITE;
+      nevents                               = 2;
     }
   }
 
@@ -418,10 +422,10 @@ static ares_fd_events_t *channel_fd_events(const ares_channel_t *channel,
         continue;
       }
 #endif
-      if (read_fds && FD_ISSET(conn->fd, read_fds)) {
+      if (read_fds && ARES_UNSAFE_BUFFERS(FD_ISSET(conn->fd, read_fds))) {
         flags |= ARES_FD_EVENT_READ;
       }
-      if (write_fds && FD_ISSET(conn->fd, write_fds)) {
+      if (write_fds && ARES_UNSAFE_BUFFERS(FD_ISSET(conn->fd, write_fds))) {
         flags |= ARES_FD_EVENT_WRITE;
       }
       if (flags == 0) {

@@ -79,6 +79,20 @@
  */
 #define CARES_INADDR_CAST(type, var) ((type)((const void *)var))
 
+/* Marks an access through a raw pointer that is known to stay in bounds, such
+ * as an index into a fixed table, a walk over a string up to its terminator or
+ * an index checked against the element count passed with the array, in a file
+ * which is held to clang's -Wunsafe-buffer-usage (see
+ * CARES_UNSAFE_BUFFERS_SOURCES in CMakeLists.txt).  Never use it for a position
+ * or length that was read from a buffer, that is what ares_buf is for. */
+#ifdef CARES_HAVE_UNSAFE_BUFFER_PRAGMA
+#  define ARES_UNSAFE_BUFFERS(expr)                  \
+    _Pragma("clang unsafe_buffer_usage begin")(expr) \
+      _Pragma("clang unsafe_buffer_usage end")
+#else
+#  define ARES_UNSAFE_BUFFERS(expr) (expr)
+#endif
+
 #if defined(USE_WINSOCK)
 #  define WIN_NS_NT_KEY "System\\CurrentControlSet\\Services\\Tcpip\\Parameters"
 #  define PATH_RESOLV_CONF ""
