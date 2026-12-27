@@ -918,7 +918,7 @@ dnl ------------ CRYPTO --------------
 if test "${CARES_CRYPTO}" = "yes" ; then
   dnl Resolve the backend.  "auto" prefers the native, dependency-free
   dnl Schannel backend on Windows and OpenSSL everywhere else.
-  if test "x${CARES_CRYPTO_BACKEND}" = "x" -o "x${CARES_CRYPTO_BACKEND}" = "xauto" ; then
+  if test "x${CARES_CRYPTO_BACKEND}" = "x" || test "x${CARES_CRYPTO_BACKEND}" = "xauto" ; then
     if test "x$ac_cv_native_windows" = "xyes" ; then
       CARES_CRYPTO_BACKEND=schannel
     else
@@ -960,7 +960,6 @@ if test "${CARES_CRYPTO}" = "yes" ; then
 
   AC_SUBST(CARES_CRYPTO_CPPFLAGS)
   AC_SUBST(CARES_CRYPTO_LIBS)
-  AC_SUBST(CARES_CRYPTO_LDFLAGS)
 fi
 
 dnl ------------ THREADING --------------
