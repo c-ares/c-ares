@@ -1535,12 +1535,13 @@ private:
       goto done;
     }
 
+    /* Count before writing: once the answer is on the wire the client can
+     * complete the query and read the counter before this thread runs again,
+     * so counting afterwards races the test's assertions. */
+    queries_++;
     frame[0] = (unsigned char)((alen >> 8) & 0xFF);
     frame[1] = (unsigned char)(alen & 0xFF);
     ok       = WriteFull(ssl, frame, 2) && WriteFull(ssl, abuf, alen);
-    if (ok) {
-      queries_++;
-    }
 
 done:
     ares_free_string(abuf);
@@ -1608,13 +1609,13 @@ done:
         if (buf.size() - consumed < (size_t)(2 + mlen)) {
           break;
         }
-        bool was_early = (consumed + 2 + (size_t)mlen) <= early_len;
+        /* Counted before answering for the same reason as queries_ */
+        if ((consumed + 2 + (size_t)mlen) <= early_len) {
+          early_queries_++;
+        }
         if (!AnswerQuery(ssl, buf.data() + consumed + 2, mlen)) {
           ok = false;
           break;
-        }
-        if (was_early) {
-          early_queries_++;
         }
         consumed += 2 + (size_t)mlen;
       }
