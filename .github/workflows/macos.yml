@@ -25,7 +25,7 @@ jobs:
       - name: Install packages
         run: |
           brew uninstall cmake || true
-          brew install cmake googletest llvm autoconf automake libtool make ninja openssl@3
+          brew install cmake googletest llvm autoconf automake libtool make ninja openssl@3 openssl@4
       - name: Checkout c-ares
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: "Make sure TCP FastOpen is enabled"
@@ -45,6 +45,18 @@ jobs:
           # trust-anchor loading path, and runs the DoT mock tests.  Point at
           # brew's OpenSSL so CMake doesn't pick up the system LibreSSL.
           CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 -G Ninja"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
+          TEST_DEBUGGER: lldb
+        run: |
+          ./ci/build.sh
+          ./ci/test.sh
+      - name: "CMake: (crypto/DoT, OpenSSL 4) build and test c-ares"
+        env:
+          BUILD_TYPE: CMAKE
+          # OpenSSL 4 deprecates APIs that OpenSSL 3 still uses (-Werror catches
+          # any use) and changed teardown and name-check behavior, so the
+          # backend is built and its tests run against both major versions.
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@4 -G Ninja"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
           TEST_DEBUGGER: lldb
         run: |
