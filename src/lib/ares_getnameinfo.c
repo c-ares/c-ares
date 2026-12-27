@@ -250,8 +250,11 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
     ares_free(niquery);
     return;
   }
-  /* We couldn't find the host, but it's OK, we can use the IP */
-  else if (status == ARES_ENOTFOUND && !(niquery->flags & ARES_NI_NAMEREQD)) {
+  /* We couldn't find the host, but it's OK, we can use the IP.  A NOERROR
+   * PTR reply carrying answers but no usable PTR record yields ARES_ENODATA
+   * from ares_gethostbyaddr(); that also means the hostname is unavailable. */
+  else if ((status == ARES_ENOTFOUND || status == ARES_ENODATA) &&
+           !(niquery->flags & ARES_NI_NAMEREQD)) {
     char ipbuf[IPBUFSIZ];
     if (niquery->family == AF_INET) {
       ares_inet_ntop(AF_INET, &niquery->addr.addr4.sin_addr, ipbuf, IPBUFSIZ);
@@ -276,6 +279,11 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
                       service);
     ares_free(niquery);
     return;
+  }
+  /* ARES_ENODATA is not a documented ares_getnameinfo() status; when a name
+   * was required and no usable PTR exists, report the host as not found. */
+  if (status == ARES_ENODATA) {
+    status = ARES_ENOTFOUND;
   }
   niquery->callback(niquery->arg, status, (int)niquery->timeouts, NULL, NULL);
   ares_free(niquery);

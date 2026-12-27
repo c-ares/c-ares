@@ -615,7 +615,8 @@ ares_status_t ares_sysconfig_domains_idna(ares_sysconfig_t *sysconfig)
     }
   }
 
-  /* An empty list leaves the current channel configuration alone. */
+  /* An empty list clears the channel's search domains, or lets the
+   * hostname-derived default apply. */
   ares_array_destroy(domains);
   sysconfig->domains = NULL;
   if (ares_array_len(result) != 0) {
@@ -674,10 +675,33 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
     channel->nsort    = sysconfig->nsortlist;
   }
 
-  if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
-    ares_array_t *old  = channel->domains;
-    channel->domains   = sysconfig->domains;
-    sysconfig->domains = old;
+  /* Replace the channel's search list with whatever system configuration
+   * produced, unless the application passed ARES_OPT_DOMAINS.  This also
+   * clears a list from an earlier configuration when the search directive
+   * was removed (sysconfig->domains is NULL and domains_set is not set). */
+  if (!(channel->optmask & ARES_OPT_DOMAINS)) {
+    if (sysconfig->domains_set || sysconfig->domains != NULL) {
+      ares_array_t *old  = channel->domains;
+      channel->domains   = sysconfig->domains;
+      sysconfig->domains = old;
+      /* A search directive was seen, even if it was empty (e.g.
+       * LOCALDOMAIN="").  Remember the list came from system configuration
+       * so reinit replaces it and init does not add the hostname fallback. */
+      channel->domains_from_sysconfig = ARES_TRUE;
+    } else {
+      /* No search directive at all: drop any list left from an earlier
+       * configuration rather than keeping stale suffixes. */
+      ares_array_destroy(channel->domains);
+      channel->domains                = NULL;
+      channel->domains_from_sysconfig = ARES_FALSE;
+    }
+
+    /* Re-derive the hostname fallback when no search list is present so an
+     * initial init and a reinit agree, including on empty overrides. */
+    status = ares_init_domains_by_default(channel);
+    if (status != ARES_SUCCESS) {
+      return status;
+    }
   }
 
   if (!(channel->optmask & ARES_OPT_NDOTS)) {

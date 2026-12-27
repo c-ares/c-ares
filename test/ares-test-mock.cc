@@ -3769,6 +3769,64 @@ TEST_P(MockChannelTest, GetNameInfoMockPTRAndFallback)
 #endif
     EXPECT_EQ("53", result.service_);
   }
+
+  /* PTR reply with NOERROR and answers but no usable PTR (CNAME only) falls
+   * back to the numeric address when no name is required. */
+  {
+    const char *ptr_name = "1.2.0.192.in-addr.arpa";
+    DNSPacket   reply;
+    reply.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(ptr_name, T_PTR))
+      .add_answer(new DNSCnameRR(ptr_name, 60, "other.example"));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("192.0.2.1", result.node_);
+    EXPECT_EQ("53", result.service_);
+  }
+
+  /* The same reply with ARES_NI_NAMEREQD reports the host as not found. */
+  {
+    const char *ptr_name = "1.2.0.192.in-addr.arpa";
+    DNSPacket   reply;
+    reply.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(ptr_name, T_PTR))
+      .add_answer(new DNSARR(ptr_name, 60, { 10, 11, 12, 13 }));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV | ARES_NI_NAMEREQD,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+    EXPECT_EQ("", result.node_);
+  }
 }
 
 TEST_P(MockChannelTest, CancelImmediateGetHostByAddr) {
@@ -8363,39 +8421,77 @@ TEST_P(ServerFailoverOptsMultiMockTest, ServerFailoverOpts) {
     .WillOnce(SetReply(servers_[2].get(), &okrsp));
   EXPECT_CALL(*servers_[3], OnRequest("www.example.com", T_A))
     .WillOnce(SetReply(servers_[3].get(), &okrsp));
+  // #1's retry delay starts when its failure is processed, somewhere between
+  // these two points.  The monotonic clock matches the one c-ares uses.
+  auto s1_fail_earliest = std::chrono::steady_clock::now();
   CheckExample();
+  auto s1_fail_latest = std::chrono::steady_clock::now();
 
-  // We need to make sure that if there is a failed server that is higher priority
-  // but not yet expired that it will probe the next failed server instead.
-  // In this case #2 is the server that the query will go to and succeed, and
-  // then a probe will be sent for #0 (since #1 is not expired) and succeed.  We
-  // will sleep for 1/4 the retry duration before spawning the queries so we can
-  // then sleep for the rest for the follow-up test.  This will leave the servers
-  // in this state:
-  //   #0 (failures: 0), #2 (failures: 0), #3 (failures: 0), #1 (failures: 1 not expired)
+  // We need to make sure that if there is a failed server that is higher
+  // priority but not yet expired that it will probe the next failed server
+  // instead. In this case #2 is the server that the query will go to and
+  // succeed, and then a probe will be sent for #0 (since #1 is not expired) and
+  // succeed. This will leave the servers in this state:
+  //   #0 (failures: 0), #2 (failures: 0), #3 (failures: 0),
+  //   #1 (failures: 1 not expired)
+  //
+  // The probe target is chosen while ares_gethostbyname() runs, so once it
+  // returns we know whether #1 was certainly still inside its retry delay
+  // (less 10% for clock differences, as the sleeps above add 10%).
+  // A runner stall (seen on macOS CI) can push us past that point; #1 may
+  // then legitimately be probed instead of #0, so accept a probe of either,
+  // and only in that case.
   tv_now = std::chrono::high_resolution_clock::now();
-
-  // We need to track retry delay time to know what is expired when.
-  auto elapse_start = tv_now;
-
-  delay_ms = (SERVER_FAILOVER_RETRY_DELAY/4);
-  if (verbose) std::cerr << std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - tv_begin).count() << "ms: sleep " << delay_ms << "ms" << std::endl;
-  ares_sleep_time(delay_ms);
-  tv_now = std::chrono::high_resolution_clock::now();
-
   if (verbose) std::cerr << std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - tv_begin).count() << "ms: Retry delay has not been hit yet. Server2 will be queried and succeed. Server 0 (not server 1 due to non-expired retry delay) will be probed and succeed." << std::endl;
+  HostResult result;
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &result);
+  auto   s1_failed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - s1_fail_earliest)
+                          .count();
+  size_t probed       = 0;  // Server that received the probe
+  int    probes       = 0;
   EXPECT_CALL(*servers_[2], OnRequest("www.example.com", T_A))
     .WillOnce(SetReply(servers_[2].get(), &okrsp));
-  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
-    .WillOnce(SetReply(servers_[0].get(), &okrsp));
-  CheckExample();
+  if (s1_failed_ms <
+      SERVER_FAILOVER_RETRY_DELAY - (SERVER_FAILOVER_RETRY_DELAY / 10)) {
+    EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+      .WillOnce(SetReply(servers_[0].get(), &okrsp));
+    probes = 1;
+  } else {
+    if (verbose) {
+      std::cerr << s1_failed_ms
+                << "ms since Server1 failed, its retry delay may have expired, "
+                   "accepting a probe of Server 0 or Server 1"
+                << std::endl;
+    }
+    for (size_t i = 0; i < 2; i++) {
+      EXPECT_CALL(*servers_[i], OnRequest("www.example.com", T_A))
+        .Times(::testing::AtMost(1))
+        .WillRepeatedly(DoAll(InvokeWithoutArgs([&probed, &probes, i]() {
+                                probed = i;
+                                probes++;
+                              }),
+                              SetReply(servers_[i].get(), &okrsp)));
+    }
+  }
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(1, probes);
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_EQ("{'www.example.com' aliases=[] addrs=[2.3.4.5]}", ss.str());
 
-  // Finally we sleep for the remainder of the retry delay, send another
-  // query, which should succeed on Server #0, and also probe Server #1 which
-  // will also succeed.
+  // Finally we sleep until the retry delay of Server #1 has certainly expired,
+  // send another query, which should succeed on Server #0, and also probe
+  // Server #1 which will also succeed.  (If Server #1 was the one probed
+  // above, the roles are swapped: the query goes to #1 and #0 is probed.)
   tv_now = std::chrono::high_resolution_clock::now();
 
-  unsigned int elapsed_time = (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - elapse_start).count();
+  unsigned int elapsed_time =
+    (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - s1_fail_latest)
+      .count();
   delay_ms = (SERVER_FAILOVER_RETRY_DELAY) + (SERVER_FAILOVER_RETRY_DELAY / 10);
   if (elapsed_time > delay_ms) {
     if (verbose) std::cerr << "elapsed duration " << elapsed_time << "ms greater than desired delay of " << delay_ms << "ms, not sleeping" << std::endl;
@@ -8406,10 +8502,10 @@ TEST_P(ServerFailoverOptsMultiMockTest, ServerFailoverOpts) {
   }
   tv_now = std::chrono::high_resolution_clock::now();
   if (verbose) std::cerr << std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - tv_begin).count() << "ms: Retry delay has expired on Server1, Server 0 will be queried and succeed, Server 1 will be probed and succeed." << std::endl;
-  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
-    .WillOnce(SetReply(servers_[0].get(), &okrsp));
-  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
-    .WillOnce(SetReply(servers_[1].get(), &okrsp));
+  EXPECT_CALL(*servers_[probed], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[probed].get(), &okrsp));
+  EXPECT_CALL(*servers_[1 - probed], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1 - probed].get(), &okrsp));
   CheckExample();
 };
 

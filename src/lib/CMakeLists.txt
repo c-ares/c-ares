@@ -55,7 +55,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
 	ares_sysconfig_pase.c
-	ares_sysconfig_win.c
 	ares_update_servers.c
 	dsa/ares_array.c
 	dsa/ares_htable.c
@@ -72,7 +71,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	inet_ntop.c
 	legacy/ares_fds.c
 	legacy/ares_getsock.c
-	record/ares_dns_mapping.c
 	str/ares_buf.c
 	str/ares_str.c
 	util/ares_iface_ips.c

@@ -133,13 +133,55 @@ static void server_destroy_cb(void *data)
   ares_destroy_server(data);
 }
 
+/* Derive the default search domain from the kernel hostname.  Only done when
+ * no system configuration supplied a search directive at all; an empty
+ * directive (such as LOCALDOMAIN="") also overrides this fallback, matching
+ * glibc.  Called after configuration is applied on init and reinit so both
+ * paths agree. */
+ares_status_t ares_init_domains_by_default(ares_channel_t *channel)
+{
+#ifdef HAVE_GETHOSTNAME
+  char         *hostname = NULL;
+  const char   *dot;
+  ares_status_t rc  = ARES_SUCCESS;
+  size_t        len = 256;
+
+  if (channel->domains_from_sysconfig ||
+      ares_array_len(channel->domains) != 0) {
+    return ARES_SUCCESS;
+  }
+
+  hostname = ares_malloc_zero(len);
+  if (!hostname) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* POSIX leaves it unspecified whether gethostname() NUL terminates when the
+   * host name doesn't fit, so force the last byte to a terminator afterwards.
+   */
+  if (gethostname(hostname, (GETHOSTNAME_TYPE_ARG2)len) != 0) {
+    /* Lets not treat a gethostname failure as critical, since we
+     * are ok if gethostname doesn't even exist */
+    *hostname = '\0';
+  }
+  hostname[len - 1] = '\0';
+
+  dot = strchr(hostname, '.');
+  if (dot) {
+    rc = ares_array_append_str(&channel->domains, dot + 1);
+  }
+
+  ares_free(hostname);
+  return rc;
+#else
+  (void)channel;
+  return ARES_SUCCESS;
+#endif
+}
+
 static ares_status_t init_by_defaults(ares_channel_t *channel)
 {
-  char         *hostname = NULL;
-  ares_status_t rc       = ARES_SUCCESS;
-#ifdef HAVE_GETHOSTNAME
-  const char *dot;
-#endif
+  ares_status_t    rc = ARES_SUCCESS;
   struct ares_addr addr;
   ares_llist_t    *sconfig = NULL;
 
@@ -184,36 +226,12 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
     }
   }
 
-#ifdef HAVE_GETHOSTNAME
-  /* Derive a default search domain from the kernel hostname. */
-  if (ares_array_len(channel->domains) == 0) {
-    size_t len = 256;
-
-    hostname = ares_malloc_zero(len);
-    if (!hostname) {
-      rc = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto error;       /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-
-    /* POSIX leaves it unspecified whether gethostname() NUL terminates when the
-     * host name doesn't fit, so force the last byte to a terminator afterwards.
-     */
-    if (gethostname(hostname, (GETHOSTNAME_TYPE_ARG2)len) != 0) {
-      /* Lets not treat a gethostname failure as critical, since we
-       * are ok if gethostname doesn't even exist */
-      *hostname = '\0';
-    }
-    hostname[len - 1] = '\0';
-
-    dot = strchr(hostname, '.');
-    if (dot) {
-      rc = ares_array_append_str(&channel->domains, dot + 1);
-      if (rc != ARES_SUCCESS) {
-        goto error;
-      }
-    }
+  /* Add the hostname-derived fallback only when no search list was configured
+   * by options or system configuration (an explicit empty override counts). */
+  rc = ares_init_domains_by_default(channel);
+  if (rc != ARES_SUCCESS) {
+    goto error;
   }
-#endif
 
   if (channel->nsort == 0) {
     channel->sortlist = NULL;
@@ -233,10 +251,6 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
   }
 
 error:
-  if (hostname) {
-    ares_free(hostname);
-  }
-
   return rc;
 }
 
@@ -250,9 +264,10 @@ int ares_init_options(ares_channel_t           **channelptr,
     return ARES_ENOTINITIALIZED; /* LCOV_EXCL_LINE: n/a on non-WinSock */
   }
 
+  *channelptr = NULL;
+
   channel = ares_malloc_zero(sizeof(*channel));
   if (!channel) {
-    *channelptr = NULL;
     return ARES_ENOMEM;
   }
 
@@ -530,11 +545,15 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
   ares_status_t       rc;
   int                 optmask;
 
-  if (dest == NULL || src == NULL) {
+  if (dest == NULL) {
     return ARES_EFORMERR;
   }
 
   *dest = NULL; /* in case of failure return NULL explicitly */
+
+  if (src == NULL) {
+    return ARES_EFORMERR;
+  }
 
   /* First get the options supported by the old ares_save_options() function,
    * which is most of them.  ares_save_options() takes the src channel lock

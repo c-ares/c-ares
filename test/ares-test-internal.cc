@@ -1101,6 +1101,68 @@ TEST_F(LibraryTest, URITerminalDotSegments)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URIQueryPlusRoundTrip)
+{
+  ares_uri_t *uri = nullptr;
+  char       *out = nullptr;
+
+  /* A literal '+' in a query key or value must be written percent-encoded so
+   * that parsing the URI back yields the same key and value, instead of two
+   * spaces.  The parser accepts both '+' and "%2B" for compatibility. */
+  uri = ares_uri_create();
+  ASSERT_NE(nullptr, uri);
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "https"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "www.example.com"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_query_key(uri, "a+b", "c+d"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("https://www.example.com?a%2Bb=c%2Bd", out);
+  ares_free(out);
+  out = nullptr;
+  ares_uri_destroy(uri);
+  uri = nullptr;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_uri_parse(&uri, "https://www.example.com?a%2Bb=c%2Bd"));
+  ASSERT_NE(nullptr, uri);
+  {
+    size_t n    = 0;
+    char **keys = ares_uri_get_query_keys(uri, &n);
+    ASSERT_EQ((size_t)1, n);
+    EXPECT_STREQ("a+b", keys[0]);
+    ares_free_array(keys, n, ares_free);
+  }
+  EXPECT_STREQ("c+d", ares_uri_get_query_key(uri, "a+b"));
+  ares_uri_destroy(uri);
+
+  /* The encoded form from an already-valid URI is preserved on write. */
+  uri = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_uri_parse(&uri, "https://www.example.com?%2B=a"));
+  ASSERT_NE(nullptr, uri);
+  {
+    size_t n    = 0;
+    char **keys = ares_uri_get_query_keys(uri, &n);
+    ASSERT_EQ((size_t)1, n);
+    EXPECT_STREQ("+", keys[0]);
+    ares_free_array(keys, n, ares_free);
+  }
+  EXPECT_STREQ("a", ares_uri_get_query_key(uri, "+"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("https://www.example.com?%2B=a", out);
+  ares_free(out);
+  ares_uri_destroy(uri);
+
+  /* A raw '+' is still read as a space, matching form-encoded URLs. */
+  uri = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, "https://www.example.com?+=a"));
+  ASSERT_NE(nullptr, uri);
+  EXPECT_STREQ("a", ares_uri_get_query_key(uri, " "));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("https://www.example.com?%20=a", out);
+  ares_free(out);
+  ares_uri_destroy(uri);
+}
+
 TEST_F(LibraryTest, URI) {
   struct {
     ares_bool_t success;
@@ -2044,6 +2106,42 @@ public:
     ares_array_destroy(sysconfig.domains);
     return out;
   }
+
+  /* The DNS servers the library finds on the adapters of this machine.  The
+   * allocation number alloc_fail fails while it reads them, 0 for none. */
+  std::vector<std::string> Servers(int alloc_fail, ares_status_t *status)
+  {
+    std::vector<std::string> out;
+    ares_sysconfig_t         sysconfig;
+
+    memset(&sysconfig, 0, sizeof(sysconfig));
+    if (alloc_fail > 0) {
+      SetAllocFail(alloc_fail);
+    }
+    *status = ares_init_sysconfig_windows(channel_, &sysconfig);
+    ClearFails();
+
+    if (ares_llist_len(sysconfig.sconfig) > 0) {
+      std::string csv;
+      size_t      start = 0;
+      char       *str;
+
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_servers_update(channel_, sysconfig.sconfig, ARES_FALSE));
+      str = ares_get_servers_csv(channel_);
+      csv = std::string(str) + ",";
+      ares_free_string(str);
+      while (start < csv.size()) {
+        size_t end = csv.find(',', start);
+        out.push_back(csv.substr(start, end - start));
+        start = end + 1;
+      }
+    }
+
+    ares_llist_destroy(sysconfig.sconfig);
+    ares_array_destroy(sysconfig.domains);
+    return out;
+  }
 };
 
 TEST_F(SysConfigWindowsTest, SearchListString)
@@ -2103,6 +2201,31 @@ TEST_F(SysConfigWindowsTest, SearchListNotAString)
     registry.SetSearchList(types[i], list, sizeof(list));
     EXPECT_EQ("", SearchDomains());
   }
+}
+
+/* When there is no memory for a DNS server it is left out, or reading them
+ * fails.  Nothing that isn't one of the servers can come back. */
+TEST_F(SysConfigWindowsTest, ServersAllocFail)
+{
+  RegistryOverride               registry;
+  ares_status_t                  status;
+  const std::vector<std::string> all = Servers(0, &status);
+
+  EXPECT_EQ(ARES_SUCCESS, status);
+
+  for (int i = 1; i <= 64; i++) {
+    SCOPED_TRACE(i);
+    const std::vector<std::string> found = Servers(i, &status);
+
+    EXPECT_TRUE(status == ARES_SUCCESS || status == ARES_ENOMEM);
+    EXPECT_LE(found.size(), all.size());
+    for (const std::string &server : found) {
+      EXPECT_NE(all.end(), std::find(all.begin(), all.end(), server)) << server;
+    }
+  }
+
+  EXPECT_EQ(all, Servers(0, &status));
+  EXPECT_EQ(ARES_SUCCESS, status);
 }
 #  endif
 
@@ -3057,6 +3180,124 @@ TEST_F(LibraryTest, QcacheKeyEscapedTrailingDot)
   EXPECT_NE(CalcSingleQueryCacheKey("\\."), CalcSingleQueryCacheKey("."));
 }
 
+/* Cache a response for name holding data_len bytes of TXT data */
+static void QcacheInsertTxt(ares_channel_t *channel, const ares_timeval_t *now,
+                            const std::string &name, size_t data_len,
+                            unsigned int ttl)
+{
+  static const unsigned char data[255] = { 0 };
+  ares_dns_record_t         *resp      = nullptr;
+  ares_dns_rr_t             *rr        = nullptr;
+  std::string                key       = name;
+  ares_query_t               query;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&resp, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(resp, name.c_str(), ARES_REC_TYPE_TXT,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, resp, ARES_SECTION_ANSWER, name.c_str(),
+                                   ARES_REC_TYPE_TXT, ARES_CLASS_IN, ttl));
+  while (data_len > 0) {
+    size_t len = data_len < sizeof(data) ? data_len : sizeof(data);
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA, data, len));
+    data_len -= len;
+  }
+
+  memset(&query, 0, sizeof(query));
+  query.qcache_key = &key[0];
+  EXPECT_EQ(ARES_SUCCESS, ares_qcache_insert(channel, now, &query, resp));
+  ares_dns_record_destroy(resp);
+}
+
+static bool QcacheHas(ares_channel_t *channel, const ares_timeval_t *now,
+                      const std::string &name)
+{
+  ares_dns_record_t *resp = nullptr;
+  ares_status_t status = ares_qcache_fetch(channel, now, name.c_str(), &resp);
+
+  EXPECT_EQ(status == ARES_SUCCESS, resp != nullptr);
+  ares_dns_record_destroy(resp);
+  return status == ARES_SUCCESS;
+}
+
+/* The cache must not grow without limit while entries are still fresh.  When
+ * it is full, the least recently used entries make room for new ones. */
+TEST_F(LibraryTest, QcacheMemoryLimit)
+{
+  const size_t        data_len = 60000;
+  const size_t        cnt      = 150;
+  const size_t        limit    = 8 * 1024 * 1024;
+  const size_t        fits     = limit / (data_len + 1024);
+  std::vector<bool>   before;
+  std::vector<bool>   after;
+  size_t              hits    = 0;
+  bool                found   = false;
+  ares_channel_t     *channel = nullptr;
+  ares_timeval_t      now     = { 1000, 0 };
+  struct ares_options opts;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.qcache_max_ttl = 3600;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts, ARES_OPT_QUERY_CACHE));
+
+  /* Each new entry expires before the ones already there, and an entry that is
+   * looked up all the time expires before any of them.  Neither may be dropped
+   * in favor of old entries with a long TTL. */
+  QcacheInsertTxt(channel, &now, "used.example.com", data_len, 100);
+  for (size_t i = 0; i < cnt; i++) {
+    QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
+                    (unsigned int)(3600 - i));
+    EXPECT_TRUE(QcacheHas(channel, &now, "used.example.com")) << i;
+  }
+
+  for (size_t i = 0; i < cnt; i++) {
+    bool hit = QcacheHas(channel, &now, std::to_string(i) + ".example.com");
+    /* Everything newer than the first survivor must have survived too */
+    EXPECT_TRUE(hit || !found) << i;
+    found  = found || hit;
+    hits  += hit ? 1 : 0;
+  }
+  EXPECT_LE((hits + 1) * data_len, limit);
+  /* ... and the room there is must be used */
+  EXPECT_GE(hits + 1, fits);
+
+  /* Replacing an entry must not use up any room */
+  QcacheInsertTxt(channel, &now, "short.example.com", data_len, 1);
+  for (size_t i = 0; i < cnt; i++) {
+    before.push_back(
+      QcacheHas(channel, &now, std::to_string(i) + ".example.com"));
+  }
+  for (size_t i = 0; i < 3; i++) {
+    QcacheInsertTxt(channel, &now, "short.example.com", data_len, 1);
+  }
+  for (size_t i = 0; i < cnt; i++) {
+    after.push_back(
+      QcacheHas(channel, &now, std::to_string(i) + ".example.com"));
+  }
+  EXPECT_EQ(before, after);
+  EXPECT_TRUE(QcacheHas(channel, &now, "short.example.com"));
+
+  /* Expired and flushed entries give their room back */
+  now.sec += 3600;
+  for (size_t i = 0; i < 3; i++) {
+    QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
+                    100);
+  }
+  ares_qcache_flush(channel->qcache);
+  for (size_t i = 0; i < fits; i++) {
+    QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
+                    100);
+  }
+  EXPECT_TRUE(QcacheHas(channel, &now, "0.example.com"));
+
+  ares_destroy(channel);
+}
+
 #if !defined(_WIN32) && defined(HAVE_UNISTD_H)
 /* A child created by fork() holds a copy of the parent's random byte cache,
  * exactly like a process restored from a snapshot.  Without a reinit, both
@@ -3642,6 +3883,55 @@ TEST_F(FileChannelTest, GetAddrInfoEnvHostsIgnoredWithNoEnv)
   EXPECT_EQ("{addr=[5.6.7.8]}", ss.str());
 }
 
+TEST_F(FileChannelTest, GetAddrInfoHostsPathCaseChange)
+{
+  TempFile    hostsfile("1.2.3.4 example.com");
+  std::string variant = hostsfile.filename();
+  size_t      pos     = variant.find_last_of('/');
+
+  if (pos == std::string::npos) {
+    pos = 0;
+  } else {
+    pos++;
+  }
+  ASSERT_LT(pos, variant.size());
+  ASSERT_EQ('a', variant[pos]);
+  variant[pos] = 'A';
+
+  /* This scenario only exists on a case-sensitive filesystem. */
+  if (access(variant.c_str(), F_OK) == 0) {
+    GTEST_SKIP() << "filesystem is case-insensitive";
+  }
+
+  EnvValue                   with_env("CARES_HOSTS", hostsfile.filename());
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_INET;
+  hints.ai_flags                   = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+
+  AddrInfoResult result1 = {};
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result1);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  {
+    std::stringstream ss;
+    ss << result1.ai_;
+    EXPECT_EQ("{addr=[1.2.3.4]}", ss.str());
+  }
+
+  /* Point CARES_HOSTS at a case variant that does not exist.  It is a
+   * different pathname, so the cached entry must not be reused. */
+  setenv("CARES_HOSTS", variant.c_str(), 1);
+  AddrInfoResult result2 = {};
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result2);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result2.status_);
+  EXPECT_EQ(nullptr, result2.ai_.get());
+}
+
 TEST_F(FileChannelTest, GetAddrInfoHostsReplacedWithOlderMtime)
 {
   TempFile                   hostsfile("1.2.3.4 example.com");
@@ -4078,6 +4368,53 @@ TEST_F(FileChannelTest, GetAddrInfoHostsCaseInsensitive)
   std::stringstream ss;
   ss << result.ai_;
   EXPECT_EQ("{FooBar addr=[1.1.1.1], addr=[2.2.2.2]}", ss.str());
+}
+
+// A '#' starts a comment even when it directly follows a hostname, as in
+// glibc.  The name before it is kept and the words after it are not names.
+TEST_F(LibraryTest, GetHostByNameHostsAttachedComment)
+{
+  TempFile            hostsfile("10.0.0.1 foo#note bar\n"
+                                "10.0.0.2 baz qux#\n"
+                                "10.0.0.3#note quux\n"
+                                "10.0.0.4 last\n");
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+  char                lookups[] = "f";
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = strdup(hostsfile.filename());
+  opts.lookups    = lookups;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
+  free(opts.hosts_path);
+
+  const std::vector<std::pair<std::string, std::string>> found = {
+    { "foo",  "{'foo' aliases=[] addrs=[10.0.0.1]}"    },
+    { "qux",  "{'baz' aliases=[qux] addrs=[10.0.0.2]}" },
+    { "last", "{'last' aliases=[] addrs=[10.0.0.4]}"   },
+  };
+  for (const auto &entry : found) {
+    HostResult result;
+    ares_gethostbyname(channel, entry.first.c_str(), AF_INET, HostCallback,
+                       &result);
+    ProcessWork(channel, NoExtraFDs, nullptr);
+    EXPECT_TRUE(result.done_);
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ(entry.second, ss.str()) << entry.first;
+  }
+
+  for (const char *name : { "bar", "note", "quux" }) {
+    HostResult result;
+    ares_gethostbyname(channel, name, AF_INET, HostCallback, &result);
+    ProcessWork(channel, NoExtraFDs, nullptr);
+    EXPECT_TRUE(result.done_);
+    // The status of a miss on a files-only channel is not what is tested here.
+    EXPECT_NE(ARES_SUCCESS, result.status_) << name;
+  }
+
+  ares_destroy(channel);
 }
 
 TEST_F(LibraryTest, GetHostByAddrEmptyLookups)
@@ -5152,6 +5489,35 @@ TEST_F(LibraryTest, DNSWriteMaximumMessageSize)
 
   ares_dns_record_destroy(dnsrec);
   ares_free_string(msg);
+}
+
+TEST_F(LibraryTest, DNSRecordBinGettersClearLengthOnError)
+{
+  ares_dns_record_t *dnsrec = NULL;
+  ares_dns_rr_t     *rr     = NULL;
+  size_t             len;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER,
+                                   "example.com", ARES_REC_TYPE_A,
+                                   ARES_CLASS_IN, 300));
+
+  len = 99;
+  EXPECT_EQ(nullptr, ares_dns_rr_get_bin(rr, ARES_RR_DS_DIGEST, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  len = 99;
+  EXPECT_EQ(nullptr, ares_dns_rr_get_bin(rr, ARES_RR_TXT_DATA, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  len = 99;
+  EXPECT_EQ(nullptr, ares_dns_rr_get_abin(rr, ARES_RR_TXT_DATA, 0, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  ares_dns_record_destroy(dnsrec);
 }
 
 TEST_F(LibraryTest, DNSRecordRrAddAnyRejected)
@@ -6275,6 +6641,97 @@ TEST_F(LibraryTest, DNSWriteCompressEqualOnWire)
   ares_free_string(msg2);
   ares_dns_record_destroy(parsed);
   ares_free_string(msg);
+  ares_dns_record_destroy(dnsrec);
+}
+
+/* RFC 6891 6.1.1: a DNS message MUST NOT contain more than one OPT RR and
+ * OPT belongs only in the additional section.  The writer must not emit a
+ * message that its own parser rejects (multiple OPT) or that changes meaning
+ * on a write/parse round trip (misplaced OPT). */
+TEST_F(LibraryTest, DNSWriteRejectsInvalidOpt)
+{
+  ares_dns_record_t *dnsrec = nullptr;
+  ares_dns_rr_t     *rr     = nullptr;
+  unsigned char     *buf    = nullptr;
+  size_t             buflen = 0;
+
+  /* Two OPT records in the additional section. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+  EXPECT_EQ((size_t)0, buflen);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+  dnsrec = nullptr;
+  buf    = nullptr;
+  buflen = 0;
+
+  /* OPT in the answer section. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+  EXPECT_EQ((size_t)0, buflen);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+  dnsrec = nullptr;
+  buf    = nullptr;
+  buflen = 0;
+
+  /* OPT in the authority section. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_AUTHORITY, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+  EXPECT_EQ((size_t)0, buflen);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+  dnsrec = nullptr;
+  buf    = nullptr;
+  buflen = 0;
+
+  /* A single OPT in the additional section remains writable and parses. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE, 1232));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+  ares_dns_record_t *parsed = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(buf, buflen, 0, &parsed));
+  ares_dns_record_destroy(parsed);
+  ares_free_string(buf);
   ares_dns_record_destroy(dnsrec);
 }
 
@@ -8525,6 +8982,249 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_array_strsplit(ascii, ", ", &parts));
   EXPECT_EQ(nullptr, parts);
+}
+
+/* A response of the IBM i QtocRtvTCPA API, format TCPA1400: a 24 byte header,
+ * a gap, 616 bytes of settings, and the list of servers. */
+class PaseResponse {
+public:
+  static const size_t kInfo  = 40; /* larger than the header on purpose */
+  static const size_t kList  = kInfo + 616;
+  static const size_t kEntry = 68;
+
+  PaseResponse() : data_(kList + 3 * kEntry, 0)
+  {
+    SetInt(12, (int)kInfo);
+    SetInt(kInfo + 0, (int)kList);
+    SetInt(kInfo + 4, 2);
+    SetInt(kInfo + 8, (int)kEntry);
+    memset(&data_[kInfo + 356], 0x40, 256); /* blank search list */
+    SetServer(0, 1, "192.0.2.1");
+    SetServer(1, 2, "2001:db8::1");
+    SetServer(2, 1, "192.0.2.3");
+  }
+
+  void SetInt(size_t offset, int val)
+  {
+    memcpy(&data_[offset], &val, sizeof(val));
+  }
+
+  void SetServer(size_t idx, int version, const char *ip)
+  {
+    size_t offset = kList + idx * kEntry;
+    SetInt(offset, version);
+    EXPECT_EQ(1, ares_inet_pton(version == 1 ? AF_INET : AF_INET6, ip,
+                                &data_[offset + 52]));
+  }
+
+  void Truncate(size_t len)
+  {
+    data_.resize(len);
+    data_.shrink_to_fit();
+  }
+
+  ares_status_t Run(const ares_channel_t *channel, ares_sysconfig_t *sysconfig)
+  {
+    ares_status_t status = ARES_ENOMEM;
+    ares_buf_t   *buf    = ares_buf_create_const(data_.data(), data_.size());
+
+    memset(sysconfig, 0, sizeof(*sysconfig));
+    if (buf != NULL) {
+      status = ares_sysconfig_pase_parse(channel, sysconfig, buf);
+    }
+    ares_buf_destroy(buf);
+    return status;
+  }
+
+  /* Returns the servers as text, in order */
+  std::string Parse(ares_channel_t *channel, ares_status_t *status,
+                    ares_sysconfig_t *sysconfig)
+  {
+    std::string out;
+
+    *status = Run(channel, sysconfig);
+    if (ares_llist_len(sysconfig->sconfig) != 0) {
+      ares_channel_lock(channel);
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_servers_update(channel, sysconfig->sconfig, ARES_FALSE));
+      ares_channel_unlock(channel);
+      char *csv = ares_get_servers_csv(channel);
+      out       = csv;
+      ares_free_string(csv);
+    }
+    return out;
+  }
+
+  static void Free(ares_sysconfig_t *sysconfig)
+  {
+    ares_llist_destroy(sysconfig->sconfig);
+    ares_array_destroy(sysconfig->domains);
+    ares_free(sysconfig->lookups);
+    memset(sysconfig, 0, sizeof(*sysconfig));
+  }
+
+private:
+  std::vector<unsigned char> data_;
+};
+
+TEST_F(DefaultChannelTest, SysConfigPaseParse)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  resp.SetInt(PaseResponse::kInfo + 12, 2);           /* TCP */
+  resp.SetInt(PaseResponse::kInfo + 16, 2);           /* retries */
+  resp.SetInt(PaseResponse::kInfo + 20, 5);           /* seconds */
+  resp.SetInt(PaseResponse::kInfo + 24, 1);           /* local files first */
+  resp.SetInt(PaseResponse::kInfo + 28, 2);           /* rotate */
+  resp.SetInt(PaseResponse::kInfo + 32, 5353);
+  resp.SetInt(PaseResponse::kInfo + 100, 0x81818181); /* domain "aaaa" */
+
+  EXPECT_EQ("192.0.2.1:5353,[2001:db8::1]:5353",
+            resp.Parse(channel_, &status, &sysconfig));
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_EQ(ARES_TRUE, sysconfig.usevc);
+  EXPECT_EQ(ARES_TRUE, sysconfig.rotate);
+  EXPECT_EQ((size_t)3, sysconfig.tries);
+  EXPECT_EQ((size_t)5000, sysconfig.timeout_ms);
+  EXPECT_STREQ("fb", sysconfig.lookups);
+  ASSERT_EQ((size_t)1, ares_array_len(sysconfig.domains));
+  EXPECT_STREQ("aaaa", ares_array_at_str(sysconfig.domains, 0));
+  PaseResponse::Free(&sysconfig);
+}
+
+TEST_F(DefaultChannelTest, SysConfigPaseParseSearchList)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  resp.SetInt(PaseResponse::kInfo + 24, 2);           /* remote DNS first */
+  resp.SetInt(PaseResponse::kInfo + 100, 0x81818181); /* domain, not used */
+  resp.SetInt(PaseResponse::kInfo + 356, 0x82828282); /* search "bbbb" */
+  resp.SetInt(PaseResponse::kInfo + 608, 0x83838383); /* its last 4 bytes */
+
+  resp.Parse(channel_, &status, &sysconfig);
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_EQ(ARES_FALSE, sysconfig.usevc);
+  EXPECT_EQ(ARES_FALSE, sysconfig.rotate);
+  EXPECT_EQ((size_t)1, sysconfig.tries);
+  EXPECT_EQ((size_t)0, sysconfig.timeout_ms);
+  EXPECT_STREQ("bf", sysconfig.lookups);
+  ASSERT_EQ((size_t)2, ares_array_len(sysconfig.domains));
+  EXPECT_STREQ("bbbb", ares_array_at_str(sysconfig.domains, 0));
+  EXPECT_STREQ("cccc", ares_array_at_str(sysconfig.domains, 1));
+  PaseResponse::Free(&sysconfig);
+}
+
+/* Port 53 is the default, which the port of the channel can replace */
+TEST_F(DefaultChannelTest, SysConfigPaseParseDefaultPort)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  channel_->udp_port = 5454;
+  channel_->tcp_port = 5454;
+  resp.SetInt(PaseResponse::kInfo + 32, 53);
+  EXPECT_EQ("192.0.2.1:5454,[2001:db8::1]:5454",
+            resp.Parse(channel_, &status, &sysconfig));
+  EXPECT_EQ(ARES_SUCCESS, status);
+  PaseResponse::Free(&sysconfig);
+}
+
+/* Fail each allocation in turn.  The result is ARES_ENOMEM, or the complete
+ * configuration when the second way to parse a server succeeds. */
+TEST_F(DefaultChannelTest, SysConfigPaseParseAllocFail)
+{
+  for (int order = 1; order <= 2; order++) {
+    PaseResponse     resp;
+    ares_sysconfig_t sysconfig;
+    ares_status_t    status = ARES_ENOMEM;
+    size_t           failed = 0;
+
+    resp.SetInt(PaseResponse::kInfo + 24, order);
+    /* "aaaa", once as the domain and once as the search list */
+    resp.SetInt(PaseResponse::kInfo + (order == 1 ? 100 : 356), 0x81818181);
+
+    for (int i = 1; i <= 64; i++) {
+      ClearFails();
+      SetAllocFail(i);
+      status = resp.Run(channel_, &sysconfig);
+      if (status == ARES_SUCCESS) {
+        EXPECT_STREQ(order == 1 ? "fb" : "bf", sysconfig.lookups) << i;
+        EXPECT_EQ((size_t)1, ares_array_len(sysconfig.domains)) << i;
+        EXPECT_EQ((size_t)2, ares_llist_len(sysconfig.sconfig)) << i;
+      } else {
+        EXPECT_EQ(ARES_ENOMEM, status) << i;
+        failed++;
+      }
+      PaseResponse::Free(&sysconfig);
+    }
+    ClearFails();
+    /* There are fewer than 64 allocations */
+    EXPECT_EQ(ARES_SUCCESS, status);
+    EXPECT_GT(failed, (size_t)5);
+  }
+}
+
+/* Offsets that don't fit in the response are not followed. */
+TEST_F(DefaultChannelTest, SysConfigPaseParseBadOffsets)
+{
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  /* Settings outside of the response, or cut off by its end */
+  for (int offset : { -1, -40, INT_MIN, INT_MAX, 245, 860, 861 }) {
+    PaseResponse resp;
+    resp.SetInt(12, offset);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << offset;
+    EXPECT_EQ(ARES_EBADRESP, status) << offset;
+    EXPECT_EQ((size_t)0, sysconfig.tries) << offset;
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* An entry that starts right before the response ends inside of it */
+  for (int offset :
+       { -1, -16, -67, -68, -69, INT_MIN, INT_MAX, 793, 860, 861 }) {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo, offset);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << offset;
+    EXPECT_EQ(ARES_SUCCESS, status) << offset;
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* More servers than there is room for: the ones that fit are read */
+  {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo + 4, INT_MAX);
+    EXPECT_EQ("192.0.2.1:53,[2001:db8::1]:53,192.0.2.3:53",
+              resp.Parse(channel_, &status, &sysconfig));
+    PaseResponse::Free(&sysconfig);
+    resp.Truncate(PaseResponse::kList + 3 * PaseResponse::kEntry - 1);
+    EXPECT_EQ("192.0.2.1:53,[2001:db8::1]:53",
+              resp.Parse(channel_, &status, &sysconfig));
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* Entries shorter than their structure */
+  {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo + 8, (int)PaseResponse::kEntry - 1);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig));
+    EXPECT_EQ(ARES_EBADRESP, status);
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* No room for the header, and none for the settings */
+  for (size_t len : { (size_t)1, (size_t)23, PaseResponse::kList - 1 }) {
+    PaseResponse resp;
+    resp.Truncate(len);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << len;
+    EXPECT_EQ(ARES_EBADRESP, status) << len;
+    PaseResponse::Free(&sysconfig);
+  }
 }
 #endif /* !CARES_SYMBOL_HIDING */
 

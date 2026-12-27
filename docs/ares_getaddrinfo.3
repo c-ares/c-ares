@@ -95,6 +95,13 @@ If this option is set
 .I service
 field will be treated as a numeric value.
 .TP 19
+.B ARES_AI_NUMERICHOST
+If this option is set, a non-NULL
+.I name
+must be a numeric host address string.  A hostname is not resolved and the
+callback completes with
+.BR ARES_ENOTFOUND .
+.TP 19
 .B ARES_AI_PASSIVE
 If this option is set and
 .I name

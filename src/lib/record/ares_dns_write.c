@@ -1234,11 +1234,6 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
       status =
         ares_buf_append_be16(buf, (unsigned short)ares_dns_rr_get_class(rr));
       ttl = ares_dns_rr_get_ttl(rr);
-      if (rr->parent->ttl_decrement > ttl) {
-        ttl = 0;
-      } else {
-        ttl -= rr->parent->ttl_decrement;
-      }
     }
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1355,6 +1350,33 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
   return ARES_SUCCESS;
 }
 
+/* RFC 6891 section 6.1.1: a message carries at most one OPT RR, and only in
+ * the additional section.  ares_dns_parse() rejects a second OPT, so never
+ * emit one. */
+static ares_status_t
+  ares_dns_write_validate_opt(const ares_dns_record_t *dnsrec)
+{
+  size_t sect;
+  size_t opt_cnt = 0;
+
+  for (sect = ARES_SECTION_ANSWER; sect <= ARES_SECTION_ADDITIONAL; sect++) {
+    size_t i;
+    for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, (ares_dns_section_t)sect);
+         i++) {
+      const ares_dns_rr_t *rr =
+        ares_dns_record_rr_get_const(dnsrec, (ares_dns_section_t)sect, i);
+      if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_OPT) {
+        continue;
+      }
+      if (sect != ARES_SECTION_ADDITIONAL || ++opt_cnt > 1) {
+        return ARES_EFORMERR;
+      }
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
                                  ares_buf_t              *buf)
 {
@@ -1364,6 +1386,11 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
 
   if (dnsrec == NULL || buf == NULL) {
     return ARES_EFORMERR;
+  }
+
+  status = ares_dns_write_validate_opt(dnsrec);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   orig_len = ares_buf_len(buf);
@@ -1485,8 +1512,26 @@ ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
                                    unsigned int       ttl_decrement)
 {
+  size_t sect;
+
   if (dnsrec == NULL) {
     return;
   }
-  dnsrec->ttl_decrement = ttl_decrement;
+
+  for (sect = ARES_SECTION_ANSWER; sect <= ARES_SECTION_ADDITIONAL; sect++) {
+    size_t i;
+    for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, (ares_dns_section_t)sect);
+         i++) {
+      ares_dns_rr_t *rr =
+        ares_dns_record_rr_get(dnsrec, (ares_dns_section_t)sect, i);
+      unsigned int ttl = ares_dns_rr_get_ttl(rr);
+
+      /* RFC 6891 6.1.3.  OPT carries EDNS metadata in TTL. */
+      if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_OPT) {
+        continue;
+      }
+
+      ares_dns_rr_set_ttl(rr, ttl > ttl_decrement ? ttl - ttl_decrement : 0);
+    }
+  }
 }

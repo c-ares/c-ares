@@ -223,6 +223,7 @@ struct ares_channeldata {
   int                  socket_send_buffer_size;    /* setsockopt takes int */
   int                  socket_receive_buffer_size; /* setsockopt takes int */
   ares_array_t        *domains;                    /* owns char * members */
+  ares_bool_t          domains_from_sysconfig;     /* set by system config */
   struct apattern     *sortlist;
   size_t               nsort;
   char                *lookups;
@@ -479,13 +480,23 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
                                    const struct ares_options *options,
                                    int                        optmask);
 ares_status_t ares_init_by_sysconfig(ares_channel_t *channel);
+/*! Add the hostname-derived default search domain (the part of the hostname
+ *  after its first dot) when the channel has no search domains and system
+ *  configuration did not set an explicit, possibly empty, search list.
+ *
+ *  \param[in] channel  Initialized channel
+ *  \return ARES_SUCCESS on success (including when nothing is added),
+ *          ARES_ENOMEM on out of memory
+ */
+ares_status_t ares_init_domains_by_default(ares_channel_t *channel);
 void ares_set_socket_functions_def(ares_channel_t *channel);
 
 typedef struct {
   ares_llist_t    *sconfig;
   struct apattern *sortlist;
   size_t           nsortlist;
-  ares_array_t    *domains; /* owns char * members */
+  ares_array_t    *domains;     /* owns char * members */
+  ares_bool_t      domains_set; /* search directive seen, even if empty */
   char            *lookups;
   size_t           ndots;
   size_t           tries;
@@ -539,6 +550,20 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
  * IBM i. */
 extern const unsigned char ares_ebcdic_to_ascii_table[256];
 void ares_ebcdic_to_ascii_str(const char *ebcdic, size_t len, char *out);
+
+/*! Read the servers and options out of the response of the IBM i QtocRtvTCPA
+ *  API, format TCPA1400.  Compiled on all platforms so it is unit-testable off
+ *  IBM i.
+ *
+ *  \param[in]     channel   Initialized ares channel
+ *  \param[in,out] sysconfig System configuration to fill in
+ *  \param[in]     resp      Response, starting at its TCPA1100 header
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EBADRESP if the headers are not
+ *          usable, in which case sysconfig is not modified.
+ */
+ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
+                                        ares_sysconfig_t     *sysconfig,
+                                        ares_buf_t           *resp);
 
 #ifdef USE_WINSOCK
 ares_status_t ares_init_sysconfig_windows(const ares_channel_t *channel,
@@ -953,7 +978,7 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec);
  *  \param[in] query    Query the response answers.  Its cache key, derived
  *                      when the query was created, becomes the entry key; a
  *                      NULL key means caching is switched off.
- *  \param[in] dnsrec   Response to cache.  Duplicated internally; the caller
+ *  \param[in] dnsrec   Response to cache.  Copied internally; the caller
  *                      retains ownership.
  *  \return ARES_SUCCESS if cached, ARES_ENOTIMP if caching is off or the
  *          response is not cacheable, otherwise another status.
