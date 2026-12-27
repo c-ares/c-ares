@@ -332,6 +332,9 @@ int ares_gethostbyname_file(ares_channel_t *channel, const char *name,
 {
   ares_status_t status;
   if (channel == NULL) {
+    if (host != NULL) {
+      *host = NULL;
+    }
     return ARES_ENOTFOUND;
   }
 

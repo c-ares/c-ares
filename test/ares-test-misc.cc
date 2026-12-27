@@ -359,6 +359,14 @@ TEST_F(LibraryTest, Mkquery) {
   EXPECT_EQ(expected, actual);
 }
 
+TEST_F(LibraryTest, GetHostByNameFileNullChannelClearsOutput)
+{
+  struct hostent *host = reinterpret_cast<struct hostent *>(0x1);
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_gethostbyname_file(nullptr, "localhost", AF_INET, &host));
+  EXPECT_EQ(nullptr, host);
+}
+
 TEST_F(LibraryTest, CreateQuery) {
   byte* p;
   int len;
