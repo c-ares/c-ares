@@ -1654,6 +1654,97 @@ TEST_F(LibraryTest, CryptoDoTEarlyDataQueryOpcodeOnly)
   EVP_PKEY_free(ca_key);
 }
 
+static void EarlyDataNoopPendingWrite(void *data)
+{
+  (void)data;
+}
+
+/* Several requests queued before the first flush of a resuming connection go
+ * out together.  Only the leading run of QUERY messages may ride 0-RTT: a
+ * NOTIFY queued behind a QUERY must be held back to the post-handshake flight
+ * even though the QUERY in front of it is sent as early data. */
+TEST_F(LibraryTest, CryptoDoTEarlyDataBatchedQueryNotify)
+{
+  EVP_PKEY *ca_key  = EVP_EC_gen("P-256");
+  EVP_PKEY *srv_key = EVP_EC_gen("P-256");
+  ASSERT_NE(nullptr, ca_key);
+  ASSERT_NE(nullptr, srv_key);
+  X509 *ca_cert = TlsTestMkCert(ca_key, ca_key, NULL, 1, true);
+  ASSERT_NE(nullptr, ca_cert);
+  X509 *srv_cert = TlsTestMkCert(srv_key, ca_key, ca_cert, 2, false);
+  ASSERT_NE(nullptr, srv_cert);
+
+  DoTTestServer srv;
+  ASSERT_TRUE(srv.Start(srv_cert, srv_key, 16384));
+
+  ares_channel_t *channel = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+
+  {
+    BIO  *bio = BIO_new(BIO_s_mem());
+    char *pem = NULL;
+    long  len;
+    ASSERT_NE(nullptr, bio);
+    ASSERT_EQ(1, PEM_write_bio_X509(bio, ca_cert));
+    len = BIO_get_mem_data(bio, &pem);
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_tls_set_cadata(channel->crypto_ctx,
+                                  (const unsigned char *)pem, (size_t)len));
+    BIO_free(bio);
+  }
+
+  char csv[128];
+  snprintf(csv, sizeof(csv),
+           "dns+tls://127.0.0.1:%u?hostname=dot.test&verify=strict",
+           (unsigned int)srv.port_);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
+
+  /* First query: full handshake, caches a resumable session. */
+  HostResult result1;
+  ares_gethostbyname(channel, "first.test", AF_INET, HostCallback, &result1);
+  ProcessWork(channel, NoExtraFDs, nullptr);
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_EQ(0, srv.early_queries_.load());
+
+  /* Queue a QUERY and then a NOTIFY on the next (resuming) connection before
+   * anything is written, so both are in the first flush. */
+  ares_set_pending_write_cb(channel, EarlyDataNoopPendingWrite, nullptr);
+
+  HostResult result2;
+  ares_gethostbyname(channel, "second.test", AF_INET, HostCallback, &result2);
+
+  ares_dns_record_t *notify = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&notify, 0x1234, 0, ARES_OPCODE_NOTIFY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(notify, "notify.test", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  SearchResult result3;
+  ares_send_dnsrec(channel, notify, SearchCallbackDnsRec, &result3, nullptr);
+  ares_dns_record_destroy(notify);
+
+  ares_process_pending_write(channel);
+  ProcessWork(channel, NoExtraFDs, nullptr);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_TRUE(result3.done_);
+
+  /* The session resumed on a second connection; the QUERY rode 0-RTT but the
+   * NOTIFY behind it did not, and both were answered. */
+  EXPECT_EQ(2, srv.accepts_.load());
+  EXPECT_EQ(1, srv.early_queries_.load());
+  EXPECT_EQ(3, srv.queries_.load());
+
+  ares_destroy(channel);
+  srv.Stop();
+  X509_free(srv_cert);
+  X509_free(ca_cert);
+  EVP_PKEY_free(srv_key);
+  EVP_PKEY_free(ca_key);
+}
+
 /* Trust anchor search used where there is no native trust store (Linux, the
  * BSDs, Android, ...).  Driven through the test hook with its own paths, so it
  * also runs where the platform default comes from elsewhere (macOS). */

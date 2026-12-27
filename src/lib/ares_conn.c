@@ -523,27 +523,65 @@ ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
   return err;
 }
 
-/* Whether the TCP-framed DNS message at the current position of buf is a
- * standard QUERY (opcode 0).  DoT is TCP-framed, so the data begins with the
- * 2-byte length prefix (RFC 7766 section 8); the DNS header flags high byte
- * (QR + 4-bit opcode + ...) is at offset 4 (2 length + 2 ID) and the opcode is
- * bits 3-6 of it (RFC 1035 section 4.1.1).  A short buffer is treated as
- * not-a-QUERY (fail safe -- it simply won't ride 0-RTT). */
-static ares_bool_t ares_conn_framed_is_query(const ares_buf_t *buf)
+/* Length of the leading run of whole TCP-framed DNS messages at the current
+ * position of buf that may be sent as TLS 1.3 early data, without exceeding
+ * max bytes.
+ *
+ * Early data can be replayed by an attacker, so it may only carry requests
+ * that are safe to replay (RFC 8446 section 8).  A standard QUERY is; any
+ * other opcode (e.g. an RFC 2136 UPDATE or a NOTIFY via ares_send_dnsrec())
+ * is not necessarily, so the run stops at the first non-QUERY message: it and
+ * everything queued behind it go in the normal post-handshake flight.  The run
+ * also stops before a message that would not fit in max, so a message is never
+ * split between early data and the normal flight.
+ *
+ * Each message carries the 2-byte length prefix used for DNS over TCP and TLS
+ * (RFC 7766 section 8), followed by the DNS header: a 2-byte ID, then the
+ * flags byte holding QR and the 4-bit opcode (RFC 1035 section 4.1.1).
+ *
+ * The run is always measured from the current position (the first unwritten
+ * byte, as early data is not consumed from the buffer until the handshake
+ * confirms it was accepted), so a partially-written early-data flight is
+ * resumed at a byte offset within this run rather than re-parsed from the
+ * middle of a message.  Uses the buffer tag, which is free here: DoT only runs
+ * over TCP, and the caller only tags the buffer for UDP. */
+static size_t ares_conn_earlydata_len(ares_buf_t *buf, size_t max)
 {
-  size_t               avail = 0;
-  const unsigned char *flags = ares_buf_peek_offset(buf, 4, &avail);
+  size_t total = 0;
 
-  if (flags == NULL) {
-    return ARES_FALSE;
+  ares_buf_tag(buf);
+  while (1) {
+    unsigned short len;
+    unsigned short id;
+    unsigned char  flags;
+
+    if (ares_buf_fetch_be16(buf, &len) != ARES_SUCCESS || len < 3) {
+      break;
+    }
+    if (ares_buf_fetch_be16(buf, &id) != ARES_SUCCESS ||
+        ares_buf_fetch_bytes(buf, &flags, 1) != ARES_SUCCESS) {
+      break;
+    }
+    if (((flags >> 3) & 0x0F) != (unsigned char)ARES_OPCODE_QUERY) {
+      break;
+    }
+    if (total + 2 + (size_t)len > max) {
+      break;
+    }
+    /* The rest of the message (a message not yet completely queued is not
+     * included) */
+    if (ares_buf_consume(buf, (size_t)len - 3) != ARES_SUCCESS) {
+      break;
+    }
+    total += 2 + (size_t)len;
   }
-  return (((*flags >> 3) & 0x0F) == (unsigned char)ARES_OPCODE_QUERY)
-           ? ARES_TRUE
-           : ARES_FALSE;
+  ares_buf_tag_rollback(buf);
+
+  return total;
 }
 
-ares_conn_err_t ares_conn_write(ares_conn_t *conn, const ares_buf_t *buf,
-                                size_t len, size_t *written)
+ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
+                                size_t *written)
 {
   ares_conn_err_t      err;
   ares_tls_state_t     state;
@@ -563,35 +601,29 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, const ares_buf_t *buf,
   }
 
   /* TLSv1.3 Early Data (0-RTT): while the handshake is still in progress and
-   * the resumed session advertises early-data capacity, feed the pending
-   * query into the early-data flight.  Bytes sent this way are tracked in
-   * conn->tls_earlydata_sent but NOT reported written until the handshake
-   * confirms acceptance below, so out_buf keeps them and a rejected flight
-   * replays.  DNS queries are idempotent, so 0-RTT replay is safe (same
-   * rationale as DoH over GET).
+   * the resumed session advertises early-data capacity, feed the leading
+   * queued queries into the early-data flight.  Bytes sent this way are
+   * tracked in conn->tls_earlydata_sent but NOT reported written until the
+   * handshake confirms acceptance below, so out_buf keeps them and a rejected
+   * flight replays.
    *
    * A cache miss (no resumable session) reports an early-data size of 0, so
    * this whole block is skipped and the connection does an ordinary 1-RTT
    * handshake.
    *
-   * Only a standard QUERY is replay-safe: a caller-built non-QUERY message
-   * (e.g. an RFC 2136 UPDATE via ares_send_dnsrec()) is not necessarily
-   * idempotent, so it must never ride 0-RTT and is sent in the normal
-   * post-handshake flight instead. */
+   * Only whole standard QUERY messages may ride 0-RTT; see
+   * ares_conn_earlydata_len(). */
   state = ares_tlsimp_get_state(conn->tls);
-  if ((state == ARES_TLS_STATE_INIT || state == ARES_TLS_STATE_EARLYDATA) &&
-      ares_conn_framed_is_query(buf)) {
+  if (state == ARES_TLS_STATE_INIT || state == ARES_TLS_STATE_EARLYDATA) {
     size_t budget = ares_tlsimp_get_earlydata_size(conn->tls);
-    if (budget > conn->tls_earlydata_sent && len > conn->tls_earlydata_sent) {
-      size_t               off = conn->tls_earlydata_sent;
-      size_t               ew  = len - off;
-      const unsigned char *ed  = ares_buf_peek_offset(buf, off, &avail);
+    size_t ed_len = ares_conn_earlydata_len(buf, budget < len ? budget : len);
 
-      if (ew > budget - off) {
-        ew = budget - off;
-      }
+    if (ed_len > conn->tls_earlydata_sent) {
+      size_t ew = ed_len - conn->tls_earlydata_sent;
 
-      err = ares_tlsimp_earlydata_write(conn->tls, ed, &ew);
+      err = ares_tlsimp_earlydata_write(
+        conn->tls, ares_buf_peek_offset(buf, conn->tls_earlydata_sent, &avail),
+        &ew);
       if (err == ARES_CONN_ERR_SUCCESS) {
         conn->tls_earlydata_sent += ew;
       } else if (err == ARES_CONN_ERR_WOULDBLOCK) {

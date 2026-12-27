@@ -252,13 +252,16 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
  *
  *  \param[in]  conn     Connection to write to
  *  \param[in]  buf      Buffer holding the data at its current position; the
- *                       position is not changed
+ *                       position is not changed.  Non-const because a TLS
+ *                       connection parses the queued messages to choose what
+ *                       may be sent as early data, which uses (and clears)
+ *                       the buffer tag
  *  \param[in]  len      Number of bytes at the current position to write
  *  \param[out] written  Number of bytes written
  *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
  */
-ares_conn_err_t ares_conn_write(ares_conn_t *conn, const ares_buf_t *buf,
-                                size_t len, size_t *written);
+ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
+                                size_t *written);
 ares_status_t ares_conn_flush(ares_conn_t *conn);
 ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
                                size_t *read_bytes);

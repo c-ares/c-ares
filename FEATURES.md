@@ -222,7 +222,8 @@ the rationale for [TCP FastOpen](#tcp-fastopen-0-rtt) below), so replay cannot
 change resolver state; a replayed query at worst yields a duplicate answer.
 Only the QUERY opcode is sent as early data: a caller-built non-QUERY message
 (e.g. an RFC 2136 UPDATE via `ares_send()`), which is not necessarily
-idempotent, is held back and sent in the normal post-handshake flight.
+idempotent, is held back and sent in the normal post-handshake flight, along
+with everything queued behind it.
 
 ### Limitations
 
