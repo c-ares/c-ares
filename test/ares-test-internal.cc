@@ -8617,6 +8617,249 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
   EXPECT_EQ(ARES_SUCCESS, ares_array_strsplit(ascii, ", ", &parts));
   EXPECT_EQ(nullptr, parts);
 }
+
+/* A response of the IBM i QtocRtvTCPA API, format TCPA1400: a 24 byte header,
+ * a gap, 616 bytes of settings, and the list of servers. */
+class PaseResponse {
+public:
+  static const size_t kInfo  = 40; /* larger than the header on purpose */
+  static const size_t kList  = kInfo + 616;
+  static const size_t kEntry = 68;
+
+  PaseResponse() : data_(kList + 3 * kEntry, 0)
+  {
+    SetInt(12, (int)kInfo);
+    SetInt(kInfo + 0, (int)kList);
+    SetInt(kInfo + 4, 2);
+    SetInt(kInfo + 8, (int)kEntry);
+    memset(&data_[kInfo + 356], 0x40, 256); /* blank search list */
+    SetServer(0, 1, "192.0.2.1");
+    SetServer(1, 2, "2001:db8::1");
+    SetServer(2, 1, "192.0.2.3");
+  }
+
+  void SetInt(size_t offset, int val)
+  {
+    memcpy(&data_[offset], &val, sizeof(val));
+  }
+
+  void SetServer(size_t idx, int version, const char *ip)
+  {
+    size_t offset = kList + idx * kEntry;
+    SetInt(offset, version);
+    EXPECT_EQ(1, ares_inet_pton(version == 1 ? AF_INET : AF_INET6, ip,
+                                &data_[offset + 52]));
+  }
+
+  void Truncate(size_t len)
+  {
+    data_.resize(len);
+    data_.shrink_to_fit();
+  }
+
+  ares_status_t Run(const ares_channel_t *channel, ares_sysconfig_t *sysconfig)
+  {
+    ares_status_t status = ARES_ENOMEM;
+    ares_buf_t   *buf    = ares_buf_create_const(data_.data(), data_.size());
+
+    memset(sysconfig, 0, sizeof(*sysconfig));
+    if (buf != NULL) {
+      status = ares_sysconfig_pase_parse(channel, sysconfig, buf);
+    }
+    ares_buf_destroy(buf);
+    return status;
+  }
+
+  /* Returns the servers as text, in order */
+  std::string Parse(ares_channel_t *channel, ares_status_t *status,
+                    ares_sysconfig_t *sysconfig)
+  {
+    std::string out;
+
+    *status = Run(channel, sysconfig);
+    if (ares_llist_len(sysconfig->sconfig) != 0) {
+      ares_channel_lock(channel);
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_servers_update(channel, sysconfig->sconfig, ARES_FALSE));
+      ares_channel_unlock(channel);
+      char *csv = ares_get_servers_csv(channel);
+      out       = csv;
+      ares_free_string(csv);
+    }
+    return out;
+  }
+
+  static void Free(ares_sysconfig_t *sysconfig)
+  {
+    ares_llist_destroy(sysconfig->sconfig);
+    ares_array_destroy(sysconfig->domains);
+    ares_free(sysconfig->lookups);
+    memset(sysconfig, 0, sizeof(*sysconfig));
+  }
+
+private:
+  std::vector<unsigned char> data_;
+};
+
+TEST_F(DefaultChannelTest, SysConfigPaseParse)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  resp.SetInt(PaseResponse::kInfo + 12, 2);           /* TCP */
+  resp.SetInt(PaseResponse::kInfo + 16, 2);           /* retries */
+  resp.SetInt(PaseResponse::kInfo + 20, 5);           /* seconds */
+  resp.SetInt(PaseResponse::kInfo + 24, 1);           /* local files first */
+  resp.SetInt(PaseResponse::kInfo + 28, 2);           /* rotate */
+  resp.SetInt(PaseResponse::kInfo + 32, 5353);
+  resp.SetInt(PaseResponse::kInfo + 100, 0x81818181); /* domain "aaaa" */
+
+  EXPECT_EQ("192.0.2.1:5353,[2001:db8::1]:5353",
+            resp.Parse(channel_, &status, &sysconfig));
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_EQ(ARES_TRUE, sysconfig.usevc);
+  EXPECT_EQ(ARES_TRUE, sysconfig.rotate);
+  EXPECT_EQ((size_t)3, sysconfig.tries);
+  EXPECT_EQ((size_t)5000, sysconfig.timeout_ms);
+  EXPECT_STREQ("fb", sysconfig.lookups);
+  ASSERT_EQ((size_t)1, ares_array_len(sysconfig.domains));
+  EXPECT_STREQ("aaaa", ares_array_at_str(sysconfig.domains, 0));
+  PaseResponse::Free(&sysconfig);
+}
+
+TEST_F(DefaultChannelTest, SysConfigPaseParseSearchList)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  resp.SetInt(PaseResponse::kInfo + 24, 2);           /* remote DNS first */
+  resp.SetInt(PaseResponse::kInfo + 100, 0x81818181); /* domain, not used */
+  resp.SetInt(PaseResponse::kInfo + 356, 0x82828282); /* search "bbbb" */
+  resp.SetInt(PaseResponse::kInfo + 608, 0x83838383); /* its last 4 bytes */
+
+  resp.Parse(channel_, &status, &sysconfig);
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_EQ(ARES_FALSE, sysconfig.usevc);
+  EXPECT_EQ(ARES_FALSE, sysconfig.rotate);
+  EXPECT_EQ((size_t)1, sysconfig.tries);
+  EXPECT_EQ((size_t)0, sysconfig.timeout_ms);
+  EXPECT_STREQ("bf", sysconfig.lookups);
+  ASSERT_EQ((size_t)2, ares_array_len(sysconfig.domains));
+  EXPECT_STREQ("bbbb", ares_array_at_str(sysconfig.domains, 0));
+  EXPECT_STREQ("cccc", ares_array_at_str(sysconfig.domains, 1));
+  PaseResponse::Free(&sysconfig);
+}
+
+/* Port 53 is the default, which the port of the channel can replace */
+TEST_F(DefaultChannelTest, SysConfigPaseParseDefaultPort)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  channel_->udp_port = 5454;
+  channel_->tcp_port = 5454;
+  resp.SetInt(PaseResponse::kInfo + 32, 53);
+  EXPECT_EQ("192.0.2.1:5454,[2001:db8::1]:5454",
+            resp.Parse(channel_, &status, &sysconfig));
+  EXPECT_EQ(ARES_SUCCESS, status);
+  PaseResponse::Free(&sysconfig);
+}
+
+/* Fail each allocation in turn.  The result is ARES_ENOMEM, or the complete
+ * configuration when the second way to parse a server succeeds. */
+TEST_F(DefaultChannelTest, SysConfigPaseParseAllocFail)
+{
+  for (int order = 1; order <= 2; order++) {
+    PaseResponse     resp;
+    ares_sysconfig_t sysconfig;
+    ares_status_t    status = ARES_ENOMEM;
+    size_t           failed = 0;
+
+    resp.SetInt(PaseResponse::kInfo + 24, order);
+    /* "aaaa", once as the domain and once as the search list */
+    resp.SetInt(PaseResponse::kInfo + (order == 1 ? 100 : 356), 0x81818181);
+
+    for (int i = 1; i <= 64; i++) {
+      ClearFails();
+      SetAllocFail(i);
+      status = resp.Run(channel_, &sysconfig);
+      if (status == ARES_SUCCESS) {
+        EXPECT_STREQ(order == 1 ? "fb" : "bf", sysconfig.lookups) << i;
+        EXPECT_EQ((size_t)1, ares_array_len(sysconfig.domains)) << i;
+        EXPECT_EQ((size_t)2, ares_llist_len(sysconfig.sconfig)) << i;
+      } else {
+        EXPECT_EQ(ARES_ENOMEM, status) << i;
+        failed++;
+      }
+      PaseResponse::Free(&sysconfig);
+    }
+    ClearFails();
+    /* There are fewer than 64 allocations */
+    EXPECT_EQ(ARES_SUCCESS, status);
+    EXPECT_GT(failed, (size_t)5);
+  }
+}
+
+/* Offsets that don't fit in the response are not followed. */
+TEST_F(DefaultChannelTest, SysConfigPaseParseBadOffsets)
+{
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  /* Settings outside of the response, or cut off by its end */
+  for (int offset : { -1, -40, INT_MIN, INT_MAX, 245, 860, 861 }) {
+    PaseResponse resp;
+    resp.SetInt(12, offset);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << offset;
+    EXPECT_EQ(ARES_EBADRESP, status) << offset;
+    EXPECT_EQ((size_t)0, sysconfig.tries) << offset;
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* An entry that starts right before the response ends inside of it */
+  for (int offset :
+       { -1, -16, -67, -68, -69, INT_MIN, INT_MAX, 793, 860, 861 }) {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo, offset);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << offset;
+    EXPECT_EQ(ARES_SUCCESS, status) << offset;
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* More servers than there is room for: the ones that fit are read */
+  {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo + 4, INT_MAX);
+    EXPECT_EQ("192.0.2.1:53,[2001:db8::1]:53,192.0.2.3:53",
+              resp.Parse(channel_, &status, &sysconfig));
+    PaseResponse::Free(&sysconfig);
+    resp.Truncate(PaseResponse::kList + 3 * PaseResponse::kEntry - 1);
+    EXPECT_EQ("192.0.2.1:53,[2001:db8::1]:53",
+              resp.Parse(channel_, &status, &sysconfig));
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* Entries shorter than their structure */
+  {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo + 8, (int)PaseResponse::kEntry - 1);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig));
+    EXPECT_EQ(ARES_EBADRESP, status);
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* No room for the header, and none for the settings */
+  for (size_t len : { (size_t)1, (size_t)23, PaseResponse::kList - 1 }) {
+    PaseResponse resp;
+    resp.Truncate(len);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << len;
+    EXPECT_EQ(ARES_EBADRESP, status) << len;
+    PaseResponse::Free(&sysconfig);
+  }
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 #ifndef CARES_SYMBOL_HIDING
