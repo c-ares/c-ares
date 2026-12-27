@@ -170,12 +170,14 @@ ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
         ARES_SUCCESS ||
       ares_buf_fetch_bytes(resp, (unsigned char *)&info, sizeof(info)) !=
         ARES_SUCCESS) {
-    return ARES_EBADRESP;
+    status = ARES_EBADRESP;
+    goto done;
   }
 
   /* --- Extract DNS servers (B6: apply port) --- */
   if (info.dns_list_entry_size < (int)sizeof(dns_list_item_t)) {
-    return ARES_EBADRESP;
+    status = ARES_EBADRESP;
+    goto done;
   }
 
   for (i = 0; i < info.dns_list_count; i++) {
@@ -183,7 +185,7 @@ ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
     char            ip[INET6_ADDRSTRLEN];
     int             af;
     size_t          off = (size_t)info.dns_list_offset +
-                 (size_t)i * (size_t)info.dns_list_entry_size;
+                          (size_t)i * (size_t)info.dns_list_entry_size;
 
     if (ares_buf_set_position(resp, off) != ARES_SUCCESS ||
         ares_buf_fetch_bytes(resp, (unsigned char *)&item, sizeof(item)) !=
@@ -206,7 +208,7 @@ ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
     status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, ip_str,
                                          ARES_TRUE);
     if (status != ARES_SUCCESS) {
-      return status;
+      goto done;
     }
   }
 
@@ -221,7 +223,7 @@ ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
                              search_ascii);
     status = ares_array_strsplit(search_ascii, ", ", &sysconfig->domains);
     if (status != ARES_SUCCESS) {
-      return status;
+      goto done;
     }
   }
 
@@ -235,7 +237,7 @@ ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
                              domain_ascii);
     status = ares_array_strsplit(domain_ascii, " ", &sysconfig->domains);
     if (status != ARES_SUCCESS) {
-      return status;
+      goto done;
     }
   }
 
@@ -265,16 +267,21 @@ ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
   if (info.search_order == 1) {
     sysconfig->lookups = ares_strdup("fb"); /* files, bind */
     if (sysconfig->lookups == NULL) {
-      return ARES_ENOMEM;                   /* LCOV_EXCL_LINE: OutOfMemory */
+      status = ARES_ENOMEM;                 /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;                            /* LCOV_EXCL_LINE: OutOfMemory */
     }
   } else if (info.search_order == 2) {
     sysconfig->lookups = ares_strdup("bf"); /* bind, files */
     if (sysconfig->lookups == NULL) {
-      return ARES_ENOMEM;                   /* LCOV_EXCL_LINE: OutOfMemory */
+      status = ARES_ENOMEM;                 /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;                            /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
-  return ARES_SUCCESS;
+  status = ARES_SUCCESS;
+
+done:
+  return status;
 }
 
 #ifdef __PASE__
@@ -376,8 +383,8 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
    * additional_info_offset (API-reported, may be larger than sizeof(tcpa1100_t)
    * due to alignment or future header growth), then the DNS list entries.
    * +512 covers any gap between the end of tcpa1100_t and
-   * additional_info_offset. The bounds checks below ensure we never read past
-   * buflen regardless. */
+   * additional_info_offset. ares_sysconfig_pase_parse() reads through an
+   * ares_buf, so nothing past buflen is read regardless. */
   buflen = (int)(sizeof(tcpa1100_t) + sizeof(tcpa1400_t) +
                  sizeof(dns_list_item_t) * ARES_PASE_MAX_DNS_SERVERS + 512);
 
@@ -425,11 +432,11 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
   }
 
   /* If no DNS servers were found, fall back to file-based config.
-   * Note: any resolver settings already written above (timeout_ms, tries,
-   * rotate, usevc, lookups, domains) remain set and will blend with whatever
-   * ares_init_sysconfig_files() reads; the files parser frees-before-set so
-   * there is no leak.  This is intentional: API-configured settings take
-   * precedence, and the file fills in any gaps. */
+   * Note: any resolver settings that ares_sysconfig_pase_parse() already wrote
+   * (timeout_ms, tries, rotate, usevc, lookups, domains) remain set and will
+   * blend with whatever ares_init_sysconfig_files() reads; the files parser
+   * frees-before-set so there is no leak.  This is intentional: API-configured
+   * settings take precedence, and the file fills in any gaps. */
   if (ares_llist_len(sysconfig->sconfig) == 0) {
     return ares_init_sysconfig_files(channel, sysconfig, ARES_TRUE);
   }
