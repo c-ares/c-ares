@@ -40,6 +40,8 @@
 #  define EAFNOSUPPORT WSAEAFNOSUPPORT
 #  undef ENOSPC
 #  define ENOSPC WSA_INVALID_PARAMETER
+#  undef ENOMEM
+#  define ENOMEM WSA_NOT_ENOUGH_MEMORY
 #else
 #  define SOCKERRNO        (errno)
 #  define SET_SOCKERRNO(x) (errno = (x))
@@ -76,6 +78,65 @@ const char *ares_inet_ntop(int af, const void *src, char *dst,
   return NULL;
 }
 
+static ares_status_t inet_ntop_append_ipv4(ares_buf_t *in, ares_buf_t *out)
+{
+  size_t          i;
+  unsigned char   byte   = 0;
+  ares_status_t   status = ARES_SUCCESS;
+
+  for (i = 0; i < 4 && status == ARES_SUCCESS; i++) {
+    status = ares_buf_fetch_bytes(in, &byte, 1);
+    if (status == ARES_SUCCESS && i != 0) {
+      status = ares_buf_append_byte(out, (unsigned char)'.');
+    }
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_append_num_dec(out, byte, 0);
+    }
+  }
+  return status;
+}
+
+static ares_status_t inet_ntop_append_hex_word(ares_buf_t *out,
+                                               unsigned short word)
+{
+  size_t        i;
+  unsigned int  digit;
+  ares_bool_t   started = ARES_FALSE;
+  ares_status_t status  = ARES_SUCCESS;
+
+  for (i = 0; i < 4 && status == ARES_SUCCESS; i++) {
+    digit = ((unsigned int)word >> ((3 - i) * 4)) & 0xf;
+    if (digit == 0 && !started && i < 3) {
+      continue;
+    }
+    started = ARES_TRUE;
+    status  = ares_buf_append_byte(
+      out, (unsigned char)(digit < 10 ? '0' + digit : 'a' + digit - 10));
+  }
+  return status;
+}
+
+static const char *inet_ntop_copy_result(ares_buf_t *buf, char *dst,
+                                         size_t size)
+{
+  char  *str;
+  size_t len = 0;
+
+  str = ares_buf_finish_str(buf, &len);
+  if (str == NULL) {
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
+    return NULL;
+  }
+  if (len >= size) {
+    ares_free(str);
+    SET_SOCKERRNO(ENOSPC);
+    return NULL;
+  }
+  memcpy(dst, str, len + 1);
+  ares_free(str);
+  return dst;
+}
+
 /* const char *
  * inet_ntop4(src, dst, size)
  *     format an IPv4 address
@@ -89,21 +150,26 @@ const char *ares_inet_ntop(int af, const void *src, char *dst,
  */
 static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size)
 {
-  static const char fmt[] = "%u.%u.%u.%u";
-  char              tmp[sizeof("255.255.255.255")];
+  ares_buf_t   *in;
+  ares_buf_t   *out;
+  ares_status_t status;
 
-  if (size < sizeof(tmp)) {
-    SET_SOCKERRNO(ENOSPC);
+  in  = ares_buf_create_const(src, 4);
+  out = ares_buf_create();
+  if (in == NULL || out == NULL) {
+    ares_buf_destroy(in);
+    ares_buf_destroy(out);
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
     return NULL;
   }
-
-  if ((size_t)snprintf(tmp, sizeof(tmp), fmt, src[0], src[1], src[2], src[3]) >=
-      size) {
-    SET_SOCKERRNO(ENOSPC);
+  status = inet_ntop_append_ipv4(in, out);
+  ares_buf_destroy(in);
+  if (status != ARES_SUCCESS) {
+    ares_buf_destroy(out);
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
     return NULL;
   }
-  ares_strcpy(dst, tmp, size);
-  return dst;
+  return inet_ntop_copy_result(out, dst, size);
 }
 
 /* const char *
@@ -114,39 +180,49 @@ static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size)
  */
 static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
 {
-  /*
-   * Note that int32_t and int16_t need only be "at least" large enough
-   * to contain a value of the specified size.  On some systems, like
-   * Crays, there is no such thing as an integer variable with 16 bits.
-   * Keep this in mind if you think this function should have been coded
-   * to use pointer overlays.  All the world's not a VAX.
-   */
-  char  tmp[sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")];
-  char *tp;
-
+  ares_buf_t    *in;
+  ares_buf_t    *out;
+  ares_status_t  status = ARES_SUCCESS;
   struct {
     ares_ssize_t base;
     size_t       len;
   } best, cur;
+  unsigned short word       = 0;
+  unsigned short word5      = 0;
+  unsigned short word7      = 0;
+  size_t         i;
+  ares_bool_t    need_colon = ARES_FALSE;
+  ares_bool_t    ipv4       = ARES_FALSE;
 
-  unsigned int words[NS_IN6ADDRSZ / NS_INT16SZ];
-  size_t       i;
+  in  = ares_buf_create_const(src, NS_IN6ADDRSZ);
+  out = ares_buf_create();
+  if (in == NULL || out == NULL) {
+    ares_buf_destroy(in);
+    ares_buf_destroy(out);
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
+    return NULL;
+  }
 
   /*
-   * Preprocess:
-   *  Copy the input (bytewise) array into a wordwise array.
-   *  Find the longest run of 0x00's in src[] for :: shorthanding.
+   * Find the longest run of 0x00's in src[] for :: shorthanding.
    */
-  memset(words, '\0', sizeof(words));
-  for (i = 0; i < NS_IN6ADDRSZ; i++) {
-    words[i / 2] |= (unsigned int)(src[i] << ((1 - (i % 2)) << 3));
-  }
   best.base = -1;
   best.len  = 0;
   cur.base  = -1;
   cur.len   = 0;
-  for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
-    if (words[i] == 0) {
+  for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ) && status == ARES_SUCCESS;
+       i++) {
+    status = ares_buf_fetch_be16(in, &word);
+    if (status != ARES_SUCCESS) {
+      break;
+    }
+    if (i == 5) {
+      word5 = word;
+    }
+    if (i == 7) {
+      word7 = word;
+    }
+    if (word == 0) {
       if (cur.base == -1) {
         cur.base = (ares_ssize_t)i;
         cur.len  = 1;
@@ -170,50 +246,56 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
   if (best.base != -1 && best.len < 2) {
     best.base = -1;
   }
+  /* Is this address an encapsulated IPv4? */
+  ipv4 = (best.base == 0 &&
+          (best.len == 6 || (best.len == 7 && word7 != 0x0001) ||
+           (best.len == 5 && word5 == 0xffff)))
+           ? ARES_TRUE
+           : ARES_FALSE;
 
   /*
    * Format the result.
    */
-  tp = tmp;
-  for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ); i++) {
+  ares_buf_rewind(in);
+  for (i = 0; i < (NS_IN6ADDRSZ / NS_INT16SZ) && status == ARES_SUCCESS;
+       i++) {
     /* Are we inside the best run of 0x00's? */
     if (best.base != -1 && i >= (size_t)best.base &&
         i < ((size_t)best.base + best.len)) {
       if (i == (size_t)best.base) {
-        *tp++ = ':';
+        status = ares_buf_append_str(out, "::");
       }
+      if (status == ARES_SUCCESS) {
+        status = ares_buf_fetch_be16(in, &word);
+      }
+      need_colon = ARES_FALSE;
       continue;
     }
     /* Are we following an initial run of 0x00s or any real hex? */
-    if (i != 0) {
-      *tp++ = ':';
+    if (need_colon) {
+      status = ares_buf_append_byte(out, (unsigned char)':');
     }
-    /* Is this address an encapsulated IPv4? */
-    if (i == 6 && best.base == 0 &&
-        (best.len == 6 || (best.len == 7 && words[7] != 0x0001) ||
-         (best.len == 5 && words[5] == 0xffff))) {
-      if (!inet_ntop4(src + 12, tp, sizeof(tmp) - (size_t)(tp - tmp))) {
-        return (NULL);
-      }
-      tp += ares_strlen(tp);
+    if (status == ARES_SUCCESS && i == 6 && ipv4) {
+      status = inet_ntop_append_ipv4(in, out);
       break;
     }
-    tp += snprintf(tp, sizeof(tmp) - (size_t)(tp - tmp), "%x", words[i]);
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_fetch_be16(in, &word);
+    }
+    if (status == ARES_SUCCESS) {
+      status = inet_ntop_append_hex_word(out, word);
+    }
+    need_colon = ARES_TRUE;
   }
-  /* Was it a trailing run of 0x00's? */
-  if (best.base != -1 &&
-      ((size_t)best.base + best.len) == (NS_IN6ADDRSZ / NS_INT16SZ)) {
-    *tp++ = ':';
+  ares_buf_destroy(in);
+  if (status != ARES_SUCCESS) {
+    ares_buf_destroy(out);
+    SET_SOCKERRNO(ENOMEM); /* LCOV_EXCL_LINE: OutOfMemory */
+    return NULL;
   }
-  *tp++ = '\0';
 
   /*
    * Check for overflow, copy, and we're done.
    */
-  if ((size_t)(tp - tmp) > size) {
-    SET_SOCKERRNO(ENOSPC);
-    return NULL;
-  }
-  ares_strcpy(dst, tmp, size);
-  return dst;
+  return inet_ntop_copy_result(out, dst, size);
 }
