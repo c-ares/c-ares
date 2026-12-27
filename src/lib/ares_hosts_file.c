@@ -153,11 +153,15 @@ const void *ares_dns_pton(const char *ipaddr, struct ares_addr *addr,
   const void *ptr     = NULL;
   size_t      ptr_len = 0;
 
-  if (ipaddr == NULL || addr == NULL || out_len == NULL) {
+  if (out_len == NULL) {
     return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   *out_len = 0;
+
+  if (ipaddr == NULL || addr == NULL) {
+    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
   if (addr->family == AF_INET &&
       ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4) > 0) {

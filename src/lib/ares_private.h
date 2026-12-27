@@ -349,6 +349,11 @@ struct ares_channeldata {
   ares_bool_t                         reinit_pending;
   ares_thread_t                      *reinit_thread;
 
+  /* TRUE if ares_reinit() was called while a reinit was already pending.  The
+   * pending one may have read the system configuration before the change that
+   * call was made for, so it reads it again before it finishes. */
+  ares_bool_t                         reinit_again;
+
   /* Whether the system is up or not.  This is mainly to prevent deadlocks
    * and access violations during the cleanup process.  Some things like
    * system config changes might get triggered and we need a flag to make
@@ -520,6 +525,20 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
  * IBM i. */
 extern const unsigned char ares_ebcdic_to_ascii_table[256];
 void ares_ebcdic_to_ascii_str(const char *ebcdic, size_t len, char *out);
+
+/*! Read the servers and options out of the response of the IBM i QtocRtvTCPA
+ *  API, format TCPA1400.  Compiled on all platforms so it is unit-testable off
+ *  IBM i.
+ *
+ *  \param[in]     channel   Initialized ares channel
+ *  \param[in,out] sysconfig System configuration to fill in
+ *  \param[in]     resp      Response, starting at its TCPA1100 header
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EBADRESP if the headers are not
+ *          usable, in which case sysconfig is not modified.
+ */
+ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
+                                        ares_sysconfig_t     *sysconfig,
+                                        ares_buf_t           *resp);
 
 #ifdef USE_WINSOCK
 ares_status_t ares_init_sysconfig_windows(const ares_channel_t *channel,

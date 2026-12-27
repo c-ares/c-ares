@@ -345,6 +345,20 @@ TEST_F(LibraryTest, InetNtoP) {
   EXPECT_EQ(nullptr, ares_inet_ntop(AF_UNSPEC, &addr, buffer, sizeof(buffer)));
 }
 
+TEST_F(LibraryTest, DnsPtonInvalidArgsClearLength)
+{
+  struct ares_addr addr;
+  size_t           len = 99;
+
+  memset(&addr, 0, sizeof(addr));
+  EXPECT_EQ(nullptr, ares_dns_pton(nullptr, &addr, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  len = 99;
+  EXPECT_EQ(nullptr, ares_dns_pton("127.0.0.1", nullptr, &len));
+  EXPECT_EQ((size_t)0, len);
+}
+
 TEST_F(LibraryTest, Mkquery) {
   byte* p;
   int len;
@@ -357,6 +371,14 @@ TEST_F(LibraryTest, Mkquery) {
   pkt.set_qid(0x1234).add_question(new DNSQuestion("example.com", T_A));
   std::string expected = PacketToString(pkt.data());
   EXPECT_EQ(expected, actual);
+}
+
+TEST_F(LibraryTest, GetHostByNameFileNullChannelClearsOutput)
+{
+  struct hostent *host = reinterpret_cast<struct hostent *>(0x1);
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_gethostbyname_file(nullptr, "localhost", AF_INET, &host));
+  EXPECT_EQ(nullptr, host);
 }
 
 TEST_F(LibraryTest, CreateQuery) {
@@ -443,6 +465,24 @@ TEST_F(LibraryTest, CreateQueryFailures) {
             ares_create_query(NULL, C_IN, T_A, 0x1234, 0, NULL, NULL, 0));
 }
 
+TEST_F(LibraryTest, CreateQueryNullNameClearsOutputs)
+{
+  byte *p   = reinterpret_cast<byte *>(0x1);
+  int   len = 99;
+
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_create_query(nullptr, C_IN, T_A, 0x1234, 0, &p, &len, 0));
+  EXPECT_EQ(nullptr, p);
+  EXPECT_EQ(0, len);
+
+  p   = reinterpret_cast<byte *>(0x1);
+  len = 99;
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_mkquery(nullptr, C_IN, T_A, 0x1234, 0, &p, &len));
+  EXPECT_EQ(nullptr, p);
+  EXPECT_EQ(0, len);
+}
+
 TEST_F(LibraryTest, CreateQueryOnionDomain) {
   byte* p;
   int len;
@@ -509,6 +549,34 @@ TEST_F(DefaultChannelTest, QueryOnionDomainEscaped)
     EXPECT_TRUE(result.done_) << name;
     EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
   }
+}
+
+TEST_F(DefaultChannelTest, DnsrecFailureClearsQid)
+{
+  unsigned short qid = 0x1234;
+  QueryResult    result;
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_query_dnsrec(channel_, "dontleak.onion", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, &qid));
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+  EXPECT_EQ(0, qid);
+
+  ares_dns_record_t *rec = NULL;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0x1234, ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "bad..name", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  QueryResult send_result;
+  qid = 0x1234;
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_send_dnsrec(channel_, rec, QueryCallback, &send_result, &qid));
+  EXPECT_TRUE(send_result.done_);
+  EXPECT_EQ(ARES_EBADNAME, send_result.status_);
+  EXPECT_EQ(0, qid);
+  ares_dns_record_destroy(rec);
 }
 
 TEST_F(DefaultChannelTest, HostByNameOnionDomain) {
@@ -1018,6 +1086,63 @@ TEST_F(LibraryTest, ExpandEmptyStringAllocFail)
   EXPECT_EQ(0, len);
 }
 
+TEST_F(LibraryTest, ExpandInvalidArgsClearOutputs)
+{
+  byte  data   = 0;
+  char *name   = reinterpret_cast<char *>(0x1);
+  long  enclen = 99;
+  EXPECT_EQ(ARES_EBADNAME, ares_expand_name(&data, &data, 0, &name, &enclen));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, enclen);
+
+  unsigned char *s   = reinterpret_cast<unsigned char *>(0x1);
+  long           len = 99;
+  EXPECT_EQ(ARES_EBADRESP, ares_expand_string(&data, &data, 0, &s, &len));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_EQ(0, len);
+
+  /* encoded at the end of abuf, as when walking a truncated reply */
+  const byte reply[] = { 0x01, 'a' };
+  name               = reinterpret_cast<char *>(0x1);
+  enclen             = 99;
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_expand_name(reply + sizeof(reply), reply, (int)sizeof(reply),
+                             &name, &enclen));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, enclen);
+
+  s   = reinterpret_cast<unsigned char *>(0x1);
+  len = 99;
+  EXPECT_EQ(ARES_EBADSTR, ares_expand_string(reply + sizeof(reply), reply,
+                                             (int)sizeof(reply), &s, &len));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_EQ(0, len);
+}
+
+TEST_F(LibraryTest, DnsParseWriteInvalidArgsClearOutputs)
+{
+  byte               data = 0;
+
+  ares_dns_record_t *rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(&data, 0, 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  std::vector<byte> big(65536);
+  rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(big.data(), big.size(), 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(nullptr, 1, 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  unsigned char *wire     = reinterpret_cast<unsigned char *>(0x1);
+  size_t         wire_len = 99;
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(nullptr, &wire, &wire_len));
+  EXPECT_EQ(nullptr, wire);
+  EXPECT_EQ(0, wire_len);
+}
+
 TEST_F(LibraryTest, DNSMapping) {
   ares_dns_rec_type_t types[] = {
     ARES_REC_TYPE_A,
@@ -1090,6 +1215,65 @@ TEST_F(LibraryTest, DNSMappingClassRoundTrip)
   EXPECT_EQ(ARES_CLASS_IN, qclass);
   EXPECT_FALSE(ares_dns_class_fromstr(NULL, "IN"));
   EXPECT_FALSE(ares_dns_class_fromstr(&qclass, NULL));
+}
+
+// Both name lists are searched with bsearch(), so an entry out of order can't be
+// found.  Walk every value the library has a name for, rather than a copy of the
+// names, so that a new entry is always covered.
+TEST_F(LibraryTest, DNSMappingFromStrAllNames)
+{
+  auto lower = [](std::string str) {
+    for (char &c : str) {
+      if (c >= 'A' && c <= 'Z') {
+        c = (char)(c - 'A' + 'a');
+      }
+    }
+    return str;
+  };
+  size_t types   = 0;
+  size_t classes = 0;
+
+  for (int i = 0; i <= ARES_REC_TYPE_RAW_RR; i++) {
+    std::string name = ares_dns_rec_type_tostr((ares_dns_rec_type_t)i);
+    if (name == "UNKNOWN") {
+      continue;
+    }
+    types++;
+    for (const std::string &str : { name, lower(name) }) {
+      ares_dns_rec_type_t type = (ares_dns_rec_type_t)0;
+      EXPECT_TRUE(ares_dns_rec_type_fromstr(&type, str.c_str())) << str;
+      EXPECT_EQ(i, (int)type) << str;
+    }
+  }
+
+  for (int i = 0; i <= 65535; i++) {
+    std::string name = ares_dns_class_tostr((ares_dns_class_t)i);
+    if (name == "UNKNOWN") {
+      continue;
+    }
+    classes++;
+    for (const std::string &str : { name, lower(name) }) {
+      ares_dns_class_t qclass = (ares_dns_class_t)0;
+      EXPECT_TRUE(ares_dns_class_fromstr(&qclass, str.c_str())) << str;
+      EXPECT_EQ(i, (int)qclass) << str;
+    }
+  }
+
+  // The walk did find names to check
+  EXPECT_NE((size_t)0, types);
+  EXPECT_NE((size_t)0, classes);
+
+  // Near misses, and names sorting before the first and after the last entry
+  for (const char *name : { "", "0", "AA", "AAA", "AAAAA", "NSEC3PARA",
+                            "NSEC3PARAMS", "RAW", "RAW_RR ", "UR", "URIS",
+                            "ZZZ", "\xff" }) {
+    ares_dns_rec_type_t type   = ARES_REC_TYPE_MX;
+    ares_dns_class_t    qclass = ARES_CLASS_HESIOD;
+    EXPECT_FALSE(ares_dns_rec_type_fromstr(&type, name)) << name;
+    EXPECT_EQ(ARES_REC_TYPE_MX, type) << name;
+    EXPECT_FALSE(ares_dns_class_fromstr(&qclass, name)) << name;
+    EXPECT_EQ(ARES_CLASS_HESIOD, qclass) << name;
+  }
 }
 
 TEST_F(LibraryTest, DNSMappingURITargetIsString)

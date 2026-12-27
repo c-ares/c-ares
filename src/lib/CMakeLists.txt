@@ -44,7 +44,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_addrinfo2hostent.c
 	ares_addrinfo_localhost.c
 	ares_android.c
-	ares_conn.c
 	ares_data.c
 	ares_getaddrinfo.c
 	ares_gethostbyname.c
@@ -57,7 +56,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_search.c
 	ares_send.c
 	ares_set_socket_functions.c
-	ares_sortaddrinfo.c
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
 	ares_sysconfig_pase.c
@@ -78,9 +76,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	inet_ntop.c
 	legacy/ares_fds.c
 	legacy/ares_getsock.c
-	record/ares_dns_mapping.c
-	record/ares_dns_name.c
-	record/ares_dns_record.c
 	str/ares_buf.c
 	str/ares_str.c
 	util/ares_iface_ips.c

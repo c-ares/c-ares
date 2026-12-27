@@ -93,6 +93,13 @@ int ares_expand_name(const unsigned char *encoded, const unsigned char *abuf,
   size_t        enclen_temp = 0;
   ares_status_t status;
 
+  if (s != NULL) {
+    *s = NULL;
+  }
+  if (enclen != NULL) {
+    *enclen = 0;
+  }
+
   if (encoded == NULL || abuf == NULL || alen <= 0 || enclen == NULL) {
     return ARES_EBADNAME;
   }

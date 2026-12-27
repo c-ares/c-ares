@@ -442,6 +442,57 @@ TEST_F(LibraryTest, SaveOptionsConcurrentSetServers)
 {
   ConfigRaceRun(false, 20000);
 }
+
+#  ifndef CARES_SYMBOL_HIDING
+// The system configuration can change again after a reinit has read it, but
+// before that reinit has finished.  ares_reinit() is called for that change
+// too, and it must be read as well.
+TEST_F(LibraryTest, ReinitWhilePending)
+{
+  ares_channel_t *channel = nullptr;
+  void           *rv;
+  EnvValue        v1("RES_OPTIONS", "options ndots:2");
+
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  EXPECT_EQ((size_t)2, channel->ndots);
+
+  {
+    EnvValue v2("RES_OPTIONS", "options ndots:3");
+
+    /* The reinit needs the channel lock to apply what it read, so it stays
+     * pending while the lock is held here.  Give it time to do the reading.  If
+     * it is slower than that the test still passes, it just doesn't need the
+     * second read. */
+    ares_channel_lock(channel);
+    EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+    ares_sleep_time(500);
+    EXPECT_TRUE(channel->reinit_pending);
+
+    EnvValue v3("RES_OPTIONS", "options ndots:4");
+    EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+    ares_channel_unlock(channel);
+
+    ASSERT_NE(nullptr, channel->reinit_thread);
+    EXPECT_EQ(ARES_SUCCESS, ares_thread_join(channel->reinit_thread, &rv));
+    channel->reinit_thread = NULL;
+    EXPECT_FALSE(channel->reinit_pending);
+    EXPECT_EQ((size_t)4, channel->ndots);
+  }
+
+  /* A later reinit works as usual */
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  ASSERT_NE(nullptr, channel->reinit_thread);
+  EXPECT_EQ(ARES_SUCCESS, ares_thread_join(channel->reinit_thread, &rv));
+  channel->reinit_thread = NULL;
+  EXPECT_FALSE(channel->reinit_pending);
+  EXPECT_EQ((size_t)2, channel->ndots);
+
+  /* Destroying the channel with another read still asked for */
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  ares_destroy(channel);
+}
+#  endif
 #endif
 
 #ifndef WIN32
