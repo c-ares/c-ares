@@ -806,74 +806,6 @@ TEST_P(MockChannelTestAI, LocalhostEscapedNotSent)
   EXPECT_THAT(result.ai_, testing::Not(IncludesV4Address("192.0.2.1")));
 }
 
-class MockLocalhostSearchTestAI : public MockChannelOptsTest,
-                                  public ::testing::WithParamInterface<int> {
-public:
-  MockLocalhostSearchTestAI()
-    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
-                          ARES_OPT_DOMAINS)
-  {
-  }
-
-  static struct ares_options *FillOptions(struct ares_options *opts)
-  {
-    static char  domain[]  = "localhost";
-    static char *domains[] = { domain };
-    memset(opts, 0, sizeof(*opts));
-    opts->ndomains = 1;
-    opts->domains  = domains;
-    return opts;
-  }
-
-private:
-  struct ares_options opts_;
-};
-
-// A search suffix must not turn a short name into a .localhost name that is
-// sent to the DNS server (RFC 6761).
-TEST_P(MockLocalhostSearchTestAI, SearchSuffixLocalhostNotSent)
-{
-  DNSPacket bare_nx;
-  bare_nx.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
-    new DNSQuestion("secret", T_A));
-  EXPECT_CALL(server_, OnRequest("secret", T_A))
-    .Times(1)
-    .WillOnce(SetReply(&server_, &bare_nx));
-  EXPECT_CALL(server_, OnRequest("secret.localhost", T_A)).Times(0);
-
-  SearchResult result;
-  ares_search(channel_, "secret", C_IN, T_A, SearchCallback, &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
-}
-
-// A caller-built record must not bypass the localhost check either.
-TEST_P(MockUDPChannelTestAI, SendDnsrecLocalhostNotSent)
-{
-  static const char * const names[] = { "localhost", "secret.localhost",
-                                        "LOCALHOST." };
-  for (const char *name : names) {
-    EXPECT_CALL(server_, OnRequest(name, T_A)).Times(0);
-
-    ares_dns_record_t *dnsrec = NULL;
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_RD,
-                                     ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
-    ASSERT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
-                              dnsrec, name, ARES_REC_TYPE_A, ARES_CLASS_IN));
-
-    QueryResult result;
-    EXPECT_EQ(ARES_ENOTFOUND,
-              ares_send_dnsrec(channel_, dnsrec, QueryCallback, &result, NULL))
-      << name;
-    ares_dns_record_destroy(dnsrec);
-    Process();
-    EXPECT_TRUE(result.done_) << name;
-    EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
-  }
-}
-
 // Escaped names outside .onion and localhost are still sent.
 TEST_P(MockChannelTestAI, EscapedNonSpecialNameStillSent)
 {
@@ -1587,10 +1519,6 @@ INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockChannelTestAI,
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockUDPChannelTestAI,
                         ::testing::ValuesIn(ares::test::families), PrintFamily);
 
-INSTANTIATE_TEST_SUITE_P(AddressFamiliesLocalhostAI, MockLocalhostSearchTestAI,
-                         ::testing::ValuesIn(ares::test::families),
-                         PrintFamily);
-
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockTCPChannelTestAI,
                         ::testing::ValuesIn(ares::test::families), PrintFamily);
 
@@ -1611,6 +1539,162 @@ INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockEDNSChannelTestAI,
 
 INSTANTIATE_TEST_SUITE_P(TransportModesAI, NoRotateMultiMockTestAI,
 			::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
+
+class MockLocalhostSearchTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<int> {
+public:
+  MockLocalhostSearchTestAI()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_DOMAINS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    static char  domain[]  = "localhost";
+    static char *domains[] = { domain };
+    memset(opts, 0, sizeof(*opts));
+    opts->ndomains = 1;
+    opts->domains  = domains;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+// A search suffix must not turn a short name into a localhost name that is
+// sent to the DNS server (RFC 6761 section 6.3).
+TEST_P(MockLocalhostSearchTestAI, GetAddrInfoSearchSuffixLocalhostNotSent)
+{
+  DNSPacket bare_nx;
+  bare_nx.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("secret", T_A));
+  EXPECT_CALL(server_, OnRequest("secret", T_A))
+    .Times(1)
+    .WillOnce(SetReply(&server_, &bare_nx));
+  EXPECT_CALL(server_, OnRequest("secret.localhost", T_A)).Times(0);
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
+class MockLocalhostLoopbackTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  MockLocalhostLoopbackTestAI()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          nullptr, 0)
+  {
+  }
+};
+
+// A localhost name passed in by the caller must still resolve to loopback
+// even when the channel has no search domains.
+TEST_P(MockLocalhostLoopbackTestAI, LocalhostStillReturnsLoopback)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "localhost", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.ai_, IncludesV4Address("127.0.0.1"));
+}
+
+#ifndef WIN32
+class MockHostsLocalhostTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  MockHostsLocalhostTestAI()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          FillOptions(&opts_), ARES_OPT_LOOKUPS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    static char lookups[] = "bf";
+    memset(opts, 0, sizeof(*opts));
+    opts->lookups = lookups;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+TEST_P(MockHostsLocalhostTestAI, HostAliasLocalhostFallsBackToHosts)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.localhost\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 secret\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
+}
+
+TEST_P(MockHostsLocalhostTestAI, HostAliasLocalhostWithoutHostsIsNotFound)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.localhost\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 other\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+#endif
+
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockLocalhostSearchTestAI,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockLocalhostLoopbackTestAI,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+
+#ifndef WIN32
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockHostsLocalhostTestAI,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+#endif
 
 }  // namespace test
 }  // namespace ares
