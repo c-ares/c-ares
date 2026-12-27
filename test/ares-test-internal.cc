@@ -6278,6 +6278,97 @@ TEST_F(LibraryTest, DNSWriteCompressEqualOnWire)
   ares_dns_record_destroy(dnsrec);
 }
 
+/* RFC 6891 6.1.1: a DNS message MUST NOT contain more than one OPT RR and
+ * OPT belongs only in the additional section.  The writer must not emit a
+ * message that its own parser rejects (multiple OPT) or that changes meaning
+ * on a write/parse round trip (misplaced OPT). */
+TEST_F(LibraryTest, DNSWriteRejectsInvalidOpt)
+{
+  ares_dns_record_t *dnsrec = nullptr;
+  ares_dns_rr_t     *rr     = nullptr;
+  unsigned char     *buf    = nullptr;
+  size_t             buflen = 0;
+
+  /* Two OPT records in the additional section. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+  EXPECT_EQ((size_t)0, buflen);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+  dnsrec = nullptr;
+  buf    = nullptr;
+  buflen = 0;
+
+  /* OPT in the answer section. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+  EXPECT_EQ((size_t)0, buflen);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+  dnsrec = nullptr;
+  buf    = nullptr;
+  buflen = 0;
+
+  /* OPT in the authority section. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_AUTHORITY, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(dnsrec, &buf, &buflen));
+  EXPECT_EQ(nullptr, buf);
+  EXPECT_EQ((size_t)0, buflen);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+  dnsrec = nullptr;
+  buf    = nullptr;
+  buflen = 0;
+
+  /* A single OPT in the additional section remains writable and parses. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, 0, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                   ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_OPT_UDP_SIZE, 1232));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &buf, &buflen));
+  ASSERT_NE(nullptr, buf);
+  ares_dns_record_t *parsed = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(buf, buflen, 0, &parsed));
+  ares_dns_record_destroy(parsed);
+  ares_free_string(buf);
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(LibraryTest, DNSWriteOwnerNameNotHostname)
 {
   /* Owner names are not necessarily hostnames: any octets may form a label
