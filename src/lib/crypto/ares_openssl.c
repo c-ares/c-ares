@@ -758,6 +758,7 @@ done:
   if (status != ARES_SUCCESS) {
     ares_cryptoimp_ctx_destroy(*ctx);
     *ctx = NULL;
+    ERR_clear_error();
   }
   return status;
 }
@@ -870,6 +871,7 @@ done:
     }
 
     ares_free(state);
+    ERR_clear_error();
     return status;
   }
 
@@ -914,6 +916,10 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   }
 
   err = SSL_get_error(tls->ssl, rv);
+  /* Whatever the outcome, nothing below consults the thread's OpenSSL error
+   * queue, and a failure must not leave entries on it for the application
+   * (which may use OpenSSL on the same thread) to trip over. */
+  ERR_clear_error();
   /* Progressing the handshake requires the indicated socket direction no
    * matter which logical operation the caller attempts next, so publish
    * both read and write want-flags for ares_conn_tls_interpret_event() */
@@ -976,6 +982,7 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
   }
 
   err = SSL_get_error(tls->ssl, rv);
+  ERR_clear_error(); /* see ares_tlsimp_connect() */
   if (err == SSL_ERROR_WANT_READ) {
     tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
     return ARES_CONN_ERR_WOULDBLOCK;
@@ -1021,6 +1028,7 @@ ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
   }
 
   err = SSL_get_error(tls->ssl, rv);
+  ERR_clear_error(); /* see ares_tlsimp_connect() */
   if (err == SSL_ERROR_WANT_READ) {
     tls->flags |= ARES_TLS_SF_WRITE_WANTREAD;
     return ARES_CONN_ERR_WOULDBLOCK;
@@ -1061,6 +1069,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
   }
 
   err = SSL_get_error(tls->ssl, rv);
+  ERR_clear_error(); /* see ares_tlsimp_connect() */
   if (err == SSL_ERROR_WANT_READ) {
     tls->flags |= ARES_TLS_SF_WRITE_WANTREAD;
     return ARES_CONN_ERR_WOULDBLOCK;
@@ -1097,6 +1106,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
   }
 
   err = SSL_get_error(tls->ssl, rv);
+  ERR_clear_error(); /* see ares_tlsimp_connect() */
   if (err == SSL_ERROR_ZERO_RETURN) {
     /* Clean TLS-level close (close_notify): normal behavior for a DoT
      * server closing an idle connection, not an error */
