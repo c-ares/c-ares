@@ -3271,6 +3271,59 @@ TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
 }
 #  endif
 
+#  if defined(HAVE_PIPE) && defined(CARES_THREADS) && !defined(_WIN32)
+TEST_F(LibraryTest, EventWaitAllocFailNoBlock)
+{
+  static const ares_event_sys_t * const backends[] = {
+#    ifdef HAVE_POLL
+    &ares_evsys_poll,
+#    endif
+    &ares_evsys_select
+  };
+  int                 fds[2];
+  ares_event_thread_t e;
+  ares_event_t        ev;
+  int                 fail;
+
+  ASSERT_EQ(0, pipe(fds));
+
+  memset(&e, 0, sizeof(e));
+  memset(&ev, 0, sizeof(ev));
+  e.ev_sock_handles = ares_htable_asvp_create(NULL);
+  ASSERT_NE(nullptr, e.ev_sock_handles);
+
+  ev.fd    = fds[0];
+  ev.flags = ARES_EVENT_FLAG_READ;
+  ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
+
+  /* There is data to read, so only a wait that left out the pipe because it
+   * couldn't allocate the list of sockets would last until the timeout. */
+  ASSERT_EQ(1, write(fds[1], "x", 1));
+
+  for (const ares_event_sys_t *sys : backends) {
+    SCOPED_TRACE(sys->name);
+    for (fail = 1; fail <= 4; fail++) {
+      ares_timeval_t start;
+      ares_timeval_t stop;
+      ares_timeval_t diff;
+
+      SCOPED_TRACE(fail);
+      ares_tvnow(&start);
+      SetAllocFail(fail);
+      sys->wait(&e, 5000);
+      ClearFails();
+      ares_tvnow(&stop);
+      ares_timeval_diff(&diff, &start, &stop);
+      EXPECT_LT(diff.sec, 4);
+    }
+  }
+
+  ares_htable_asvp_destroy(e.ev_sock_handles);
+  close(fds[0]);
+  close(fds[1]);
+}
+#  endif
+
 #  ifndef WIN32
 TEST_F(LibraryTest, HostAliasIgnoredWithNoEnv)
 {
@@ -6527,6 +6580,117 @@ TEST_F(LibraryTest, DNSWriteBufTCPLargePrefixKeepsCompression)
   ares_buf_destroy(buf);
   ares_dns_record_destroy(dnsrec);
 }
+
+/* The datagrams a UDP connection sends, or none while the socket is blocked */
+struct DatagramSink {
+  bool                                    blocked;
+  std::vector<std::vector<unsigned char>> sent;
+};
+
+static ares_ssize_t DatagramSendto(ares_socket_t sock, const void *buffer,
+                                   size_t length, int flags,
+                                   const struct sockaddr *address,
+                                   ares_socklen_t address_len, void *user_data)
+{
+  DatagramSink        *sink = (DatagramSink *)user_data;
+  const unsigned char *data = (const unsigned char *)buffer;
+  (void)sock;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+
+  if (sink->blocked) {
+#  ifdef _WIN32
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EWOULDBLOCK;
+#  endif
+    return -1;
+  }
+  sink->sent.push_back(std::vector<unsigned char>(data, data + length));
+  return (ares_ssize_t)length;
+}
+
+static ares_status_t DatagramQueue(ares_conn_t *conn, unsigned short len,
+                                   const std::vector<unsigned char> &msg)
+{
+  ares_status_t status = ares_buf_append_be16(conn->out_buf, len);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+  return ares_buf_append(conn->out_buf, msg.data(), msg.size());
+}
+
+/* A message waits in the buffer of its connection behind its 2 byte length.
+ * Over UDP every message is sent in its own datagram, without the length, and
+ * a message that is shorter than its length must not be sent. */
+TEST_F(LibraryTest, ConnFlushUDPLength)
+{
+  const std::vector<unsigned char> msg1 = { 1, 2, 3 };
+  const std::vector<unsigned char> msg2 = { 4, 5, 6, 7, 8 };
+  struct ares_socket_functions_ex  funcs;
+  DatagramSink                     sink;
+  struct ares_options              opts;
+  ares_channel_t                  *channel = nullptr;
+  ares_conn_t                     *conn;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version = 1;
+  funcs.asocket = [](int, int, int, void *) -> ares_socket_t { return 100; };
+  funcs.aclose  = [](ares_socket_t, void *) -> int { return 0; };
+  funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                         ares_socklen_t, void *) -> int { return 0; };
+  funcs.aconnect    = [](ares_socket_t, const struct sockaddr *, ares_socklen_t,
+                         unsigned int, void *) -> int { return 0; };
+  funcs.arecvfrom = [](ares_socket_t, void *, size_t, int, struct sockaddr *,
+                       ares_socklen_t *, void *) -> ares_ssize_t { return -1; };
+  funcs.asendto   = DatagramSendto;
+  sink.blocked    = false;
+
+  /* Sending a query opens the connection */
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_NOSEARCH;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_FLAGS));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(channel, &funcs, &sink));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1"));
+  ares_query_dnsrec(
+    channel, "example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+    [](void *, ares_status_t, size_t, const ares_dns_record_t *) {}, NULL,
+    NULL);
+  conn = ares_conn_from_fd(channel, 100);
+  ASSERT_NE(nullptr, conn);
+  EXPECT_EQ((size_t)1, sink.sent.size());
+  EXPECT_EQ((size_t)0, ares_buf_len(conn->out_buf));
+  sink.sent.clear();
+
+  /* The library only flushes a connection inside one of its public calls */
+  ares_deferred_cb_enter(channel);
+
+  /* Everything stays in the buffer, lengths included, while it can't be sent */
+  sink.blocked = true;
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 3, msg1));
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 5, msg2));
+  EXPECT_EQ(ARES_SUCCESS, ares_conn_flush(conn));
+  EXPECT_EQ((size_t)12, ares_buf_len(conn->out_buf));
+  sink.blocked = false;
+  EXPECT_EQ(ARES_SUCCESS, ares_conn_flush(conn));
+  EXPECT_EQ((size_t)0, ares_buf_len(conn->out_buf));
+  ASSERT_EQ((size_t)2, sink.sent.size());
+  EXPECT_EQ(msg1, sink.sent[0]);
+  EXPECT_EQ(msg2, sink.sent[1]);
+  sink.sent.clear();
+
+  /* The second message is one byte shorter than its length */
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 3, msg1));
+  EXPECT_EQ(ARES_SUCCESS, DatagramQueue(conn, 6, msg2));
+  EXPECT_EQ(ARES_EFORMERR, ares_conn_flush(conn));
+  EXPECT_EQ((size_t)7, ares_buf_len(conn->out_buf));
+  ASSERT_EQ((size_t)1, sink.sent.size());
+  EXPECT_EQ(msg1, sink.sent[0]);
+
+  ares_deferred_cb_leave(channel);
+  ares_destroy(channel);
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 #ifndef CARES_SYMBOL_HIDING
@@ -7836,6 +8000,82 @@ TEST_F(LibraryTest, RawRrTypeTostrFromstrRoundtrip) {
   EXPECT_EQ(ARES_REC_TYPE_RAW_RR, qtype);
 }
 
+TEST_F(LibraryTest, DnsAddrToPtr) {
+  static const struct {
+    int         family;
+    const char *addr;
+    const char *expect;
+  } tests[] = {
+    { AF_INET,  "192.0.2.1",       "1.2.0.192.in-addr.arpa"       },
+    { AF_INET,  "0.0.0.0",         "0.0.0.0.in-addr.arpa"         },
+    { AF_INET,  "255.254.10.9",    "9.10.254.255.in-addr.arpa"    },
+    { AF_INET,  "255.255.255.255", "255.255.255.255.in-addr.arpa" },
+    { AF_INET6, "::",
+      "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0."
+      "ip6.arpa" },
+    // Every byte differs, and every hex digit is used in both positions
+    { AF_INET6, "0123:4567:89ab:cdef:fedc:ba98:7654:3210",
+      "0.1.2.3.4.5.6.7.8.9.a.b.c.d.e.f.f.e.d.c.b.a.9.8.7.6.5.4.3.2.1.0."
+      "ip6.arpa" },
+    // RFC 3596 2.5 example
+    { AF_INET6, "4321:0:1:2:3:4:567:89ab",
+      "b.a.9.8.7.6.5.0.4.0.0.0.3.0.0.0.2.0.0.0.1.0.0.0.0.0.0.0.1.2.3.4."
+      "ip6.arpa" }
+  };
+  struct ares_addr addr;
+
+  for (const auto &t : tests) {
+    memset(&addr, 0, sizeof(addr));
+    addr.family = t.family;
+    ASSERT_EQ(1, ares_inet_pton(t.family, t.addr, &addr.addr)) << t.addr;
+    char *ptr = ares_dns_addr_to_ptr(&addr);
+    EXPECT_STREQ(t.expect, ptr) << t.addr;
+    ares_free(ptr);
+  }
+
+  memset(&addr, 0, sizeof(addr));
+  addr.family = AF_UNSPEC;
+  EXPECT_EQ(nullptr, ares_dns_addr_to_ptr(&addr));
+}
+
+#ifndef CARES_SYMBOL_HIDING
+// RFC 1035 5.1: a byte that isn't printable is presented as \DDD, always three
+// decimal digits, and that must parse back to the same byte.
+TEST_F(LibraryTest, DnsNameEscapeNonPrintable) {
+  for (unsigned int c = 0; c < 256; c++) {
+    if (c >= 0x20 && c <= 0x7e) {
+      continue;
+    }
+
+    const unsigned char wire[] = { 3, 'a', (unsigned char)c, 'b', 0 };
+    char                expect[16];
+    char               *name = NULL;
+    ares_buf_t         *buf  = ares_buf_create_const(wire, sizeof(wire));
+
+    ASSERT_NE(nullptr, buf);
+    snprintf(expect, sizeof(expect), "a\\%03ub", c);
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_name_parse(buf, &name, ARES_FALSE, ARES_FALSE))
+      << c;
+    EXPECT_STREQ(expect, name);
+    ares_buf_destroy(buf);
+
+    if (name == NULL) {
+      continue;
+    }
+
+    buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_name_write(buf, NULL, ARES_FALSE, name));
+    size_t               len  = 0;
+    const unsigned char *data = ares_buf_peek(buf, &len);
+    ASSERT_EQ(sizeof(wire), len) << c;
+    EXPECT_EQ(0, memcmp(wire, data, len)) << c;
+    ares_buf_destroy(buf);
+    ares_free_string(name);
+  }
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
 TEST_F(LibraryTest, BufReplaceNullBuf) {
   EXPECT_EQ(ARES_EFORMERR,
             ares_buf_replace(NULL,
@@ -8286,6 +8526,249 @@ TEST_F(LibraryTest, EbcdicSearchListAllBlanks) {
   EXPECT_EQ(ARES_SUCCESS, ares_array_strsplit(ascii, ", ", &parts));
   EXPECT_EQ(nullptr, parts);
 }
+
+/* A response of the IBM i QtocRtvTCPA API, format TCPA1400: a 24 byte header,
+ * a gap, 616 bytes of settings, and the list of servers. */
+class PaseResponse {
+public:
+  static const size_t kInfo  = 40; /* larger than the header on purpose */
+  static const size_t kList  = kInfo + 616;
+  static const size_t kEntry = 68;
+
+  PaseResponse() : data_(kList + 3 * kEntry, 0)
+  {
+    SetInt(12, (int)kInfo);
+    SetInt(kInfo + 0, (int)kList);
+    SetInt(kInfo + 4, 2);
+    SetInt(kInfo + 8, (int)kEntry);
+    memset(&data_[kInfo + 356], 0x40, 256); /* blank search list */
+    SetServer(0, 1, "192.0.2.1");
+    SetServer(1, 2, "2001:db8::1");
+    SetServer(2, 1, "192.0.2.3");
+  }
+
+  void SetInt(size_t offset, int val)
+  {
+    memcpy(&data_[offset], &val, sizeof(val));
+  }
+
+  void SetServer(size_t idx, int version, const char *ip)
+  {
+    size_t offset = kList + idx * kEntry;
+    SetInt(offset, version);
+    EXPECT_EQ(1, ares_inet_pton(version == 1 ? AF_INET : AF_INET6, ip,
+                                &data_[offset + 52]));
+  }
+
+  void Truncate(size_t len)
+  {
+    data_.resize(len);
+    data_.shrink_to_fit();
+  }
+
+  ares_status_t Run(const ares_channel_t *channel, ares_sysconfig_t *sysconfig)
+  {
+    ares_status_t status = ARES_ENOMEM;
+    ares_buf_t   *buf    = ares_buf_create_const(data_.data(), data_.size());
+
+    memset(sysconfig, 0, sizeof(*sysconfig));
+    if (buf != NULL) {
+      status = ares_sysconfig_pase_parse(channel, sysconfig, buf);
+    }
+    ares_buf_destroy(buf);
+    return status;
+  }
+
+  /* Returns the servers as text, in order */
+  std::string Parse(ares_channel_t *channel, ares_status_t *status,
+                    ares_sysconfig_t *sysconfig)
+  {
+    std::string out;
+
+    *status = Run(channel, sysconfig);
+    if (ares_llist_len(sysconfig->sconfig) != 0) {
+      ares_channel_lock(channel);
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_servers_update(channel, sysconfig->sconfig, ARES_FALSE));
+      ares_channel_unlock(channel);
+      char *csv = ares_get_servers_csv(channel);
+      out       = csv;
+      ares_free_string(csv);
+    }
+    return out;
+  }
+
+  static void Free(ares_sysconfig_t *sysconfig)
+  {
+    ares_llist_destroy(sysconfig->sconfig);
+    ares_array_destroy(sysconfig->domains);
+    ares_free(sysconfig->lookups);
+    memset(sysconfig, 0, sizeof(*sysconfig));
+  }
+
+private:
+  std::vector<unsigned char> data_;
+};
+
+TEST_F(DefaultChannelTest, SysConfigPaseParse)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  resp.SetInt(PaseResponse::kInfo + 12, 2);           /* TCP */
+  resp.SetInt(PaseResponse::kInfo + 16, 2);           /* retries */
+  resp.SetInt(PaseResponse::kInfo + 20, 5);           /* seconds */
+  resp.SetInt(PaseResponse::kInfo + 24, 1);           /* local files first */
+  resp.SetInt(PaseResponse::kInfo + 28, 2);           /* rotate */
+  resp.SetInt(PaseResponse::kInfo + 32, 5353);
+  resp.SetInt(PaseResponse::kInfo + 100, 0x81818181); /* domain "aaaa" */
+
+  EXPECT_EQ("192.0.2.1:5353,[2001:db8::1]:5353",
+            resp.Parse(channel_, &status, &sysconfig));
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_EQ(ARES_TRUE, sysconfig.usevc);
+  EXPECT_EQ(ARES_TRUE, sysconfig.rotate);
+  EXPECT_EQ((size_t)3, sysconfig.tries);
+  EXPECT_EQ((size_t)5000, sysconfig.timeout_ms);
+  EXPECT_STREQ("fb", sysconfig.lookups);
+  ASSERT_EQ((size_t)1, ares_array_len(sysconfig.domains));
+  EXPECT_STREQ("aaaa", ares_array_at_str(sysconfig.domains, 0));
+  PaseResponse::Free(&sysconfig);
+}
+
+TEST_F(DefaultChannelTest, SysConfigPaseParseSearchList)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  resp.SetInt(PaseResponse::kInfo + 24, 2);           /* remote DNS first */
+  resp.SetInt(PaseResponse::kInfo + 100, 0x81818181); /* domain, not used */
+  resp.SetInt(PaseResponse::kInfo + 356, 0x82828282); /* search "bbbb" */
+  resp.SetInt(PaseResponse::kInfo + 608, 0x83838383); /* its last 4 bytes */
+
+  resp.Parse(channel_, &status, &sysconfig);
+  EXPECT_EQ(ARES_SUCCESS, status);
+  EXPECT_EQ(ARES_FALSE, sysconfig.usevc);
+  EXPECT_EQ(ARES_FALSE, sysconfig.rotate);
+  EXPECT_EQ((size_t)1, sysconfig.tries);
+  EXPECT_EQ((size_t)0, sysconfig.timeout_ms);
+  EXPECT_STREQ("bf", sysconfig.lookups);
+  ASSERT_EQ((size_t)2, ares_array_len(sysconfig.domains));
+  EXPECT_STREQ("bbbb", ares_array_at_str(sysconfig.domains, 0));
+  EXPECT_STREQ("cccc", ares_array_at_str(sysconfig.domains, 1));
+  PaseResponse::Free(&sysconfig);
+}
+
+/* Port 53 is the default, which the port of the channel can replace */
+TEST_F(DefaultChannelTest, SysConfigPaseParseDefaultPort)
+{
+  PaseResponse     resp;
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  channel_->udp_port = 5454;
+  channel_->tcp_port = 5454;
+  resp.SetInt(PaseResponse::kInfo + 32, 53);
+  EXPECT_EQ("192.0.2.1:5454,[2001:db8::1]:5454",
+            resp.Parse(channel_, &status, &sysconfig));
+  EXPECT_EQ(ARES_SUCCESS, status);
+  PaseResponse::Free(&sysconfig);
+}
+
+/* Fail each allocation in turn.  The result is ARES_ENOMEM, or the complete
+ * configuration when the second way to parse a server succeeds. */
+TEST_F(DefaultChannelTest, SysConfigPaseParseAllocFail)
+{
+  for (int order = 1; order <= 2; order++) {
+    PaseResponse     resp;
+    ares_sysconfig_t sysconfig;
+    ares_status_t    status = ARES_ENOMEM;
+    size_t           failed = 0;
+
+    resp.SetInt(PaseResponse::kInfo + 24, order);
+    /* "aaaa", once as the domain and once as the search list */
+    resp.SetInt(PaseResponse::kInfo + (order == 1 ? 100 : 356), 0x81818181);
+
+    for (int i = 1; i <= 64; i++) {
+      ClearFails();
+      SetAllocFail(i);
+      status = resp.Run(channel_, &sysconfig);
+      if (status == ARES_SUCCESS) {
+        EXPECT_STREQ(order == 1 ? "fb" : "bf", sysconfig.lookups) << i;
+        EXPECT_EQ((size_t)1, ares_array_len(sysconfig.domains)) << i;
+        EXPECT_EQ((size_t)2, ares_llist_len(sysconfig.sconfig)) << i;
+      } else {
+        EXPECT_EQ(ARES_ENOMEM, status) << i;
+        failed++;
+      }
+      PaseResponse::Free(&sysconfig);
+    }
+    ClearFails();
+    /* There are fewer than 64 allocations */
+    EXPECT_EQ(ARES_SUCCESS, status);
+    EXPECT_GT(failed, (size_t)5);
+  }
+}
+
+/* Offsets that don't fit in the response are not followed. */
+TEST_F(DefaultChannelTest, SysConfigPaseParseBadOffsets)
+{
+  ares_status_t    status;
+  ares_sysconfig_t sysconfig;
+
+  /* Settings outside of the response, or cut off by its end */
+  for (int offset : { -1, -40, INT_MIN, INT_MAX, 245, 860, 861 }) {
+    PaseResponse resp;
+    resp.SetInt(12, offset);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << offset;
+    EXPECT_EQ(ARES_EBADRESP, status) << offset;
+    EXPECT_EQ((size_t)0, sysconfig.tries) << offset;
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* An entry that starts right before the response ends inside of it */
+  for (int offset :
+       { -1, -16, -67, -68, -69, INT_MIN, INT_MAX, 793, 860, 861 }) {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo, offset);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << offset;
+    EXPECT_EQ(ARES_SUCCESS, status) << offset;
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* More servers than there is room for: the ones that fit are read */
+  {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo + 4, INT_MAX);
+    EXPECT_EQ("192.0.2.1:53,[2001:db8::1]:53,192.0.2.3:53",
+              resp.Parse(channel_, &status, &sysconfig));
+    PaseResponse::Free(&sysconfig);
+    resp.Truncate(PaseResponse::kList + 3 * PaseResponse::kEntry - 1);
+    EXPECT_EQ("192.0.2.1:53,[2001:db8::1]:53",
+              resp.Parse(channel_, &status, &sysconfig));
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* Entries shorter than their structure */
+  {
+    PaseResponse resp;
+    resp.SetInt(PaseResponse::kInfo + 8, (int)PaseResponse::kEntry - 1);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig));
+    EXPECT_EQ(ARES_EBADRESP, status);
+    PaseResponse::Free(&sysconfig);
+  }
+
+  /* No room for the header, and none for the settings */
+  for (size_t len : { (size_t)1, (size_t)23, PaseResponse::kList - 1 }) {
+    PaseResponse resp;
+    resp.Truncate(len);
+    EXPECT_EQ("", resp.Parse(channel_, &status, &sysconfig)) << len;
+    EXPECT_EQ(ARES_EBADRESP, status) << len;
+    PaseResponse::Free(&sysconfig);
+  }
+}
 #endif /* !CARES_SYMBOL_HIDING */
 
 #ifndef CARES_SYMBOL_HIDING
@@ -8551,6 +9034,60 @@ TEST_F(SortAddrinfoTest, PolicyTablePrecedence)
               "::192.0.2.1",
             }),
             Sort());
+}
+
+/* First and last address of each special range against a neighbour just outside
+ * it.  No destination has a source address, so only its own scope, label and
+ * precedence decide the order. */
+TEST_F(SortAddrinfoTest, AddressRangeEdges)
+{
+  static const struct {
+    const char *first;
+    const char *second;
+  } tests[] = {
+    /* Loopback ::1 (precedence 50), and :: which is in no special range */
+    { "::1",                 "::2"                      },
+    { "::",                  "::1"                      },
+    /* IPv4-compatible ::/96 */
+    { "::",                  "::2"                      },
+    { "::1:0:1",             "::2"                      },
+    { "::1:0:1",             "::255.255.255.255"        },
+    /* IPv4-mapped ::ffff:0:0/96 */
+    { "::fffe:0:1",          "::ffff:0.0.0.0"           },
+    { "::1:ffff:0:1",        "::ffff:255.255.255.255"   },
+    { "::1:0:0:ffff:0:1",    "::ffff:0.0.0.1"           },
+    { "1::ffff:0:1",         "::ffff:0.0.0.1"           },
+    /* Teredo 2001::/32 */
+    { "2000:ffff::1",        "2001::1"                  },
+    { "2001:1::1",           "2001:0:ffff::1"           },
+    /* 6to4 2002::/16 */
+    { "2001:ffff::1",        "2002::1"                  },
+    { "2003::1",             "2002:ffff::1"             },
+    /* 6bone 3ffe::/16 */
+    { "3ffd:ffff::1",        "3ffe::1"                  },
+    { "3fff::1",             "3ffe:ffff::1"             },
+    /* ULA fc00::/7 */
+    { "fbff:ffff::1",        "fc00::1"                  },
+    { "fe00::1",             "fdff:ffff::1"             },
+    /* Link-local fe80::/10 sorts first for its smaller scope */
+    { "fe80::1",             "fe7f:ffff::1"             },
+    { "febf:ffff::1",        "fe7f:ffff::1"             },
+    /* Site-local fec0::/10 */
+    { "febf:ffff::1",        "fec0::1"                  },
+    { "2001:db8::1",         "feff:ffff::1"             },
+    /* Multicast ff00::/8: scope is the low four bits of the second byte */
+    { "ff02::1",             "ff05::1"                  },
+    { "ff12::1",             "ff05::1"                  },
+    { "ff05::1",             "ff0e::1"                  }
+  };
+
+  for (const auto &t : tests) {
+    nodes_.clear();
+    addrs_.clear();
+    Add(t.second, "");
+    Add(t.first, "");
+    EXPECT_EQ(std::vector<std::string>({ t.first, t.second }), Sort());
+  }
 }
 
 /* RFC 6724 section 6, rule 8: prefer smaller scope */
