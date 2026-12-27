@@ -1101,6 +1101,68 @@ TEST_F(LibraryTest, URITerminalDotSegments)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URIQueryPlusRoundTrip)
+{
+  ares_uri_t *uri = nullptr;
+  char       *out = nullptr;
+
+  /* A literal '+' in a query key or value must be written percent-encoded so
+   * that parsing the URI back yields the same key and value, instead of two
+   * spaces.  The parser accepts both '+' and "%2B" for compatibility. */
+  uri = ares_uri_create();
+  ASSERT_NE(nullptr, uri);
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "https"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "www.example.com"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_query_key(uri, "a+b", "c+d"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("https://www.example.com?a%2Bb=c%2Bd", out);
+  ares_free(out);
+  out = nullptr;
+  ares_uri_destroy(uri);
+  uri = nullptr;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_uri_parse(&uri, "https://www.example.com?a%2Bb=c%2Bd"));
+  ASSERT_NE(nullptr, uri);
+  {
+    size_t n    = 0;
+    char **keys = ares_uri_get_query_keys(uri, &n);
+    ASSERT_EQ((size_t)1, n);
+    EXPECT_STREQ("a+b", keys[0]);
+    ares_free_array(keys, n, ares_free);
+  }
+  EXPECT_STREQ("c+d", ares_uri_get_query_key(uri, "a+b"));
+  ares_uri_destroy(uri);
+
+  /* The encoded form from an already-valid URI is preserved on write. */
+  uri = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_uri_parse(&uri, "https://www.example.com?%2B=a"));
+  ASSERT_NE(nullptr, uri);
+  {
+    size_t n    = 0;
+    char **keys = ares_uri_get_query_keys(uri, &n);
+    ASSERT_EQ((size_t)1, n);
+    EXPECT_STREQ("+", keys[0]);
+    ares_free_array(keys, n, ares_free);
+  }
+  EXPECT_STREQ("a", ares_uri_get_query_key(uri, "+"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("https://www.example.com?%2B=a", out);
+  ares_free(out);
+  ares_uri_destroy(uri);
+
+  /* A raw '+' is still read as a space, matching form-encoded URLs. */
+  uri = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, "https://www.example.com?+=a"));
+  ASSERT_NE(nullptr, uri);
+  EXPECT_STREQ("a", ares_uri_get_query_key(uri, " "));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+  EXPECT_STREQ("https://www.example.com?%20=a", out);
+  ares_free(out);
+  ares_uri_destroy(uri);
+}
+
 TEST_F(LibraryTest, URI) {
   struct {
     ares_bool_t success;
