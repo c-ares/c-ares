@@ -118,6 +118,31 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   EXPECT_EQ(ARES_EBADSTR,
             ares_set_servers_csv(channel, "dns+tls://1.2.3.4?hostname"));
 
+  /* A fully-qualified hostname is used without its trailing dot, so it is the
+   * same server as the bare name */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(
+              channel,
+              "dns+tls://1.2.3.4?hostname=one.example.&verify=strict"
+              ",dns+tls://1.2.3.4?hostname=one.example&verify=strict"));
+  char *csvdot = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csvdot);
+  EXPECT_STREQ("dns+tls://1.2.3.4:853?hostname=one.example&verify=strict",
+               csvdot);
+  ares_free_string(csvdot);
+
+  /* A leading dot, a lone dot, more than one trailing dot, and an IP literal
+   * made absolute are not hostnames */
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_servers_csv(channel, "dns+tls://1.2.3.4?hostname=.one"));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_servers_csv(channel, "dns+tls://1.2.3.4?hostname=."));
+  EXPECT_EQ(
+    ARES_EBADSTR,
+    ares_set_servers_csv(channel, "dns+tls://1.2.3.4?hostname=one.example.."));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(
+                            channel, "dns+tls://1.2.3.4?hostname=5.6.7.8."));
+
   /* Known keys match case-insensitively, and domain= is accepted (ignored) */
   EXPECT_EQ(ARES_SUCCESS,
             ares_set_servers_csv(

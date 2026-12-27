@@ -348,25 +348,41 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
     if (hostname != NULL) {
       struct ares_addr ip;
+      size_t           len = ares_strlen(hostname);
 
       ip.family = AF_UNSPEC;
-      if (ares_strlen(hostname) == 0 ||
-          ares_strlen(hostname) >= sizeof(sconfig->tls_hostname) ||
-          !ares_is_hostname(hostname)) {
-        status = ARES_EBADSTR;
-        goto done;
-      }
-      /* An IP literal is not a usable authentication name: RFC 6066 3 forbids
-       * an IP-literal SNI, and the backends match the reference identity only
-       * against dNSName SANs (never iPAddress SANs), so a numeric hostname=
-       * would be guaranteed to fail strict verification.  Reject it fail-closed
-       * here rather than deferring to an unavoidable handshake failure. */
-      if (ares_dns_pton(hostname, &ip, &addrlen) != NULL) {
+      /* A leading dot is an empty first label, never a hostname */
+      if (len == 0 || len >= sizeof(sconfig->tls_hostname) ||
+          !ares_is_hostname(hostname) || hostname[0] == '.') {
         status = ARES_EBADSTR;
         goto done;
       }
       ares_strcpy(sconfig->tls_hostname, hostname,
                   sizeof(sconfig->tls_hostname));
+
+      /* Accept a fully-qualified name with its trailing dot, but use it
+       * without: the SNI host_name is sent without a trailing dot (RFC 6066
+       * section 3), and certificate dNSName entries carry none, so it would
+       * otherwise never match.  Only one dot is stripped; anything left
+       * ending in a dot has an empty label. */
+      if (sconfig->tls_hostname[len - 1] == '.') {
+        len--;
+        sconfig->tls_hostname[len] = 0;
+      }
+      if (len == 0 || sconfig->tls_hostname[len - 1] == '.') {
+        status = ARES_EBADSTR;
+        goto done;
+      }
+
+      /* An IP literal is not a usable authentication name: RFC 6066 3 forbids
+       * an IP-literal SNI, and the backends match the reference identity only
+       * against dNSName SANs (never iPAddress SANs), so a numeric hostname=
+       * would be guaranteed to fail strict verification.  Reject it fail-closed
+       * here rather than deferring to an unavoidable handshake failure. */
+      if (ares_dns_pton(sconfig->tls_hostname, &ip, &addrlen) != NULL) {
+        status = ARES_EBADSTR;
+        goto done;
+      }
     }
 
     if (verify != NULL) {
