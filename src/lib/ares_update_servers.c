@@ -1457,6 +1457,14 @@ int ares_get_servers(const ares_channel_t   *channel,
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
+    /* The legacy structures can't represent DNS-over-TLS.  Leave such servers
+     * out rather than reporting them as plaintext servers: feeding the list
+     * back into ares_set_servers() must drop them, never silently downgrade
+     * them to plaintext DNS. */
+    if (server->use_tls) {
+      continue;
+    }
+
     /* Allocate storage for this server node appending it to the list */
     srvr_curr = ares_malloc_data(ARES_DATATYPE_ADDR_NODE);
     if (!srvr_curr) {
@@ -1515,6 +1523,11 @@ int ares_get_servers_ports(const ares_channel_t        *channel,
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
+
+    /* DNS-over-TLS servers are left out; see ares_get_servers() */
+    if (server->use_tls) {
+      continue;
+    }
 
     /* Allocate storage for this server node appending it to the list */
     srvr_curr = ares_malloc_data(ARES_DATATYPE_ADDR_PORT_NODE);

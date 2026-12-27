@@ -136,6 +136,78 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_destroy(channel);
 }
 
+#ifdef CARES_USE_CRYPTO
+/* The legacy server getters and ares_save_options() can't represent DoT, so
+ * they leave dns+tls:// servers out.  Feeding their output back in must drop
+ * the DoT server, never turn it into a plaintext server at the same address. */
+TEST_F(LibraryTest, TLSServerLegacyGettersOmitTLS)
+{
+  static const char *servers =
+    "dns+tls://1.2.3.4?hostname=one.example&verify=strict,dns://5.6.7.8:5353";
+  ares_channel_t *channel  = nullptr;
+  ares_channel_t *channel2 = nullptr;
+  char           *csv;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, servers));
+
+  /* ares_get_servers() -> ares_set_servers() */
+  struct ares_addr_node *nodes = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_get_servers(channel, &nodes));
+  ASSERT_NE(nullptr, nodes);
+  EXPECT_EQ(nullptr, nodes->next);
+  EXPECT_EQ(AF_INET, nodes->family);
+  EXPECT_EQ(htonl(0x05060708), nodes->addr.addr4.s_addr);
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel2));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers(channel2, nodes));
+  ares_free_data(nodes);
+  csv = ares_get_servers_csv(channel2);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ(nullptr, strstr(csv, "1.2.3.4"));
+  EXPECT_NE(nullptr, strstr(csv, "5.6.7.8"));
+  ares_free_string(csv);
+  ares_destroy(channel2);
+  channel2 = nullptr;
+
+  /* ares_get_servers_ports() -> ares_set_servers_ports() */
+  struct ares_addr_port_node *pnodes = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_get_servers_ports(channel, &pnodes));
+  ASSERT_NE(nullptr, pnodes);
+  EXPECT_EQ(nullptr, pnodes->next);
+  EXPECT_EQ(htonl(0x05060708), pnodes->addr.addr4.s_addr);
+  EXPECT_EQ(5353, pnodes->udp_port);
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel2));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports(channel2, pnodes));
+  ares_free_data(pnodes);
+  csv = ares_get_servers_csv(channel2);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ(nullptr, strstr(csv, "1.2.3.4"));
+  EXPECT_NE(nullptr, strstr(csv, "5.6.7.8:5353"));
+  ares_free_string(csv);
+  ares_destroy(channel2);
+  channel2 = nullptr;
+
+  /* ares_save_options() -> ares_init_options() */
+  struct ares_options opts;
+  int                 optmask = 0;
+  memset(&opts, 0, sizeof(opts));
+  ASSERT_EQ(ARES_SUCCESS, ares_save_options(channel, &opts, &optmask));
+  EXPECT_TRUE(optmask & ARES_OPT_SERVERS);
+  ASSERT_EQ(1, opts.nservers);
+  EXPECT_EQ(htonl(0x05060708), opts.servers[0].s_addr);
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel2, &opts, optmask));
+  ares_destroy_options(&opts);
+  csv = ares_get_servers_csv(channel2);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ(nullptr, strstr(csv, "1.2.3.4"));
+  EXPECT_EQ(nullptr, strstr(csv, "dns+tls"));
+  ares_free_string(csv);
+  ares_destroy(channel2);
+
+  ares_destroy(channel);
+}
+#endif
+
 #if defined(CARES_USE_CRYPTO) && !defined(CARES_SYMBOL_HIDING)
 /* Every crypto context with an initialized backend must keep working however
  * many have been created in the process.  The OpenSSL backend used to take a
