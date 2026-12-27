@@ -934,6 +934,26 @@ if test "${CARES_CRYPTO}" = "yes" ; then
       [ AC_MSG_ERROR([OpenSSL v3.0.0 or higher not found]) ]
     )
 
+    dnl LibreSSL and the BoringSSL family can ship an openssl.pc whose version
+    dnl satisfies the check above, so check the headers too.
+    AC_MSG_CHECKING([whether the OpenSSL headers are OpenSSL 3.0 or later])
+    cares_save_CPPFLAGS="$CPPFLAGS"
+    CPPFLAGS="$CPPFLAGS $openssl_CFLAGS"
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#include <openssl/opensslv.h>
+#if defined(LIBRESSL_VERSION_NUMBER) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
+#  error LibreSSL or BoringSSL
+#endif
+#if !defined(OPENSSL_VERSION_MAJOR) || OPENSSL_VERSION_MAJOR < 3
+#  error not OpenSSL 3.0 or later
+#endif
+      ]], [[ ]])],
+      [ AC_MSG_RESULT([yes]) ],
+      [ AC_MSG_RESULT([no])
+        AC_MSG_ERROR([The OpenSSL crypto backend needs OpenSSL 3.0 or later; LibreSSL and BoringSSL are not supported]) ]
+    )
+    CPPFLAGS="$cares_save_CPPFLAGS"
+
     AC_DEFINE([CARES_CRYPTO_OPENSSL], 1, [Define to 1 to use OpenSSL for c-ares crypto])
     CARES_CRYPTO_CPPFLAGS="${openssl_CFLAGS}"
     CARES_CRYPTO_LIBS="${openssl_LIBS}"
