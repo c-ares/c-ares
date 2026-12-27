@@ -209,6 +209,7 @@ struct ares_channeldata {
   int                  socket_send_buffer_size;    /* setsockopt takes int */
   int                  socket_receive_buffer_size; /* setsockopt takes int */
   ares_array_t        *domains;                    /* owns char * members */
+  ares_bool_t          domains_from_sysconfig;     /* set by system config */
   struct apattern     *sortlist;
   size_t               nsort;
   char                *lookups;
@@ -465,13 +466,23 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
                                    const struct ares_options *options,
                                    int                        optmask);
 ares_status_t ares_init_by_sysconfig(ares_channel_t *channel);
+/*! Add the hostname-derived default search domain (the part of the hostname
+ *  after its first dot) when the channel has no search domains and system
+ *  configuration did not set an explicit, possibly empty, search list.
+ *
+ *  \param[in] channel  Initialized channel
+ *  \return ARES_SUCCESS on success (including when nothing is added),
+ *          ARES_ENOMEM on out of memory
+ */
+ares_status_t ares_init_domains_by_default(ares_channel_t *channel);
 void ares_set_socket_functions_def(ares_channel_t *channel);
 
 typedef struct {
   ares_llist_t    *sconfig;
   struct apattern *sortlist;
   size_t           nsortlist;
-  ares_array_t    *domains; /* owns char * members */
+  ares_array_t    *domains;     /* owns char * members */
+  ares_bool_t      domains_set; /* search directive seen, even if empty */
   char            *lookups;
   size_t           ndots;
   size_t           tries;
