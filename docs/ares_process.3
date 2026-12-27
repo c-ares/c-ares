@@ -83,6 +83,13 @@ time.
 
 This function is typically used with the \fIARES_OPT_SOCK_STATE_CB\fP option.
 
+Socket readiness notifications are expected to be level-triggered: a single
+call bounds the number of reads and bytes buffered per readable descriptor
+before processing answers, and may return while additional data remains queued
+in the kernel receive buffer.  Integrators using edge-triggered event loops
+must continue calling \fBares_process_fds(3)\fP or \fBares_process_fd(3)\fP
+while a descriptor remains readable.
+
 \fBares_timeout(3)\fP should be used to retrieve the desired timeout, and when
 the timeout expires, the integrator must call \fBares_process_fds(3)\fP with
 a NULL \fIevents\fP array. (or \fBares_process_fd(3)\fP with both sockets set

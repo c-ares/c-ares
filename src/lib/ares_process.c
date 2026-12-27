@@ -559,12 +559,23 @@ void ares_process_pending_write(ares_channel_t *channel)
   ares_channel_unlock(channel);
 }
 
+/* Bound per-call socket reads so sustained non-blocking receives do not grow
+ * conn->in_buf unboundedly or delay read_answers(), other sockets, and
+ * timeouts.  A single DNS message is at most 65535 bytes (RFC 1035 section
+ * 4.2.2).  ARES_CONN_READ_MAX_BYTES is a stopping threshold checked after
+ * each read, and at least one read always executes per call so partial TCP
+ * frames continue to be drained across readiness events. */
+#define ARES_CONN_READ_MAX_CHUNK 65535U
+#define ARES_CONN_READ_MAX_BYTES (4U * ARES_CONN_READ_MAX_CHUNK)
+#define ARES_CONN_READ_MAX_ITER  64U
+
 static ares_status_t read_conn_packets(ares_conn_t *conn,
                                        ares_bool_t *conn_error)
 {
   ares_bool_t           read_again;
   ares_conn_err_t       err;
   const ares_channel_t *channel = conn->server->channel;
+  size_t                reads   = 0;
 
   if (conn_error == NULL) {
     return ARES_EFORMERR;
@@ -574,7 +585,8 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
 
   do {
     size_t         count;
-    size_t         len = 65535;
+    size_t         len = ARES_CONN_READ_MAX_CHUNK;
+    size_t         read_len;
     unsigned char *ptr;
     size_t         start_len = ares_buf_len(conn->in_buf);
 
@@ -595,8 +607,18 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
       return ARES_ENOMEM;
     }
 
+    /* Cap each TCP read to one maximum DNS message so spare power-of-2
+     * capacity in conn->in_buf does not escalate read sizes exponentially.
+     * Leave UDP uncapped so receive implementations that report lengths over
+     * 65535 bytes still trigger ares_buf_backfill_be16_length() rejection. */
+    read_len = len;
+    if ((conn->flags & ARES_CONN_FLAG_TCP) &&
+        read_len > ARES_CONN_READ_MAX_CHUNK) {
+      read_len = ARES_CONN_READ_MAX_CHUNK;
+    }
+
     /* Read from socket */
-    err = ares_conn_read(conn, ptr, len, &count);
+    err = ares_conn_read(conn, ptr, read_len, &count);
 
     if (err != ARES_CONN_ERR_SUCCESS) {
       ares_buf_append_finish(conn->in_buf, 0);
@@ -608,14 +630,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
 
     /* Record amount of data read */
     ares_buf_append_finish(conn->in_buf, count);
-
-    /* Only loop if sockets support non-blocking operation, and are using UDP
-     * or are using TCP and read the maximum buffer size */
-    read_again = ARES_FALSE;
-    if (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
-        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len)) {
-      read_again = ARES_TRUE;
-    }
+    reads++;
 
     /* Queue UDP datagrams with the same length prefix as TCP.  A read can
      * use all the available capacity, so discard an unrepresentable length
@@ -625,6 +640,18 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
           ARES_SUCCESS) {
       ares_buf_truncate(conn->in_buf, start_len);
       break;
+    }
+
+    /* Only loop if sockets support non-blocking operation, the connection is
+     * still alive, we haven't hit the per-call read or buffer budget, and we
+     * are using UDP or filled a TCP chunk. */
+    read_again = ARES_FALSE;
+    if ((channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING) &&
+        !(conn->flags & ARES_CONN_FLAG_DEAD) &&
+        reads < ARES_CONN_READ_MAX_ITER &&
+        ares_buf_len(conn->in_buf) < ARES_CONN_READ_MAX_BYTES &&
+        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == read_len)) {
+      read_again = ARES_TRUE;
     }
 
     /* Try to read again only if *we* set up the socket, otherwise it may be

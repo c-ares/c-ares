@@ -6275,6 +6275,399 @@ TEST_F(LibraryTest, ReconfigureInRecvDropsBufferedAnswer) {
   ares_destroy(chan);
 }
 
+struct FloodSockData {
+  ares_channel_t    *channel;
+  ares_socket_t      next_fd;
+  struct sockaddr_in peer;
+  bool               is_tcp;
+  size_t             udp_dgram_len;
+  size_t             max_reads;
+  size_t             recv_calls;
+  size_t             max_recv_len;
+  size_t             total_bytes_returned;
+  size_t             close_calls;
+  bool               answer_after_reads;
+  size_t             answer_at_read;
+  unsigned char      query[512];
+  size_t             query_len;
+  bool               done;
+  int                status;
+};
+
+static ares_socket_t FloodSockSocket(int domain, int type, int protocol,
+                                     void *user_data)
+{
+  FloodSockData *d = static_cast<FloodSockData *>(user_data);
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  return d->next_fd++;
+}
+
+static int FloodSockClose(ares_socket_t sock, void *user_data)
+{
+  FloodSockData *d = static_cast<FloodSockData *>(user_data);
+  (void)sock;
+  d->close_calls++;
+  return 0;
+}
+
+static int FloodSockSetsockopt(ares_socket_t sock, ares_socket_opt_t opt,
+                               const void *val, ares_socklen_t val_size,
+                               void *user_data)
+{
+  (void)sock;
+  (void)opt;
+  (void)val;
+  (void)val_size;
+  (void)user_data;
+  return 0;
+}
+
+static int FloodSockConnect(ares_socket_t sock, const struct sockaddr *address,
+                            ares_socklen_t address_len, unsigned int flags,
+                            void *user_data)
+{
+  FloodSockData *d = static_cast<FloodSockData *>(user_data);
+  (void)sock;
+  (void)flags;
+  if (address->sa_family == AF_INET &&
+      address_len >= static_cast<ares_socklen_t>(sizeof(d->peer))) {
+    memcpy(&d->peer, address, sizeof(d->peer));
+  }
+  return 0;
+}
+
+static int FloodSockGetsockname(ares_socket_t sock, struct sockaddr *address,
+                                ares_socklen_t *address_len, void *user_data)
+{
+  struct sockaddr_in local;
+  (void)sock;
+  (void)user_data;
+  if (address == NULL || address_len == NULL ||
+      *address_len < static_cast<ares_socklen_t>(sizeof(local))) {
+    return -1;
+  }
+  memset(&local, 0, sizeof(local));
+  local.sin_family      = AF_INET;
+  local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  local.sin_port        = htons(45678);
+  memcpy(address, &local, sizeof(local));
+  *address_len = sizeof(local);
+  return 0;
+}
+
+static ares_ssize_t FloodSockSendto(ares_socket_t sock, const void *buffer,
+                                    size_t length, int flags,
+                                    const struct sockaddr *address,
+                                    ares_socklen_t         address_len,
+                                    void                  *user_data)
+{
+  FloodSockData *d = static_cast<FloodSockData *>(user_data);
+  (void)sock;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  if (length <= sizeof(d->query)) {
+    memcpy(d->query, buffer, length);
+    d->query_len = length;
+  }
+  return static_cast<ares_ssize_t>(length);
+}
+
+static ares_ssize_t FloodSockRecvfrom(ares_socket_t sock, void *buffer,
+                                      size_t length, int flags,
+                                      struct sockaddr *address,
+                                      ares_socklen_t  *address_len,
+                                      void            *user_data)
+{
+  FloodSockData *d = static_cast<FloodSockData *>(user_data);
+  (void)sock;
+  (void)flags;
+  if (d->recv_calls >= d->max_reads) {
+    FakeSockSetErrno(true);
+    return -1;
+  }
+  if (length > d->max_recv_len) {
+    d->max_recv_len = length;
+  }
+  /* Independent safety ceiling so a regression that allows unbounded TCP read
+   * size escalation fails assertions promptly without exhausting memory. */
+  if (d->is_tcp && length > 65535) {
+    d->recv_calls++;
+    FakeSockSetErrno(true);
+    return -1;
+  }
+  d->recv_calls++;
+  if (address != NULL && address_len != NULL &&
+      *address_len >= static_cast<ares_socklen_t>(sizeof(d->peer))) {
+    memcpy(address, &d->peer, sizeof(d->peer));
+    *address_len = sizeof(d->peer);
+  }
+  if (!d->is_tcp) {
+    if (d->answer_after_reads && d->recv_calls == d->answer_at_read &&
+        d->query_len >= 12 && length >= d->query_len) {
+      unsigned char *b = static_cast<unsigned char *>(buffer);
+      memcpy(b, d->query, d->query_len);
+      b[2] |= 0x80; /* QR */
+      d->total_bytes_returned += d->query_len;
+      return static_cast<ares_ssize_t>(d->query_len);
+    }
+    size_t n = d->udp_dgram_len;
+    if (n > length) {
+      n = length;
+    }
+    if (n > 0) {
+      memset(buffer, 0, n);
+    }
+    d->total_bytes_returned += n;
+    return static_cast<ares_ssize_t>(n);
+  }
+  /* Fill the requested TCP chunk with zeroed 12-byte malformed frames. */
+  memset(buffer, 0, length);
+  if (length >= 2) {
+    unsigned char *b = static_cast<unsigned char *>(buffer);
+    b[0]             = 0x00;
+    b[1]             = 0x0C;
+  }
+  d->total_bytes_returned += length;
+  return static_cast<ares_ssize_t>(length);
+}
+
+static void FloodSockQueryCallback(void *arg, ares_status_t status,
+                                   size_t                   timeouts,
+                                   const ares_dns_record_t *dnsrec)
+{
+  FloodSockData *d = static_cast<FloodSockData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  d->done   = true;
+  d->status = static_cast<int>(status);
+}
+
+static void FloodSockInit(ares_channel_t **chan, FloodSockData *data,
+                          int extra_flags)
+{
+  struct ares_options             opts;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_NOSEARCH | extra_flags;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(chan, &opts, ARES_OPT_FLAGS));
+  ASSERT_NE(nullptr, *chan);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(*chan, "127.0.0.1:53055"));
+
+  data->channel = *chan;
+  data->next_fd = 100;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version      = 1;
+  funcs.flags        = ARES_SOCKFUNC_FLAG_NONBLOCKING;
+  funcs.asocket      = FloodSockSocket;
+  funcs.aclose       = FloodSockClose;
+  funcs.asetsockopt  = FloodSockSetsockopt;
+  funcs.aconnect     = FloodSockConnect;
+  funcs.arecvfrom    = FloodSockRecvfrom;
+  funcs.asendto      = FloodSockSendto;
+  funcs.agetsockname = FloodSockGetsockname;
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(*chan, &funcs, data));
+}
+
+// A continuous non-blocking UDP flood of 0-byte datagrams must stop at the
+// per-call iteration bound instead of looping unboundedly before
+// read_answers() runs, and a legitimate answer queued beyond the first
+// budget must complete on the next processing call.
+TEST_F(LibraryTest, ReadConnPacketsBoundsUdpFlood) {
+  ares_channel_t *chan = nullptr;
+  FloodSockData   data;
+
+  memset(&data, 0, sizeof(data));
+  data.is_tcp             = false;
+  data.udp_dgram_len      = 0;
+  data.max_reads          = 65;
+  data.answer_after_reads = true;
+  data.answer_at_read     = 65;
+  FloodSockInit(&chan, &data, 0);
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FloodSockQueryCallback, &data, NULL);
+  ASSERT_NE((size_t)0, data.query_len);
+
+  /* First call stops at the 64-datagram budget; query is still pending. */
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_EQ((size_t)64, data.recv_calls);
+  EXPECT_FALSE(data.done);
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  /* Next readiness tick drains datagram #65 (the empty NOERROR answer) and
+   * finishes the query cleanly. */
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_ENODATA, data.status);
+  ares_destroy(chan);
+}
+
+// Large non-blocking UDP datagrams must stop at the per-call buffer byte
+// threshold well before the 64-iteration cap.
+TEST_F(LibraryTest, ReadConnPacketsBoundsUdpByteBudget) {
+  ares_channel_t *chan = nullptr;
+  FloodSockData   data;
+
+  memset(&data, 0, sizeof(data));
+  data.is_tcp        = false;
+  data.udp_dgram_len = 16384;
+  data.max_reads     = 32;
+  FloodSockInit(&chan, &data, 0);
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FloodSockQueryCallback, &data, NULL);
+  ASSERT_NE((size_t)0, data.query_len);
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+
+  EXPECT_EQ((size_t)16, data.recv_calls);
+  EXPECT_EQ((size_t)(16 * 16384), data.total_bytes_returned);
+
+  ares_cancel(chan);
+  EXPECT_TRUE(data.done);
+  ares_destroy(chan);
+}
+
+// A continuous non-blocking TCP stream must neither escalate single-read
+// buffer sizes above 65535 bytes nor read unbounded chunks before
+// read_answers() processes buffered frames.
+TEST_F(LibraryTest, ReadConnPacketsBoundsTcpStreamFlood) {
+  ares_channel_t *chan = nullptr;
+  FloodSockData   data;
+
+  memset(&data, 0, sizeof(data));
+  data.is_tcp    = true;
+  data.max_reads = 8;
+  FloodSockInit(&chan, &data, ARES_FLAG_USEVC);
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FloodSockQueryCallback, &data, NULL);
+  ares_process_fd(chan, ARES_SOCKET_BAD, 100);
+  ASSERT_NE((size_t)0, data.query_len);
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+
+  EXPECT_LE(data.max_recv_len, (size_t)65535);
+  EXPECT_EQ((size_t)4, data.recv_calls);
+  EXPECT_LE(data.total_bytes_returned, (size_t)(4 * 65535));
+
+  ares_cancel(chan);
+  EXPECT_TRUE(data.done);
+  ares_destroy(chan);
+}
+
+// A valid TCP stream that crosses the 4 * 65535-byte per-call threshold with
+// a target response split across the budget boundary must stop after 4 chunks
+// on the first call and complete cleanly on the next call with no error.
+TEST_F(LibraryTest, ReadConnPacketsFragmentedLargeTcpFrame) {
+  ares_channel_t            *chan     = nullptr;
+  FakeSockData               data;
+  FakeSockStream             stream;
+  ares_dns_record_t         *filler   = nullptr;
+  ares_dns_record_t         *resp     = nullptr;
+  ares_dns_rr_t             *rr       = nullptr;
+  unsigned char             *wire     = nullptr;
+  size_t                     wire_len = 0;
+  unsigned short             qid;
+  std::vector<unsigned char> chunk_data(250, 'a');
+  size_t                     i;
+  size_t                     budget = 4 * 65535;
+
+  memset(&data, 0, sizeof(data));
+  data.stream = &stream;
+  FakeSockInit(&chan, &data, ARES_FLAG_USEVC | ARES_FLAG_STAYOPEN,
+               ARES_SOCKFUNC_FLAG_NONBLOCKING);
+
+  ares_query_dnsrec(chan, "large.example.com", ARES_CLASS_IN, ARES_REC_TYPE_TXT,
+                    FakeSockQueryCallback, &data, NULL);
+  ares_process_fd(chan, ARES_SOCKET_BAD, 100);
+  ASSERT_GE(stream.sent.size(), (size_t)14);
+  qid = static_cast<unsigned short>((stream.sent[2] << 8) | stream.sent[3]);
+
+  /* Build a valid DNS response for an unrelated QID (~16 KiB) and repeat it
+   * until we are just short of the 4 * 65535-byte per-call threshold. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&filler,
+                                   static_cast<unsigned short>(qid ^ 0xFFFF),
+                                   ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(filler, "other.example.com",
+                                      ARES_REC_TYPE_TXT, ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, filler, ARES_SECTION_ANSWER,
+                                   "other.example.com", ARES_REC_TYPE_TXT,
+                                   ARES_CLASS_IN, 300));
+  for (i = 0; i < 64; i++) {
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA, chunk_data.data(),
+                                   chunk_data.size()));
+  }
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(filler, &wire, &wire_len));
+  ares_dns_record_destroy(filler);
+
+  while (stream.pending.size() + 2 + wire_len < budget) {
+    stream.pending.push_back(
+      static_cast<unsigned char>((wire_len >> 8) & 0xFF));
+    stream.pending.push_back(static_cast<unsigned char>(wire_len & 0xFF));
+    stream.pending.insert(stream.pending.end(), wire, wire + wire_len);
+  }
+  ares_free_string(wire);
+  wire = nullptr;
+
+  /* Append the target query's valid response so it straddles the 4 * 65535
+   * boundary: part lands in chunk #4, the tail lands in chunk #5. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&resp, qid, ARES_FLAG_QR | ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(resp, "large.example.com",
+                                      ARES_REC_TYPE_TXT, ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, resp, ARES_SECTION_ANSWER,
+                                   "large.example.com", ARES_REC_TYPE_TXT,
+                                   ARES_CLASS_IN, 300));
+  for (i = 0; i < 64; i++) {
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA, chunk_data.data(),
+                                   chunk_data.size()));
+  }
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(resp, &wire, &wire_len));
+  ares_dns_record_destroy(resp);
+
+  stream.pending.push_back(static_cast<unsigned char>((wire_len >> 8) & 0xFF));
+  stream.pending.push_back(static_cast<unsigned char>(wire_len & 0xFF));
+  stream.pending.insert(stream.pending.end(), wire, wire + wire_len);
+  ares_free_string(wire);
+
+  ASSERT_GT(stream.pending.size(), budget);
+
+  /* Split into four full 65535-byte chunks plus the trailing remainder. */
+  for (i = 0; i < 4; i++) {
+    stream.chunks.push_back(65535);
+  }
+  stream.chunks.push_back(stream.pending.size() - budget);
+
+  /* First call exhausts the 4-chunk budget; target response is still partial. */
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_EQ((size_t)1, stream.chunks.size());
+  EXPECT_FALSE(data.done);
+  EXPECT_EQ((size_t)0, data.close_calls);
+
+  /* Second call reads the trailing chunk and completes the target query. */
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_TRUE(stream.chunks.empty());
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_SUCCESS, data.status);
+  EXPECT_EQ((size_t)0, data.close_calls);
+  ares_destroy(chan);
+}
+
 // A UDP datagram that does not carry the id of a query in flight on the
 // connection it arrived on is dropped without being parsed, however expensive
 // its records would be.  The query is still answered by a later reply.
