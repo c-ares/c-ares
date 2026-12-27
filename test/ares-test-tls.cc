@@ -290,27 +290,37 @@ TEST_F(LibraryTest, TLSServerLegacyGettersOmitTLS)
  * many have been created in the process.  The OpenSSL backend used to take a
  * dynamic BIO type index per context, and OpenSSL has only ~127 of those per
  * process and never returns them, so every DoT channel after that failed with
- * ARES_ENOMEM.  Create more than that, all alive at once. */
+ * ARES_ENOMEM.  Create more than that over the life of the test.
+ *
+ * Only a few are kept alive at once: OpenSSL before 3.6 takes three pthread
+ * keys per private OSSL_LIB_CTX (released when it is freed), and musl allows
+ * only 128 keys per process, so ~40 simultaneously initialized backends
+ * exhaust them there.  That limit is OpenSSL's, not the leak this test is
+ * for, which accumulates across destroyed contexts just the same. */
 TEST_F(LibraryTest, CryptoManyContexts)
 {
-  static const size_t              kContexts = 130;
-  std::vector<ares_crypto_ctx_t *> ctxs;
-  static const unsigned char       notpem[] = "not a certificate";
+  static const size_t        kContexts = 130;
+  static const size_t        kAlive    = 8;
+  static const unsigned char notpem[]  = "not a certificate";
 
-  for (size_t i = 0; i < kContexts; i++) {
-    ares_crypto_ctx_t *ctx = nullptr;
-    ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
-    ctxs.push_back(ctx);
-    /* Forces the backend to initialize (the same lazy path the first DoT
-     * connection takes).  The data holds no certificate, so success of the
-     * backend init shows as ARES_EBADSTR rather than ARES_ENOMEM. */
-    EXPECT_EQ(ARES_EBADSTR,
-              ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1))
-      << "context " << i;
-  }
+  for (size_t i = 0; i < kContexts; i += kAlive) {
+    std::vector<ares_crypto_ctx_t *> ctxs;
 
-  for (size_t i = 0; i < ctxs.size(); i++) {
-    ares_crypto_ctx_destroy(ctxs[i]);
+    for (size_t j = i; j < i + kAlive && j < kContexts; j++) {
+      ares_crypto_ctx_t *ctx = nullptr;
+      ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
+      ctxs.push_back(ctx);
+      /* Forces the backend to initialize (the same lazy path the first DoT
+       * connection takes).  The data holds no certificate, so success of the
+       * backend init shows as ARES_EBADSTR rather than ARES_ENOMEM. */
+      EXPECT_EQ(ARES_EBADSTR,
+                ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1))
+        << "context " << j;
+    }
+
+    for (size_t j = 0; j < ctxs.size(); j++) {
+      ares_crypto_ctx_destroy(ctxs[j]);
+    }
   }
 }
 
