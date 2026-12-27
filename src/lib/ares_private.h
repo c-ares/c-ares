@@ -286,7 +286,12 @@ struct ares_channeldata {
   /*! Depth of nested library entry points that may produce a deferred
    *  application notification.  Queues are delivered as this returns to
    *  zero.  Shared by every deferred callback kind rather than one counter
-   *  per kind, so the delivery rule exists in exactly one place. */
+   *  per kind, so the delivery rule exists in exactly one place.
+   *
+   *  Every application callback runs while this is non-zero, so
+   *  ares_destroy() also reads it: seen non-zero under the channel lock, it
+   *  means the caller is inside a callback of this channel, and the call is
+   *  ignored. */
   size_t               deferred_cb_depth;
 
   /*! Servers and connections that have been unlinked from every lookup
@@ -929,6 +934,11 @@ void ares_server_reap(ares_server_t *server);
  *  query id out-pointer -- that a callback reentering the library may end
  *  and free.  If such a helper were the outermost region, its leave would
  *  run the callbacks while that state is still in use.
+ *
+ *  Every application callback, including one a public entry point invokes
+ *  for an argument or allocation failure, must run inside a region: that is
+ *  how ares_destroy() recognizes being called from within a callback and
+ *  ignores the call.
  *
  *  \param[in] channel  Initialized ares channel.
  */

@@ -2057,6 +2057,59 @@ static std::string PrintEvsysFamily(const testing::TestParamInfo<std::tuple<ares
   return name;
 }
 
+// ares_destroy(3) must not be called from within a callback of the channel
+// being destroyed.  With the event thread the callback runs on that thread,
+// which the teardown would have to join; such a call is ignored instead, and
+// the channel keeps working.
+struct DestroyInEtCbData {
+  ares_channel_t *channel;
+  bool            done;
+  ares_status_t   status;
+};
+
+static void DestroyInEtQueryCallback(void *arg, ares_status_t status,
+                                     size_t                   timeouts,
+                                     const ares_dns_record_t *dnsrec)
+{
+  DestroyInEtCbData *d = static_cast<DestroyInEtCbData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  ares_destroy(d->channel);
+  d->status = status;
+  d->done   = true;
+}
+
+TEST_P(MockUDPEventThreadTest, DestroyInQueryCallbackIgnored)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  DestroyInEtCbData data;
+  data.channel = channel_;
+  data.done    = false;
+  data.status  = ARES_SUCCESS;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DestroyInEtQueryCallback, &data,
+                              NULL));
+  Process();
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_SUCCESS, data.status);
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families_modes), ares::test::PrintEvsysFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);

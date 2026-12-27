@@ -146,27 +146,35 @@ ares_status_t ares_query_dnsrec(ares_channel_t *channel, const char *name,
 void ares_query(ares_channel_t *channel, const char *name, int dnsclass,
                 int type, ares_callback callback, void *arg)
 {
-  void       *carg = NULL;
-  ares_bool_t refused;
+  void *carg = NULL;
 
   if (channel == NULL) {
     return;
   }
 
+  /* Hold the lock and a deferred-callback region across the whole call, as
+   * the other entry points do, including the argument and allocation
+   * failures that invoke the callback before any lookup starts: that is what
+   * lets ares_destroy() recognize a call from within the callback and ignore
+   * it.  See ares_deferred_cb_enter(). */
   ares_channel_lock(channel);
-  refused = ares_channel_refuses_silently(channel);
-  ares_channel_unlock(channel);
-  if (refused) {
-    return;
+  ares_deferred_cb_enter(channel);
+
+  if (ares_channel_refuses_silently(channel)) {
+    goto done;
   }
 
   carg = ares_dnsrec_convert_arg(callback, arg);
   if (carg == NULL) {
     callback(arg, ARES_ENOMEM, 0, NULL, 0); /* LCOV_EXCL_LINE: OutOfMemory */
-    return;                                 /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;                              /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   ares_query_dnsrec(channel, name, (ares_dns_class_t)dnsclass,
                     (ares_dns_rec_type_t)type, ares_dnsrec_convert_cb, carg,
                     NULL);
+
+done:
+  ares_deferred_cb_leave(channel);
+  ares_channel_unlock(channel);
 }

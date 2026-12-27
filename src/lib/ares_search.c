@@ -520,16 +520,20 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
   size_t             max_udp_size;
   ares_dns_flags_t   rd_flag;
   void              *carg = NULL;
-  ares_bool_t        refused;
   if (channel == NULL || name == NULL) {
     return;
   }
 
+  /* Hold the lock and a deferred-callback region across the whole call, as
+   * the other entry points do, including the argument and allocation
+   * failures that invoke the callback before any lookup starts: that is what
+   * lets ares_destroy() recognize a call from within the callback and ignore
+   * it.  See ares_deferred_cb_enter(). */
   ares_channel_lock(channel);
-  refused = ares_channel_refuses_silently(channel);
-  ares_channel_unlock(channel);
-  if (refused) {
-    return;
+  ares_deferred_cb_enter(channel);
+
+  if (ares_channel_refuses_silently(channel)) {
+    goto done;
   }
 
   /* For now, ares_search_int() uses the ares_callback prototype. We need to
@@ -540,7 +544,7 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
   carg = ares_dnsrec_convert_arg(callback, arg);
   if (carg == NULL) {
     callback(arg, ARES_ENOMEM, 0, NULL, 0);
-    return;
+    goto done;
   }
 
   rd_flag      = !(channel->flags & ARES_FLAG_NORECURSE) ? ARES_FLAG_RD : 0;
@@ -551,15 +555,12 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
   if (status != ARES_SUCCESS) {
     callback(arg, (int)status, 0, NULL, 0);
     ares_free(carg);
-    return;
+    goto done;
   }
 
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
   ares_search_int(channel, dnsrec, ares_dnsrec_convert_cb, carg);
+
+done:
   ares_deferred_cb_leave(channel);
   ares_channel_unlock(channel);
 
