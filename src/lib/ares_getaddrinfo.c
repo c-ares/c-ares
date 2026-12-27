@@ -284,7 +284,7 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     size_t      numdots = 0;
     ares_bool_t valid   = ARES_TRUE;
     const char *p;
-    for (p = name; *p; p++) {
+    for (p = name; *p; ARES_UNSAFE_BUFFERS(p++)) {
       if (!ares_isdigit(*p) && *p != '.') {
         valid = ARES_FALSE;
         break;
@@ -494,7 +494,7 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
         break;
       }
 
-      hquery->remaining_lookups++;
+      ARES_UNSAFE_BUFFERS(hquery->remaining_lookups++);
       next_lookup(hquery, status);
       break;
 
@@ -506,7 +506,7 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
         end_hquery(hquery, fstatus);
         break;
       }
-      hquery->remaining_lookups++;
+      ARES_UNSAFE_BUFFERS(hquery->remaining_lookups++);
       next_lookup(hquery, status);
       break;
     default:

@@ -181,10 +181,10 @@ size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
   size_t      ndots    = 0;
   ares_bool_t absolute = ARES_FALSE;
 
-  for (p = name; p != NULL && *p != 0; p++) {
+  for (p = name; p != NULL && *p != 0; ARES_UNSAFE_BUFFERS(p++)) {
     absolute = ARES_FALSE;
     if (*p == '\\') {
-      p++;
+      ARES_UNSAFE_BUFFERS(p++);
       if (*p == 0) {
         break;
       }

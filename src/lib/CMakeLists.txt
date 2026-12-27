@@ -39,22 +39,18 @@ ENDIF ()
 # -Wunsafe-buffer-usage holds every library source to that, as an error with
 # CARES_WERROR, except the files below.  They still need raw buffer access.
 # A file should only be on this list until it is converted to ares_buf; then
-# remove it.  Do not add new files to it.
+# remove it.  Do not add new files to it.  Where a few accesses are left that
+# are known to stay in bounds, mark those with ARES_UNSAFE_BUFFERS() instead of
+# exempting the whole file.
 SET (CARES_UNSAFE_BUFFERS_SOURCES
-	ares_addrinfo2hostent.c
 	ares_addrinfo_localhost.c
 	ares_android.c
-	ares_data.c
-	ares_getaddrinfo.c
 	ares_gethostbyname.c
 	ares_getnameinfo.c
 	ares_init.c
 	ares_library_init.c
 	ares_metrics.c
 	ares_options.c
-	ares_process.c
-	ares_search.c
-	ares_send.c
 	ares_set_socket_functions.c
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
@@ -85,12 +81,27 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 )
 CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
 IF (HAVE_WUNSAFE_BUFFER_USAGE)
+	# clang 16 has the warning, but not yet the pragma of ARES_UNSAFE_BUFFERS().
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_FLAGS "-Wunsafe-buffer-usage -Werror")
+	CHECK_C_SOURCE_COMPILES ("
+		int main(int argc, char **argv) {
+		#pragma clang unsafe_buffer_usage begin
+			return argc > 1 && argv[1] == 0;
+		#pragma clang unsafe_buffer_usage end
+		}"
+	                         CARES_HAVE_UNSAFE_BUFFER_PRAGMA)
+	CMAKE_POP_CHECK_STATE ()
+ENDIF ()
+IF (CARES_HAVE_UNSAFE_BUFFER_PRAGMA)
 	# CMake 3.5 has no way to remove a flag from a single source, so set it on
 	# each source that is not on the list instead of on the target.
 	FOREACH (SRC ${CSOURCES})
 		LIST (FIND CARES_UNSAFE_BUFFERS_SOURCES "${SRC}" SRC_INDEX)
 		IF (SRC_INDEX EQUAL -1)
-			SET_SOURCE_FILES_PROPERTIES ("${SRC}" PROPERTIES COMPILE_FLAGS -Wunsafe-buffer-usage)
+			SET_SOURCE_FILES_PROPERTIES ("${SRC}" PROPERTIES
+				COMPILE_FLAGS "-Wunsafe-buffer-usage -DCARES_HAVE_UNSAFE_BUFFER_PRAGMA")
 		ENDIF ()
 	ENDFOREACH ()
 ENDIF ()

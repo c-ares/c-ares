@@ -87,7 +87,7 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
     goto done;
   }
 
-  memset(dns0x20name, 0, sizeof(dns0x20name));
+  ares_strcpy(dns0x20name, name, sizeof(dns0x20name));
 
   /* Fetch the minimum amount of random data we'd need for the string, which
    * is 1 bit per byte */
@@ -97,20 +97,20 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
 
   /* Randomly apply 0x20 to name */
   for (i = 0; i < len; i++) {
+    char  *c = ARES_UNSAFE_BUFFERS(&dns0x20name[i]);
     size_t bit;
 
     /* Only apply 0x20 to alpha characters */
-    if (!ares_isalpha(name[i])) {
-      dns0x20name[i] = name[i];
+    if (!ares_isalpha(*c)) {
       continue;
     }
 
     /* coin flip */
     bit = total_bits - remaining_bits;
-    if (randdata[bit / 8] & (1 << (bit % 8))) {
-      dns0x20name[i] = name[i] | 0x20;                          /* Set 0x20 */
+    if (ARES_UNSAFE_BUFFERS(randdata[bit / 8]) & (1 << (bit % 8))) {
+      *c = (char)(*c | 0x20);                  /* Set 0x20 */
     } else {
-      dns0x20name[i] = (char)(((unsigned char)name[i]) & 0xDF); /* Unset 0x20 */
+      *c = (char)(((unsigned char)*c) & 0xDF); /* Unset 0x20 */
     }
     remaining_bits--;
   }
