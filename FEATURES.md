@@ -251,6 +251,13 @@ with everything queued behind it.
   TLS on your own short-lived threads (instead of the built-in event thread),
   reuse one thread for the channel's lifetime to avoid a small per-thread
   OpenSSL leak.
+- **Concurrent DoT channel limit with OpenSSL older than 3.6.**  Each channel
+  using DNS over TLS takes three pthread keys (released when the channel is
+  destroyed).  On systems with a small per-process key limit such as musl
+  (128), about 40 such channels can exist at the same time, after which further
+  channels fail their TLS setup and their DoT queries end with `ARES_ENOMEM`.
+  OpenSSL 3.6 and later, and glibc (1024 keys, a far higher limit), are not
+  affected in practice.
 
 
 ## TCP FastOpen (0-RTT)

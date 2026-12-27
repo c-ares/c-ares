@@ -132,6 +132,13 @@ implemented and will result in an error if used.  The \fIdomain\fP parameter
 for domain-specific servers is likewise not yet implemented; it is currently
 parsed but silently ignored rather than erroring.
 
+With OpenSSL older than 3.6, each channel using DNS over TLS takes three
+pthread keys until it is destroyed.  On systems with a small per-process key
+limit such as musl (128), about 40 such channels can exist at the same time,
+after which further channels fail their TLS setup and their DNS over TLS
+queries end with \fIARES_ENOMEM\fP.  OpenSSL 3.6 and later, and glibc (1024
+keys), are not affected in practice.
+
 .PP
 As of c-ares 1.24.0, \fBares_set_servers_csv\fP and \fBares_set_servers_ports_csv\fP
 are identical.  Prior versions would simply omit ports in \fBares_set_servers_csv\fP

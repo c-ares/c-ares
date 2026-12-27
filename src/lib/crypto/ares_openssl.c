@@ -678,8 +678,11 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
    * (NULL) library context. */
   (*ctx)->ctx = OSSL_LIB_CTX_new();
   if ((*ctx)->ctx == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    /* Besides memory exhaustion, this fails when the process runs out of
+     * pthread keys: OpenSSL before 3.6 takes three per library context, and
+     * musl allows only 128 per process (~40 live DoT channels). */
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: UntestablePath */
+    goto done;            /* LCOV_EXCL_LINE: UntestablePath */
   }
   /* Load default provider */
   (*ctx)->default_provider = OSSL_PROVIDER_load((*ctx)->ctx, "default");
