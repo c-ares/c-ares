@@ -39,9 +39,13 @@ ENDIF ()
 # -Wunsafe-buffer-usage holds every library source to that, as an error with
 # CARES_WERROR, except the files below.  They still need raw buffer access.
 # A file should only be on this list until it is converted to ares_buf; then
-# remove it.  Do not add new files to it.  Where a few accesses are left that
-# are known to stay in bounds, mark those with ARES_UNSAFE_BUFFERS() instead of
-# exempting the whole file.
+# remove it.  Do not add new files to it without an agreed reason.  Where a
+# few accesses are left that are known to stay in bounds, mark those with
+# ARES_UNSAFE_BUFFERS() instead of exempting the whole file.  The only agreed
+# exception is crypto/ares_schannel.c: Schannel decrypts TLS records in place
+# inside the receive buffer and returns pointers into it (SECBUFFER_DATA /
+# SECBUFFER_EXTRA), which needs raw pointer arithmetic until ares_buf has an
+# agreed mutable-access helper.
 SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_addrinfo_localhost.c
 	ares_android.c
