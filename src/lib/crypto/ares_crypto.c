@@ -111,22 +111,13 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
  * definitions in every build, for linking. */
 #ifdef CARES_USE_CRYPTO
 
-/* Resolve DEFAULT to the effective mode (strict with an auth name,
- * opportunistic otherwise).  Shared by the session-cache key and both backend
- * enforcement paths so the "no unverified session resumed under strict"
- * guarantee can't drift from what the backends actually enforce.  MUST stay in
- * lockstep with ares_tls_fold_verify() in ares_update_servers.c (server-
- * identity dedup), which folds the same way but can't share code -- this
- * function is absent from non-crypto builds. */
+/* Shared by the session-cache key and both backend enforcement paths so the
+ * "no unverified session resumed under strict" guarantee can't drift from
+ * what the backends actually enforce. */
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
 {
-  ares_tls_verify_t verify = conn->server->tls_verify;
-  if (verify == ARES_TLS_VERIFY_DEFAULT) {
-    verify = ares_strlen(conn->server->tls_hostname) > 0
-               ? ARES_TLS_VERIFY_STRICT
-               : ARES_TLS_VERIFY_OPPORTUNISTIC;
-  }
-  return verify;
+  return ares_tls_fold_verify(conn->server->tls_verify,
+                              ares_strlen(conn->server->tls_hostname) > 0);
 }
 
 static char *ares_tls_session_key(ares_conn_t *conn)

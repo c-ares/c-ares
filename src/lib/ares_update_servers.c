@@ -801,17 +801,12 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
   return port;
 }
 
-/* Fold a configured verification mode to its effective mode (RFC 8310: DEFAULT
- * is strict when an authentication name is present, opportunistic otherwise).
- * This MUST stay in lockstep with ares_tls_effective_verify() in
- * ares_crypto.c, which folds the same way for the session-cache key and backend
- * enforcement -- that one is only built with crypto support, while this dedup
- * runs in every build, so they can't be merged.  Comparing the effective
- * mode keeps server-identity dedup consistent with the cache key -- e.g.
- * verify=strict and verify=default+hostname, which behave identically, are the
- * same server rather than two entries sharing one cache identity. */
-static ares_tls_verify_t ares_tls_fold_verify(ares_tls_verify_t verify,
-                                              ares_bool_t       have_hostname)
+/* Server-identity dedup compares the effective mode (ares_tls_fold_verify()),
+ * the same fold the session-cache key uses, so e.g. verify=strict and
+ * verify=default+hostname, which behave identically, are the same server
+ * rather than two entries sharing one cache identity. */
+ares_tls_verify_t ares_tls_fold_verify(ares_tls_verify_t verify,
+                                       ares_bool_t       have_hostname)
 {
   if (verify == ARES_TLS_VERIFY_DEFAULT) {
     return have_hostname ? ARES_TLS_VERIFY_STRICT
