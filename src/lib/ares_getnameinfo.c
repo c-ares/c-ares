@@ -376,7 +376,7 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
   char scope[IF_NAMESIZE + 1];
 
 #  ifdef HAVE_IF_INDEXTONAME
-  is_ll   = IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr);
+  is_ll   = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr));
   is_mcll = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr));
   if ((flags & ARES_NI_NUMERICSCOPE) || (!is_ll && !is_mcll)) {
     snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
