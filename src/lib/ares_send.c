@@ -350,6 +350,10 @@ ares_status_t ares_send_dnsrec(ares_channel_t          *channel,
 {
   ares_status_t status;
 
+  if (qid != NULL) {
+    *qid = 0;
+  }
+
   if (channel == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
