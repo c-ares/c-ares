@@ -100,6 +100,12 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
   struct timeval  tv;
   struct timeval *tout = NULL;
 
+  /* The wake handle is always registered, so an empty list means out of memory.
+   * Return to try again, as nothing could end a wait without the handle. */
+  if (fdlist == NULL) {
+    return 0; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   FD_ZERO(&read_fds);
   FD_ZERO(&write_fds);
   FD_ZERO(&except_fds);
