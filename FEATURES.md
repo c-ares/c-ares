@@ -202,6 +202,15 @@ configure time with `CARES_CRYPTO_BACKEND` (`auto`, `openssl`, or
 backend on Windows (so DoT works with no external dependency) and
 **OpenSSL** (>= 3.0) everywhere else.
 
+Certificates are verified against the system trust anchors: the system
+certificate store on Windows and macOS.  Elsewhere the OpenSSL backend first
+uses OpenSSL's own defaults (honoring the `SSL_CERT_FILE` and `SSL_CERT_DIR`
+environment variables), then the first well-known CA bundle file that holds
+certificates (e.g. `/etc/ssl/certs/ca-certificates.crt`,
+`/etc/pki/tls/certs/ca-bundle.crt`), and only if there is none, the files of a
+certificate directory (`/etc/ssl/certs`, or the Android system CA
+directories).
+
 TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
 query without an extra round trip, is available **only with the OpenSSL
 backend**; Schannel does not expose a client-side early-data primitive.  A

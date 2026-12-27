@@ -41,6 +41,9 @@
 #  ifdef _WIN32
 #    include <wincrypt.h>
 #  endif
+#  if !defined(_WIN32) && defined(HAVE_DIRENT_H)
+#    include <dirent.h>
+#  endif
 
 struct ares_cryptoimp_ctx {
   OSSL_LIB_CTX      *ctx;
@@ -59,6 +62,178 @@ struct ares_tls {
   ares_tls_stateflag_t  flags;
   size_t                earlydata_sent_len;
 };
+
+#  ifndef _WIN32
+static ares_bool_t file_exists(const char *path, ares_bool_t is_directory)
+{
+#    ifdef HAVE_STAT
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return ARES_FALSE;
+  }
+#    else
+#      error "Need stat() function for crypto subsystem with OpenSSL."
+#    endif
+  /* The file type is a field selected by S_IFMT, not independent bits: a
+   * socket (S_IFSOCK) has both the S_IFDIR and S_IFREG bits set */
+  if (is_directory) {
+    return ((st.st_mode & S_IFMT) == S_IFDIR) ? ARES_TRUE : ARES_FALSE;
+  }
+  return ((st.st_mode & S_IFMT) == S_IFREG) ? ARES_TRUE : ARES_FALSE;
+}
+
+/*! Load the certificates in one PEM file into the store.
+ *  \return ARES_TRUE if at least one certificate (or CRL) was loaded */
+static ares_bool_t ares_ossl_load_cafile(X509_STORE   *store,
+                                         OSSL_LIB_CTX *libctx, const char *path)
+{
+  if (!file_exists(path, ARES_FALSE)) {
+    return ARES_FALSE;
+  }
+  /* Reports success only if the file held at least one certificate or CRL */
+  if (X509_STORE_load_file_ex(store, path, libctx, NULL) != 1) {
+    ERR_clear_error();
+    return ARES_FALSE;
+  }
+  return ARES_TRUE;
+}
+
+/*! Load every file in a directory as a PEM file into the store, regardless
+ *  of how the files are named.
+ *  \return number of files that yielded at least one certificate */
+static size_t ares_ossl_load_cadir(X509_STORE *store, OSSL_LIB_CTX *libctx,
+                                   const char *path)
+{
+#    ifdef HAVE_DIRENT_H
+  DIR           *dir;
+  struct dirent *ent;
+  ares_buf_t    *buf   = NULL;
+  size_t         count = 0;
+  size_t         prefix_len;
+
+  if (!file_exists(path, ARES_TRUE)) {
+    return 0;
+  }
+
+  buf = ares_buf_create();
+  if (buf == NULL || ares_buf_append_str(buf, path) != ARES_SUCCESS ||
+      ares_buf_append_byte(buf, '/') != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  prefix_len = ares_buf_len(buf);
+
+  dir = opendir(path);
+  if (dir == NULL) {
+    goto done; /* LCOV_EXCL_LINE: UntestablePath */
+  }
+
+  while ((ent = readdir(dir)) != NULL) {
+    const unsigned char *fullpath;
+    size_t               len;
+
+    if (ares_streq(ent->d_name, ".") || ares_streq(ent->d_name, "..")) {
+      continue;
+    }
+
+    /* dir + '/' + name + NUL terminator */
+    if (ares_buf_truncate(buf, prefix_len) != ARES_SUCCESS ||
+        ares_buf_append_str(buf, ent->d_name) != ARES_SUCCESS ||
+        ares_buf_append_byte(buf, 0) != ARES_SUCCESS) {
+      break; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    fullpath = ares_buf_peek(buf, &len);
+
+    /* Non-regular entries and files without certificates are skipped */
+    if (ares_ossl_load_cafile(store, libctx, (const char *)fullpath)) {
+      count++;
+    }
+  }
+  closedir(dir);
+
+done:
+  ares_buf_destroy(buf);
+  return count;
+#    else
+  /* No portable way to list a directory */
+  (void)store;
+  (void)libctx;
+  (void)path;
+  return 0;
+#    endif
+}
+
+/*! Split a ':' separated path list.  \return array of strings, or NULL if the
+ *  list is empty or on allocation failure */
+static ares_array_t *ares_ossl_split_paths(const char *paths)
+{
+  ares_buf_t   *buf;
+  ares_array_t *arr = NULL;
+
+  if (ares_strlen(paths) == 0) {
+    return NULL;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)paths, ares_strlen(paths));
+  if (buf == NULL) {
+    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (ares_buf_split_str_array(buf, (const unsigned char *)":", 1,
+                               ARES_BUF_SPLIT_TRIM, 0, &arr) != ARES_SUCCESS) {
+    arr = NULL; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  ares_buf_destroy(buf);
+  return arr;
+}
+
+/*! Load trust anchors from the first bundle file in \p files that yields
+ *  certificates, else from the first directory in \p dirs that does.  Both
+ *  are ':' separated lists.  \return ARES_SUCCESS if anything was loaded,
+ *  else ARES_ENOTFOUND */
+static ares_status_t ares_ossl_load_ca_paths(X509_STORE   *store,
+                                             OSSL_LIB_CTX *libctx,
+                                             const char   *files,
+                                             const char   *dirs)
+{
+  ares_array_t *arr;
+  size_t        i;
+  ares_bool_t   loaded = ARES_FALSE;
+
+  if (store == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  /* Bundle files first: an empty, unhashed or differently-hashed directory
+   * earlier in the search must never shadow a usable bundle */
+  arr = ares_ossl_split_paths(files);
+  for (i = 0; !loaded && i < ares_array_len(arr); i++) {
+    const char * const *path = ares_array_at_const(arr, i);
+    loaded                   = ares_ossl_load_cafile(store, libctx, *path);
+  }
+  ares_array_destroy(arr);
+
+  /* A directory only counts once it actually yielded certificates */
+  arr = ares_ossl_split_paths(dirs);
+  for (i = 0; !loaded && i < ares_array_len(arr); i++) {
+    const char * const *path = ares_array_at_const(arr, i);
+    if (ares_ossl_load_cadir(store, libctx, *path) > 0) {
+      loaded = ARES_TRUE;
+    }
+  }
+  ares_array_destroy(arr);
+
+  return loaded ? ARES_SUCCESS : ARES_ENOTFOUND;
+}
+
+ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
+                                        const char *files, const char *dirs)
+{
+  if (ctx == NULL) {
+    return ARES_EFORMERR;
+  }
+  return ares_ossl_load_ca_paths(SSL_CTX_get_cert_store(ctx->sslctx), ctx->ctx,
+                                 files, dirs);
+}
+#  endif
 
 #  if defined(__APPLE__)
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
@@ -173,68 +348,75 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 
 #  else
 
-static ares_bool_t file_exists(const char *path, ares_bool_t is_directory)
+/*! Number of objects (certificates and CRLs) loaded into a store */
+static size_t ares_ossl_store_count(X509_STORE *store)
 {
-#    ifdef HAVE_STAT
-  struct stat st;
-  if (stat(path, &st) != 0) {
-    return ARES_FALSE;
+  STACK_OF(X509_OBJECT) * objs;
+  int cnt;
+
+#    if OPENSSL_VERSION_NUMBER >= 0x30300000L
+  /* X509_STORE_get0_objects() is deprecated as of OpenSSL 4.0 */
+  objs = X509_STORE_get1_objects(store);
+  if (objs == NULL) {
+    return 0; /* LCOV_EXCL_LINE: OutOfMemory */
   }
+  cnt = sk_X509_OBJECT_num(objs);
+  sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
 #    else
-#      error "Need stat() function for crypto subsystem with OpenSSL."
+  objs = X509_STORE_get0_objects(store);
+  cnt  = sk_X509_OBJECT_num(objs);
 #    endif
-  /* The file type is a field selected by S_IFMT, not independent bits: a
-   * socket (S_IFSOCK) has both the S_IFDIR and S_IFREG bits set */
-  if (is_directory) {
-    return ((st.st_mode & S_IFMT) == S_IFDIR) ? ARES_TRUE : ARES_FALSE;
-  }
-  return ((st.st_mode & S_IFMT) == S_IFREG) ? ARES_TRUE : ARES_FALSE;
+  return cnt > 0 ? (size_t)cnt : 0;
 }
 
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 {
-  static const char * const cafile_paths[] = {
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/cert.pem",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/usr/share/ssl/certs/ca-bundle.crt",
-    "/etc/pki/tls/certs/ca-bundle.trust.crt",
-    "/usr/local/share/certs/ca-root-nss.crt", /* FreeBSD via port
-                                                 security/ca_root_nss */
-    NULL
-  };
-  static const char * const cadirs[] = {
-    "/etc/ssl/certs/",               /* Ubuntu */
-    "/system/etc/security/cacerts/", /* Android */
-    NULL
-  };
-  size_t      i;
-  X509_STORE *x509_store;
+  /* CA bundles, tried in order; the first one that yields certificates
+   * wins.  A bundle is a single file with the complete set, so it is far
+   * cheaper to load than a directory and is preferred. */
+  static const char cafiles[] =
+    "/etc/ssl/certs/ca-certificates.crt" /* Debian, Ubuntu, Arch, Alpine */
+    ":/etc/pki/tls/certs/ca-bundle.crt"  /* Fedora, RHEL, CentOS */
+    ":/etc/pki/tls/cert.pem"             /* Fedora, RHEL (link to above) */
+    ":/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem" /* RHEL 7+ */
+    ":/etc/ssl/ca-bundle.pem"                            /* openSUSE */
+    ":/etc/ssl/cert.pem"                       /* OpenBSD, FreeBSD, Alpine */
+    ":/usr/local/share/certs/ca-root-nss.crt"  /* FreeBSD ca_root_nss */
+    ":/usr/share/ssl/certs/ca-bundle.crt"      /* old RHEL */
+    ":/etc/pki/tls/certs/ca-bundle.trust.crt"; /* old RHEL */
+  /* Certificate directories, only used when no bundle was found.  Each file
+   * is loaded individually: Android names its files by the legacy (pre
+   * OpenSSL 1.0) subject hash, which OpenSSL's hashed-directory lookup can't
+   * find, and an unhashed directory would never match at all. */
+  static const char cadirs[] =
+    "/etc/ssl/certs"
+    ":/apex/com.android.conscrypt/cacerts" /* Android 14+ (updatable) */
+    ":/system/etc/security/cacerts";       /* Android before 14 */
+  X509_STORE *store;
+  size_t      before;
 
   /* Operate on the ctx's own certificate store (like the macOS and Windows
    * paths) so ares_tlsimp_set_cadata() additions land in the same store the
    * verifier consults */
-  x509_store = SSL_CTX_get_cert_store(ctx);
-  if (x509_store == NULL) {
-    return ARES_ESERVFAIL;
+  store = SSL_CTX_get_cert_store(ctx);
+  if (store == NULL) {
+    return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; cadirs[i] != NULL; i++) {
-    if (file_exists(cadirs[i], ARES_TRUE) &&
-        X509_STORE_load_path(x509_store, cadirs[i]) == 1) {
-      return ARES_SUCCESS;
-    }
+  /* OpenSSL's own defaults first: they honor the SSL_CERT_FILE and
+   * SSL_CERT_DIR environment variables and the OPENSSLDIR OpenSSL was built
+   * with, which is the right answer whenever the platform's OpenSSL is
+   * configured properly.  This always reports success (missing files are
+   * not an error) and the directory part is a lazy lookup, so judge it by
+   * whether any certificate was actually loaded. */
+  before = ares_ossl_store_count(store);
+  (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
+  ERR_clear_error();
+  if (ares_ossl_store_count(store) > before) {
+    return ARES_SUCCESS;
   }
 
-  for (i = 0; cafile_paths[i] != NULL; i++) {
-    if (file_exists(cafile_paths[i], ARES_FALSE) &&
-        X509_STORE_load_file_ex(x509_store, cafile_paths[i], libctx, NULL) ==
-          1) {
-      return ARES_SUCCESS;
-    }
-  }
-
-  return ARES_ENOTFOUND;
+  return ares_ossl_load_ca_paths(store, libctx, cafiles, cadirs);
 }
 #  endif
 

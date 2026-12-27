@@ -337,6 +337,21 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
   return ares_tlsimp_set_cadata(crypto_ctx->imp_ctx, pem, len);
 }
 
+#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
+ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
+                                     const char *files, const char *dirs)
+{
+  ares_status_t status;
+
+  status = ares_crypto_ctx_ensure_backend(crypto_ctx);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  return ares_tlsimp_load_ca_paths(crypto_ctx->imp_ctx, files, dirs);
+}
+#  endif
+
 void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn)
 {
   char *key;

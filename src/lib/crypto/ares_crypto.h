@@ -120,6 +120,26 @@ ares_status_t ares_tls_session_remove(ares_crypto_ctx_t *crypto_ctx,
 void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn);
 #endif /* CARES_USE_CRYPTO */
 
+#if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
+/*! Load trust anchors into the channel's certificate store from file and
+ *  directory search lists, the way system trust anchors are located on
+ *  platforms without a native trust store.  The first bundle file that
+ *  yields certificates wins; directories are only tried when no bundle did,
+ *  and a directory counts only once one of its files (each loaded
+ *  individually, whatever its name) yielded certificates.  Exposed so the
+ *  test suite can exercise the search with its own paths.
+ *
+ *  \param[in] crypto_ctx Channel crypto context
+ *  \param[in] files      ':' separated list of PEM bundle files (or NULL)
+ *  \param[in] dirs       ':' separated list of certificate directories
+ *                        (or NULL)
+ *  \return ARES_SUCCESS if at least one certificate was loaded,
+ *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error
+ */
+ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
+                                     const char *files, const char *dirs);
+#endif
+
 
 /*! \addtogroup ares_crypto_provider Cryptographic Provider Implementation
  *
@@ -148,6 +168,16 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
  *  \return ARES_SUCCESS if at least one was added, else an error. */
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len);
+#endif
+#if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
+/*! OpenSSL backend implementation of ares_tls_load_ca_paths().
+ *  \param[in] ctx   Backend crypto context
+ *  \param[in] files ':' separated list of PEM bundle files (or NULL)
+ *  \param[in] dirs  ':' separated list of certificate directories (or NULL)
+ *  \return ARES_SUCCESS if at least one certificate was loaded,
+ *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error */
+ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
+                                        const char *files, const char *dirs);
 #endif
 
 

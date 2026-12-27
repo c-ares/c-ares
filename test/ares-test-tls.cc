@@ -1654,6 +1654,69 @@ TEST_F(LibraryTest, CryptoDoTEarlyDataQueryOpcodeOnly)
   EVP_PKEY_free(ca_key);
 }
 
+/* Trust anchor search used where there is no native trust store (Linux, the
+ * BSDs, Android, ...).  Driven through the test hook with its own paths, so it
+ * also runs where the platform default comes from elsewhere (macOS). */
+TEST_F(LibraryTest, CryptoCARootPaths)
+{
+  EVP_PKEY *key = EVP_EC_gen("P-256");
+  ASSERT_NE(nullptr, key);
+  X509 *cert = TlsTestMkCert(key, key, NULL, 1, true);
+  ASSERT_NE(nullptr, cert);
+  std::string pem;
+  {
+    BIO  *bio  = BIO_new(BIO_s_mem());
+    char *data = NULL;
+    long  len;
+    ASSERT_NE(nullptr, bio);
+    ASSERT_EQ(1, PEM_write_bio_X509(bio, cert));
+    len = BIO_get_mem_data(bio, &data);
+    pem.assign(data, (size_t)len);
+    BIO_free(bio);
+  }
+  X509_free(cert);
+  EVP_PKEY_free(key);
+
+  TempFile      base("");
+  std::string   emptydir = std::string(base.filename()) + ".empty";
+  std::string   certdir  = std::string(base.filename()) + ".certs";
+  TransientDir  empty(emptydir);
+  TransientDir  certs(certdir);
+  /* Neither name is what OpenSSL's hashed-directory lookup would look for
+   * (Android, for one, uses the legacy subject hash), and one file holds no
+   * certificate at all */
+  TransientFile c1(certdir + "/1a2b3c4d.0", pem);
+  TransientFile c2(certdir + "/README", "not a certificate\n");
+  TempFile      bundle(pem);
+  TempFile      emptyfile("");
+  std::string   nofiles =
+    std::string("/nonexistent/c-ares-test-ca.pem:") + emptyfile.filename();
+  std::string        files = nofiles + ":" + bundle.filename();
+  std::string        dirs  = emptydir + ":" + certdir;
+
+  ares_crypto_ctx_t *ctx = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
+  /* An existing but empty directory must not count as loaded */
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_tls_load_ca_paths(ctx, nullptr, emptydir.c_str()));
+  /* Nor do missing or certificate-less bundle files */
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_tls_load_ca_paths(ctx, nofiles.c_str(), emptydir.c_str()));
+  /* A bundle anywhere in the list is found, and the empty directory does not
+   * shadow it */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_tls_load_ca_paths(ctx, files.c_str(), emptydir.c_str()));
+  ares_crypto_ctx_destroy(ctx);
+
+  /* With no usable bundle, the search moves past the empty directory and
+   * loads the files of the next one whatever they are named */
+  ctx = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_tls_load_ca_paths(ctx, nofiles.c_str(), dirs.c_str()));
+  ares_crypto_ctx_destroy(ctx);
+}
+
 #endif /* CARES_TEST_TLS_HARNESS */
 
 
