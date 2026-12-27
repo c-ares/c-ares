@@ -358,16 +358,11 @@ ares_status_t ares_send_dnsrec(ares_channel_t          *channel,
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
 
   status = ares_send_nolock(channel, NULL, 0, dnsrec, callback, arg, qid);
 
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 
   return status;
 }
@@ -387,9 +382,8 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
    * the other entry points do, including the argument and allocation
    * failures that invoke the callback before any lookup starts: that is what
    * lets ares_destroy() recognize a call from within the callback and ignore
-   * it.  See ares_deferred_cb_enter(). */
-  ares_channel_lock(channel);
-  ares_deferred_cb_enter(channel);
+   * it.  See ares_channel_lock_notify(). */
+  ares_channel_lock_notify(channel);
 
   /* Verify that the query is at least long enough to hold the header. */
   if (qlen < HFIXEDSZ || qlen >= (1 << 16)) {
@@ -419,8 +413,7 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
   ares_send_dnsrec(channel, dnsrec, ares_dnsrec_convert_cb, carg, NULL);
 
 done:
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 
   ares_dns_record_destroy(dnsrec);
 }

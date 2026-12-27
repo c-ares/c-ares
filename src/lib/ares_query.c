@@ -132,14 +132,9 @@ ares_status_t ares_query_dnsrec(ares_channel_t *channel, const char *name,
     return ARES_EFORMERR;
   }
 
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
   status = ares_query_nolock(channel, name, dnsclass, type, callback, arg, qid);
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
   return status;
 }
 
@@ -156,9 +151,8 @@ void ares_query(ares_channel_t *channel, const char *name, int dnsclass,
    * the other entry points do, including the argument and allocation
    * failures that invoke the callback before any lookup starts: that is what
    * lets ares_destroy() recognize a call from within the callback and ignore
-   * it.  See ares_deferred_cb_enter(). */
-  ares_channel_lock(channel);
-  ares_deferred_cb_enter(channel);
+   * it.  See ares_channel_lock_notify(). */
+  ares_channel_lock_notify(channel);
 
   if (ares_channel_refuses_silently(channel)) {
     goto done;
@@ -175,6 +169,5 @@ void ares_query(ares_channel_t *channel, const char *name, int dnsclass,
                     NULL);
 
 done:
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 }

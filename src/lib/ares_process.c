@@ -497,16 +497,14 @@ void ares_process_pending_write(ares_channel_t *channel)
     return;
   }
 
-  ares_channel_lock(channel);
-  if (!channel->notify_pending_write) {
-    ares_channel_unlock(channel);
-    return;
-  }
-
   /* A failed flush closes the connection and fails its queries over, which
    * notifies.  Deliver once we are done walking the servers, and keep
    * anything unlinked meanwhile readable until then. */
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
+
+  if (!channel->notify_pending_write) {
+    goto done;
+  }
 
   /* Set as untriggerd before calling into ares_conn_flush(), this is
    * because its possible ares_conn_flush() might cause additional data to
@@ -559,8 +557,8 @@ void ares_process_pending_write(ares_channel_t *channel)
     node = ares_slist_node_next(node);
   }
 
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+done:
+  ares_channel_unlock_notify(channel);
 }
 
 static ares_status_t read_conn_packets(ares_conn_t *conn,

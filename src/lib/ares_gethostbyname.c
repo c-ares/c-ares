@@ -114,9 +114,8 @@ void ares_gethostbyname(ares_channel_t *channel, const char *name, int family,
    * the other entry points do, including the argument and allocation
    * failures that invoke the callback before any lookup starts: that is what
    * lets ares_destroy() recognize a call from within the callback and ignore
-   * it.  See ares_deferred_cb_enter(). */
-  ares_channel_lock(channel);
-  ares_deferred_cb_enter(channel);
+   * it.  See ares_channel_lock_notify(). */
+  ares_channel_lock_notify(channel);
 
   if (ares_channel_refuses_silently(channel)) {
     goto done;
@@ -142,8 +141,7 @@ void ares_gethostbyname(ares_channel_t *channel, const char *name, int family,
                    ghbn_arg);
 
 done:
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 }
 
 static void sort_addresses(const struct hostent  *host,

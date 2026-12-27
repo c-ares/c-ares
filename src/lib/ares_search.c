@@ -528,9 +528,8 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
    * the other entry points do, including the argument and allocation
    * failures that invoke the callback before any lookup starts: that is what
    * lets ares_destroy() recognize a call from within the callback and ignore
-   * it.  See ares_deferred_cb_enter(). */
-  ares_channel_lock(channel);
-  ares_deferred_cb_enter(channel);
+   * it.  See ares_channel_lock_notify(). */
+  ares_channel_lock_notify(channel);
 
   if (ares_channel_refuses_silently(channel)) {
     goto done;
@@ -561,8 +560,7 @@ void ares_search(ares_channel_t *channel, const char *name, int dnsclass,
   ares_search_int(channel, dnsrec, ares_dnsrec_convert_cb, carg);
 
 done:
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 
   ares_dns_record_destroy(dnsrec);
 }
@@ -578,14 +576,9 @@ ares_status_t ares_search_dnsrec(ares_channel_t          *channel,
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
   status = ares_search_int(channel, dnsrec, callback, arg);
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 
   return status;
 }

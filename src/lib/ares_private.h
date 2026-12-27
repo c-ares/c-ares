@@ -288,7 +288,8 @@ struct ares_channeldata {
    *  zero.  Shared by every deferred callback kind rather than one counter
    *  per kind, so the delivery rule exists in exactly one place.
    *
-   *  Every application callback runs while this is non-zero, so
+   *  Every application callback runs while this is non-zero (public entry
+   *  points open the outermost region with ares_channel_lock_notify()), so
    *  ares_destroy() also reads it: seen non-zero under the channel lock, it
    *  means the caller is inside a callback of this channel, and the call is
    *  ignored. */
@@ -928,7 +929,11 @@ void ares_server_reap(ares_server_t *server);
  *  The outermost region must be opened by the public entry point itself
  *  (ares_send_dnsrec(), ares_query_dnsrec(), ares_search(), ares_getaddrinfo(),
  *  ares_process_fds(), ares_set_servers_*(), ...), with the channel lock
- *  held, around everything it does.  Internal helpers such as
+ *  held, around everything it does.  A public entry point that takes the lock
+ *  itself does so with ares_channel_lock_notify() and
+ *  ares_channel_unlock_notify() rather than pairing this with
+ *  ares_channel_lock() by hand; this function is for internals that already
+ *  run with the lock held.  Internal helpers such as
  *  ares_send_nolock() open nested regions of their own, but their callers
  *  often keep using lookup state afterwards -- a host or search query, a
  *  query id out-pointer -- that a callback reentering the library may end
@@ -938,7 +943,8 @@ void ares_server_reap(ares_server_t *server);
  *  Every application callback, including one a public entry point invokes
  *  for an argument or allocation failure, must run inside a region: that is
  *  how ares_destroy() recognizes being called from within a callback and
- *  ignores the call.
+ *  ignores the call.  ares_channel_lock_notify() at the top of the entry
+ *  point guarantees this.
  *
  *  \param[in] channel  Initialized ares channel.
  */
@@ -950,6 +956,30 @@ void ares_deferred_cb_enter(ares_channel_t *channel);
  *  \param[in] channel  Initialized ares channel.
  */
 void ares_deferred_cb_leave(ares_channel_t *channel);
+
+/*! Take the channel lock and open a deferred-callback region, in that order.
+ *  This is how a public entry point that may deliver an application callback
+ *  or notification -- a query callback, including one invoked for an argument
+ *  or allocation failure, or a socket-state or server-state change -- brackets
+ *  everything it does, so that the region always exists, is always the
+ *  outermost one and is always opened under the lock.  Pair it with
+ *  ares_channel_unlock_notify() on every exit path (single-exit `goto done`).
+ *
+ *  Internals that already hold the lock use ares_deferred_cb_enter() and
+ *  ares_deferred_cb_leave() directly, and entry points that can produce no
+ *  notification keep using plain ares_channel_lock().
+ *
+ *  \param[in] channel  Initialized ares channel, must not be NULL.
+ */
+void ares_channel_lock_notify(ares_channel_t *channel);
+
+/*! Leave the region opened by ares_channel_lock_notify() and then release the
+ *  channel lock.  When this closes the outermost region, the queued
+ *  notifications are delivered before the lock is released.
+ *
+ *  \param[in] channel  Initialized ares channel, must not be NULL.
+ */
+void ares_channel_unlock_notify(ares_channel_t *channel);
 
 /*! Deliver every server-state notification the channel has queued.  Called
  *  only from the shared deferred-callback flush.
