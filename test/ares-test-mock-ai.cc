@@ -1564,8 +1564,8 @@ private:
   struct ares_options opts_;
 };
 
-// A search suffix must not turn a short name into a localhost name that is
-// sent to the DNS server (RFC 6761 section 6.3).
+// RFC 6761 section 6.3 says resolution APIs SHOULD NOT send localhost
+// queries to their configured caching DNS servers.
 TEST_P(MockLocalhostSearchTestAI, GetAddrInfoSearchSuffixLocalhostNotSent)
 {
   DNSPacket bare_nx;
