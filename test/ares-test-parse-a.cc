@@ -269,6 +269,19 @@ TEST_F(LibraryTest, ParseAReplyNoData) {
   ares_free_hostent(host);
 }
 
+TEST_F(LibraryTest, ParseAReplyInvalidCnameTarget) {
+  DNSPacket pkt;
+  pkt.set_qid(6366).set_rd().set_ra()
+    .add_question(new DNSQuestion("mit.edu", T_A))
+    .add_answer(new DNSCnameRR("mit.edu", 52, "bad host"));
+  struct hostent *host = nullptr;
+  std::vector<byte> data = pkt.data();
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_a_reply(data.data(), (int)data.size(), &host,
+                               nullptr, nullptr));
+  EXPECT_EQ(nullptr, host);
+}
+
 TEST_F(LibraryTest, ParseAReplyVariantA) {
   DNSPacket pkt;
   pkt.set_qid(6366).set_rd().set_ra()
