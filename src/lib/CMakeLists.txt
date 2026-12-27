@@ -56,6 +56,7 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_sysconfig_mac.c
 	ares_sysconfig_pase.c
 	ares_update_servers.c
+	crypto/ares_schannel.c
 	dsa/ares_array.c
 	dsa/ares_htable.c
 	dsa/ares_htable_asvp.c
