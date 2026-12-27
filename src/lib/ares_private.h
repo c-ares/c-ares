@@ -209,6 +209,7 @@ struct ares_channeldata {
   int                  socket_send_buffer_size;    /* setsockopt takes int */
   int                  socket_receive_buffer_size; /* setsockopt takes int */
   ares_array_t        *domains;                    /* owns char * members */
+  ares_bool_t          domains_from_sysconfig;     /* set by system config */
   struct apattern     *sortlist;
   size_t               nsort;
   char                *lookups;
@@ -295,6 +296,10 @@ struct ares_channeldata {
 
   struct ares_socket_functions_ex     sock_funcs;
   void                               *sock_func_cb_data;
+  /*! Descriptors currently open through sock_funcs.  A descriptor stays
+   *  counted after its connection is unlinked until its close notification
+   *  has been delivered and the descriptor is closed. */
+  size_t                              sock_open_count;
   const struct ares_socket_functions *legacy_sock_funcs;
   void                               *legacy_sock_funcs_cb_data;
 
@@ -345,6 +350,11 @@ struct ares_channeldata {
   ares_bool_t                         reinit_pending;
   ares_thread_t                      *reinit_thread;
 
+  /* TRUE if ares_reinit() was called while a reinit was already pending.  The
+   * pending one may have read the system configuration before the change that
+   * call was made for, so it reads it again before it finishes. */
+  ares_bool_t                         reinit_again;
+
   /* Whether the system is up or not.  This is mainly to prevent deadlocks
    * and access violations during the cleanup process.  Some things like
    * system config changes might get triggered and we need a flag to make
@@ -394,6 +404,11 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
                                   ares_server_t *server);
 
+/*! Count unescaped label-separator dots in a presentation-format domain name
+ *  (RFC 1035 section 5.1) and optionally report whether it ends in an unescaped
+ *  trailing root '.'. */
+size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute);
+
 /*! Count the number of labels (dots+1) in a domain */
 size_t ares_name_label_cnt(const char *name);
 
@@ -421,15 +436,20 @@ void *ares_dnsrec_convert_arg(ares_callback callback, void *arg);
 void ares_dnsrec_convert_cb(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec);
 
-/*! Unlink a query from every list and table that tracks it.
+/*! End a query: unlink it, run its callback and free it, in that order.
  *
- *  Must be called before running application code that could reach the query
- *  again, so a reentrant teardown cannot find it and end it a second time.
+ *  Every path that ends a query which other code can find goes through here,
+ *  so the order is written down once.  The query is unlinked before the
+ *  callback runs, since the callback may re-enter the library.
  *
- *  \param[in] query  Query to detach.  Safe to call more than once on the
- *                    same query.
+ *  \param[in] query     Query to end.  Freed on return.
+ *  \param[in] status    Status to hand to the callback.
+ *  \param[in] timeouts  Number of timeouts to report to the callback.
+ *  \param[in] dnsrec    Response to hand to the callback, may be NULL.  Not
+ *                       freed here.
  */
-void ares_detach_query(ares_query_t *query);
+void ares_finish_query(ares_query_t *query, ares_status_t status,
+                       size_t timeouts, const ares_dns_record_t *dnsrec);
 
 void ares_free_query(ares_query_t *query);
 
@@ -446,13 +466,23 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
                                    const struct ares_options *options,
                                    int                        optmask);
 ares_status_t ares_init_by_sysconfig(ares_channel_t *channel);
+/*! Add the hostname-derived default search domain (the part of the hostname
+ *  after its first dot) when the channel has no search domains and system
+ *  configuration did not set an explicit, possibly empty, search list.
+ *
+ *  \param[in] channel  Initialized channel
+ *  \return ARES_SUCCESS on success (including when nothing is added),
+ *          ARES_ENOMEM on out of memory
+ */
+ares_status_t ares_init_domains_by_default(ares_channel_t *channel);
 void ares_set_socket_functions_def(ares_channel_t *channel);
 
 typedef struct {
   ares_llist_t    *sconfig;
   struct apattern *sortlist;
   size_t           nsortlist;
-  ares_array_t    *domains; /* owns char * members */
+  ares_array_t    *domains;     /* owns char * members */
+  ares_bool_t      domains_set; /* search directive seen, even if empty */
   char            *lookups;
   size_t           ndots;
   size_t           tries;
@@ -506,6 +536,20 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
  * IBM i. */
 extern const unsigned char ares_ebcdic_to_ascii_table[256];
 void ares_ebcdic_to_ascii_str(const char *ebcdic, size_t len, char *out);
+
+/*! Read the servers and options out of the response of the IBM i QtocRtvTCPA
+ *  API, format TCPA1400.  Compiled on all platforms so it is unit-testable off
+ *  IBM i.
+ *
+ *  \param[in]     channel   Initialized ares channel
+ *  \param[in,out] sysconfig System configuration to fill in
+ *  \param[in]     resp      Response, starting at its TCPA1100 header
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EBADRESP if the headers are not
+ *          usable, in which case sysconfig is not modified.
+ */
+ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
+                                        ares_sysconfig_t     *sysconfig,
+                                        ares_buf_t           *resp);
 
 #ifdef USE_WINSOCK
 ares_status_t ares_init_sysconfig_windows(const ares_channel_t *channel,

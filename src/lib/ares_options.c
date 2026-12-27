@@ -101,6 +101,8 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
    *       there are a few pointers we *must* zero out otherwise we won't
    *       know if they were allocated or not
    */
+  *optmask = 0;
+
   options->servers         = NULL;
   options->domains         = NULL;
   options->sortlist        = NULL;

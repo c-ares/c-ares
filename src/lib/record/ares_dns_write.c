@@ -1355,6 +1355,33 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
   return ARES_SUCCESS;
 }
 
+/* RFC 6891 section 6.1.1: a message carries at most one OPT RR, and only in
+ * the additional section.  ares_dns_parse() rejects a second OPT, so never
+ * emit one. */
+static ares_status_t
+  ares_dns_write_validate_opt(const ares_dns_record_t *dnsrec)
+{
+  size_t sect;
+  size_t opt_cnt = 0;
+
+  for (sect = ARES_SECTION_ANSWER; sect <= ARES_SECTION_ADDITIONAL; sect++) {
+    size_t i;
+    for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, (ares_dns_section_t)sect);
+         i++) {
+      const ares_dns_rr_t *rr =
+        ares_dns_record_rr_get_const(dnsrec, (ares_dns_section_t)sect, i);
+      if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_OPT) {
+        continue;
+      }
+      if (sect != ARES_SECTION_ADDITIONAL || ++opt_cnt > 1) {
+        return ARES_EFORMERR;
+      }
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
                                  ares_buf_t              *buf)
 {
@@ -1364,6 +1391,11 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
 
   if (dnsrec == NULL || buf == NULL) {
     return ARES_EFORMERR;
+  }
+
+  status = ares_dns_write_validate_opt(dnsrec);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   orig_len = ares_buf_len(buf);
@@ -1455,12 +1487,16 @@ ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,
   ares_buf_t   *b = NULL;
   ares_status_t status;
 
-  if (buf == NULL || buf_len == NULL || dnsrec == NULL) {
+  if (buf == NULL || buf_len == NULL) {
     return ARES_EFORMERR;
   }
 
   *buf     = NULL;
   *buf_len = 0;
+
+  if (dnsrec == NULL) {
+    return ARES_EFORMERR;
+  }
 
   b = ares_buf_create();
   if (b == NULL) {

@@ -736,6 +736,29 @@ TEST_P(MockChannelTestAI, NumericHostRejectsPrefixLength) {
               IncludesV6Address("0000:0000:0000:0000:0000:0000:0000:0001"));
 }
 
+TEST_P(MockChannelTestAI, NumericHostRejectsHostname) {
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_flags  = ARES_AI_NUMERICHOST | ARES_AI_NOSORT;
+
+  /* AI_NUMERICHOST must reject a hostname without issuing a DNS query. */
+  AddrInfoResult result;
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);  // Immediate return, no lookup
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+  EXPECT_EQ(nullptr, result.ai_.get());
+
+  /* A numeric host literal is still accepted. */
+  AddrInfoResult result2;
+  ares_getaddrinfo(channel_, "127.0.0.1", NULL, &hints, AddrInfoCallback,
+                   &result2);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_THAT(result2.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result2.ai_, IncludesV4Address("127.0.0.1"));
+}
+
 // Test case for Issue #662
 TEST_P(MockChannelTestAI, PartialQueryCancel) {
   std::vector<byte> nothing;
@@ -763,6 +786,72 @@ TEST_P(MockChannelTestAI, PartialQueryCancel) {
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ECANCELLED, result.status_);
 }
+
+#ifndef WIN32
+class MockHostsTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  MockHostsTestAI()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          FillOptions(&opts_), ARES_OPT_LOOKUPS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    static char lookups[] = "bf";
+    memset(opts, 0, sizeof(*opts));
+    opts->lookups = lookups;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+TEST_P(MockHostsTestAI, HostAliasOnionFallsBackToHosts)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.onion\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 secret\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
+}
+
+TEST_P(MockHostsTestAI, HostAliasOnionWithoutHostsIsNotFound)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.onion\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 other\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+#endif
 
 // The query writer decodes escapes (RFC 1035 5.1), so "\111" is "o" and
 // these names would be sent as x.onion: they must never reach the server.
@@ -1515,6 +1604,12 @@ INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, ContainedMockChannelAISysConfig, ::t
 
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockChannelTestAI,
                        ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
+
+#ifndef WIN32
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockHostsTestAI,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+#endif
 
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockUDPChannelTestAI,
                         ::testing::ValuesIn(ares::test::families), PrintFamily);

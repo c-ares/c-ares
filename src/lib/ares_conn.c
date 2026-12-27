@@ -25,6 +25,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "ares_private.h"
+#include <assert.h>
 
 /*! A queued socket-state notification.  Holds the descriptor and the state,
  *  never the connection, so a queued entry cannot outlive what it refers to.
@@ -197,6 +198,11 @@ void ares_conn_sock_state_cb_update(ares_conn_t            *conn,
   ares_channel_t       *channel = conn->server->channel;
   ares_sock_state_msg_t msg;
   ares_bool_t           changed = ARES_FALSE;
+
+  /* Only reached inside a deferred-callback scope: the notification queued
+   * below is delivered by its outermost ares_deferred_cb_leave(), and without
+   * one it would wait for whatever library call came next. */
+  assert(channel->deferred_cb_depth > 0);
 
   if ((conn->state_flags & ARES_CONN_STATE_CBFLAGS) != flags) {
     changed = ARES_TRUE;
@@ -488,21 +494,21 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     } else {
       unsigned short msg_len;
 
-      /* Read length, then provide buffer without length */
+      /* Read length, then provide the message that follows it.  Both stay in
+       * the buffer until the message has been written. */
       ares_buf_tag(conn->out_buf);
       status = ares_buf_fetch_be16(conn->out_buf, &msg_len);
       if (status != ARES_SUCCESS) {
         return status;
       }
+      data = ares_buf_peek(conn->out_buf, &data_len);
       ares_buf_tag_rollback(conn->out_buf);
 
-      data = ares_buf_peek(conn->out_buf, &data_len);
-      if (data_len < (size_t)(msg_len + 2)) {
+      if (data_len < msg_len) {
         status = ARES_EFORMERR;
         goto done;
       }
-      data     += 2;
-      data_len  = msg_len;
+      data_len = msg_len;
     }
 
     err = ares_conn_write(conn, data, data_len, &count);

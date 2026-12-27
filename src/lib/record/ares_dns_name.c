@@ -511,14 +511,12 @@ static ares_status_t ares_fetch_dnsname_into_buf(ares_buf_t *buf,
 
     /* Non-printable characters need to be output as \DDD */
     if (!ares_isprint(c)) {
-      unsigned char escape[4];
+      status = ares_buf_append_byte(dest, '\\');
+      if (status != ARES_SUCCESS) {
+        goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
 
-      escape[0] = '\\';
-      escape[1] = '0' + (c / 100);
-      escape[2] = '0' + ((c % 100) / 10);
-      escape[3] = '0' + (c % 10);
-
-      status = ares_buf_append(dest, escape, sizeof(escape));
+      status = ares_buf_append_num_dec(dest, c, 3);
       if (status != ARES_SUCCESS) {
         goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
       }

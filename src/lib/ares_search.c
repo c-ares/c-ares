@@ -175,7 +175,7 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
  * finds every label separator.  Returns the number of unescaped dots and, if
  * is_absolute is not NULL, sets it to whether the name ends in an unescaped
  * '.' (the root). */
-static size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
+size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
 {
   const char *p;
   size_t      ndots    = 0;
@@ -343,6 +343,21 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
   }
 
 done:
+  /* RFC 7686 section 2: a search suffix or a HOSTALIASES entry can turn a
+   * name into a .onion name; never send those candidates.  Leave an empty
+   * list to the caller so ares_getaddrinfo() can still consult the hosts
+   * file. */
+  for (i = 0; status == ARES_SUCCESS && i < ares_array_len(list);) {
+    ares_bool_t is_onion = ARES_FALSE;
+
+    status = ares_is_onion_domain(ares_array_at_str(list, i), &is_onion);
+    if (status == ARES_SUCCESS && is_onion) {
+      status = ares_array_remove_at(list, i);
+    } else {
+      i++;
+    }
+  }
+
   if (status == ARES_SUCCESS) {
     *names = list;
     list   = NULL;
@@ -416,6 +431,10 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
 
   status = ares_search_name_list(channel, name, &squery->names);
   if (status != ARES_SUCCESS) {
+    goto fail;
+  }
+  if (ares_array_len(squery->names) == 0) {
+    status = ARES_ENOTFOUND;
     goto fail;
   }
 

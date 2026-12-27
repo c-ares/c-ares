@@ -598,9 +598,9 @@ struct ares_socket_functions {
 
 /*! Set legacy socket functions.  Must be called right after the channel is
  *  created, before any queries are sent and before the channel is shared with
- *  other threads.  If the channel has open connections, outstanding queries or
- *  a pending reinit, this function does nothing and the functions already
- *  installed stay in effect.
+ *  other threads.  If the channel has open connections or sockets, outstanding
+ *  queries or a pending reinit, this function does nothing and the functions
+ *  already installed stay in effect.
  *
  *  \param[in] channel   An initialized c-ares channel.
  *  \param[in] funcs     Structure registering the implementations for the
@@ -843,8 +843,9 @@ struct ares_socket_functions_ex {
  *
  *  Must be called right after the channel is created, before any queries are
  *  sent and before the channel is shared with other threads.  If the channel
- *  has open connections, outstanding queries or a pending reinit, ARES_EFORMERR
- *  is returned and the functions already installed stay in effect.
+ *  has open connections or sockets, outstanding queries or a pending reinit,
+ *  ARES_EFORMERR is returned and the functions already installed stay in
+ *  effect.
  *
  *  \param[in] channel   An initialized c-ares channel.
  *  \param[in] funcs     Structure registering the implementations for the

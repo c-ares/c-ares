@@ -190,6 +190,7 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
     size_t              name_len;
     ares_dns_rec_type_t qtype;
     ares_dns_class_t    qclass;
+    ares_bool_t         is_absolute = ARES_FALSE;
 
     status = ares_dns_record_query_get(dnsrec, i, &name, &qtype, &qclass);
     if (status != ARES_SUCCESS) {
@@ -230,11 +231,13 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
       goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
-    /* On queries, a '.' may be appended to the name to indicate an explicit
-     * name lookup without performing a search.  Strip this since its not part
-     * of a cached response. */
+    /* On queries, an unescaped '.' may be appended to the name to indicate an
+     * explicit name lookup without performing a search.  Strip this since it is
+     * not part of a cached response.  An escaped trailing "\." is part of the
+     * final label and must be preserved. */
     name_len = ares_strlen(name);
-    if (ares_str_caseendswith(name, ".")) {
+    ares_name_dot_cnt(name, &is_absolute);
+    if (is_absolute) {
       name_len--;
     }
 
