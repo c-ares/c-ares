@@ -1361,6 +1361,39 @@ TEST_F(LibraryTest, CryptoTLSGracefulClose)
   EXPECT_EQ(ARES_TLS_STATE_DISCONNECTED, ares_tlsimp_get_state(h.tls_));
 }
 
+/* A server closing an idle connection with close_notify must not cost the
+ * client its cached session: the connection is torn down from the
+ * DISCONNECTED state (no ares_tlsimp_shutdown()), and an SSL freed without
+ * having sent its own close_notify is treated by OpenSSL as a bad session and
+ * made non-resumable, losing resumption and 0-RTT on the next connection. */
+TEST_F(LibraryTest, CryptoTLSPeerCloseKeepsSession)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true, 16384));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  /* Post-handshake tickets populate the cache */
+  unsigned char m[] = { 't' };
+  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
+  unsigned char rbuf[16];
+  size_t        rlen = sizeof(rbuf);
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
+  ASSERT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+
+  /* Server closes cleanly */
+  SSL_shutdown(h.sssl_);
+  rlen = sizeof(rbuf);
+  EXPECT_EQ(ARES_CONN_ERR_CONNCLOSED, h.ClientRead(rbuf, &rlen));
+  EXPECT_EQ(ARES_TLS_STATE_DISCONNECTED, ares_tlsimp_get_state(h.tls_));
+
+  /* Destroy the closed connection (from DISCONNECTED, as the connection
+   * layer does) and connect again: the session must still be usable */
+  ASSERT_TRUE(h.Reconnect(false));
+  EXPECT_EQ((size_t)16384, ares_tlsimp_get_earlydata_size(h.tls_));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  EXPECT_EQ(1, SSL_session_reused(h.sssl_));
+}
+
 TEST_F(LibraryTest, CryptoTLSReadPending)
 {
   TLSHarness h;

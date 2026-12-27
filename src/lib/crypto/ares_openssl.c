@@ -1104,7 +1104,18 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
   ERR_clear_error(); /* see ares_tlsimp_connect() */
   if (err == SSL_ERROR_ZERO_RETURN) {
     /* Clean TLS-level close (close_notify): normal behavior for a DoT
-     * server closing an idle connection, not an error */
+     * server closing an idle connection, not an error.
+     *
+     * Answer with our own close_notify (RFC 8446 section 6.1): it is the
+     * required response, and an SSL freed without having sent one (no
+     * SSL_SENT_SHUTDOWN, see SSL_set_shutdown(3)) is treated by OpenSSL as
+     * an abandoned connection, whose session it removes from the cache and
+     * marks non-resumable -- costing the next connection resumption and
+     * 0-RTT.  The connection layer only shuts down ESTABLISHED connections,
+     * so it has to happen here.  Best effort: the peer may already be gone,
+     * and the connection is closed either way. */
+    (void)SSL_shutdown(tls->ssl);
+    ERR_clear_error();
     tls->state = ARES_TLS_STATE_DISCONNECTED;
     return ARES_CONN_ERR_CONNCLOSED;
   }
