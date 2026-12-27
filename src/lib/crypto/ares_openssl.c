@@ -818,8 +818,8 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
      * legacy CN fallback (RFC 6125/8310).  Certs without a SAN are effectively
      * extinct on public resolvers, and the Schannel backend behaves
      * equivalently.  A wildcard must be the complete left-most label: a
-     * partial wildcard such as "*ot.example.com" must not match
-     * "dot.example.com" (RFC 9525 section 6.3). */
+     * partial wildcard such as "d*.example.com" must not match
+     * "dns.example.com" (RFC 9525 section 6.3). */
     SSL_set_hostflags(state->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
                                     X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
     if (SSL_set_tlsext_host_name(state->ssl, conn->server->tls_hostname) != 1 ||

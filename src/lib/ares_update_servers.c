@@ -244,10 +244,10 @@ static ares_bool_t ares_server_blacklisted(const struct ares_addr *addr)
 
 /* Check that every query parameter of a dns+tls:// URI is one this
  * implementation knows, with a value.  The TLS settings are fail-closed, so a
- * misspelled key (verfiy=strict) or a valueless one (?verify) must not be
- * silently dropped: either would leave the server at the default verification
- * mode instead of the one asked for.  Counting the known keys that carry a
- * value and comparing against the total catches both. */
+ * misspelled key (a typo in verify=strict) or a valueless one (?verify) must
+ * not be silently dropped: either would leave the server at the default
+ * verification mode instead of the one asked for.  Counting the known keys that
+ * carry a value and comparing against the total catches both. */
 static ares_status_t ares_uri_tls_query_keys_check(const ares_uri_t *uri)
 {
   size_t num   = 0;
@@ -348,7 +348,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
     if (hostname != NULL) {
       struct ares_addr ip;
-      size_t           len = ares_strlen(hostname);
+      size_t           len        = ares_strlen(hostname);
       size_t           num_labels = 0;
       ares_buf_t      *hbuf;
       ares_bool_t      valid;
