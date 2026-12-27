@@ -42,7 +42,6 @@ ENDIF ()
 # remove it.  Do not add new files to it.
 SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_addrinfo2hostent.c
-	ares_addrinfo_localhost.c
 	ares_android.c
 	ares_data.c
 	ares_getaddrinfo.c
@@ -73,7 +72,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	event/ares_event_wake_pipe.c
 	event/ares_event_win32.c
 	inet_net_pton.c
-	inet_ntop.c
 	legacy/ares_fds.c
 	legacy/ares_getsock.c
 	str/ares_buf.c
