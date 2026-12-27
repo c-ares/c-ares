@@ -523,6 +523,37 @@ static bool ChannelHasDomain(const ares_channel_t *channel, const char *domain)
   return false;
 }
 
+#  ifndef CARES_SYMBOL_HIDING
+static void ReinitAndWait(ares_channel_t *channel)
+{
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  /* The reinit runs on its own thread when threading is available, wait for
+   * it before looking at the result */
+  if (channel->reinit_thread != NULL) {
+    void *rv;
+    EXPECT_EQ(ARES_SUCCESS, ares_thread_join(channel->reinit_thread, &rv));
+    channel->reinit_thread = NULL;
+  }
+}
+
+/* What a reinit leaves depends on the host (its search list, or a hostname
+ * containing a dot), so compare against a channel created now with the same
+ * options instead of a fixed count. */
+static void ExpectDomainsMatchFresh(const ares_channel_t      *channel,
+                                    const struct ares_options *opts,
+                                    int                        optmask)
+{
+  ares_channel_t *fresh = nullptr;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&fresh, opts, optmask));
+  EXPECT_EQ(ares_array_len(fresh->domains), ares_array_len(channel->domains));
+  for (size_t i = 0; i < ares_array_len(fresh->domains); i++) {
+    EXPECT_TRUE(ChannelHasDomain(channel, ChannelDomainAt(fresh, i)));
+  }
+  ares_destroy(fresh);
+}
+#  endif
+
 TEST_F(LibraryTest, EnvInitNoEnv)
 {
   ares_channel_t *channel = nullptr;
@@ -655,8 +686,201 @@ TEST_F(LibraryTest, EnvInitEmptyLocalDomain)
     EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
     /* The rest of the environment was still applied */
     EXPECT_EQ(7, (int)channel->ndots);
+    /* A present-but-empty LOCALDOMAIN overrides the search list and the
+     * hostname-derived fallback, so no domains are configured. */
+    EXPECT_EQ((size_t)0, ares_array_len(channel->domains));
     ares_destroy(channel);
   }
+}
+
+// A LOCALDOMAIN override that becomes empty on reinit must clear the search
+// list already configured on the channel, not leave it behind.
+TEST_F(LibraryTest, EnvInitEmptyLocalDomainClearsOnReinit)
+{
+  ares_channel_t *channel = nullptr;
+
+  {
+    EnvValue v1("LOCALDOMAIN", "first.example.com");
+    ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+    ASSERT_NE(nullptr, channel);
+    EXPECT_TRUE(ChannelHasDomain(channel, "first.example.com"));
+  }
+
+  {
+    EnvValue v1("LOCALDOMAIN", "");
+#  ifndef CARES_SYMBOL_HIDING
+    EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+    /* The reinit runs on its own thread when threading is available, wait for
+     * it before looking at the result */
+    if (channel->reinit_thread != NULL) {
+      void *rv;
+      EXPECT_EQ(ARES_SUCCESS, ares_thread_join(channel->reinit_thread, &rv));
+      channel->reinit_thread = NULL;
+    }
+    EXPECT_EQ((size_t)0, ares_array_len(channel->domains));
+    EXPECT_FALSE(ChannelHasDomain(channel, "first.example.com"));
+#  endif
+  }
+
+  ares_destroy(channel);
+}
+
+// Unsetting LOCALDOMAIN on reinit must drop the search list it supplied; with
+// no search directive left the channel has no suffixes.
+TEST_F(LibraryTest, EnvInitLocalDomainUnsetClearsOnReinit)
+{
+  TempFile            resolvconf("nameserver 127.0.0.1\n");
+  struct ares_options opts;
+  ares_channel_t     *channel = nullptr;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.resolvconf_path = (char *)resolvconf.filename();
+
+  {
+    EnvValue v1("LOCALDOMAIN", "first.example.com");
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_init_options(&channel, &opts, ARES_OPT_RESOLVCONF));
+    ASSERT_NE(nullptr, channel);
+    EXPECT_TRUE(ChannelHasDomain(channel, "first.example.com"));
+  }
+
+#  ifndef CARES_SYMBOL_HIDING
+  ReinitAndWait(channel);
+  /* The old LOCALDOMAIN entry must be gone; compare against a channel created
+   * now with the same options so the host's own configuration is accounted
+   * for. */
+  ExpectDomainsMatchFresh(channel, &opts, ARES_OPT_RESOLVCONF);
+  EXPECT_FALSE(ChannelHasDomain(channel, "first.example.com"));
+#  endif
+
+  ares_destroy(channel);
+}
+
+// Removing a search or domain line from resolv.conf on reinit must clear the
+// suffixes that came from the old configuration rather than keeping them.
+TEST_F(LibraryTest, ResolvConfSearchRemovedClearsOnReinit)
+{
+  static const char *initial[] = {
+    "nameserver 127.0.0.1\nsearch first.example.com second.example.com\n",
+    "nameserver 127.0.0.1\ndomain first.example.com\n"
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof(initial) / sizeof(*initial); i++) {
+    SCOPED_TRACE(initial[i]);
+    TempFile            resolvconf(initial[i]);
+    struct ares_options opts;
+    ares_channel_t     *channel = nullptr;
+    int                 optmask = ARES_OPT_RESOLVCONF | ARES_OPT_FLAGS;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.resolvconf_path = (char *)resolvconf.filename();
+    /* Keep the test runner's LOCALDOMAIN/RES_OPTIONS out of the result */
+    opts.flags = ARES_FLAG_NOENV;
+    ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+    ASSERT_NE(nullptr, channel);
+    /* Only platforms that read resolv.conf honor ARES_OPT_RESOLVCONF; macOS
+     * and Android take their settings from elsewhere. */
+    if (!ChannelHasDomain(channel, "first.example.com")) {
+      ares_destroy(channel);
+      return;
+    }
+
+#  ifndef CARES_SYMBOL_HIDING
+    {
+      const std::string updated = "nameserver 127.0.0.1\n";
+      FILE             *fp      = fopen(resolvconf.filename(), "w");
+      ASSERT_NE(nullptr, fp);
+      ASSERT_EQ(updated.size(), fwrite(updated.data(), 1, updated.size(), fp));
+      ASSERT_EQ(0, fclose(fp));
+    }
+    ReinitAndWait(channel);
+    ExpectDomainsMatchFresh(channel, &opts, optmask);
+    EXPECT_FALSE(ChannelHasDomain(channel, "first.example.com"));
+    EXPECT_FALSE(ChannelHasDomain(channel, "second.example.com"));
+#  endif
+
+    ares_destroy(channel);
+  }
+}
+
+// ARES_OPT_DOMAINS passed by the application is preserved across reinit even
+// when the system configuration has different search domains or none.
+TEST_F(LibraryTest, EnvInitOptionDomainsPreservedOnReinit)
+{
+  char                app1[]    = "app1.example.com";
+  char                app2[]    = "app2.example.com";
+  char               *domains[] = { app1, app2 };
+  struct ares_options opts;
+  struct ares_options saved;
+  int                 saved_optmask = 0;
+  ares_channel_t     *channel       = nullptr;
+  EnvValue            v1("LOCALDOMAIN", "env.example.com");
+
+  memset(&opts, 0, sizeof(opts));
+  opts.domains  = domains;
+  opts.ndomains = 2;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_DOMAINS));
+  ASSERT_NE(nullptr, channel);
+  EXPECT_EQ((size_t)2, ares_array_len(channel->domains));
+  EXPECT_TRUE(ChannelHasDomain(channel, "app1.example.com"));
+  EXPECT_TRUE(ChannelHasDomain(channel, "app2.example.com"));
+  EXPECT_FALSE(ChannelHasDomain(channel, "env.example.com"));
+  EXPECT_NE(0, channel->optmask & ARES_OPT_DOMAINS);
+
+  {
+    EnvValue v2("LOCALDOMAIN", "");
+#  ifndef CARES_SYMBOL_HIDING
+    ReinitAndWait(channel);
+    EXPECT_EQ((size_t)2, ares_array_len(channel->domains));
+    EXPECT_TRUE(ChannelHasDomain(channel, "app1.example.com"));
+    EXPECT_TRUE(ChannelHasDomain(channel, "app2.example.com"));
+    EXPECT_FALSE(ChannelHasDomain(channel, "env.example.com"));
+#  endif
+  }
+
+  memset(&saved, 0, sizeof(saved));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_NE(0, saved_optmask & ARES_OPT_DOMAINS);
+  EXPECT_EQ(2, saved.ndomains);
+  ares_destroy_options(&saved);
+  ares_destroy(channel);
+}
+
+// A search list taken from system configuration is not an application option:
+// it is not saved by ares_save_options() and ares_dup() re-reads system
+// configuration instead.
+TEST_F(LibraryTest, EnvInitLocalDomainNotSavedAsOption)
+{
+  struct ares_options saved;
+  int                 saved_optmask = 0;
+  ares_channel_t     *channel       = nullptr;
+  ares_channel_t     *dup           = nullptr;
+  EnvValue            v1("LOCALDOMAIN", "env.example.com");
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_NE(nullptr, channel);
+  EXPECT_TRUE(ChannelHasDomain(channel, "env.example.com"));
+  EXPECT_EQ(0, channel->optmask & ARES_OPT_DOMAINS);
+
+  memset(&saved, 0, sizeof(saved));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_EQ(0, saved_optmask & ARES_OPT_DOMAINS);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(nullptr, saved.domains);
+  ares_destroy_options(&saved);
+
+  {
+    EnvValue v2("LOCALDOMAIN", "other.example.com");
+    ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+    ASSERT_NE(nullptr, dup);
+    EXPECT_TRUE(ChannelHasDomain(dup, "other.example.com"));
+    EXPECT_FALSE(ChannelHasDomain(dup, "env.example.com"));
+    EXPECT_EQ(0, dup->optmask & ARES_OPT_DOMAINS);
+  }
+
+  ares_destroy(dup);
+  ares_destroy(channel);
 }
 
 // The same for an empty RES_OPTIONS: it holds no option, but used to be taken
@@ -1186,6 +1410,31 @@ CONTAINED_TEST_F(LibraryTest, ContainerEmptyInit,
   EXPECT_EQ(1U, ares_array_len(channel->domains));
   EXPECT_STREQ("domain.org", ChannelDomainAt(channel, 0));
   EXPECT_EQ(std::string("fb"), std::string(channel->lookups));
+
+  ares_destroy(channel);
+  return HasFailure();
+}
+
+// An explicit empty LOCALDOMAIN overrides the hostname-derived fallback too;
+// init and reinit must both leave the channel with no search domains.
+CONTAINED_TEST_F(LibraryTest, ContainerEmptyLocalDomainOverridesHostname,
+                 "host.domain.org", "domain.org", empty)
+{
+  EnvValue        localdomain("LOCALDOMAIN", "");
+  ares_channel_t *channel = nullptr;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  if (channel == nullptr) {
+    return true;
+  }
+  EXPECT_EQ((size_t)0, ares_array_len(channel->domains));
+  EXPECT_FALSE(ChannelHasDomain(channel, "domain.org"));
+
+#  ifndef CARES_SYMBOL_HIDING
+  ReinitAndWait(channel);
+  EXPECT_EQ((size_t)0, ares_array_len(channel->domains));
+  EXPECT_FALSE(ChannelHasDomain(channel, "domain.org"));
+#  endif
 
   ares_destroy(channel);
   return HasFailure();
