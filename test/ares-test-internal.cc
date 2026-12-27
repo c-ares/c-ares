@@ -4080,6 +4080,53 @@ TEST_F(FileChannelTest, GetAddrInfoHostsCaseInsensitive)
   EXPECT_EQ("{FooBar addr=[1.1.1.1], addr=[2.2.2.2]}", ss.str());
 }
 
+// A '#' starts a comment even when it directly follows a hostname, as in
+// glibc.  The name before it is kept and the words after it are not names.
+TEST_F(LibraryTest, GetHostByNameHostsAttachedComment)
+{
+  TempFile            hostsfile("10.0.0.1 foo#note bar\n"
+                                "10.0.0.2 baz qux#\n"
+                                "10.0.0.3#note quux\n"
+                                "10.0.0.4 last\n");
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+  char                lookups[] = "f";
+  memset(&opts, 0, sizeof(opts));
+  opts.hosts_path = strdup(hostsfile.filename());
+  opts.lookups    = lookups;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
+  free(opts.hosts_path);
+
+  const std::vector<std::pair<std::string, std::string>> found = {
+    { "foo",  "{'foo' aliases=[] addrs=[10.0.0.1]}"    },
+    { "qux",  "{'baz' aliases=[qux] addrs=[10.0.0.2]}" },
+    { "last", "{'last' aliases=[] addrs=[10.0.0.4]}"   },
+  };
+  for (const auto &entry : found) {
+    HostResult result;
+    ares_gethostbyname(channel, entry.first.c_str(), AF_INET, HostCallback,
+                       &result);
+    ProcessWork(channel, NoExtraFDs, nullptr);
+    EXPECT_TRUE(result.done_);
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ(entry.second, ss.str()) << entry.first;
+  }
+
+  for (const char *name : { "bar", "note", "quux" }) {
+    HostResult result;
+    ares_gethostbyname(channel, name, AF_INET, HostCallback, &result);
+    ProcessWork(channel, NoExtraFDs, nullptr);
+    EXPECT_TRUE(result.done_);
+    // The status of a miss on a files-only channel is not what is tested here.
+    EXPECT_NE(ARES_SUCCESS, result.status_) << name;
+  }
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, GetHostByAddrEmptyLookups)
 {
   ares_channel_t     *channel = nullptr;

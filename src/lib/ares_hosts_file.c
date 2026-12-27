@@ -602,10 +602,11 @@ static ares_status_t ares_parse_hosts_hostnames(ares_buf_t         *buf,
 
   /* Parse hostnames and aliases */
   while (ares_buf_len(buf)) {
-    char          hostname[256];
-    char         *temp;
-    ares_status_t status;
-    unsigned char comment = '#';
+    static const unsigned char name_end[] = " \t\v\f\r\n#";
+    char                       hostname[256];
+    char                      *temp;
+    ares_status_t              status;
+    unsigned char              comment = '#';
 
     ares_buf_consume_whitespace(buf, ARES_FALSE);
 
@@ -620,8 +621,10 @@ static ares_status_t ares_parse_hosts_hostnames(ares_buf_t         *buf,
 
     ares_buf_tag(buf);
 
-    /* Must be at end of line */
-    if (ares_buf_consume_nonwhitespace(buf) == 0) {
+    /* A name ends at whitespace, or at a '#' which starts a comment even
+     * when attached to the name.  Nothing consumed means end of line. */
+    if (ares_buf_consume_until_charset(buf, name_end, sizeof(name_end) - 1,
+                                       ARES_FALSE) == 0) {
       break;
     }
 
