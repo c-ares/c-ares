@@ -75,13 +75,23 @@ void ares_crypto_ctx_destroy(ares_crypto_ctx_t *ctx)
     return;
   }
 
-  /* The backend must be destroyed first: tearing it down flushes its
-   * session cache which calls back into ares_tls_session_remove(), and
-   * that dereferences these tables.  Any sessions still held after the
-   * backend is gone are released by the table destructors. */
-  ares_cryptoimp_ctx_destroy(ctx->imp_ctx);
-  ares_htable_strvp_destroy(ctx->sess_fwd);
+  /* The cached sessions must be released while the backend is still alive:
+   * an OpenSSL SSL_SESSION references objects owned by the backend's library
+   * context and provider (e.g. the cipher and digest fetched for it), so
+   * freeing it after the backend is gone is a use-after-free (OpenSSL 4.x
+   * crashes on it).
+   *
+   * Tearing the backend down afterwards does not call back into
+   * ares_tls_session_remove(): the OpenSSL SSL_CTX is created with
+   * SSL_SESS_CACHE_NO_INTERNAL_STORE, so its internal session cache is always
+   * empty and the flush done by SSL_CTX_free() finds nothing to remove.  Clear
+   * the table pointers anyway, so a late callback finds no cache rather than a
+   * freed one. */
   ares_htable_vpstr_destroy(ctx->sess_rev);
+  ctx->sess_rev = NULL;
+  ares_htable_strvp_destroy(ctx->sess_fwd);
+  ctx->sess_fwd = NULL;
+  ares_cryptoimp_ctx_destroy(ctx->imp_ctx);
   ares_free(ctx);
 }
 
