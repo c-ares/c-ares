@@ -575,6 +575,20 @@ done:
   return status;
 }
 
+/*! Set the DNS name the peer certificate must match.  OpenSSL 4.0 deprecated
+ *  SSL_set1_host() (which accepted either a DNS name or an IP literal) in favor
+ *  of SSL_set1_dnsname(), which accepts only a DNS name.  Config validation
+ *  already rejects IP literals, so both configure the same check, including
+ *  the SSL_set_hostflags() flags. */
+static int ares_ossl_set_peer_dnsname(SSL *ssl, const char *name)
+{
+#  if OPENSSL_VERSION_NUMBER >= 0x40000000L
+  return SSL_set1_dnsname(ssl, name);
+#  else
+  return SSL_set1_host(ssl, name);
+#  endif
+}
+
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
                                  ares_conn_t          *conn)
@@ -623,10 +637,15 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
     /* Match the reference identity only against SAN dNSName entries, never the
      * legacy CN fallback (RFC 6125/8310).  Certs without a SAN are effectively
      * extinct on public resolvers, and the Schannel backend behaves
-     * equivalently. */
-    SSL_set_hostflags(state->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+     * equivalently.  A wildcard must be the complete left-most label: a
+     * partial wildcard such as "*ot.example.com" must not match
+     * "dot.example.com" (RFC 9525 section 6.3). */
+    SSL_set_hostflags(state->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
+                                    X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
     if (SSL_set_tlsext_host_name(state->ssl, conn->server->tls_hostname) != 1 ||
-        SSL_set1_host(state->ssl, conn->server->tls_hostname) != 1) {
+        ares_ossl_set_peer_dnsname(state->ssl, conn->server->tls_hostname) !=
+          1) {
+      ERR_clear_error();
       status = ARES_ESERVFAIL;
       goto done;
     }
