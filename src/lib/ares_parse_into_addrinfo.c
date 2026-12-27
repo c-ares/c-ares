@@ -119,6 +119,11 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
       got_cname = ARES_TRUE;
       /* replace hostname with data from cname */
       hostname = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
+      /* The target is returned as a hostname; reject invalid characters. */
+      if (hostname == NULL || !ares_is_hostname(hostname)) {
+        status = ARES_EBADRESP;
+        goto done;
+      }
 
       cname = ares_append_addrinfo_cname(&cnames, &cnametail);
       if (cname == NULL) {
