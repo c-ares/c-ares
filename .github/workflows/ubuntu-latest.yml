@@ -56,9 +56,6 @@ jobs:
         run: |
           ./ci/build.sh
           ./ci/test.sh
-      # Runs after the crypto autotools build because ci/distcheck.sh does an
-      # in-source ./configure, which would make a subsequent out-of-source
-      # ../configure fail with "source directory already configured".
       - name: "Autotools: build and test c-ares"
         env:
           BUILD_TYPE: autotools
