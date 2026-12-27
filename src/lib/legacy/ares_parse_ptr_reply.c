@@ -116,9 +116,9 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
     /* Any time we see a CNAME, replace our ptrname with its value */
     if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_CNAME) {
       ptrname = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
-      if (ptrname == NULL) {
-        status = ARES_EBADRESP; /* LCOV_EXCL_LINE: DefensiveCoding */
-        goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
+      if (ptrname == NULL || !ares_is_hostname(ptrname)) {
+        status = ARES_EBADRESP;
+        goto done;
       }
     }
 
@@ -144,9 +144,9 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
 
     /* Save most recent PTR record as the hostname */
     hostname = ares_dns_rr_get_str(rr, ARES_RR_PTR_DNAME);
-    if (hostname == NULL) {
-      status = ARES_EBADRESP; /* LCOV_EXCL_LINE: DefensiveCoding */
-      goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
+    if (hostname == NULL || !ares_is_hostname(hostname)) {
+      status = ARES_EBADRESP;
+      goto done;
     }
 
     /* Append as an alias */

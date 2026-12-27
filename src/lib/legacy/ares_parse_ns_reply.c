@@ -121,9 +121,9 @@ int ares_parse_ns_reply(const unsigned char *abuf, int alen_int,
     }
 
     hostname = ares_dns_rr_get_str(rr, ARES_RR_NS_NSDNAME);
-    if (hostname == NULL) {
-      status = ARES_EBADRESP; /* LCOV_EXCL_LINE: DefensiveCoding */
-      goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
+    if (hostname == NULL || !ares_is_hostname(hostname)) {
+      status = ARES_EBADRESP;
+      goto done;
     }
 
     alias = ares_strdup(hostname);
