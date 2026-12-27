@@ -185,8 +185,8 @@ The `hostname` query parameter supplies the authentication name used for SNI
 and certificate name verification.  The `verify` parameter selects the
 verification mode (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310)):
 
-- `strict` — verify the certificate chain, and the authentication name when
-  one is configured; fail the connection otherwise.
+- `strict` — verify the certificate chain and the authentication name
+  (`hostname` is required); fail the connection otherwise.
 - `opportunistic` — encrypt but perform no certificate verification.
 - `default` (the default) — `strict` when an authentication name is
   configured, `opportunistic` otherwise.
