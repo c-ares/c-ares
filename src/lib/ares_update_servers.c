@@ -358,9 +358,8 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
        * section 3), and certificate dNSName entries carry none, so it would
        * otherwise never match.  Only one dot is stripped; anything left
        * ending in a dot has an empty label and is rejected below. */
-      if (sconfig->tls_hostname[len - 1] == '.') {
-        len--;
-        sconfig->tls_hostname[len] = 0;
+      if (ares_str_casestrip_suffix(sconfig->tls_hostname, ".")) {
+        len = ares_strlen(sconfig->tls_hostname);
       }
 
       /* The authentication domain name (RFC 7858, RFC 8310 section 8) must be
