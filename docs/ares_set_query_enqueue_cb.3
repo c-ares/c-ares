@@ -26,6 +26,11 @@ is invoked whenever there is a new query enqueued onto the wire.  This can be
 used to wake an event subsystem which may otherwise only be notified of socket
 state changes, but needs a notification to be able to calculate query timeouts.
 
+The callback must not call \fBares_destroy(3)\fP on the channel; destroying a
+channel from within its own callbacks is not supported.  Such a call is ignored
+and the channel is left intact, so destroy the channel after the callback has
+returned.
+
 This function may be called with the \fIcallback\fP set to NULL to remove the
 callback.
 

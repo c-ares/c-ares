@@ -62,6 +62,11 @@ immediately within the eventloop.  When the associated callback is called,
 it is called with a channel lock so care must be taken to ensure any processing
 is minimal to prevent DNS channel stalls.
 
+The callback must not call \fBares_destroy(3)\fP on the channel it was
+invoked for; destroying a channel from within its own callbacks is not
+supported.  Such a call is ignored and the channel is left intact, so
+destroy the channel after the callback has returned.
+
 The callback argument
 .I arg
 is copied from the \fBares_query_dnsrec(3)\fP or \fBares_query(3)\fP argument
