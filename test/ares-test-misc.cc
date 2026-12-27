@@ -345,6 +345,20 @@ TEST_F(LibraryTest, InetNtoP) {
   EXPECT_EQ(nullptr, ares_inet_ntop(AF_UNSPEC, &addr, buffer, sizeof(buffer)));
 }
 
+TEST_F(LibraryTest, DnsPtonInvalidArgsClearLength)
+{
+  struct ares_addr addr;
+  size_t           len = 99;
+
+  memset(&addr, 0, sizeof(addr));
+  EXPECT_EQ(nullptr, ares_dns_pton(nullptr, &addr, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  len = 99;
+  EXPECT_EQ(nullptr, ares_dns_pton("127.0.0.1", nullptr, &len));
+  EXPECT_EQ((size_t)0, len);
+}
+
 TEST_F(LibraryTest, Mkquery) {
   byte* p;
   int len;
