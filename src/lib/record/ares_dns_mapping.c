@@ -877,85 +877,95 @@ const ares_dns_rr_key_t *ares_dns_rr_get_keys(ares_dns_rec_type_t type,
   return NULL;
 }
 
+/* Name to value entry.  The lists below must stay sorted by ares_strcasecmp()
+ * as they are searched with bsearch(). */
+typedef struct {
+  const char *name;
+  int         value;
+} ares_dns_name_map_t;
+
+static const ares_dns_name_map_t ares_dns_class_names[] = {
+  { "ANY",  ARES_CLASS_ANY    },
+  { "CH",   ARES_CLASS_CHAOS  },
+  { "HS",   ARES_CLASS_HESIOD },
+  { "IN",   ARES_CLASS_IN     },
+  { "NONE", ARES_CLASS_NONE   }
+};
+
+static const ares_dns_name_map_t ares_dns_rec_type_names[] = {
+  { "A",          ARES_REC_TYPE_A          },
+  { "AAAA",       ARES_REC_TYPE_AAAA       },
+  { "ANY",        ARES_REC_TYPE_ANY        },
+  { "CAA",        ARES_REC_TYPE_CAA        },
+  { "CNAME",      ARES_REC_TYPE_CNAME      },
+  { "DNSKEY",     ARES_REC_TYPE_DNSKEY     },
+  { "DS",         ARES_REC_TYPE_DS         },
+  { "HINFO",      ARES_REC_TYPE_HINFO      },
+  { "HTTPS",      ARES_REC_TYPE_HTTPS      },
+  { "MX",         ARES_REC_TYPE_MX         },
+  { "NAPTR",      ARES_REC_TYPE_NAPTR      },
+  { "NS",         ARES_REC_TYPE_NS         },
+  { "NSEC",       ARES_REC_TYPE_NSEC       },
+  { "NSEC3",      ARES_REC_TYPE_NSEC3      },
+  { "NSEC3PARAM", ARES_REC_TYPE_NSEC3PARAM },
+  { "OPT",        ARES_REC_TYPE_OPT        },
+  { "PTR",        ARES_REC_TYPE_PTR        },
+  { "RAW_RR",     ARES_REC_TYPE_RAW_RR     },
+  { "RRSIG",      ARES_REC_TYPE_RRSIG      },
+  { "SIG",        ARES_REC_TYPE_SIG        },
+  { "SOA",        ARES_REC_TYPE_SOA        },
+  { "SRV",        ARES_REC_TYPE_SRV        },
+  { "SSHFP",      ARES_REC_TYPE_SSHFP      },
+  { "SVCB",       ARES_REC_TYPE_SVCB       },
+  { "TLSA",       ARES_REC_TYPE_TLSA       },
+  { "TXT",        ARES_REC_TYPE_TXT        },
+  { "URI",        ARES_REC_TYPE_URI        }
+};
+
+static int ares_dns_name_map_cmp(const void *key, const void *member)
+{
+  const ares_dns_name_map_t *entry = member;
+  return ares_strcasecmp(key, entry->name);
+}
+
 ares_bool_t ares_dns_class_fromstr(ares_dns_class_t *qclass, const char *str)
 {
-  size_t i;
-
-  static const struct {
-    const char      *name;
-    ares_dns_class_t qclass;
-  } list[] = {
-    { "IN",   ARES_CLASS_IN     },
-    { "CH",   ARES_CLASS_CHAOS  },
-    { "HS",   ARES_CLASS_HESIOD },
-    { "NONE", ARES_CLASS_NONE   },
-    { "ANY",  ARES_CLASS_ANY    },
-    { NULL,   0                 }
-  };
+  const ares_dns_name_map_t *entry;
 
   if (qclass == NULL || str == NULL) {
     return ARES_FALSE;
   }
 
-  for (i = 0; list[i].name != NULL; i++) {
-    if (ares_strcaseeq(list[i].name, str)) {
-      *qclass = list[i].qclass;
-      return ARES_TRUE;
-    }
+  entry = bsearch(str, ares_dns_class_names,
+                  sizeof(ares_dns_class_names) / sizeof(*ares_dns_class_names),
+                  sizeof(*ares_dns_class_names), ares_dns_name_map_cmp);
+  if (entry == NULL) {
+    return ARES_FALSE;
   }
-  return ARES_FALSE;
+
+  *qclass = (ares_dns_class_t)entry->value;
+  return ARES_TRUE;
 }
 
 ares_bool_t ares_dns_rec_type_fromstr(ares_dns_rec_type_t *qtype,
                                       const char          *str)
 {
-  size_t i;
-
-  static const struct {
-    const char         *name;
-    ares_dns_rec_type_t type;
-  } list[] = {
-    { "A",          ARES_REC_TYPE_A          },
-    { "NS",         ARES_REC_TYPE_NS         },
-    { "CNAME",      ARES_REC_TYPE_CNAME      },
-    { "SOA",        ARES_REC_TYPE_SOA        },
-    { "PTR",        ARES_REC_TYPE_PTR        },
-    { "HINFO",      ARES_REC_TYPE_HINFO      },
-    { "MX",         ARES_REC_TYPE_MX         },
-    { "TXT",        ARES_REC_TYPE_TXT        },
-    { "SIG",        ARES_REC_TYPE_SIG        },
-    { "AAAA",       ARES_REC_TYPE_AAAA       },
-    { "SRV",        ARES_REC_TYPE_SRV        },
-    { "NAPTR",      ARES_REC_TYPE_NAPTR      },
-    { "OPT",        ARES_REC_TYPE_OPT        },
-    { "DS",         ARES_REC_TYPE_DS         },
-    { "SSHFP",      ARES_REC_TYPE_SSHFP      },
-    { "RRSIG",      ARES_REC_TYPE_RRSIG      },
-    { "NSEC",       ARES_REC_TYPE_NSEC       },
-    { "DNSKEY",     ARES_REC_TYPE_DNSKEY     },
-    { "NSEC3",      ARES_REC_TYPE_NSEC3      },
-    { "NSEC3PARAM", ARES_REC_TYPE_NSEC3PARAM },
-    { "TLSA",       ARES_REC_TYPE_TLSA       },
-    { "SVCB",       ARES_REC_TYPE_SVCB       },
-    { "HTTPS",      ARES_REC_TYPE_HTTPS      },
-    { "ANY",        ARES_REC_TYPE_ANY        },
-    { "URI",        ARES_REC_TYPE_URI        },
-    { "CAA",        ARES_REC_TYPE_CAA        },
-    { "RAW_RR",     ARES_REC_TYPE_RAW_RR     },
-    { NULL,         0                        }
-  };
+  const ares_dns_name_map_t *entry;
 
   if (qtype == NULL || str == NULL) {
     return ARES_FALSE;
   }
 
-  for (i = 0; list[i].name != NULL; i++) {
-    if (ares_strcaseeq(list[i].name, str)) {
-      *qtype = list[i].type;
-      return ARES_TRUE;
-    }
+  entry =
+    bsearch(str, ares_dns_rec_type_names,
+            sizeof(ares_dns_rec_type_names) / sizeof(*ares_dns_rec_type_names),
+            sizeof(*ares_dns_rec_type_names), ares_dns_name_map_cmp);
+  if (entry == NULL) {
+    return ARES_FALSE;
   }
-  return ARES_FALSE;
+
+  *qtype = (ares_dns_rec_type_t)entry->value;
+  return ARES_TRUE;
 }
 
 const char *ares_dns_section_tostr(ares_dns_section_t section)
