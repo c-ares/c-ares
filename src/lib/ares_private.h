@@ -531,6 +531,23 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
                                        ares_sysconfig_t     *sysconfig);
 #endif
 
+/*! Function with the signature of confstr(). */
+typedef size_t (*ares_confstr_func_t)(int name, char *buf, size_t len);
+
+/*! Append a string of the system configuration, read with confstr(), to a
+ *  buffer.  The buffer grows if the string doesn't fit, so it is never cut off.
+ *  Used on QNX, but compiled on all platforms so it is unit-testable off QNX.
+ *
+ *  \param[in,out] buf   Buffer to append to, without the NULL terminator.  Not
+ *                       modified if the string is empty or not set, or if it
+ *                       changed while it was read and still doesn't fit.
+ *  \param[in]     name  Name of the string, such as _CS_RESOLVE
+ *  \param[in]     func  confstr(), or a replacement for it in tests
+ *  \return ARES_SUCCESS or ARES_ENOMEM
+ */
+ares_status_t ares_sysconfig_append_confstr(ares_buf_t *buf, int name,
+                                            ares_confstr_func_t func);
+
 /* Extended Binary Coded Decimal Interchange Code (EBCDIC) to ASCII helpers.
  * Compiled on all platforms so the conversion logic is unit-testable off
  * IBM i. */

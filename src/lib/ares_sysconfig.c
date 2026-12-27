@@ -331,6 +331,39 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
 }
 #endif
 
+ares_status_t ares_sysconfig_append_confstr(ares_buf_t *buf, int name,
+                                            ares_confstr_func_t func)
+{
+  size_t         space = 1024;
+  size_t         len;
+  unsigned char *data;
+
+  data = ares_buf_append_start(buf, &space);
+  if (data == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  /* The length includes the NULL terminator, and it is the length of the whole
+   * string even when only part of it was written. */
+  len = func(name, (char *)data, space);
+  if (len > space) {
+    space = len;
+    data  = ares_buf_append_start(buf, &space);
+    if (data == NULL) {
+      return ARES_ENOMEM;
+    }
+    len = func(name, (char *)data, space);
+  }
+
+  /* If it grew again since the first call there is only part of it, which can't
+   * be used. */
+  if (len > 1 && len <= space) {
+    ares_buf_append_finish(buf, len - 1);
+  }
+
+  return ARES_SUCCESS;
+}
+
 #if defined(__QNX__)
 static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
                                              ares_sysconfig_t     *sysconfig)
@@ -343,11 +376,9 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
    *   3. if confstr(_CS_DOMAIN, ...) this is the domain name.  Use this as
    *      preference over anything else found.
    */
-  ares_buf_t    *buf                = NULL;
-  unsigned char *data               = NULL;
-  size_t         data_size          = 0;
-  ares_bool_t    process_resolvconf = ARES_TRUE;
-  ares_status_t  status             = ARES_SUCCESS;
+  ares_buf_t   *buf                = NULL;
+  ares_bool_t   process_resolvconf = ARES_TRUE;
+  ares_status_t status             = ARES_SUCCESS;
 
   /* Prefer confstr(_CS_RESOLVE, ...) */
   buf = ares_buf_create();
@@ -356,19 +387,12 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
     goto done;
   }
 
-  data_size = 1024;
-  data      = ares_buf_append_start(buf, &data_size);
-  if (data == NULL) {
-    status = ARES_ENOMEM;
+  status = ares_sysconfig_append_confstr(buf, _CS_RESOLVE, confstr);
+  if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  data_size = confstr(_CS_RESOLVE, (char *)data, data_size);
-  if (data_size > 1) {
-    /* confstr returns byte for NULL terminator, strip */
-    data_size--;
-
-    ares_buf_append_finish(buf, data_size);
+  if (ares_buf_len(buf) != 0) {
     /* Its odd, this uses _ instead of " " between keywords, otherwise the
      * format is the same as resolv.conf, replace. */
     ares_buf_replace(buf, (const unsigned char *)"_", 1,
