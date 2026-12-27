@@ -51,7 +51,7 @@ static void ares_event_destroy_cb(void *arg)
 static void ares_event_signal(const ares_event_t *event)
 {
   if (event == NULL || event->signal_cb == NULL) {
-    return; /* LCOV_EXCL_LINE: DefensiveCoding */
+    return;
   }
   event->signal_cb(event);
 }
