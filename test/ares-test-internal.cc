@@ -8801,6 +8801,125 @@ TEST_F(LibraryTest, EbcdicTableDnsCharset) {
   EXPECT_EQ('_', ares_ebcdic_to_ascii_table[0x6D]); /* underscore */
 }
 
+/* Stands in for confstr(), which writes what fits, always NULL terminated, and
+ * returns the size of the whole string with its terminator, or 0 if there is no
+ * such string. */
+static std::string confstr_value;
+static size_t      confstr_grow;
+static int         confstr_calls;
+
+static size_t fake_confstr(int name, char *buf, size_t len)
+{
+  size_t n;
+
+  confstr_calls++;
+  if (name != 1) {
+    return 0;
+  }
+  if (confstr_calls > 1) {
+    confstr_value.append(confstr_grow, 'x');
+  }
+  if (len != 0) {
+    n = std::min(confstr_value.size(), len - 1);
+    memcpy(buf, confstr_value.data(), n);
+    buf[n] = 0;
+  }
+  return confstr_value.size() + 1;
+}
+
+class ConfstrTest : public LibraryTest {
+public:
+  ConfstrTest()
+  {
+    confstr_value.clear();
+    confstr_grow  = 0;
+    confstr_calls = 0;
+  }
+
+  ares_status_t Read(int name, std::string *out)
+  {
+    size_t               len = 0;
+    ares_buf_t          *buf = ares_buf_create();
+    ares_status_t        status;
+    const unsigned char *data;
+
+    confstr_calls = 0;
+    status        = ares_sysconfig_append_confstr(buf, name, fake_confstr);
+    data          = ares_buf_peek(buf, &len);
+    out->clear();
+    if (data != nullptr) {
+      out->assign((const char *)data, len);
+    }
+    ares_buf_destroy(buf);
+    return status;
+  }
+};
+
+TEST_F(ConfstrTest, WholeString)
+{
+  std::string out;
+  bool        twice = false;
+  size_t      i;
+
+  /* Every length around the size of the first read */
+  for (i = 0; i < 5000; i++) {
+    ASSERT_EQ(ARES_SUCCESS, Read(1, &out)) << i;
+    ASSERT_EQ(confstr_value, out) << i;
+    ASSERT_LE(confstr_calls, 2) << i;
+    twice = twice || confstr_calls == 2;
+    confstr_value.push_back((char)('a' + (i % 26)));
+  }
+  EXPECT_TRUE(twice);
+}
+
+TEST_F(ConfstrTest, NotSet)
+{
+  std::string out;
+
+  confstr_value = "nameserver_10.0.0.1";
+  EXPECT_EQ(ARES_SUCCESS, Read(2, &out));
+  EXPECT_EQ("", out);
+  EXPECT_EQ(1, confstr_calls);
+}
+
+/* It was changed between the two reads */
+TEST_F(ConfstrTest, Changed)
+{
+  std::string out;
+
+  /* Still fits */
+  confstr_value.assign(5000, 'a');
+  confstr_grow = 1;
+  EXPECT_EQ(ARES_SUCCESS, Read(1, &out));
+  EXPECT_EQ(confstr_value, out);
+
+  /* Part of it is not used */
+  confstr_value.assign(5000, 'a');
+  confstr_grow = 100000;
+  EXPECT_EQ(ARES_SUCCESS, Read(1, &out));
+  EXPECT_EQ("", out);
+  EXPECT_EQ(2, confstr_calls);
+}
+
+TEST_F(ConfstrTest, AllocFail)
+{
+  std::string out;
+  int         i;
+
+  confstr_value.assign(5000, 'a');
+  /* 1 is the buffer itself, then the first read and the second */
+  for (i = 2; i <= 3; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    EXPECT_EQ(ARES_ENOMEM, Read(1, &out)) << i;
+    EXPECT_EQ("", out) << i;
+    EXPECT_EQ(i - 2, confstr_calls) << i;
+  }
+  ClearFails();
+  EXPECT_EQ(ARES_SUCCESS, Read(1, &out));
+  EXPECT_EQ(confstr_value, out);
+}
+
 /* Test ares_ebcdic_to_ascii_str: single domain, no trailing padding */
 TEST_F(LibraryTest, EbcdicToAsciiStrSingleDomain) {
   /* "corp.example.com" in CCSID 37 EBCDIC */
