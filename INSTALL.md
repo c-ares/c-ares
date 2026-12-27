@@ -109,6 +109,15 @@ compiler zero local variables that have no initializer. Use
 uninitialized variables with Valgrind. It is never added to a
 MemorySanitizer build.
 
+To build with crypto support, which DNS over TLS (`dns+tls://` servers)
+requires, use `--enable-cares-crypto`; it is disabled by default.  The TLS
+backend is chosen with `--with-cares-crypto-backend=BACKEND`, one of `auto`
+(the default: `schannel` on Windows, `openssl` everywhere else), `openssl` or
+`schannel`.  The OpenSSL backend needs OpenSSL 3.0 or newer, found through
+`pkg-config` (set `PKG_CONFIG_PATH` to point at a non-default installation).
+The Schannel backend is part of Windows and needs nothing extra.  See the
+DNS-over-TLS section of [FEATURES.md](FEATURES.md).
+
 If you're a c-ares developer and use gcc, you might want to enable more
 debug options with the `--enable-debug` option.
 
@@ -282,6 +291,17 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_STACK_PROTECTOR       | Enable `-fstack-protector-strong` for the library on Linux (GCC/Clang) | On             |
 | CARES_AUTO_VAR_INIT         | Zero uninitialized locals in the library (Linux, GCC 12+/Clang 16+)   | On             |
 | CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |
+| CARES_CRYPTO                | Build with crypto support, needed for DNS over TLS                    | Off            |
+| CARES_CRYPTO_BACKEND        | TLS backend: `auto`, `openssl` or `schannel` (a string, see below)    | auto           |
+
+With `CARES_CRYPTO` on, `CARES_CRYPTO_BACKEND=auto` selects `schannel` (the
+native Windows TLS stack, no extra dependency) on Windows and `openssl`
+everywhere else.  The OpenSSL backend needs OpenSSL 3.0 or newer, located with
+CMake's `FindOpenSSL` (set `OPENSSL_ROOT_DIR` for a non-default installation).
+A static c-ares built with OpenSSL must be linked against the same OpenSSL
+major version; the installed CMake package config checks this.  Crypto support
+is only available in the CMake and autotools builds: the `Makefile.msvc`,
+`Makefile.Watcom` and `Makefile.dj` (DJGPP) builds never enable it.
 
 With the Microsoft C compiler from Visual Studio 2015 or newer, CMake
 instruments the shared and static libraries in `Release`, `RelWithDebInfo`,
