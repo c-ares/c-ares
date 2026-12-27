@@ -1973,6 +1973,19 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadSingleQueryPerConnTe
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadBatchTeardownTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
 
+TEST_P(MockEventThreadTest, HostAliasLocalhostNotSent) {
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.localhost\n");
+  EnvValue with_env("HOSTALIASES", aliases.filename());
+
+  SearchResult result;
+  ares_search(channel_, "secret", C_IN, T_A, SearchCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
 }  // namespace test
 }  // namespace ares
 
