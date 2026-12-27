@@ -8820,7 +8820,7 @@ static size_t fake_confstr(int name, char *buf, size_t len)
     confstr_value.append(confstr_grow, 'x');
   }
   if (len != 0) {
-    n = std::min(confstr_value.size(), len - 1);
+    n = confstr_value.size() < len ? confstr_value.size() : len - 1;
     memcpy(buf, confstr_value.data(), n);
     buf[n] = 0;
   }
