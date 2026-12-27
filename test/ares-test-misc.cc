@@ -465,6 +465,24 @@ TEST_F(LibraryTest, CreateQueryFailures) {
             ares_create_query(NULL, C_IN, T_A, 0x1234, 0, NULL, NULL, 0));
 }
 
+TEST_F(LibraryTest, CreateQueryNullNameClearsOutputs)
+{
+  byte *p   = reinterpret_cast<byte *>(0x1);
+  int   len = 99;
+
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_create_query(nullptr, C_IN, T_A, 0x1234, 0, &p, &len, 0));
+  EXPECT_EQ(nullptr, p);
+  EXPECT_EQ(0, len);
+
+  p   = reinterpret_cast<byte *>(0x1);
+  len = 99;
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_mkquery(nullptr, C_IN, T_A, 0x1234, 0, &p, &len));
+  EXPECT_EQ(nullptr, p);
+  EXPECT_EQ(0, len);
+}
+
 TEST_F(LibraryTest, CreateQueryOnionDomain) {
   byte* p;
   int len;
