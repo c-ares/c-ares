@@ -270,105 +270,52 @@ ares_bool_t ares_timedout(const ares_timeval_t *now,
            : ARES_FALSE;
 }
 
-ares_status_t ares_process_interpret_events(ares_fd_events_t      **out,
-                                            const ares_channel_t   *channel,
-                                            const ares_fd_events_t *events,
-                                            size_t                 *nevents)
+unsigned int ares_process_interpret_event(const ares_channel_t   *channel,
+                                          const ares_fd_events_t *event)
 {
-  size_t      i;
-  size_t      orig_events;
-  size_t      cnt     = 0;
-  ares_bool_t has_tls = ARES_FALSE;
-
-  if (nevents == NULL || events == NULL || out == NULL) {
-    return ARES_EFORMERR;
+#ifdef CARES_USE_CRYPTO
+  if (event->fd == ARES_SOCKET_BAD || event->events == ARES_FD_EVENT_NONE) {
+    return event->events;
   }
-
-  orig_events = *nevents;
-  if (orig_events == 0) {
-    return ARES_EFORMERR;
-  }
-
-  *out = NULL;
-
-  /* Common case: no TLS connections are involved, so the events apply
-   * as-is -- indicated by a NULL out with success -- and the hot event
-   * path performs no allocation */
-  for (i = 0; i < orig_events; i++) {
-    const ares_conn_t *conn = ares_conn_from_fd(channel, events[i].fd);
-    if (conn != NULL && (conn->flags & ARES_CONN_FLAG_TLS)) {
-      has_tls = ARES_TRUE;
-      break;
-    }
-  }
-  if (!has_tls) {
-    return ARES_SUCCESS;
-  }
-
-  *out = ares_malloc_zero_array(orig_events, sizeof(**out));
-  if (*out == NULL) {
-    return ARES_ENOMEM;
-  }
-
-  for (i = 0; i < orig_events; i++) {
-    const ares_conn_t *conn = ares_conn_from_fd(channel, events[i].fd);
-    unsigned int       ev;
-
-    if (conn == NULL || events[i].events == ARES_FD_EVENT_NONE) {
-      continue;
-    }
-
-    /* Only keep the entry if the remapping produced actual event bits; a
-     * zero-events entry would inflate nevents for no reason. */
-    ev = ares_conn_tls_interpret_event(conn, events[i].events);
-    if (ev == ARES_FD_EVENT_NONE) {
-      continue;
-    }
-
-    (*out)[cnt].fd     = events[i].fd;
-    (*out)[cnt].events = ev;
-    cnt++;
-  }
-
-  *nevents = cnt;
-  return ARES_SUCCESS;
+  /* Passes the events through as-is for a socket that isn't a TLS
+   * connection (including an unknown one) */
+  return ares_conn_tls_interpret_event(ares_conn_from_fd(channel, event->fd),
+                                       event->events);
+#else
+  /* No TLS connections without crypto support: skip the lookup */
+  (void)channel;
+  return event->events;
+#endif
 }
 
 ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
                                       const ares_fd_events_t *events,
                                       size_t nevents, unsigned int flags)
 {
-  ares_timeval_t    now;
-  size_t            i;
-  ares_status_t     status = ARES_SUCCESS;
-  ares_fd_events_t *evs    = NULL;
+  ares_timeval_t now;
+  size_t         i;
+  ares_status_t  status = ARES_SUCCESS;
 
   if (channel == NULL || (events == NULL && nevents != 0)) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   ares_deferred_cb_enter(channel);
-  if (nevents != 0) {
-    /* Remap fd events through TLS want-state.  NULL output with success
-     * means no TLS connections are involved and the events apply as-is.
-     * On allocation failure fall back to the raw events too: a spurious
-     * read/write attempt on a TLS connection is harmless, a dropped event
-     * is not. */
-    status = ares_process_interpret_events(&evs, channel, events, &nevents);
-    if (status == ARES_SUCCESS && evs != NULL) {
-      events = evs;
-    }
-    status = ARES_SUCCESS;
-  }
 
   ares_tvnow(&now);
+
+  /* Events on a TLS connection are remapped through its want-state (e.g. a
+   * readable socket may be what a blocked TLS write was waiting for).  Each
+   * pass remaps from the state current at that point: the write pass can
+   * advance a handshake, and the read pass must act on what the TLS layer
+   * wants after that, not before. */
 
   /* Process write events */
   for (i = 0; i < nevents; i++) {
     const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
 
     if (event->fd == ARES_SOCKET_BAD ||
-        !(event->events & ARES_FD_EVENT_WRITE)) {
+        !(ares_process_interpret_event(channel, event) & ARES_FD_EVENT_WRITE)) {
       continue;
     }
     status = process_write(channel, event->fd);
@@ -383,7 +330,8 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
   for (i = 0; i < nevents; i++) {
     const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
 
-    if (event->fd == ARES_SOCKET_BAD || !(event->events & ARES_FD_EVENT_READ)) {
+    if (event->fd == ARES_SOCKET_BAD ||
+        !(ares_process_interpret_event(channel, event) & ARES_FD_EVENT_READ)) {
       continue;
     }
     status = process_read(channel, event->fd, &now);
@@ -404,7 +352,6 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
   }
 
 done:
-  ares_free(evs);
   ares_deferred_cb_leave(channel);
 
   if (status == ARES_ENOMEM) {

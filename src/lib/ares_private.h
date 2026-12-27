@@ -808,23 +808,17 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
  */
 ares_bool_t ares_channel_refuses_silently(const ares_channel_t *channel);
 
-/*! Remap socket events through the TLS want-state of the connections they
- *  were reported for (see ares_conn_tls_interpret_event()).
+/*! Remap the events reported for a socket through the TLS want-state of the
+ *  connection using it (see ares_conn_tls_interpret_event()), as of now.  A
+ *  socket that is not a TLS connection -- or any socket in a build without
+ *  crypto support -- gets its events back unchanged.
  *
- *  \param[out]    out      Remapped events, allocated with ares_malloc(); set
- *                           to NULL when no TLS connection is involved, in
- *                           which case \p events apply as-is
- *  \param[in]     channel  Initialized ares channel
- *  \param[in]     events   Array of file descriptor events
- *  \param[in,out] nevents  Number of elements in \p events; on return the
- *                           number of elements in \p out when it is set
- *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
- *          on misuse
+ *  \param[in] channel  Initialized ares channel, lock held
+ *  \param[in] event    Events reported for one file descriptor
+ *  \return the ARES_FD_EVENT_* flags to process for the descriptor
  */
-ares_status_t ares_process_interpret_events(ares_fd_events_t      **out,
-                                            const ares_channel_t   *channel,
-                                            const ares_fd_events_t *events,
-                                            size_t                 *nevents);
+unsigned int ares_process_interpret_event(const ares_channel_t   *channel,
+                                          const ares_fd_events_t *event);
 
 /*! Same as ares_process_fds() except does not take a channel lock.  Use this
  *  if a channel lock is already held.

@@ -810,9 +810,7 @@ TEST_F(LibraryTest, CryptoTLSInterpretEvents)
   ASSERT_TRUE(
     ares_htable_asvp_insert(h.channel_->connnode_by_socket, h.conn_.fd, node));
 
-  ares_fd_events_t  ev;
-  ares_fd_events_t *out = NULL;
-  size_t            n;
+  ares_fd_events_t ev;
 
   /* Handshake blocked wanting read: a readable fd maps to both logical
    * read and write events; a writable fd maps to nothing */
@@ -820,45 +818,35 @@ TEST_F(LibraryTest, CryptoTLSInterpretEvents)
 
   ev.fd     = h.conn_.fd;
   ev.events = ARES_FD_EVENT_READ;
-  n         = 1;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_process_interpret_events(&out, h.channel_, &ev, &n));
-  ASSERT_EQ((size_t)1, n);
-  EXPECT_EQ(h.conn_.fd, out[0].fd);
   EXPECT_EQ((unsigned int)(ARES_FD_EVENT_READ | ARES_FD_EVENT_WRITE),
-            out[0].events);
-  ares_free(out);
-  out = NULL;
+            ares_process_interpret_event(h.channel_, &ev));
 
-  /* A writable fd while the handshake wants read maps to no events, so the
-   * (zero-events) entry is dropped rather than emitted. */
+  /* A writable fd while the handshake wants read maps to no events */
   ev.events = ARES_FD_EVENT_WRITE;
-  n         = 1;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_process_interpret_events(&out, h.channel_, &ev, &n));
-  EXPECT_EQ((size_t)0, n);
-  ares_free(out);
-  out = NULL;
+  EXPECT_EQ((unsigned int)ARES_FD_EVENT_NONE,
+            ares_process_interpret_event(h.channel_, &ev));
 
-  /* Unknown fd only: no TLS connection involved, so no translation is
-   * performed (NULL output = events apply as-is, no allocation) */
+  /* No events and a bad fd pass through untouched */
+  ev.events = ARES_FD_EVENT_NONE;
+  EXPECT_EQ((unsigned int)ARES_FD_EVENT_NONE,
+            ares_process_interpret_event(h.channel_, &ev));
+  ev.fd     = ARES_SOCKET_BAD;
+  ev.events = ARES_FD_EVENT_WRITE;
+  EXPECT_EQ((unsigned int)ARES_FD_EVENT_WRITE,
+            ares_process_interpret_event(h.channel_, &ev));
+
+  /* Unknown fd: no TLS connection involved, events apply as-is */
   ev.fd     = h.sv_[1];
-  ev.events = ARES_FD_EVENT_READ;
-  n         = 1;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_process_interpret_events(&out, h.channel_, &ev, &n));
-  EXPECT_EQ(nullptr, out);
-  EXPECT_EQ((size_t)1, n);
+  ev.events = ARES_FD_EVENT_WRITE;
+  EXPECT_EQ((unsigned int)ARES_FD_EVENT_WRITE,
+            ares_process_interpret_event(h.channel_, &ev));
 
-  /* Non-TLS conn: same as-is contract, the hot path must not allocate */
+  /* Non-TLS conn: same as-is contract */
   h.conn_.flags = ARES_CONN_FLAG_TCP;
   ev.fd         = h.conn_.fd;
-  ev.events     = ARES_FD_EVENT_READ;
-  n             = 1;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_process_interpret_events(&out, h.channel_, &ev, &n));
-  EXPECT_EQ(nullptr, out);
-  EXPECT_EQ((size_t)1, n);
+  ev.events     = ARES_FD_EVENT_WRITE;
+  EXPECT_EQ((unsigned int)ARES_FD_EVENT_WRITE,
+            ares_process_interpret_event(h.channel_, &ev));
   h.conn_.flags = (ares_conn_flags_t)(ARES_CONN_FLAG_TCP | ARES_CONN_FLAG_TLS);
 
   /* Deregister before the channel is destroyed (ares_destroy() asserts the
