@@ -752,6 +752,9 @@ IF (CARES_CRYPTO)
 		IF (OPENSSL_VERSION VERSION_LESS "3.0.0")
 			MESSAGE(FATAL_ERROR "OpenSSL v3 or higher required")
 		ENDIF()
+		# Recorded in the installed package config: a static c-ares must be
+		# linked against the same OpenSSL major version it was built with.
+		STRING (REGEX MATCH "^[0-9]+" CARES_OPENSSL_VERSION_MAJOR "${OPENSSL_VERSION}")
 		SET (CARES_USE_CRYPTO 1)
 		SET (CARES_CRYPTO_OPENSSL 1)
 	ELSEIF (CARES_CRYPTO_BACKEND STREQUAL "schannel")
