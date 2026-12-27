@@ -27,16 +27,18 @@
 
 /*! Upper limit on the bytes held by all entries of a query cache, as counted by
  *  ares_qcache_entry_size().  An entry for an ordinary address lookup counts
- *  for roughly 400 bytes, so this is room for about 20,000 names. */
+ *  for roughly 470 bytes, so this is room for about 18,000 names. */
 #define ARES_QCACHE_MAX_BYTES ((size_t)8 * 1024 * 1024)
 
 /*! Allowance per entry for the hashtable and list nodes that refer to it, so
  *  that the limit also holds for a large number of small entries. */
-#define ARES_QCACHE_ENTRY_OVERHEAD 256
+#define ARES_QCACHE_ENTRY_OVERHEAD 320
 
 struct ares_qcache {
   ares_htable_strvp_t *cache;
   ares_slist_t        *expire;
+  /*! Every entry in expire, least recently used first.  Does not own them. */
+  ares_llist_t        *lru;
   unsigned int         max_ttl;
   /*! Sum of ares_qcache_entry_size() over every entry in expire */
   size_t               bytes;
@@ -56,6 +58,8 @@ typedef struct {
   /*! Node owning this entry in ares_qcache_t.expire, so a duplicate insert can
    *  drop the entry it replaces instead of orphaning it. */
   ares_slist_node_t *node;
+  /*! Node of this entry in ares_qcache_t.lru */
+  ares_llist_node_t *lru_node;
 } ares_qcache_entry_t;
 
 char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
@@ -308,15 +312,16 @@ static void ares_qcache_remove_node(ares_qcache_t     *cache,
   ares_slist_node_destroy(node);
 }
 
-/*! Make room for an entry of the given size by dropping the entries closest to
- *  expiring, which have the least left to offer. */
+/*! Make room for an entry of the given size by dropping the least recently used
+ *  entries.  The TTL must not decide: whoever runs the server for a name picks
+ *  it, so names with a long TTL could keep all others out of the cache. */
 static void ares_qcache_make_room(ares_qcache_t *cache, size_t size)
 {
-  ares_slist_node_t *node;
+  const ares_qcache_entry_t *entry;
 
   while (cache->bytes > ARES_QCACHE_MAX_BYTES - size &&
-         (node = ares_slist_node_first(cache->expire)) != NULL) {
-    ares_qcache_remove_node(cache, node);
+         (entry = ares_llist_first_val(cache->lru)) != NULL) {
+    ares_qcache_remove_node(cache, entry->node);
   }
 }
 
@@ -353,6 +358,7 @@ void ares_qcache_destroy(ares_qcache_t *cache)
 
   ares_htable_strvp_destroy(cache->cache);
   ares_slist_destroy(cache->expire);
+  ares_llist_destroy(cache->lru);
   ares_free(cache);
 }
 
@@ -383,6 +389,7 @@ static void ares_qcache_entry_destroy_cb(void *arg)
     entry->qcache->bytes -= ares_qcache_entry_size(entry);
   }
 
+  ares_llist_node_destroy(entry->lru_node);
   ares_free(entry->key);
   ares_free(entry->msg);
   ares_free(entry);
@@ -410,6 +417,12 @@ ares_status_t ares_qcache_create(ares_rand_state *rand_state,
   cache->expire = ares_slist_create(rand_state, ares_qcache_entry_sort_cb,
                                     ares_qcache_entry_destroy_cb);
   if (cache->expire == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  cache->lru = ares_llist_create(NULL);
+  if (cache->lru == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -620,6 +633,12 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t           *qcache,
     goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  entry->lru_node = ares_llist_insert_last(qcache->lru, entry);
+  if (entry->lru_node == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   entry->node = ares_slist_insert(qcache->expire, entry);
   if (entry->node == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -665,6 +684,8 @@ ares_status_t ares_qcache_fetch(ares_channel_t       *channel,
     status = ARES_ENOTFOUND;
     goto done;
   }
+
+  ares_llist_node_mvparent_last(entry->lru_node, channel->qcache->lru);
 
   /* Hand back a record the caller owns, parsed from the stored message.
    * This is passed straight into an application callback, and that callback

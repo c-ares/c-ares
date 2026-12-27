@@ -3089,8 +3089,7 @@ static bool QcacheHas(ares_channel_t *channel, const ares_timeval_t *now,
                       const std::string &name)
 {
   ares_dns_record_t *resp = nullptr;
-  ares_status_t      status =
-    ares_qcache_fetch(channel, now, name.c_str(), &resp);
+  ares_status_t status = ares_qcache_fetch(channel, now, name.c_str(), &resp);
 
   EXPECT_EQ(status == ARES_SUCCESS, resp != nullptr);
   ares_dns_record_destroy(resp);
@@ -3098,16 +3097,19 @@ static bool QcacheHas(ares_channel_t *channel, const ares_timeval_t *now,
 }
 
 /* The cache must not grow without limit while entries are still fresh.  When
- * it is full, the entries closest to expiring make room for new ones. */
+ * it is full, the least recently used entries make room for new ones. */
 TEST_F(LibraryTest, QcacheMemoryLimit)
 {
   const size_t        data_len = 60000;
-  const size_t        cnt      = 300;
+  const size_t        cnt      = 150;
   const size_t        limit    = 8 * 1024 * 1024;
-  size_t              hits     = 0;
-  bool                found    = false;
-  ares_channel_t     *channel  = nullptr;
-  ares_timeval_t      now      = { 1000, 0 };
+  const size_t        fits     = limit / (data_len + 1024);
+  std::vector<bool>   before;
+  std::vector<bool>   after;
+  size_t              hits    = 0;
+  bool                found   = false;
+  ares_channel_t     *channel = nullptr;
+  ares_timeval_t      now     = { 1000, 0 };
   struct ares_options opts;
 
   memset(&opts, 0, sizeof(opts));
@@ -3115,47 +3117,55 @@ TEST_F(LibraryTest, QcacheMemoryLimit)
   ASSERT_EQ(ARES_SUCCESS,
             ares_init_options(&channel, &opts, ARES_OPT_QUERY_CACHE));
 
-  /* The oldest entry lives longest, so age alone must not pick the victim */
-  QcacheInsertTxt(channel, &now, "longest.example.com", data_len, 3600);
+  /* Each new entry expires before the ones already there, and an entry that is
+   * looked up all the time expires before any of them.  Neither may be dropped
+   * in favor of old entries with a long TTL. */
+  QcacheInsertTxt(channel, &now, "used.example.com", data_len, 100);
   for (size_t i = 0; i < cnt; i++) {
     QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
-                    (unsigned int)(100 + i));
+                    (unsigned int)(3600 - i));
+    EXPECT_TRUE(QcacheHas(channel, &now, "used.example.com")) << i;
   }
 
-  EXPECT_TRUE(QcacheHas(channel, &now, "longest.example.com"));
   for (size_t i = 0; i < cnt; i++) {
     bool hit = QcacheHas(channel, &now, std::to_string(i) + ".example.com");
-    /* Everything expiring after the first survivor must have survived too */
+    /* Everything newer than the first survivor must have survived too */
     EXPECT_TRUE(hit || !found) << i;
-    found = found || hit;
-    hits += hit ? 1 : 0;
+    found  = found || hit;
+    hits  += hit ? 1 : 0;
   }
   EXPECT_LE((hits + 1) * data_len, limit);
   /* ... and the room there is must be used */
-  EXPECT_GT((hits + 2) * (data_len + 1024), limit);
+  EXPECT_GE(hits + 1, fits);
 
-  /* A new entry is cached even if it is the next one to expire */
+  /* Replacing an entry must not use up any room */
   QcacheInsertTxt(channel, &now, "short.example.com", data_len, 1);
-  EXPECT_TRUE(QcacheHas(channel, &now, "short.example.com"));
-
-  /* Replacing an entry over and over must not use up any room */
   for (size_t i = 0; i < cnt; i++) {
+    before.push_back(
+      QcacheHas(channel, &now, std::to_string(i) + ".example.com"));
+  }
+  for (size_t i = 0; i < 3; i++) {
     QcacheInsertTxt(channel, &now, "short.example.com", data_len, 1);
   }
-  EXPECT_TRUE(QcacheHas(channel, &now, "longest.example.com"));
-  EXPECT_TRUE(QcacheHas(channel, &now, std::to_string(cnt - 1) + ".example.com"));
+  for (size_t i = 0; i < cnt; i++) {
+    after.push_back(
+      QcacheHas(channel, &now, std::to_string(i) + ".example.com"));
+  }
+  EXPECT_EQ(before, after);
+  EXPECT_TRUE(QcacheHas(channel, &now, "short.example.com"));
 
   /* Expired and flushed entries give their room back */
   now.sec += 3600;
-  EXPECT_FALSE(QcacheHas(channel, &now, "longest.example.com"));
-  QcacheInsertTxt(channel, &now, "first.example.com", data_len, 1);
-  ares_qcache_flush(channel->qcache);
-  QcacheInsertTxt(channel, &now, "first.example.com", data_len, 1);
-  for (size_t i = 0; i < limit / (data_len + 1024) - 1; i++) {
+  for (size_t i = 0; i < 3; i++) {
     QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
                     100);
   }
-  EXPECT_TRUE(QcacheHas(channel, &now, "first.example.com"));
+  ares_qcache_flush(channel->qcache);
+  for (size_t i = 0; i < fits; i++) {
+    QcacheInsertTxt(channel, &now, std::to_string(i) + ".example.com", data_len,
+                    100);
+  }
+  EXPECT_TRUE(QcacheHas(channel, &now, "0.example.com"));
 
   ares_destroy(channel);
 }

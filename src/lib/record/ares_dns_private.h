@@ -82,8 +82,8 @@ const ares_dns_rr_t *ares_dns_get_opt_rr_const(const ares_dns_record_t *rec);
 /*! Age a message: reduce the TTL of every resource record, stopping at zero.
  *  OPT records are left alone, as their TTL field does not hold a TTL.
  *
- *  \param[in] dnsrec        DNS record object to modify
- *  \param[in] ttl_decrement Seconds to take off each TTL
+ *  \param[in,out] dnsrec        DNS record object to modify
+ *  \param[in]     ttl_decrement Seconds to take off each TTL
  */
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
                                    unsigned int       ttl_decrement);
