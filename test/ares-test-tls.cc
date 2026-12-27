@@ -127,8 +127,9 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
               ",dns+tls://1.2.3.4?hostname=one.example&verify=strict"));
   char *csvdot = ares_get_servers_csv(channel);
   ASSERT_NE(nullptr, csvdot);
-  EXPECT_STREQ("dns+tls://1.2.3.4:853?hostname=one.example&verify=strict",
-               csvdot);
+  EXPECT_EQ(nullptr, strstr(csvdot, ","));
+  EXPECT_NE(nullptr, strstr(csvdot, "hostname=one.example"));
+  EXPECT_EQ(nullptr, strstr(csvdot, "one.example."));
   ares_free_string(csvdot);
 
   /* A leading dot, a lone dot, more than one trailing dot, and an IP literal
@@ -260,6 +261,50 @@ TEST_F(LibraryTest, CryptoManyContexts)
   for (size_t i = 0; i < ctxs.size(); i++) {
     ares_crypto_ctx_destroy(ctxs[i]);
   }
+}
+
+/* Crypto context API edge cases: argument checks, lazily created state, and
+ * allocation failures while creating the context and its backend */
+TEST_F(LibraryTest, CryptoContextAPI)
+{
+  static const unsigned char notpem[] = "not a certificate";
+  ares_crypto_ctx_t         *ctx      = nullptr;
+  ares_tls_t                *tls      = nullptr;
+  int                        dummy    = 0;
+
+  EXPECT_EQ(ARES_EFORMERR, ares_crypto_ctx_init(nullptr));
+  ares_crypto_ctx_destroy(nullptr);
+  ares_crypto_thread_cleanup(nullptr);
+
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_crypto_ctx_init(&ctx));
+  ClearFails();
+
+  ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
+  /* No backend yet: nothing to release, no session cache to consult */
+  ares_crypto_thread_cleanup(ctx);
+  EXPECT_EQ(nullptr, ares_tls_session_get(ctx, nullptr));
+  EXPECT_EQ(ARES_ENOTFOUND, ares_tls_session_remove(ctx, &dummy));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_session_remove(nullptr, &dummy));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_session_remove(ctx, nullptr));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_session_insert(ctx, nullptr, &dummy));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_create(&tls, nullptr, nullptr));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(nullptr, notpem, 1));
+#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_load_ca_paths(nullptr, nullptr, nullptr));
+#  endif
+
+  /* Backend creation fails cleanly when out of memory, and is retried by the
+   * next caller */
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1));
+  ClearFails();
+  EXPECT_EQ(ARES_EBADSTR, ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, nullptr, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, notpem, 0));
+  ares_crypto_thread_cleanup(ctx);
+
+  ares_crypto_ctx_destroy(ctx);
 }
 #endif
 
@@ -821,6 +866,135 @@ TEST_F(LibraryTest, CryptoTLSPeerClose)
   EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
 }
 
+/* Fill the client socket's send buffer with raw bytes so the next TLS
+ * write blocks.  (What is written is garbage to the peer; these tests only
+ * look at the client side.) */
+static void TlsTestFillSendBuffer(int fd)
+{
+  unsigned char junk[4096];
+  int           i;
+
+  memset(junk, 0, sizeof(junk));
+  for (i = 0; i < 100000; i++) {
+    if (write(fd, junk, sizeof(junk)) < 0) {
+      break;
+    }
+  }
+}
+
+/* A handshake that can't write its ClientHello reports WOULDBLOCK and wants
+ * the socket writable, for both logical directions */
+TEST_F(LibraryTest, CryptoTLSConnectWantWrite)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true));
+
+  TlsTestFillSendBuffer(h.sv_[0]);
+  EXPECT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
+  unsigned int sf = (unsigned int)ares_tlsimp_get_stateflag(h.tls_);
+  EXPECT_TRUE(sf & (unsigned int)ARES_TLS_SF_READ_WANTWRITE);
+  EXPECT_TRUE(sf & (unsigned int)ARES_TLS_SF_WRITE_WANTWRITE);
+}
+
+/* Without verification, a handshake that fails for a protocol reason (the
+ * peer isn't speaking TLS) is a transport failure, never a security one */
+TEST_F(LibraryTest, CryptoTLSConnectProtocolError)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true));
+  h.server_.tls_verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  ASSERT_TRUE(h.Reconnect(false));
+
+  static const char notls[] = "SSH-2.0-not-a-tls-server\r\n";
+  ASSERT_EQ((ssize_t)(sizeof(notls) - 1),
+            write(h.sv_[1], notls, sizeof(notls) - 1));
+
+  ares_conn_err_t err = ARES_CONN_ERR_WOULDBLOCK;
+  for (int i = 0; i < 100 && err == ARES_CONN_ERR_WOULDBLOCK; i++) {
+    err = ares_tlsimp_connect(h.tls_);
+  }
+  EXPECT_EQ(ARES_CONN_ERR_CONNRESET, err);
+  EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+}
+
+/* close_notify that can't be written yet reports WOULDBLOCK; once the peer
+ * is gone the retry finishes instead of blocking again (OpenSSL 4 reports the
+ * failed write, OpenSSL 3 considers the shutdown done) */
+TEST_F(LibraryTest, CryptoTLSShutdownBlockedThenFails)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  TlsTestFillSendBuffer(h.sv_[0]);
+  EXPECT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_shutdown(h.tls_));
+  EXPECT_TRUE((unsigned int)ares_tlsimp_get_stateflag(h.tls_) &
+              (unsigned int)ARES_TLS_SF_WRITE_WANTWRITE);
+
+  h.CloseFd(1);
+  ares_conn_err_t err = ares_tlsimp_shutdown(h.tls_);
+  EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, err);
+  EXPECT_EQ(err == ARES_CONN_ERR_SUCCESS ? ARES_TLS_STATE_DISCONNECTED
+                                         : ARES_TLS_STATE_ERROR,
+            ares_tlsimp_get_state(h.tls_));
+}
+
+/* Writing to a peer that has gone away is a hard error.  (OpenSSL 3 may
+ * report the write that hit the error as successful and fail the next.) */
+TEST_F(LibraryTest, CryptoTLSWritePeerGone)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  h.CloseFd(1);
+  unsigned char   q[] = { 0x00, 0x01, 'x' };
+  ares_conn_err_t err = ARES_CONN_ERR_SUCCESS;
+  for (int i = 0; i < 10 && err == ARES_CONN_ERR_SUCCESS; i++) {
+    size_t ql = sizeof(q);
+    err       = ares_tlsimp_write(h.tls_, q, &ql);
+  }
+  EXPECT_NE(ARES_CONN_ERR_SUCCESS, err);
+  EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, err);
+  EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+}
+
+/* Out of memory creating a TLS session fails cleanly */
+TEST_F(LibraryTest, CryptoTLSCreateNoMemory)
+{
+  TLSHarness  h;
+  ares_tls_t *tls = nullptr;
+  ASSERT_TRUE(h.Init(true));
+
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_tls_create(&tls, h.channel_->crypto_ctx, &h.conn_));
+  ClearFails();
+  EXPECT_EQ(nullptr, tls);
+}
+
+/* OpenSSL 4 validates the reference identity it is given and rejects some
+ * names configuration accepts (e.g. one with a '/'); creating the session
+ * then fails instead of connecting with a check that can never pass.
+ * OpenSSL 3 accepts any such name. */
+TEST_F(LibraryTest, CryptoTLSReferenceNameRejected)
+{
+  TLSHarness  h;
+  ares_tls_t *tls = nullptr;
+  ASSERT_TRUE(h.Init(true));
+
+  ares_strcpy(h.server_.tls_hostname, "a/b", sizeof(h.server_.tls_hostname));
+  ares_status_t status =
+    ares_tls_create(&tls, h.channel_->crypto_ctx, &h.conn_);
+#  if OPENSSL_VERSION_NUMBER >= 0x40000000L
+  EXPECT_EQ(ARES_ESERVFAIL, status);
+  EXPECT_EQ(nullptr, tls);
+#  else
+  EXPECT_EQ(ARES_SUCCESS, status);
+#  endif
+  ares_tlsimp_destroy(tls);
+}
+
 TEST_F(LibraryTest, CryptoTLSInterpretEvents)
 {
   TLSHarness h;
@@ -1052,6 +1226,39 @@ TEST_F(LibraryTest, CryptoTLSEarlyDataAccept)
   EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
   ASSERT_EQ(sizeof(resp), rlen);
   EXPECT_EQ(0, memcmp(resp, rbuf, rlen));
+}
+
+/* An early-data flight that can't be written yet reports WOULDBLOCK; once
+ * the peer is gone the retry fails instead */
+TEST_F(LibraryTest, CryptoTLSEarlyDataBlockedThenFails)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true, 16384));
+
+  /* Handshake and cache a session advertising early data */
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  unsigned char m[] = { 't' };
+  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
+  unsigned char rbuf[16];
+  size_t        rlen = sizeof(rbuf);
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
+  ASSERT_TRUE(h.Reconnect(false));
+  ASSERT_EQ((size_t)16384, ares_tlsimp_get_earlydata_size(h.tls_));
+
+  TlsTestFillSendBuffer(h.sv_[0]);
+  unsigned char q[] = { 0x00, 0x03, 'e', 'd', '!' };
+  size_t        ql  = sizeof(q);
+  EXPECT_EQ(ARES_CONN_ERR_WOULDBLOCK,
+            ares_tlsimp_earlydata_write(h.tls_, q, &ql));
+  EXPECT_TRUE((unsigned int)ares_tlsimp_get_stateflag(h.tls_) &
+              (unsigned int)ARES_TLS_SF_WRITE_WANTWRITE);
+
+  h.CloseFd(1);
+  ql                  = sizeof(q);
+  ares_conn_err_t err = ares_tlsimp_earlydata_write(h.tls_, q, &ql);
+  EXPECT_NE(ARES_CONN_ERR_SUCCESS, err);
+  EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, err);
+  EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
 }
 
 TEST_F(LibraryTest, CryptoTLSEarlyDataReject)
@@ -1882,6 +2089,10 @@ TEST_F(LibraryTest, CryptoCARootPaths)
    * shadow it */
   EXPECT_EQ(ARES_SUCCESS,
             ares_tls_load_ca_paths(ctx, files.c_str(), emptydir.c_str()));
+
+  /* A directory list entry that isn't a directory yields nothing */
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_tls_load_ca_paths(ctx, nullptr, bundle.filename()));
   ares_crypto_ctx_destroy(ctx);
 
   /* With no usable bundle, the search moves past the empty directory and

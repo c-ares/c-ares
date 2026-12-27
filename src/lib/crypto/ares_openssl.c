@@ -177,10 +177,12 @@ static ares_array_t *ares_ossl_split_paths(const char *paths)
   if (buf == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
+  /* LCOV_EXCL_START: OutOfMemory */
   if (ares_buf_split_str_array(buf, (const unsigned char *)":", 1,
                                ARES_BUF_SPLIT_TRIM, 0, &arr) != ARES_SUCCESS) {
-    arr = NULL; /* LCOV_EXCL_LINE: OutOfMemory */
+    arr = NULL;
   }
+  /* LCOV_EXCL_STOP */
   ares_buf_destroy(buf);
   return arr;
 }
@@ -199,7 +201,7 @@ static ares_status_t ares_ossl_load_ca_paths(X509_STORE   *store,
   ares_bool_t   loaded = ARES_FALSE;
 
   if (store == NULL) {
-    return ARES_EFORMERR;
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   /* Bundle files first: an empty, unhashed or differently-hashed directory
@@ -228,7 +230,7 @@ ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
                                         const char *files, const char *dirs)
 {
   if (ctx == NULL) {
-    return ARES_EFORMERR;
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   return ares_ossl_load_ca_paths(SSL_CTX_get_cert_store(ctx->sslctx), ctx->ctx,
                                  files, dirs);
@@ -248,12 +250,12 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   (void)libctx;
 
   if (ctx == NULL) {
-    return ARES_EFORMERR;
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   ret = SecTrustCopyAnchorCertificates(&anchors);
   if (ret != 0) {
-    return ARES_ESERVFAIL;
+    return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
   store = SSL_CTX_get_cert_store(ctx);
@@ -267,7 +269,7 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 
     dref = SecCertificateCopyData(cr);
     if (dref == NULL) {
-      continue;
+      continue; /* LCOV_EXCL_LINE: UntestablePath */
     }
 
     /* DER-encoded
@@ -278,7 +280,7 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
     x509 = d2i_X509(NULL, &data, CFDataGetLength(dref));
     CFRelease(dref);
     if (x509 == NULL) {
-      continue;
+      continue; /* LCOV_EXCL_LINE: UntestablePath */
     }
 
     if (X509_STORE_add_cert(store, x509)) {
@@ -290,7 +292,7 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   CFRelease(anchors);
 
   if (!count) {
-    return ARES_ENOTFOUND;
+    return ARES_ENOTFOUND; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
   return ARES_SUCCESS;
@@ -485,7 +487,7 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
 {
   if (ctx == NULL || ctx->ctx == NULL) {
-    return;
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   /* OpenSSL keeps per-thread state tied to a (non-default) OSSL_LIB_CTX that
    * is not released automatically on thread exit; the thread must release it
@@ -506,7 +508,7 @@ static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
    * ares_ossl_bio_create() inits the data to NULL, so guard against a future
    * ordering change rather than dereferencing NULL. */
   if (tls == NULL) {
-    return 0;
+    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   tls->last_io_error = ares_conn_read_raw(tls->conn, buf, len, readbytes);
@@ -536,7 +538,7 @@ static int ares_ossl_bio_write_ex(BIO *b, const char *buf, size_t len,
   *written = 0;
 
   if (tls == NULL) {
-    return 0; /* see ares_ossl_bio_read_ex */
+    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   tls->last_io_error = ares_conn_write_raw(tls->conn, buf, len, written);
@@ -554,30 +556,19 @@ static int ares_ossl_bio_write_ex(BIO *b, const char *buf, size_t len,
 
 static long ares_ossl_bio_ctrl(BIO *b, int cmd, long num, void *ptr)
 {
+  (void)b;
+  (void)num;
   (void)ptr;
+  /* Only what OpenSSL's TLS layer sends to its transport BIO.  Anything else
+   * (e.g. BIO_get_close(), which only an application holding the BIO would
+   * use) is reported as unsupported. */
   switch (cmd) {
-    case BIO_CTRL_GET_CLOSE:
-      return (long)BIO_get_shutdown(b);
-    case BIO_CTRL_SET_CLOSE:
-      BIO_set_shutdown(b, (int)num);
-      return 1;
     case BIO_CTRL_DUP:
     case BIO_CTRL_FLUSH:
       /* Required internally by OpenSSL, no-op though */
       return 1;
   }
   return 0;
-}
-
-static int ares_ossl_bio_puts(BIO *b, const char *str)
-{
-  size_t written;
-  int    rv;
-  rv = ares_ossl_bio_write_ex(b, str, ares_strlen(str), &written);
-  if (rv == 0) {
-    return -1;
-  }
-  return (int)written;
 }
 
 static int ares_ossl_bio_create(BIO *b)
@@ -591,7 +582,7 @@ static int ares_ossl_bio_create(BIO *b)
 static int ares_ossl_bio_destroy(BIO *b)
 {
   if (b == NULL) {
-    return 0;
+    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   BIO_set_data(b, NULL);
@@ -622,7 +613,6 @@ static BIO_METHOD *ares_ossl_create_bio_method(void)
 
   BIO_meth_set_write_ex(bio_method, ares_ossl_bio_write_ex);
   BIO_meth_set_read_ex(bio_method, ares_ossl_bio_read_ex);
-  BIO_meth_set_puts(bio_method, ares_ossl_bio_puts);
   BIO_meth_set_ctrl(bio_method, ares_ossl_bio_ctrl);
   BIO_meth_set_create(bio_method, ares_ossl_bio_create);
   BIO_meth_set_destroy(bio_method, ares_ossl_bio_destroy);
@@ -635,12 +625,12 @@ static int ares_ossl_sslsess_new_cb(SSL *ssl, SSL_SESSION *sess)
   ares_tls_t *tls = SSL_get_app_data(ssl);
 
   if (tls == NULL || tls->conn == NULL) {
-    return 0;
+    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   if (ares_tls_session_insert(tls->ctx->parent, tls->conn, sess) !=
       ARES_SUCCESS) {
-    return 0;
+    return 0; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   return 1;
@@ -651,7 +641,7 @@ static void ares_ossl_sslsess_remove_cb(SSL_CTX *ctx, SSL_SESSION *sess)
   ares_cryptoimp_ctx_t *crypto_ctx = SSL_CTX_get_app_data(ctx);
 
   if (crypto_ctx == NULL) {
-    return;
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   ares_tls_session_remove(crypto_ctx->parent, sess);
@@ -664,8 +654,7 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   *ctx = ares_malloc_zero(sizeof(**ctx));
   if (*ctx == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    return ARES_ENOMEM;
   }
 
   (*ctx)->parent = parent;
@@ -689,21 +678,21 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
    * (NULL) library context. */
   (*ctx)->ctx = OSSL_LIB_CTX_new();
   if ((*ctx)->ctx == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
   /* Load default provider */
   (*ctx)->default_provider = OSSL_PROVIDER_load((*ctx)->ctx, "default");
   if ((*ctx)->default_provider == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Create SSL Client CTX */
   (*ctx)->sslctx = SSL_CTX_new_ex((*ctx)->ctx, NULL, TLS_client_method());
   if ((*ctx)->sslctx == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Load system trust anchors into the client ctx.  Failure is NOT fatal:
@@ -748,18 +737,20 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   (*ctx)->bio_method = ares_ossl_create_bio_method();
   if ((*ctx)->bio_method == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   status = ARES_SUCCESS;
 
 done:
+  /* LCOV_EXCL_START: OutOfMemory */
   if (status != ARES_SUCCESS) {
     ares_cryptoimp_ctx_destroy(*ctx);
     *ctx = NULL;
     ERR_clear_error();
   }
+  /* LCOV_EXCL_STOP */
   return status;
 }
 
@@ -787,7 +778,7 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   SSL_SESSION  *sess   = NULL;
 
   if (tls == NULL || conn == NULL || crypto_ctx == NULL) {
-    return ARES_EFORMERR;
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   state = ares_malloc_zero(sizeof(*state));
@@ -802,14 +793,14 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
 
   state->ssl = SSL_new(crypto_ctx->sslctx);
   if (state->ssl == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   bio = BIO_new(crypto_ctx->bio_method);
   if (bio == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   BIO_set_data(bio, state);
@@ -897,7 +888,7 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   if (tls == NULL || (tls->state != ARES_TLS_STATE_INIT &&
                       tls->state != ARES_TLS_STATE_EARLYDATA &&
                       tls->state != ARES_TLS_STATE_CONNECT)) {
-    return ARES_CONN_ERR_INVALID;
+    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   tls->state  = ARES_TLS_STATE_CONNECT;
@@ -967,7 +958,7 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
 
   if (tls == NULL || (tls->state != ARES_TLS_STATE_ESTABLISHED &&
                       tls->state != ARES_TLS_STATE_SHUTDOWN)) {
-    return ARES_CONN_ERR_INVALID;
+    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   tls->state  = ARES_TLS_STATE_SHUTDOWN;
@@ -1008,7 +999,7 @@ ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
 
   if (tls == NULL || (tls->state != ARES_TLS_STATE_INIT &&
                       tls->state != ARES_TLS_STATE_EARLYDATA)) {
-    return ARES_CONN_ERR_INVALID;
+    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   if (tls->earlydata_sent_len + *buf_len >
@@ -1052,7 +1043,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
   int err;
 
   if (tls == NULL || tls->state != ARES_TLS_STATE_ESTABLISHED) {
-    return ARES_CONN_ERR_INVALID;
+    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_WRITE);
@@ -1093,7 +1084,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
   int err;
 
   if (tls == NULL || tls->state != ARES_TLS_STATE_ESTABLISHED) {
-    return ARES_CONN_ERR_INVALID;
+    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
@@ -1132,7 +1123,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)
 {
   if (tls == NULL || tls->ssl == NULL) {
-    return ARES_FALSE;
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   /* SSL_has_pending() is true when OpenSSL holds buffered decrypted data or
    * a complete-but-unprocessed record with nothing left in the socket: the
@@ -1146,7 +1137,7 @@ ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)
 ares_bool_t ares_tlsimp_earlydata_accepted(ares_tls_t *tls)
 {
   if (tls == NULL || tls->ssl == NULL) {
-    return ARES_FALSE;
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   return SSL_get_early_data_status(tls->ssl) == SSL_EARLY_DATA_ACCEPTED
            ? ARES_TRUE
@@ -1159,7 +1150,7 @@ size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls)
 
   if (tls == NULL || (tls->state != ARES_TLS_STATE_INIT &&
                       tls->state != ARES_TLS_STATE_EARLYDATA)) {
-    return 0;
+    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   sess = SSL_get0_session(tls->ssl);
@@ -1175,7 +1166,7 @@ ares_tls_state_t ares_tlsimp_get_state(ares_tls_t *tls)
   if (tls == NULL) {
     /* Fail safe (and match the no-crypto stub): a caller must not treat a
      * missing session as INIT and try to drive a connect on it. */
-    return ARES_TLS_STATE_ERROR;
+    return ARES_TLS_STATE_ERROR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   return tls->state;
 }
@@ -1183,7 +1174,7 @@ ares_tls_state_t ares_tlsimp_get_state(ares_tls_t *tls)
 ares_tls_stateflag_t ares_tlsimp_get_stateflag(ares_tls_t *tls)
 {
   if (tls == NULL) {
-    return 0;
+    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   return tls->flags;
 }
@@ -1192,7 +1183,7 @@ void ares_tlsimp_session_free(void *arg)
 {
   SSL_SESSION *sess = arg;
   if (sess == NULL) {
-    return;
+    return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   SSL_SESSION_free(sess);
 }

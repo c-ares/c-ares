@@ -141,7 +141,7 @@ static char *ares_tls_session_key(ares_conn_t *conn)
 
   buf = ares_buf_create();
   if (buf == NULL) {
-    return NULL;
+    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Format:  verify;hostname@[ip]:port -- the hostname component is the
@@ -152,54 +152,55 @@ static char *ares_tls_session_key(ares_conn_t *conn)
   status =
     ares_buf_append_num_dec(buf, (size_t)ares_tls_effective_verify(conn), 0);
   if (status != ARES_SUCCESS) {
-    goto done;
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
   status = ares_buf_append_byte(buf, ';');
   if (status != ARES_SUCCESS) {
-    goto done;
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   if (ares_strlen(conn->server->tls_hostname) > 0) {
     status = ares_buf_append_str(buf, conn->server->tls_hostname);
     if (status != ARES_SUCCESS) {
-      goto done;
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
   status = ares_buf_append_str(buf, "@[");
   if (status != ARES_SUCCESS) {
-    goto done;
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   if (ares_inet_ntop(conn->server->addr.family, &conn->server->addr.addr, addr,
                      sizeof(addr)) == NULL) {
-    /* Never return a partial/ambiguous key */
-    status = ARES_EBADSTR;
-    goto done;
+    /* Never return a partial/ambiguous key.  Can't happen: the address is
+     * always a valid AF_INET or AF_INET6 address */
+    status = ARES_EBADSTR; /* LCOV_EXCL_LINE: DefensiveCoding */
+    goto done;             /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   status = ares_buf_append_str(buf, addr);
   if (status != ARES_SUCCESS) {
-    goto done;
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   status = ares_buf_append_str(buf, "]:");
   if (status != ARES_SUCCESS) {
-    goto done;
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Port */
   status = ares_buf_append_num_dec(buf, conn->server->tcp_port, 0);
   if (status != ARES_SUCCESS) {
-    goto done;
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
 done:
   if (status != ARES_SUCCESS) {
     /* A partial key must never be returned: it could alias another
      * server's sessions */
-    ares_buf_destroy(buf);
-    return NULL;
+    ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
+    return NULL;           /* LCOV_EXCL_LINE: OutOfMemory */
   }
   return ares_buf_finish_str(buf, NULL);
 }
@@ -245,17 +246,18 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
   }
 
   if (!ares_htable_strvp_insert(crypto_ctx->sess_fwd, key, sess)) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
   fwd_inserted = ARES_TRUE;
 
   if (!ares_htable_vpstr_insert(crypto_ctx->sess_rev, sess, key)) {
-    status = ARES_ENOMEM;
-    goto done;
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
 done:
+  /* LCOV_EXCL_START: OutOfMemory */
   if (status != ARES_SUCCESS) {
     /* Only unwind our own forward insert: if it failed, the bucket still
      * holds a prior session whose value destructor must run (claiming it
@@ -265,6 +267,7 @@ done:
     }
     ares_htable_vpstr_remove(crypto_ctx->sess_rev, sess);
   }
+  /* LCOV_EXCL_STOP */
   ares_free(key);
   return status;
 }
@@ -311,7 +314,7 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 
   status = ares_crypto_ctx_ensure_backend(crypto_ctx);
   if (status != ARES_SUCCESS) {
-    return status;
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   return ares_tlsimp_create(tls, crypto_ctx->imp_ctx, conn);
@@ -331,7 +334,7 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
    * backend (and its certificate store) exists */
   status = ares_crypto_ctx_ensure_backend(crypto_ctx);
   if (status != ARES_SUCCESS) {
-    return status;
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   return ares_tlsimp_set_cadata(crypto_ctx->imp_ctx, pem, len);
@@ -345,7 +348,7 @@ ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
 
   status = ares_crypto_ctx_ensure_backend(crypto_ctx);
   if (status != ARES_SUCCESS) {
-    return status;
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   return ares_tlsimp_load_ca_paths(crypto_ctx->imp_ctx, files, dirs);
@@ -363,7 +366,7 @@ void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn)
 
   key = ares_tls_session_key(conn);
   if (key == NULL) {
-    return NULL;
+    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   sess = ares_htable_strvp_get_direct(crypto_ctx->sess_fwd, key);
