@@ -197,6 +197,67 @@ TEST_F(MockDoTServerTest, Query)
   EXPECT_EQ("{'dot.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+/* The channel's send function before DoTFailEstablishedSendto() replaced it
+ * (the default one, which ignores its user data) */
+static decltype(ares_socket_functions_ex::asendto) dot_orig_asendto = nullptr;
+
+/* Send function that fails every write on a DoT connection once its handshake
+ * has completed, so the handshake itself succeeds but the query can't be
+ * sent. */
+static ares_ssize_t DoTFailEstablishedSendto(ares_socket_t s, const void *buf,
+                                             size_t len, int flags,
+                                             const struct sockaddr *addr,
+                                             ares_socklen_t         addr_len,
+                                             void                  *user_data)
+{
+  const ares_channel_t *channel = (const ares_channel_t *)user_data;
+  const ares_conn_t    *conn    = ares_conn_from_fd(channel, s);
+
+  if (conn != NULL && conn->tls != NULL &&
+      ares_tlsimp_get_state(conn->tls) == ARES_TLS_STATE_ESTABLISHED) {
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAECONNRESET);
+#  else
+    errno = ECONNRESET;
+#  endif
+    return -1;
+  }
+  return dot_orig_asendto(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* The handshake succeeds but writing the query queued behind it fails: the
+ * connection must fail right away and the query with it, rather than the
+ * query being taken as sent and waiting out its timeout. */
+TEST_F(MockDoTServerTest, QueuedQueryWriteFails)
+{
+  if (!HasBackend()) {
+    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
+  }
+  const unsigned int kTimeoutMs = 5000;
+  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname, kTimeoutMs));
+
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_orig_asendto                      = funcs.asendto;
+  funcs.asendto                         = DoTFailEstablishedSendto;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, channel_));
+
+  EXPECT_CALL(*server_, OnRequest("dot.example.com", T_A)).Times(0);
+
+  HostResult result;
+  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
+                     &result);
+  auto start = std::chrono::steady_clock::now();
+  Process();
+  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+  EXPECT_TRUE(result.done_);
+  EXPECT_NE(ARES_SUCCESS, result.status_);
+  EXPECT_LT(elapsed_ms, kTimeoutMs);
+  EXPECT_LT(0, server_->TLSFullHandshakes() + server_->TLSResumedHandshakes());
+}
+
 /* Strict verification against an untrusted server cert must fail the query,
  * not fall back to plaintext or hang. */
 TEST_F(MockDoTServerTest, VerifyFailStrict)

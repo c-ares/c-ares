@@ -1447,6 +1447,60 @@ TEST_F(LibraryTest, CryptoTLSGracefulClose)
   EXPECT_EQ(ARES_TLS_STATE_DISCONNECTED, ares_tlsimp_get_state(h.tls_));
 }
 
+/* Connection-layer I/O on a TLS session that has ended reports the end
+ * instead of driving the handshake again */
+TEST_F(LibraryTest, CryptoTLSConnIOAfterClose)
+{
+  unsigned char buf[16];
+  size_t        n = 0;
+  ares_buf_t   *out;
+
+  memset(buf, 0, sizeof(buf));
+  out = ares_buf_create();
+  ASSERT_NE(nullptr, out);
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_append(out, buf, 4));
+
+  /* Clean close: DISCONNECTED */
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    SSL_shutdown(h.sssl_);
+    n = sizeof(buf);
+    EXPECT_EQ(ARES_CONN_ERR_CONNCLOSED, h.ClientRead(buf, &n));
+    EXPECT_EQ(ARES_CONN_ERR_CONNCLOSED,
+              ares_conn_read(&h.conn_, buf, sizeof(buf), &n));
+    EXPECT_EQ(ARES_CONN_ERR_CONNCLOSED,
+              ares_conn_write(&h.conn_, out, ares_buf_len(out), &n));
+  }
+
+  /* Shutdown that can't complete yet: SHUTDOWN */
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    TlsTestFillSendBuffer(h.sv_[0]);
+    EXPECT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_shutdown(h.tls_));
+    EXPECT_EQ(ARES_CONN_ERR_CONNCLOSED,
+              ares_conn_read(&h.conn_, buf, sizeof(buf), &n));
+  }
+
+  /* Abrupt close: ERROR */
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    h.CloseFd(1);
+    n = sizeof(buf);
+    EXPECT_NE(ARES_CONN_ERR_SUCCESS, h.ClientRead(buf, &n));
+    ASSERT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+    EXPECT_EQ(ARES_CONN_ERR_CONNRESET,
+              ares_conn_read(&h.conn_, buf, sizeof(buf), &n));
+  }
+
+  ares_buf_destroy(out);
+}
+
 /* A server closing an idle connection with close_notify must not cost the
  * client its cached session: the connection is torn down from the
  * DISCONNECTED state (no ares_tlsimp_shutdown()), and an SSL freed without
