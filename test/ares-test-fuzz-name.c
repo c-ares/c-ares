@@ -104,7 +104,9 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
      * dns+tls:// parameters) must be accepted again */
     char *out = ares_get_servers_csv(channel);
     if (out != NULL) {
-      ares_set_servers_csv(channel, out);
+      if (ares_set_servers_csv(channel, out) != ARES_SUCCESS) {
+        abort();
+      }
       ares_free_string(out);
     }
   }
