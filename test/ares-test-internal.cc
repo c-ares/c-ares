@@ -43,8 +43,10 @@
 #ifdef HAVE_SYS_IOCTL_H
 #  include <sys/ioctl.h>
 #endif
-#ifdef __linux__
+#ifndef _WIN32
 #  include <sys/resource.h>
+#endif
+#ifdef __linux__
 #  include <sys/select.h>
 #endif
 extern "C" {
@@ -3476,6 +3478,117 @@ TEST_F(LibraryTest, TimevalDiffEqualUsec)
   EXPECT_EQ(0, diff.sec);
   EXPECT_EQ(500000u, diff.usec);
 }
+
+#  ifdef CARES_THREADS
+TEST_F(LibraryTest, EventThreadInitAllocFail)
+{
+  static const struct {
+    ares_evsys_t evsys;
+    const char  *name;
+  } backends[] = {
+    { ARES_EVSYS_DEFAULT, "default" },
+#    ifdef HAVE_POLL
+    { ARES_EVSYS_POLL,    "poll"    },
+#    endif
+#    ifdef HAVE_PIPE
+    { ARES_EVSYS_SELECT,  "select"  },
+#    endif
+  };
+
+  for (const auto &backend : backends) {
+    ares_channel_t *channel = nullptr;
+    ares_status_t   status  = ARES_ENOMEM;
+    int             i;
+
+    SCOPED_TRACE(backend.name);
+    ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+    channel->evsys = backend.evsys;
+
+    /* Fail every allocation made while the event thread starts, one at a time,
+     * until none is left to fail.  Each failure must be reported and must not
+     * leave anything behind in the channel. */
+    for (i = 1; i <= 64 && status != ARES_SUCCESS; i++) {
+      SCOPED_TRACE(i);
+
+      /* A thread that did start needs the channel lock before its first wait,
+       * so it can't use up the failure meant for the initialization. */
+      ares_channel_lock(channel);
+      SetAllocFail(i);
+      status = ares_event_thread_init(channel);
+      ClearFails();
+      ares_channel_unlock(channel);
+
+      if (status != ARES_SUCCESS) {
+        EXPECT_EQ(nullptr, channel->sock_state_cb_data);
+        EXPECT_EQ(nullptr, channel->notify_pending_write_cb_data);
+        EXPECT_EQ(nullptr, channel->query_enqueue_cb_data);
+      } else {
+        ares_event_thread_t *e =
+          static_cast<ares_event_thread_t *>(channel->sock_state_cb_data);
+        size_t registered;
+
+        ares_thread_mutex_lock(e->mutex);
+        registered = ares_htable_asvp_num_keys(e->ev_sock_handles) +
+                     ares_htable_vpvp_num_keys(e->ev_cust_handles);
+        ares_thread_mutex_unlock(e->mutex);
+
+        /* Stop here if the wake handle isn't registered, as destroying the
+         * event thread could then wait forever. */
+        ASSERT_EQ(1u, registered);
+      }
+    }
+    ASSERT_EQ(ARES_SUCCESS, status);
+
+    ares_event_thread_destroy(channel);
+    ares_destroy(channel);
+  }
+}
+#  endif
+
+#  if defined(HAVE_PIPE) && defined(CARES_THREADS) && !defined(_WIN32)
+TEST_F(LibraryTest, EventThreadSelectWakePipeRefused)
+{
+  /* ares_event_select.c defines FD_SETSIZE as 4096 before the system headers.
+   * Some systems honor that and some don't, so go above both. */
+  const int           limit   = 4096;
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+  struct rlimit       rlim;
+  std::vector<int>    fds;
+  int                 fd;
+  int                 status;
+
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &rlim));
+  if (rlim.rlim_cur < (rlim_t)limit + 16) {
+    rlim.rlim_cur = (rlim_t)limit + 16;
+    if (setrlimit(RLIMIT_NOFILE, &rlim) != 0) {
+      GTEST_SKIP() << "cannot raise RLIMIT_NOFILE above " << limit;
+    }
+  }
+
+  /* Take every descriptor below the limit so the wake pipe lands above it.
+   * select() can't watch it there, so the event thread must refuse to start. */
+  do {
+    fd = open("/dev/null", O_RDONLY);
+    if (fd >= 0) {
+      fds.push_back(fd);
+    }
+  } while (fd >= 0 && fd < limit);
+
+  memset(&opts, 0, sizeof(opts));
+  opts.evsys = ARES_EVSYS_SELECT;
+  status     = ares_init_options(&channel, &opts, ARES_OPT_EVENT_THREAD);
+  for (int used : fds) {
+    close(used);
+  }
+
+  EXPECT_GE(fd, limit);
+  EXPECT_NE(ARES_SUCCESS, status);
+  if (status == ARES_SUCCESS) {
+    ares_destroy(channel);
+  }
+}
+#  endif
 
 #  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
     !defined(_WIN32)
