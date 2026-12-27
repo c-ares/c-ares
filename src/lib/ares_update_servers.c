@@ -250,9 +250,7 @@ static ares_bool_t ares_server_blacklisted(const struct ares_addr *addr)
  * carry a value and comparing against the total catches both. */
 static ares_status_t ares_uri_tls_query_keys_check(const ares_uri_t *uri)
 {
-  size_t num   = 0;
   size_t known = 0;
-  char **keys;
 
   if (ares_uri_get_query_key(uri, "hostname") != NULL) {
     known++;
@@ -265,13 +263,7 @@ static ares_status_t ares_uri_tls_query_keys_check(const ares_uri_t *uri)
     known++;
   }
 
-  keys = ares_uri_get_query_keys(uri, &num);
-  if (keys == NULL && known > 0) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-  ares_free_array(keys, num, ares_free);
-
-  return num == known ? ARES_SUCCESS : ARES_EBADSTR;
+  return ares_uri_num_query_keys(uri) == known ? ARES_SUCCESS : ARES_EBADSTR;
 }
 
 static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,

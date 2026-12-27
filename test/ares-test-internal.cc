@@ -1165,6 +1165,23 @@ TEST_F(LibraryTest, URIQueryPlusRoundTrip)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URINumQueryKeys)
+{
+  ares_uri_t *uri = nullptr;
+
+  EXPECT_EQ((size_t)0, ares_uri_num_query_keys(NULL));
+
+  ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, "dns://1.2.3.4"));
+  EXPECT_EQ((size_t)0, ares_uri_num_query_keys(uri));
+  ares_uri_destroy(uri);
+
+  /* Keys without a value are counted too */
+  uri = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, "dns://1.2.3.4?a=1&b&c=3"));
+  EXPECT_EQ((size_t)3, ares_uri_num_query_keys(uri));
+  ares_uri_destroy(uri);
+}
+
 TEST_F(LibraryTest, URI) {
   struct {
     ares_bool_t success;
