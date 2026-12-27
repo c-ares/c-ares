@@ -435,8 +435,9 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
    * Note: any resolver settings that ares_sysconfig_pase_parse() already wrote
    * (timeout_ms, tries, rotate, usevc, lookups, domains) remain set and will
    * blend with whatever ares_init_sysconfig_files() reads; the files parser
-   * frees-before-set so there is no leak.  This is intentional: API-configured
-   * settings take precedence, and the file fills in any gaps. */
+   * frees-before-set so there is no leak.  This is intentional: whatever the
+   * files set takes precedence, and the IBM i (QtocRtvTCPA) settings only fill
+   * in the gaps. */
   if (ares_llist_len(sysconfig->sconfig) == 0) {
     return ares_init_sysconfig_files(channel, sysconfig, ARES_TRUE);
   }
