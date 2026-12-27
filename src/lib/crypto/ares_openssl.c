@@ -35,8 +35,17 @@
 #  include <openssl/err.h>
 #  include <openssl/x509v3.h> /* X509_CHECK_FLAG_NEVER_CHECK_SUBJECT */
 
+/* The Security framework's trust-anchor enumeration
+ * (SecTrustCopyAnchorCertificates()) only exists on macOS.  The embedded
+ * Apple platforms (iOS, tvOS, watchOS, visionOS, and Mac Catalyst, all of
+ * which set TARGET_OS_IPHONE) don't expose the system anchors to OpenSSL at
+ * all, so they use the generic file/directory search below. */
 #  ifdef __APPLE__
-#    include <Security/Security.h>
+#    include <TargetConditionals.h>
+#    if !TARGET_OS_IPHONE
+#      define ARES_OSSL_APPLE_ANCHORS
+#      include <Security/Security.h>
+#    endif
 #  endif
 #  ifdef _WIN32
 #    include <wincrypt.h>
@@ -237,7 +246,7 @@ ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
 }
 #  endif
 
-#  if defined(__APPLE__)
+#  if defined(ARES_OSSL_APPLE_ANCHORS)
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 {
   CFArrayRef  anchors;

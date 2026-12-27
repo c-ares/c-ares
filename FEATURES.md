@@ -213,6 +213,14 @@ certificates (e.g. `/etc/ssl/certs/ca-certificates.crt`,
 certificate directory (`/etc/ssl/certs`, or the Android system CA
 directories).
 
+On iOS, tvOS, watchOS, visionOS and Mac Catalyst, the OpenSSL backend has no
+access to the system trust anchors: those platforms don't let applications
+enumerate them.  Only certificates found through OpenSSL's defaults (for
+example a bundle the application ships and points `SSL_CERT_FILE` at) are
+trusted, and c-ares has no API yet for supplying CA certificates, so without
+such a bundle `strict` verification always fails and only `opportunistic`
+DoT works there.
+
 TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
 query without an extra round trip, is available **only with the OpenSSL
 backend**; Schannel does not expose a client-side early-data primitive.  A
