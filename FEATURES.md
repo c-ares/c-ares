@@ -218,6 +218,10 @@ query without an extra round trip, is available **only with the OpenSSL
 backend**; Schannel does not expose a client-side early-data primitive.  A
 Schannel connection performs an ordinary 1-RTT handshake instead.
 
+Schannel offers TLS 1.3 only on Windows 10 version 1809, Windows Server 2019
+and later.  On older Windows versions the Schannel backend falls back to TLS
+1.2, still with full certificate verification.
+
 0-RTT early data is subject to replay by an on-path attacker, so it is only
 safe for idempotent requests.  A standard DNS QUERY is idempotent (the same as
 the rationale for [TCP FastOpen](#tcp-fastopen-0-rtt) below), so replay cannot

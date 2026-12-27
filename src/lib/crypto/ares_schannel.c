@@ -270,21 +270,26 @@ static ares_conn_err_t schan_map_error(ares_tls_t *tls, SECURITY_STATUS ss)
  * Context (credential) lifecycle
  * ------------------------------------------------------------------------- */
 
-static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
-{
-  SECURITY_STATUS ss;
-  TimeStamp       expiry;
+/* Flags shared by both credential structures: manual validation so we
+ * control default/strict/opportunistic; no default client cert (mTLS is a
+ * follow-up); strong crypto only. */
+#  define ARES_SCHAN_CRED_FLAGS                                    \
+    (SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | \
+     SCH_USE_STRONG_CRYPTO)
+
 #  ifdef SCH_CREDENTIALS_VERSION
+/* Modern credentials (SCH_CREDENTIALS), the only way to get TLS 1.3 from
+ * Schannel.  Only Windows 10 1809 / Server 2019 and later accept them. */
+static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
+{
   SCH_CREDENTIALS creds;
   TLS_PARAMETERS  tls_params;
+  TimeStamp       expiry;
 
   memset(&creds, 0, sizeof(creds));
   memset(&tls_params, 0, sizeof(tls_params));
   creds.dwVersion = SCH_CREDENTIALS_VERSION;
-  /* Manual validation so we control default/strict/opportunistic; no default
-   * client cert (mTLS is a follow-up); strong crypto only. */
-  creds.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS |
-                  SCH_USE_STRONG_CRYPTO;
+  creds.dwFlags   = ARES_SCHAN_CRED_FLAGS;
   /* Pin a TLS 1.2 minimum (RFC 8310 / BCP 195): SCH_USE_STRONG_CRYPTO only
    * restricts ciphers, not protocol versions, so on a host policy that still
    * enables TLS 1.0/1.1 a DoT connection could otherwise negotiate below 1.2.
@@ -295,21 +300,50 @@ static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
             SP_PROT_TLS1_1_CLIENT);
   creds.cTlsParameters = 1;
   creds.pTlsParameters = &tls_params;
-#  else
-  SCHANNEL_CRED creds;
 
-  memset(&creds, 0, sizeof(creds));
-  creds.dwVersion = SCHANNEL_CRED_VERSION;
-  creds.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS |
-                  SCH_USE_STRONG_CRYPTO;
-  /* Legacy path (no TLS 1.3 support in this SDK): allowlist TLS 1.2 to enforce
-   * the same 1.2 minimum as the modern path above. */
-  creds.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
+                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
+                                   NULL, &ctx->cred, &expiry);
+}
 #  endif
 
-  ss = AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
-                                 SECPKG_CRED_OUTBOUND, NULL, &creds, NULL, NULL,
-                                 &ctx->cred, &expiry);
+/* Legacy credentials (SCHANNEL_CRED), accepted by every supported Windows
+ * version but limited to TLS 1.2 here: allowlist TLS 1.2 to enforce the same
+ * 1.2 minimum as the modern path. */
+static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
+{
+  SCHANNEL_CRED creds;
+  TimeStamp     expiry;
+
+  memset(&creds, 0, sizeof(creds));
+  creds.dwVersion             = SCHANNEL_CRED_VERSION;
+  creds.dwFlags               = ARES_SCHAN_CRED_FLAGS;
+  creds.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+
+  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
+                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
+                                   NULL, &ctx->cred, &expiry);
+}
+
+static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
+{
+  SECURITY_STATUS ss;
+
+#  ifdef SCH_CREDENTIALS_VERSION
+  ss = schan_acquire_cred_modern(ctx);
+  /* The build supports Windows 8 / Server 2012 (_WIN32_WINNT 0x0602), but
+   * Schannel before Windows 10 1809 / Server 2019 rejects SCH_CREDENTIALS.
+   * Fall back to SCHANNEL_CRED there, which still enforces the TLS 1.2 floor
+   * and leaves certificate validation (manual, below) unchanged; only TLS 1.3
+   * (and with it 0-RTT) is lost.  Running out of memory is not a reason to
+   * try again. */
+  if (ss != SEC_E_OK && ss != SEC_E_INSUFFICIENT_MEMORY) {
+    ss = schan_acquire_cred_legacy(ctx);
+  }
+#  else
+  ss = schan_acquire_cred_legacy(ctx);
+#  endif
+
   if (ss != SEC_E_OK) {
     return ss == SEC_E_INSUFFICIENT_MEMORY ? ARES_ENOMEM : ARES_ESERVFAIL;
   }
