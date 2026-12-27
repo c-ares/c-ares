@@ -500,10 +500,12 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
   chainpara.RequestedUsage.Usage.cUsageIdentifier     = 1;
   chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)&usage;
 
-  /* CERT_CHAIN_CACHE_END_CERT caches the end certificate in the engine, so
-   * reconnecting to the same server (and re-validating after a renegotiation
-   * flight) doesn't rebuild its chain from scratch.  Missing intermediates
-   * are still fetched via AIA, as the default engine does. */
+  /* CERT_CHAIN_CACHE_END_CERT caches the end certificate in the engine.  That
+   * only helps the shared default engine, where reconnecting to the same
+   * server (or re-validating after a renegotiation flight) then doesn't
+   * rebuild its chain from scratch; the engine for supplied CAs is created
+   * per verification and freed after it, cache and all.  Missing
+   * intermediates are still fetched via AIA, as the default engine does. */
   if (!CertGetCertificateChain(engine, cert, NULL, cert->hCertStore, &chainpara,
                                CERT_CHAIN_CACHE_END_CERT, NULL, &chain)) {
     goto done;
