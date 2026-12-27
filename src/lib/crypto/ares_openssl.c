@@ -422,13 +422,18 @@ static int ares_ossl_bio_destroy(BIO *b)
 static BIO_METHOD *ares_ossl_create_bio_method(void)
 {
   BIO_METHOD *bio_method;
-  int         idx = BIO_get_new_index();
 
-  if (idx == -1) {
-    return NULL; /* LCOV_EXCL_LINE: BIO type exhaustion */
-  }
-
-  bio_method = BIO_meth_new(idx | BIO_TYPE_SOURCE_SINK, "c-ares tls io glue");
+  /* Deliberately a fixed type rather than one from BIO_get_new_index():
+   * OpenSSL hands out only ~127 dynamic BIO type indices per process and
+   * never returns them, so taking one per channel made every DoT channel
+   * after the first ~127 fail forever.  A process-wide method would need
+   * global state whose lifetime must outlast every channel (and OpenSSL
+   * itself may be unloaded independently of c-ares).  The type is only a
+   * label reported by BIO_method_type()/BIO_find_type(); it does not affect
+   * dispatch, and no OpenSSL code looks for a bare BIO_TYPE_SOURCE_SINK (it
+   * looks for specific types such as BIO_TYPE_DESCRIPTOR, which this is
+   * not). */
+  bio_method = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "c-ares tls io glue");
   if (bio_method == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }

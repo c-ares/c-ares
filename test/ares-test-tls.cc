@@ -136,6 +136,36 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_destroy(channel);
 }
 
+#if defined(CARES_USE_CRYPTO) && !defined(CARES_SYMBOL_HIDING)
+/* Every crypto context with an initialized backend must keep working however
+ * many have been created in the process.  The OpenSSL backend used to take a
+ * dynamic BIO type index per context, and OpenSSL has only ~127 of those per
+ * process and never returns them, so every DoT channel after that failed with
+ * ARES_ENOMEM.  Create more than that, all alive at once. */
+TEST_F(LibraryTest, CryptoManyContexts)
+{
+  static const size_t              kContexts = 130;
+  std::vector<ares_crypto_ctx_t *> ctxs;
+  static const unsigned char       notpem[] = "not a certificate";
+
+  for (size_t i = 0; i < kContexts; i++) {
+    ares_crypto_ctx_t *ctx = nullptr;
+    ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
+    ctxs.push_back(ctx);
+    /* Forces the backend to initialize (the same lazy path the first DoT
+     * connection takes).  The data holds no certificate, so success of the
+     * backend init shows as ARES_EBADSTR rather than ARES_ENOMEM. */
+    EXPECT_EQ(ARES_EBADSTR,
+              ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1))
+      << "context " << i;
+  }
+
+  for (size_t i = 0; i < ctxs.size(); i++) {
+    ares_crypto_ctx_destroy(ctxs[i]);
+  }
+}
+#endif
+
 #ifdef CARES_TEST_TLS_HARNESS
 
 /* Drives the client TLS backend over one end of a socketpair against a
