@@ -362,14 +362,13 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len)
 {
-  /* Custom CA is provided as PEM; convert each certificate to DER and add it
-   * to an in-memory store consulted (as the exclusive trust anchor) during
-   * chain validation. */
-  static const char    begin_marker[] = "-----BEGIN CERTIFICATE-----";
-  static const char    end_marker[]   = "-----END CERTIFICATE-----";
-  size_t               count          = 0;
-  const unsigned char *p;
-  const unsigned char *end;
+  /* Custom CAs are provided as PEM; convert each certificate to DER and add
+   * it to an in-memory store, which certificate verification trusts in
+   * addition to the system roots (see schan_verify_cert()). */
+  static const char begin_marker[] = "-----BEGIN CERTIFICATE-----";
+  static const char end_marker[]   = "-----END CERTIFICATE-----";
+  size_t            count          = 0;
+  ares_buf_t       *buf;
 
   if (ctx == NULL || pem == NULL || len == 0) {
     return ARES_EFORMERR;
@@ -383,43 +382,48 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
     }
   }
 
-  p   = pem;
-  end = p + len;
-  while (p < end) {
-    const unsigned char *b;
-    const unsigned char *e;
-    DWORD                derlen = 0;
+  buf = ares_buf_create_const(pem, len);
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Each block runs from a BEGIN marker through the next END marker; text
+   * outside the blocks (comments, other PEM types) is skipped */
+  while (ares_buf_consume_until_seq(buf, (const unsigned char *)begin_marker,
+                                    sizeof(begin_marker) - 1,
+                                    ARES_TRUE) != SIZE_MAX) {
+    const unsigned char *block;
+    size_t               block_len = 0;
+    DWORD                derlen    = 0;
     unsigned char       *der;
 
-    b = ares_memmem(p, (size_t)(end - p), (const unsigned char *)begin_marker,
-                    sizeof(begin_marker) - 1);
-    if (b == NULL) {
-      break;
+    ares_buf_tag(buf);
+    if (ares_buf_consume(buf, sizeof(begin_marker) - 1) != ARES_SUCCESS ||
+        ares_buf_consume_until_seq(buf, (const unsigned char *)end_marker,
+                                   sizeof(end_marker) - 1,
+                                   ARES_TRUE) == SIZE_MAX ||
+        ares_buf_consume(buf, sizeof(end_marker) - 1) != ARES_SUCCESS) {
+      break; /* Unterminated block: nothing more to decode */
     }
-    e = ares_memmem(b, (size_t)(end - b), (const unsigned char *)end_marker,
-                    sizeof(end_marker) - 1);
-    if (e == NULL) {
-      break;
+
+    block = ares_buf_tag_fetch(buf, &block_len);
+    if (block == NULL || (size_t)((DWORD)block_len) != block_len) {
+      break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
-    e += sizeof(end_marker) - 1;
 
     /* Decode the whole PEM block (header+base64+footer) to DER */
-    if (!CryptStringToBinaryA((LPCSTR)b, (DWORD)(e - b),
+    if (!CryptStringToBinaryA((LPCSTR)block, (DWORD)block_len,
                               CRYPT_STRING_BASE64HEADER, NULL, &derlen, NULL,
-                              NULL)) {
-      p = e;
-      continue;
-    }
-    if (derlen == 0) {
-      /* Degenerate/empty block: nothing to add, don't ares_malloc(0) */
-      p = e;
+                              NULL) ||
+        derlen == 0) {
+      /* Undecodable or empty block (and never ares_malloc(0)) */
       continue;
     }
     der = ares_malloc(derlen);
     if (der == NULL) {
       break; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    if (CryptStringToBinaryA((LPCSTR)b, (DWORD)(e - b),
+    if (CryptStringToBinaryA((LPCSTR)block, (DWORD)block_len,
                              CRYPT_STRING_BASE64HEADER, der, &derlen, NULL,
                              NULL)) {
       if (CertAddEncodedCertificateToStore(
@@ -429,8 +433,8 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
       }
     }
     ares_free(der);
-    p = e;
   }
+  ares_buf_destroy(buf);
 
   if (count == 0) {
     return ARES_EBADSTR;
@@ -442,41 +446,19 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
  * Certificate verification
  * ------------------------------------------------------------------------- */
 
-static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
+/* Build the server certificate's chain with the given chain engine (NULL for
+ * the default engine, which trusts the system roots) and check it against
+ * the SSL policy, including the server name when one is given. */
+static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
+                                      HCERTCHAINENGINE engine, LPWSTR wname)
 {
-  SECURITY_STATUS                  ss;
-  PCCERT_CONTEXT                   cert   = NULL;
-  PCCERT_CHAIN_CONTEXT             chain  = NULL;
-  HCERTCHAINENGINE                 engine = NULL;
+  PCCERT_CHAIN_CONTEXT             chain = NULL;
   CERT_CHAIN_PARA                  chainpara;
   CERT_CHAIN_POLICY_PARA           polpara;
   CERT_CHAIN_POLICY_STATUS         polstatus;
   SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslpara;
-  LPWSTR                           wname = NULL;
-  ares_conn_err_t                  rv    = ARES_CONN_ERR_SECURITY;
   LPCSTR                           usage = szOID_PKIX_KP_SERVER_AUTH;
-
-  ss =
-    QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
-  if (ss != SEC_E_OK || cert == NULL) {
-    return ARES_CONN_ERR_SECURITY;
-  }
-
-  /* When a custom CA was supplied, build chains against it as the exclusive
-   * trust anchor rather than the system store */
-  if (tls->ctx->ca_store != NULL) {
-    CERT_CHAIN_ENGINE_CONFIG cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.cbSize         = sizeof(cfg);
-    cfg.hExclusiveRoot = tls->ctx->ca_store;
-    if (!CertCreateCertificateChainEngine(&cfg, &engine)) {
-      /* Fail closed: falling back to the default (system) chain engine would
-       * validate against all public CAs instead of the configured one. */
-      engine = NULL;
-      rv     = ARES_CONN_ERR_SECURITY;
-      goto done;
-    }
-  }
+  ares_bool_t                      ok    = ARES_FALSE;
 
   memset(&chainpara, 0, sizeof(chainpara));
   chainpara.cbSize                                    = sizeof(chainpara);
@@ -484,29 +466,13 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
   chainpara.RequestedUsage.Usage.cUsageIdentifier     = 1;
   chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)&usage;
 
+  /* CERT_CHAIN_CACHE_END_CERT caches the end certificate in the engine, so
+   * reconnecting to the same server (and re-validating after a renegotiation
+   * flight) doesn't rebuild its chain from scratch.  Missing intermediates
+   * are still fetched via AIA, as the default engine does. */
   if (!CertGetCertificateChain(engine, cert, NULL, cert->hCertStore, &chainpara,
-                               0, NULL, &chain)) {
+                               CERT_CHAIN_CACHE_END_CERT, NULL, &chain)) {
     goto done;
-  }
-
-  if (tls->target_name != NULL && ares_strlen(tls->target_name) > 0) {
-    /* Use CP_UTF8 (locale-independent) rather than CP_ACP: the authentication
-     * name is an ASCII/punycode DNS hostname, so the ANSI code page would only
-     * introduce locale-dependent behavior for non-ASCII input. */
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, tls->target_name, -1, NULL, 0);
-    if (wlen > 0) {
-      wname = ares_malloc_zero_array((size_t)wlen, sizeof(WCHAR));
-      if (wname != NULL) {
-        MultiByteToWideChar(CP_UTF8, 0, tls->target_name, -1, wname, wlen);
-      }
-    }
-    if (wname == NULL) {
-      /* An authentication name was configured but couldn't be converted;
-       * fail closed rather than silently skipping the name check (which a
-       * NULL pwszServerName below would do). */
-      rv = ARES_CONN_ERR_SECURITY;
-      goto done;
-    }
   }
 
   memset(&sslpara, 0, sizeof(sslpara));
@@ -526,18 +492,82 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
     goto done;
   }
 
-  if (polstatus.dwError != 0) {
-    rv = ARES_CONN_ERR_SECURITY;
-    goto done;
-  }
-
-  rv = ARES_CONN_ERR_SUCCESS;
+  ok = (polstatus.dwError == 0) ? ARES_TRUE : ARES_FALSE;
 
 done:
-  ares_free(wname);
   if (chain != NULL) {
     CertFreeCertificateChain(chain);
   }
+  return ok;
+}
+
+static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
+{
+  SECURITY_STATUS  ss;
+  PCCERT_CONTEXT   cert   = NULL;
+  HCERTCHAINENGINE engine = NULL;
+  LPWSTR           wname  = NULL;
+  ares_conn_err_t  rv     = ARES_CONN_ERR_SECURITY;
+
+  ss =
+    QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
+  if (ss != SEC_E_OK || cert == NULL) {
+    return ARES_CONN_ERR_SECURITY;
+  }
+
+  if (tls->target_name != NULL && ares_strlen(tls->target_name) > 0) {
+    /* Use CP_UTF8 (locale-independent) rather than CP_ACP: the authentication
+     * name is an ASCII/punycode DNS hostname, so the ANSI code page would only
+     * introduce locale-dependent behavior for non-ASCII input. */
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, tls->target_name, -1, NULL, 0);
+    if (wlen > 0) {
+      wname = ares_malloc_zero_array((size_t)wlen, sizeof(WCHAR));
+      if (wname != NULL) {
+        MultiByteToWideChar(CP_UTF8, 0, tls->target_name, -1, wname, wlen);
+      }
+    }
+    if (wname == NULL) {
+      /* An authentication name was configured but couldn't be converted;
+       * fail closed rather than silently skipping the name check (which a
+       * NULL pwszServerName would do). */
+      rv = ARES_CONN_ERR_SECURITY;
+      goto done;
+    }
+  }
+
+  /* System roots first, through the default chain engine (which also keeps
+   * Windows' automatic root update working) */
+  if (schan_verify_chain(cert, NULL, wname)) {
+    rv = ARES_CONN_ERR_SUCCESS;
+    goto done;
+  }
+
+  /* Supplied CAs (ares_tlsimp_set_cadata()) are trusted in addition to the
+   * system roots.  A chain engine can't merge both: hExclusiveRoot makes its
+   * store the *only* trust anchors, while rghAdditionalStore only supplies
+   * intermediates, never trust.  So a chain the system roots don't accept
+   * gets a second chance against an engine whose exclusive roots are the
+   * supplied CAs: the certificate is accepted if either trusts it.
+   * https://learn.microsoft.com/windows/win32/api/wincrypt/ns-wincrypt-cert_chain_engine_config
+   */
+  if (tls->ctx->ca_store != NULL) {
+    CERT_CHAIN_ENGINE_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cbSize         = sizeof(cfg);
+    cfg.hExclusiveRoot = tls->ctx->ca_store;
+    if (!CertCreateCertificateChainEngine(&cfg, &engine)) {
+      /* Fail closed */
+      engine = NULL;
+      rv     = ARES_CONN_ERR_SECURITY;
+      goto done;
+    }
+    if (schan_verify_chain(cert, engine, wname)) {
+      rv = ARES_CONN_ERR_SUCCESS;
+    }
+  }
+
+done:
+  ares_free(wname);
   if (engine != NULL) {
     CertFreeCertificateChainEngine(engine);
   }

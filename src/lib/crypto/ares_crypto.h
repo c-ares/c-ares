@@ -105,10 +105,11 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 /* Only built with crypto support: nothing can reach these without a
  * dns+tls:// server, which cannot be configured otherwise. */
 
-/*! Add trusted CA certificate(s) in PEM form to the certificate
- *  verification store, supplementing the system roots loaded at context
- *  initialization.  Used for custom-CA configuration and by the test
- *  suite.
+/*! Add trusted CA certificate(s) in PEM form.  They supplement the system
+ *  roots on every backend -- a server certificate is accepted if it chains to
+ *  either -- they never replace them.  May be called more than once; each call
+ *  adds to the certificates already supplied.  Used for custom-CA
+ *  configuration and by the test suite.
  *
  *  \param[in] crypto_ctx Channel crypto context
  *  \param[in] pem        PEM data containing one or more certificates
