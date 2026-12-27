@@ -297,8 +297,13 @@ TEST_F(LibraryTest, ParseTxtReplyErrors) {
   }
 
   // Negative Length
+  txt = reinterpret_cast<struct ares_txt_reply *>(0x1);
   EXPECT_EQ(ARES_EBADRESP, ares_parse_txt_reply(data.data(), -1, &txt));
+  EXPECT_EQ(nullptr, txt);
+
+  txt_ext = reinterpret_cast<struct ares_txt_ext *>(0x1);
   EXPECT_EQ(ARES_EBADRESP, ares_parse_txt_reply_ext(data.data(), -1, &txt_ext));
+  EXPECT_EQ(nullptr, txt_ext);
 }
 
 TEST_F(LibraryTest, ParseTxtReplyAllocFail) {
