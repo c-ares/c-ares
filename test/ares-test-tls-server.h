@@ -43,6 +43,17 @@ namespace test {
  * mismatched) authentication name. */
 static const char * const kMockDoTHostname = "dot.example.com";
 
+/* Which server certificate the mock DoT server presents.  Everything but
+ * kTlsCertValid is a certificate strict verification must reject even though
+ * it chains to the trusted test CA. */
+enum TlsCertKind {
+  kTlsCertValid,          /* SAN dNSName kMockDoTHostname, currently valid */
+  kTlsCertExpired,        /* notAfter in the past */
+  kTlsCertNotYetValid,    /* notBefore in the future */
+  kTlsCertCNOnly,         /* kMockDoTHostname as subject CN only, no SAN */
+  kTlsCertPartialWildcard /* SAN "*ot.example.com" (partial wildcard) */
+};
+
 /* Server-side TLS termination for the mock DoT server.
  *
  * Driven entirely by in-memory buffers so it fits the single-threaded,
@@ -96,9 +107,10 @@ public:
    * strict verification succeeds. */
   virtual std::string CaPEM() const = 0;
 
-  /* Create a context backed by the compiled-in crypto backend.  Returns
-   * nullptr on failure. */
-  static std::unique_ptr<TlsServerCtx> Create();
+  /* Create a context backed by the compiled-in crypto backend, presenting a
+   * certificate of the given kind.  Returns nullptr on failure, or if the
+   * backend can't generate that kind of certificate. */
+  static std::unique_ptr<TlsServerCtx> Create(TlsCertKind kind = kTlsCertValid);
 };
 
 }  // namespace test

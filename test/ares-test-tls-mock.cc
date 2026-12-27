@@ -79,6 +79,38 @@ public:
     return tls_ctx_ != nullptr;
   }
 
+  /* Present a different server certificate.  Must be called before
+   * BuildChannel().  Returns false if the backend can't generate it. */
+  bool UseCert(TlsCertKind kind)
+  {
+    tls_ctx_ = TlsServerCtx::Create(kind);
+    if (tls_ctx_ == nullptr) {
+      return false;
+    }
+    server_.reset(new testing::NiceMock<MockServer>(AF_INET, mock_port));
+    server_->SetTLSCtx(tls_ctx_);
+    return true;
+  }
+
+  /* Strict verification of a certificate that chains to the trusted CA but
+   * must be rejected: the query must never reach the server and must fail. */
+  void ExpectStrictRejects(TlsCertKind kind)
+  {
+    if (!HasBackend() || !UseCert(kind)) {
+      GTEST_SKIP() << "backend can't generate this certificate";
+    }
+    ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
+
+    EXPECT_CALL(*server_, OnRequest("dot.example.com", T_A)).Times(0);
+
+    HostResult result;
+    ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
+                       &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_NE(ARES_SUCCESS, result.status_);
+  }
+
   /* Build a channel pointed at the mock DoT server.  trust=true injects the
    * server's CA into the client trust store; verify selects the URI
    * verification mode; hostname (optional) sets SNI / the session-cache key. */
@@ -204,6 +236,32 @@ TEST_F(MockDoTServerTest, StrictNameMismatch)
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_NE(ARES_SUCCESS, result.status_);
+}
+
+/* Certificate validity and identity checks beyond chain trust: each of these
+ * leaf certificates is signed by the trusted CA but must not be accepted. */
+TEST_F(MockDoTServerTest, StrictRejectsExpiredCert)
+{
+  ExpectStrictRejects(kTlsCertExpired);
+}
+
+TEST_F(MockDoTServerTest, StrictRejectsNotYetValidCert)
+{
+  ExpectStrictRejects(kTlsCertNotYetValid);
+}
+
+/* The name is only in the subject CN: the reference identity is matched
+ * against SAN dNSName entries only, never the CN (RFC 9525 section 6.3) */
+TEST_F(MockDoTServerTest, StrictRejectsCNOnlyCert)
+{
+  ExpectStrictRejects(kTlsCertCNOnly);
+}
+
+/* "*ot.example.com" is a partial wildcard, which must not match
+ * "dot.example.com" (RFC 9525 section 6.3) */
+TEST_F(MockDoTServerTest, StrictRejectsPartialWildcardCert)
+{
+  ExpectStrictRejects(kTlsCertPartialWildcard);
 }
 
 /* verify=default with an authentication name resolves to strict, so a
