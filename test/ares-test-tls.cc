@@ -805,6 +805,15 @@ public:
   X509           *srv_cert_ = nullptr;
 };
 
+/* The harness must be compiled against the headers of the OpenSSL it links.
+ * A generic include prefix (e.g. /opt/homebrew/include from another
+ * dependency) shadowing the selected OpenSSL's include directory would
+ * silently mix one major version's headers with another's library. */
+TEST_F(LibraryTest, CryptoTLSHeadersMatchLibrary)
+{
+  EXPECT_EQ((unsigned int)OPENSSL_VERSION_MAJOR, OPENSSL_version_major());
+}
+
 TEST_F(LibraryTest, CryptoTLSHandshakeIO)
 {
   TLSHarness h;

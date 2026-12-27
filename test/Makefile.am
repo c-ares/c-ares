@@ -27,8 +27,12 @@ arestest_SOURCES = $(TESTSOURCES) $(TESTHEADERS)
 # Not interested in coverage of test code, but linking the test binary needs the coverage option.
 # The mock DoT server drives a TLS server directly (e.g. OpenSSL), so the test
 # binary needs the crypto backend's include/link flags in --enable-cares-crypto builds.
-arestest_CXXFLAGS = $(AM_CXXFLAGS) $(GMOCK_CFLAGS) $(CARES_CRYPTO_CPPFLAGS)
-arestest_LDADD = $(GMOCK_LIBS) $(top_builddir)/src/lib/libcares.la $(PTHREAD_LIBS) $(CODE_COVERAGE_LIBS) $(CARES_CRYPTO_LIBS)
+# They go ahead of gmock's (and the user's CPPFLAGS): gmock's flags may name a
+# generic prefix (e.g. -I/usr/local/include) holding a different OpenSSL
+# version's headers/libraries than the one configure selected.
+arestest_CPPFLAGS = $(AM_CPPFLAGS) $(CARES_CRYPTO_CPPFLAGS)
+arestest_CXXFLAGS = $(AM_CXXFLAGS) $(GMOCK_CFLAGS)
+arestest_LDADD = $(CARES_CRYPTO_LIBS) $(GMOCK_LIBS) $(top_builddir)/src/lib/libcares.la $(PTHREAD_LIBS) $(CODE_COVERAGE_LIBS)
 
 aresfuzz_SOURCES = $(FUZZSOURCES)
 aresfuzz_LDADD = $(top_builddir)/src/lib/libcares.la $(PTHREAD_LIBS) $(CODE_COVERAGE_LIBS)
