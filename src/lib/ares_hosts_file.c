@@ -664,8 +664,10 @@ static ares_bool_t ares_hosts_expired(const char              *filename,
     return ARES_TRUE;
   }
 
-  /* If filenames are different, its expired */
-  if (!ares_strcaseeq(hf->filename, filename)) {
+  /* If the pathname differs in any way, including case, treat the cache as
+   * expired.  A spurious reparse on a case-insensitive filesystem is
+   * harmless; reusing another file's entries is not. */
+  if (!ares_streq(hf->filename, filename)) {
     return ARES_TRUE;
   }
 

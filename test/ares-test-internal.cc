@@ -801,6 +801,57 @@ TEST_F(LibraryTest, StrdupFailures) {
 }
 
 #ifndef WIN32
+TEST_F(FileChannelTest, GetAddrInfoHostsPathCaseChange)
+{
+  TempFile    hostsfile("1.2.3.4 example.com");
+  std::string variant = hostsfile.filename();
+  size_t      pos     = variant.find_last_of('/');
+
+  if (pos == std::string::npos) {
+    pos = 0;
+  } else {
+    pos++;
+  }
+  ASSERT_LT(pos, variant.size());
+  ASSERT_EQ('a', variant[pos]);
+  variant[pos] = 'A';
+
+  /* This scenario only exists on a case-sensitive filesystem. */
+  if (access(variant.c_str(), F_OK) == 0) {
+    GTEST_SKIP() << "filesystem is case-insensitive";
+  }
+
+  EnvValue                   with_env("CARES_HOSTS", hostsfile.filename());
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_INET;
+  hints.ai_flags                   = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+
+  AddrInfoResult result1 = {};
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result1);
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  {
+    std::stringstream ss;
+    ss << result1.ai_;
+    EXPECT_EQ("{addr=[1.2.3.4]}", ss.str());
+  }
+
+  /* Point CARES_HOSTS at a case variant that does not exist.  It is a
+   * different pathname, so the cached entry must not be reused. */
+  setenv("CARES_HOSTS", variant.c_str(), 1);
+  AddrInfoResult result2 = {};
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result2);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  /* The variant doesn't exist, so the lookup falls through to DNS, which this
+   * channel can't reach; it must not be answered from the cached file. */
+  EXPECT_NE(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(nullptr, result2.ai_.get());
+}
+
 TEST_F(FileChannelTest, GetAddrInfoHostsReplacedWithOlderMtime)
 {
   TempFile                   hostsfile("1.2.3.4 example.com");
