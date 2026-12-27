@@ -43,8 +43,10 @@
 #ifdef HAVE_SYS_IOCTL_H
 #  include <sys/ioctl.h>
 #endif
-#ifdef __linux__
+#ifndef _WIN32
 #  include <sys/resource.h>
+#endif
+#ifdef __linux__
 #  include <sys/select.h>
 #endif
 extern "C" {
@@ -3420,6 +3422,51 @@ TEST_F(LibraryTest, EventThreadInitAllocFail)
     ASSERT_EQ(ARES_SUCCESS, status);
 
     ares_event_thread_destroy(channel);
+    ares_destroy(channel);
+  }
+}
+#  endif
+
+#  if defined(HAVE_PIPE) && defined(CARES_THREADS) && !defined(_WIN32)
+TEST_F(LibraryTest, EventThreadSelectWakePipeRefused)
+{
+  /* ares_event_select.c defines FD_SETSIZE as 4096 before the system headers.
+   * Some systems honor that and some don't, so go above both. */
+  const int           limit   = 4096;
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+  struct rlimit       rlim;
+  std::vector<int>    fds;
+  int                 fd;
+  int                 status;
+
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &rlim));
+  if (rlim.rlim_cur < (rlim_t)limit + 16) {
+    rlim.rlim_cur = (rlim_t)limit + 16;
+    if (setrlimit(RLIMIT_NOFILE, &rlim) != 0) {
+      GTEST_SKIP() << "cannot raise RLIMIT_NOFILE above " << limit;
+    }
+  }
+
+  /* Take every descriptor below the limit so the wake pipe lands above it.
+   * select() can't watch it there, so the event thread must refuse to start. */
+  do {
+    fd = open("/dev/null", O_RDONLY);
+    if (fd >= 0) {
+      fds.push_back(fd);
+    }
+  } while (fd >= 0 && fd < limit);
+
+  memset(&opts, 0, sizeof(opts));
+  opts.evsys = ARES_EVSYS_SELECT;
+  status     = ares_init_options(&channel, &opts, ARES_OPT_EVENT_THREAD);
+  for (int used : fds) {
+    close(used);
+  }
+
+  EXPECT_GE(fd, limit);
+  EXPECT_NE(ARES_SUCCESS, status);
+  if (status == ARES_SUCCESS) {
     ares_destroy(channel);
   }
 }
