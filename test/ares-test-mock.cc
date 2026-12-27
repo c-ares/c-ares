@@ -3769,6 +3769,64 @@ TEST_P(MockChannelTest, GetNameInfoMockPTRAndFallback)
 #endif
     EXPECT_EQ("53", result.service_);
   }
+
+  /* PTR reply with NOERROR and answers but no usable PTR (CNAME only) falls
+   * back to the numeric address when no name is required. */
+  {
+    const char *ptr_name = "1.2.0.192.in-addr.arpa";
+    DNSPacket   reply;
+    reply.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(ptr_name, T_PTR))
+      .add_answer(new DNSCnameRR(ptr_name, 60, "other.example"));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("192.0.2.1", result.node_);
+    EXPECT_EQ("53", result.service_);
+  }
+
+  /* The same reply with ARES_NI_NAMEREQD reports the host as not found. */
+  {
+    const char *ptr_name = "1.2.0.192.in-addr.arpa";
+    DNSPacket   reply;
+    reply.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(ptr_name, T_PTR))
+      .add_answer(new DNSARR(ptr_name, 60, { 10, 11, 12, 13 }));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV | ARES_NI_NAMEREQD,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+    EXPECT_EQ("", result.node_);
+  }
 }
 
 TEST_P(MockChannelTest, CancelImmediateGetHostByAddr) {
