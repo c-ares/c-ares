@@ -740,6 +740,15 @@ typedef struct {
   char              tls_hostname[256];
 } ares_sconfig_t;
 
+/*! Append a copy of a server configuration entry to a list.  Entries that
+ *  can't be used (a blacklisted address, or a link-local address without a
+ *  usable interface) are silently skipped.
+ *
+ *  \param[in]     channel Initialized ares channel
+ *  \param[in,out] sconfig List to append to; created when *sconfig is NULL
+ *  \param[in]     s       Server configuration entry to copy
+ *  \return ARES_SUCCESS (also when the entry is skipped), or ARES_ENOMEM
+ */
 ares_status_t ares_sconfig_append(const ares_channel_t *channel,
                                   ares_llist_t        **sconfig,
                                   const ares_sconfig_t *s);

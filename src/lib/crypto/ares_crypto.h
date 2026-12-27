@@ -60,17 +60,29 @@ typedef struct ares_crypto_ctx ares_crypto_ctx_t;
 
 
 /*! Initialize the channel-level crypto context (backend init is deferred to
- *  first TLS use).  \param[out] ctx Returned context.  \return ARES_SUCCESS
- *  or an ares_status_t error. */
+ *  first TLS use).
+ *
+ *  \param[out] ctx Returned context
+ *  \return ARES_SUCCESS, or ARES_ENOMEM / ARES_EFORMERR on failure
+ */
 ares_status_t ares_crypto_ctx_init(ares_crypto_ctx_t **ctx);
-/*! Destroy a crypto context created by ares_crypto_ctx_init(). */
+
+/*! Destroy a crypto context created by ares_crypto_ctx_init(), along with its
+ *  session cache and backend.  Every TLS session object created from it must
+ *  already be destroyed.
+ *
+ *  \param[in] ctx Context to destroy, may be NULL
+ */
 void ares_crypto_ctx_destroy(ares_crypto_ctx_t *ctx);
 
 /*! Release any thread-local crypto state the calling thread accumulated for
  *  this context (e.g. OpenSSL per-thread data tied to a private library
  *  context).  Must be called on a thread before that thread exits while the
  *  context is still alive; a no-op if the backend has no per-thread state or
- *  is not yet initialized.  c-ares calls this on its event thread. */
+ *  is not yet initialized.  c-ares calls this on its event thread.
+ *
+ *  \param[in] ctx Channel crypto context, may be NULL
+ */
 void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx);
 
 struct ares_tls;
@@ -109,14 +121,34 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
                                   const unsigned char *pem, size_t len);
 
 /*! Cache a resumable TLS session for a connection, keyed by the connection's
- *  server identity (address/port + auth name + verify mode).  Takes ownership
- *  of \p sess. */
+ *  server identity (address/port + auth name + verify mode), replacing any
+ *  session already cached for it.
+ *
+ *  \param[in] crypto_ctx Channel crypto context
+ *  \param[in] conn       Connection the session was negotiated on
+ *  \param[in] sess       Backend session object; ownership is taken only on
+ *                        success
+ *  \return ARES_SUCCESS, ARES_ENOMEM, or ARES_EFORMERR on bad arguments
+ */
 ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
                                       ares_conn_t *conn, void *sess);
-/*! Remove a cached session (releasing the cache's reference on it). */
+
+/*! Remove a cached session, releasing the cache's reference on it.
+ *
+ *  \param[in] crypto_ctx Channel crypto context
+ *  \param[in] sess       Backend session object
+ *  \return ARES_SUCCESS, ARES_ENOTFOUND if it is not cached, or
+ *          ARES_EFORMERR on bad arguments
+ */
 ares_status_t ares_tls_session_remove(ares_crypto_ctx_t *crypto_ctx,
                                       void              *sess);
-/*! Look up a cached resumable session for a connection, or NULL if none. */
+
+/*! Look up the cached resumable session for a connection's server identity.
+ *
+ *  \param[in] crypto_ctx Channel crypto context
+ *  \param[in] conn       Connection about to be established
+ *  \return the session (still owned by the cache), or NULL if none
+ */
 void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn);
 #endif /* CARES_USE_CRYPTO */
 
@@ -153,81 +185,175 @@ struct ares_cryptoimp_ctx;
 typedef struct ares_cryptoimp_ctx ares_cryptoimp_ctx_t;
 
 /*! Initialize the backend crypto context (SSL_CTX / credential handle, trust
- *  anchors).  \param[out] ctx Returned context; \param[in] parent Owning
- *  channel crypto context.  \return ARES_SUCCESS or an error. */
+ *  anchors).
+ *
+ *  \param[out] ctx    Returned context
+ *  \param[in]  parent Owning channel crypto context
+ *  \return ARES_SUCCESS, or an ares_status_t error (ARES_ENOMEM, ...)
+ */
 ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
                                       ares_crypto_ctx_t     *parent);
-/*! Destroy a backend crypto context. */
+
+/*! Destroy a backend crypto context.
+ *
+ *  \param[in] ctx Context to destroy, may be NULL
+ */
 void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx);
+
 /*! Release backend thread-local state for the calling thread (see
- *  ares_crypto_thread_cleanup()); a no-op for backends with none. */
+ *  ares_crypto_thread_cleanup()); a no-op for backends with none.
+ *
+ *  \param[in] ctx Backend crypto context, may be NULL
+ */
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
+
 #ifdef CARES_USE_CRYPTO
-/*! Add trusted CA certificate(s) in PEM form to the backend trust store.
- *  Not needed (and not provided) without crypto support.
- *  \return ARES_SUCCESS if at least one was added, else an error. */
+/*! Add trusted CA certificate(s) in PEM form to the backend trust store, in
+ *  addition to the system roots.  Not needed (and not provided) without
+ *  crypto support.
+ *
+ *  \param[in] ctx Backend crypto context
+ *  \param[in] pem PEM data containing one or more certificates
+ *  \param[in] len Length of pem data in bytes
+ *  \return ARES_SUCCESS if at least one was added, ARES_EBADSTR if none could
+ *          be parsed, otherwise an ares_status_t error
+ */
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len);
 #endif
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 /*! OpenSSL backend implementation of ares_tls_load_ca_paths().
+ *
  *  \param[in] ctx   Backend crypto context
  *  \param[in] files ':' separated list of PEM bundle files (or NULL)
  *  \param[in] dirs  ':' separated list of certificate directories (or NULL)
  *  \return ARES_SUCCESS if at least one certificate was loaded,
- *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error */
+ *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error
+ */
 ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
                                         const char *files, const char *dirs);
 #endif
 
-
-/*! Create a backend TLS session object for a connection. */
+/*! Create a backend TLS session object for a connection, configured for the
+ *  connection's server (SNI, verification mode, cached session).
+ *
+ *  \param[out] tls        Returned TLS session object
+ *  \param[in]  crypto_ctx Backend crypto context
+ *  \param[in]  conn       Connection the session operates on
+ *  \return ARES_SUCCESS, or an ares_status_t error (ARES_ENOMEM, ...)
+ */
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
                                  ares_conn_t          *conn);
-/*! Current TLS state of the session (see ares_tls_state_t). */
+
+/*! Current TLS state of the session.
+ *
+ *  \param[in] tls TLS session object
+ *  \return the state (see ares_tls_state_t); ARES_TLS_STATE_ERROR if \p tls
+ *          is NULL
+ */
 ares_tls_state_t ares_tlsimp_get_state(ares_tls_t *tls);
-/*! Current want-read/want-write state flags for event remapping. */
+
+/*! Current want-read/want-write state flags, for event remapping.
+ *
+ *  \param[in] tls TLS session object
+ *  \return bitmask of ares_tls_stateflag_t, 0 if \p tls is NULL
+ */
 ares_tls_stateflag_t ares_tlsimp_get_stateflag(ares_tls_t *tls);
-/*! Maximum TLS 1.3 early-data (0-RTT) the resumed session accepts, or 0 if
- *  none (so the connection layer skips early data). */
+
+/*! Maximum TLS 1.3 early data (0-RTT) the resumed session accepts.
+ *
+ *  \param[in] tls TLS session object
+ *  \return the budget in bytes, or 0 if early data is not possible (so the
+ *          connection layer skips it)
+ */
 size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls);
 
 /*! Whether the early data sent with ares_tlsimp_earlydata_write() was
  *  accepted by the server.  Only meaningful once the connection has
  *  reached the established state; on rejection the caller must re-send
- *  the data through the normal write path. */
+ *  the data through the normal write path.
+ *
+ *  \param[in] tls TLS session object
+ *  \return ARES_TRUE if accepted, ARES_FALSE otherwise
+ */
 ares_bool_t ares_tlsimp_earlydata_accepted(ares_tls_t *tls);
 
 /*! Whether decrypted data or complete TLS records are buffered inside the
  *  TLS backend, readable without the socket becoming readable again.  When
  *  ARES_TRUE the caller must keep reading instead of waiting on socket
- *  events. */
+ *  events.
+ *
+ *  \param[in] tls TLS session object
+ *  \return ARES_TRUE if data is pending, ARES_FALSE otherwise
+ */
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls);
-/*! Destroy a backend TLS session object. */
+
+/*! Destroy a backend TLS session object.
+ *
+ *  \param[in] tls TLS session object, may be NULL
+ */
 void ares_tlsimp_destroy(ares_tls_t *tls);
-/*! Write TLS 1.3 early data (0-RTT) during the handshake.  \param[in,out]
- *  buf_len in: bytes offered; out: bytes consumed.  \return connection error
- *  (WOULDBLOCK to retry with the same data). */
+
+/*! Write TLS 1.3 early data (0-RTT) during the handshake.
+ *
+ *  \param[in]     tls     TLS session object
+ *  \param[in]     buf     Data to send
+ *  \param[in,out] buf_len In: bytes offered; out: bytes consumed
+ *  \return ARES_CONN_ERR_SUCCESS, ARES_CONN_ERR_WOULDBLOCK (retry with the
+ *          same data), ARES_CONN_ERR_TOOLARGE if it exceeds the early-data
+ *          budget, or another connection error
+ */
 ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
                                             const unsigned char *buf,
                                             size_t              *buf_len);
-/*! Read decrypted application data.  \param[in,out] buf_len in: capacity;
- *  out: bytes read.  \return connection error (WOULDBLOCK if none ready). */
+
+/*! Read decrypted application data.
+ *
+ *  \param[in]     tls     TLS session object
+ *  \param[out]    buf     Buffer to fill
+ *  \param[in,out] buf_len In: capacity; out: bytes read
+ *  \return ARES_CONN_ERR_SUCCESS, ARES_CONN_ERR_WOULDBLOCK if nothing is
+ *          ready, ARES_CONN_ERR_CONNCLOSED on a clean close, or another
+ *          connection error
+ */
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len);
-/*! Encrypt and write application data.  \param[in,out] buf_len in: bytes
- *  offered; out: bytes consumed.  \return connection error. */
+
+/*! Encrypt and write application data.
+ *
+ *  \param[in]     tls     TLS session object
+ *  \param[in]     buf     Data to send
+ *  \param[in,out] buf_len In: bytes offered; out: bytes consumed
+ *  \return ARES_CONN_ERR_SUCCESS, ARES_CONN_ERR_WOULDBLOCK (retry with the
+ *          same data), or another connection error
+ */
 ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
                                   size_t *buf_len);
-/*! Begin/continue a graceful TLS shutdown (close-notify). */
+
+/*! Begin or continue a graceful TLS shutdown (close_notify).
+ *
+ *  \param[in] tls TLS session object
+ *  \return ARES_CONN_ERR_SUCCESS once sent, ARES_CONN_ERR_WOULDBLOCK while in
+ *          progress, or another connection error
+ */
 ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls);
-/*! Drive the TLS handshake toward established. \return ARES_CONN_ERR_SUCCESS
- *  once established, WOULDBLOCK while in progress, else an error. */
+
+/*! Drive the TLS handshake toward established.
+ *
+ *  \param[in] tls TLS session object
+ *  \return ARES_CONN_ERR_SUCCESS once established, ARES_CONN_ERR_WOULDBLOCK
+ *          while in progress, ARES_CONN_ERR_SECURITY on a certificate
+ *          verification failure, or another connection error
+ */
 ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls);
+
 #ifdef CARES_USE_CRYPTO
 /*! Release a cached session object (value destructor for the session cache).
- *  Not needed (and not provided) without crypto support. */
+ *  Not needed (and not provided) without crypto support.
+ *
+ *  \param[in] arg Backend session object, may be NULL
+ */
 void ares_tlsimp_session_free(void *arg);
 #endif
 

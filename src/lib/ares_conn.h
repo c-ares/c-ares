@@ -266,17 +266,42 @@ ares_status_t ares_conn_flush(ares_conn_t *conn);
 ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
                                size_t *read_bytes);
 
-/*! Raw socket read/write, bypassing any TLS layering on the connection.
- *  These are what the TLS backend's I/O bridge calls; everything else uses
- *  ares_conn_read()/ares_conn_write() which route through TLS when
- *  applicable. */
+/*! Read from a connection's socket, bypassing any TLS layering.  This is
+ *  what the TLS backend's I/O bridge calls; everything else uses
+ *  ares_conn_read(), which routes through TLS when applicable.
+ *
+ *  \param[in]  conn       Connection to read from
+ *  \param[out] data       Buffer to fill
+ *  \param[in]  len        Size of \p data
+ *  \param[out] read_bytes Number of bytes read
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ *          (ARES_CONN_ERR_WOULDBLOCK if nothing is ready)
+ */
 ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
                                    size_t *read_bytes);
+
+/*! Write to a connection's socket, bypassing any TLS layering.  This is what
+ *  the TLS backend's I/O bridge calls; everything else uses
+ *  ares_conn_write(), which routes through TLS when applicable.
+ *
+ *  \param[in]  conn    Connection to write to
+ *  \param[in]  data    Data to write
+ *  \param[in]  len     Length of \p data
+ *  \param[out] written Number of bytes written
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ *          (ARES_CONN_ERR_WOULDBLOCK if the socket buffer is full)
+ */
 ares_conn_err_t ares_conn_write_raw(ares_conn_t *conn, const void *data,
                                     size_t len, size_t *written);
-/*! Whether the TLS backend holds buffered decrypted data / complete records
+
+/*! Whether the TLS backend holds buffered decrypted data or complete records
  *  that won't refire a socket read event; the read loop must keep reading
- *  while true.  Returns ARES_FALSE for non-TLS connections. */
+ *  while this is true.
+ *
+ *  \param[in] conn Connection to check
+ *  \return ARES_TRUE if data is pending, ARES_FALSE otherwise (always for a
+ *          non-TLS connection)
+ */
 ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn);
 
 /*! Translate the socket events reported for a connection into the logical
