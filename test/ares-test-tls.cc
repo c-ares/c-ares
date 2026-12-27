@@ -156,7 +156,7 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_free_string(csv4);
 #else
   /* Without crypto support, TLS server configuration is rejected up front */
-  EXPECT_NE(ARES_SUCCESS, ares_set_servers_csv(channel, "dns+tls://1.2.3.4"));
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_servers_csv(channel, "dns+tls://1.2.3.4"));
 #endif
 
   ares_destroy(channel);
