@@ -252,7 +252,9 @@ will be passed as the
 .I data
 argument.  The channel lock is held during this callback, if in a multithreaded
 application, care must be taken to ensure lock order is correct to be able to
-handle this and avoid deadlocks.
+handle this and avoid deadlocks.  The callback must not call
+\fIares_destroy(3)\fP on the channel; doing so is not supported.  Destroy the
+channel only after the callback has returned.
 
 Cannot be used with \fBARES_OPT_EVENT_THREAD\fP.
 .TP 18

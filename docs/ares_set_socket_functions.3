@@ -344,10 +344,13 @@ creating, connecting, writing to, reading from or closing a socket.  They
 must only perform the requested socket operation and must not call any c-ares
 function on the same channel; for example they must not enqueue or cancel
 queries, process socket events, change the server configuration, or destroy
-the channel.  Doing so is not supported.  Work of that kind belongs in a query
-callback, the server state callback set by
-\fIares_set_server_state_callback(3)\fP, or the socket state callback
+the channel.  Doing so is not supported.  Work of that kind, other than
+destroying the channel, belongs in a query callback, the server state callback
+set by \fIares_set_server_state_callback(3)\fP, or the socket state callback
 (\fBARES_OPT_SOCK_STATE_CB\fP) described in \fIares_init_options(3)\fP.
+\fBares_destroy(3)\fP must not be called from within any c-ares callback or
+socket function; destroy the channel only after the callback or function has
+returned, for example from the application's own event loop.
 Functions may be called on a different channel.
 
 .SH AVAILABILITY
