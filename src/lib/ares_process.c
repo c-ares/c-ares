@@ -209,6 +209,12 @@ static void server_increment_failures(ares_server_t *server,
   ares_timeval_add(&next_retry_time, channel->server_retry_delay);
   server->next_retry_time = next_retry_time;
 
+  /* If this was a probe, it failed.  end_query() isn't told the server if the
+   * query has no connection, as when a reply missing its DNS Cookie is retried
+   * over TCP and connecting fails.  A failure of another query also gets here,
+   * next_retry_time then still delays the next probe. */
+  server->probe_pending = ARES_FALSE;
+
   ares_slist_node_reinsert(node);
 
   invoke_server_state_cb(server, ARES_FALSE,
@@ -436,6 +442,13 @@ void ares_process(ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
 
   for (i = 0; i < num_sockets; i++) {
     ares_bool_t had_read = ARES_FALSE;
+#ifndef USE_WINSOCK
+    /* Never set by ares_fds(), and FD_ISSET() would read past the end of
+     * the caller's fd_set. */
+    if (socketlist[i] >= (ares_socket_t)FD_SETSIZE) {
+      continue;
+    }
+#endif
     if (read_fds && FD_ISSET(socketlist[i], read_fds)) {
       nevents++;
       events[nevents - 1].fd      = socketlist[i];
@@ -684,9 +697,8 @@ static ares_status_t ares_append_requeue_int(ares_array_t     **requeue,
   return ares_array_insertdata_last(*requeue, &entry);
 }
 
-static ares_status_t ares_append_requeue(ares_array_t **requeue,
-                                         ares_query_t  *query,
-                                         ares_server_t *server)
+ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
+                                  ares_server_t *server)
 {
   return ares_append_requeue_int(requeue, REQUEUE_REQUEUE, query, server, 0,
     NULL);
@@ -864,6 +876,12 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     status = ares_buf_fetch_be16(conn->in_buf, &dns_len);
     if (status != ARES_SUCCESS) {
       ares_buf_tag_rollback(conn->in_buf);
+      /* Drained: no more complete frames are buffered.  This is the normal
+       * end of the loop, not an error, so don't leak the ARES_EBADRESP from
+       * the buffer helpers to the caller: process_read() treats any
+       * non-success status as fatal and would never apply a deferred
+       * connection error reported by read_conn_packets(). */
+      status = ARES_SUCCESS;
       break;
     }
 
@@ -871,6 +889,9 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     status = ares_buf_consume(conn->in_buf, dns_len);
     if (status != ARES_SUCCESS) {
       ares_buf_tag_rollback(conn->in_buf);
+      /* Partial frame: wait for the rest of it to arrive.  Same reasoning
+       * as above, this is not an error. */
+      status = ARES_SUCCESS;
       break;
     }
 
@@ -937,10 +958,11 @@ static ares_status_t process_read(ares_channel_t       *channel,
   }
 
   if (conn_error) {
-    conn = ares_conn_from_fd(channel, read_fd);
-    if (conn != NULL) {
-      handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
-    }
+    /* Apply the deferred error to the connection that reported it, never
+     * re-resolved by descriptor: read_answers() may have run callbacks
+     * that reconfigured the channel and recycled the descriptor number
+     * for a new connection, which must not be failed for this error. */
+    handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
   }
 
   return ARES_SUCCESS;
@@ -1137,10 +1159,12 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* Validate DNS cookie in response. This function may need to requeue the
    * query. */
-  if (ares_cookie_validate(query, rdnsrec, conn, now, requeue)
-      != ARES_SUCCESS) {
+  status = ares_cookie_validate(query, rdnsrec, conn, now, requeue);
+  if (status != ARES_SUCCESS) {
     /* Drop response and return */
-    status = ARES_SUCCESS;
+    if (status != ARES_ENOMEM) {
+      status = ARES_SUCCESS;
+    }
     goto cleanup;
   }
 

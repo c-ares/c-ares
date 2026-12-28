@@ -34,6 +34,8 @@
 #ifndef _WIN32
 #  include <errno.h>
 #  include <fcntl.h>
+#  include <sys/resource.h>
+#  include <unistd.h>
 #endif
 
 #include <sstream>
@@ -293,6 +295,75 @@ TEST_P(MockChannelTest, SockFailCallback) {
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
 }
+
+#ifndef _WIN32
+// Create sockets at a descriptor at or above FD_SETSIZE.  select()-style
+// fd_set handling in ares_fds() must not touch such descriptors.
+static ares_socket_t high_fd_asocket(int af, int type, int protocol,
+                                     void *user_data)
+{
+  ares_socket_t fd = socket(af, type, protocol);
+  if (fd == ARES_SOCKET_BAD) {
+    return ARES_SOCKET_BAD;
+  }
+  int           target = (int)FD_SETSIZE + 3;
+  /* F_DUPFD returns the lowest free descriptor at or above target, so,
+   * unlike dup2(), it never closes a descriptor c-ares already opened
+   * there. */
+  int           moved  = fcntl((int)fd, F_DUPFD, target);
+  if (moved == -1) {
+    close((int)fd);
+    return ARES_SOCKET_BAD;
+  }
+  close((int)fd);
+  return (ares_socket_t)moved;
+}
+
+// ares_fds() must skip connections whose descriptor is at or above
+// FD_SETSIZE rather than FD_SET() past the end of the caller's fd_set.
+TEST_P(MockUDPChannelTest, FdsSkipsFdAboveFdSetsize)
+{
+  /* Raise RLIMIT_NOFILE if needed so dup2() to the target descriptor can
+   * succeed; skip the test if the process is not allowed to have that many
+   * descriptors. */
+  int                 target = (int)FD_SETSIZE + 3;
+  struct rlimit       rlim;
+  if (getrlimit(RLIMIT_NOFILE, &rlim) == 0 &&
+      rlim.rlim_cur < (rlim_t)target + 8) {
+    rlim_t want = (rlim_t)target + 8;
+    if (rlim.rlim_max != RLIM_INFINITY && rlim.rlim_max < want) {
+      want = rlim.rlim_max;
+    }
+    rlim.rlim_cur = want;
+    if (setrlimit(RLIMIT_NOFILE, &rlim) != 0 ||
+        rlim.rlim_cur < (rlim_t)target) {
+      GTEST_SKIP() << "cannot raise RLIMIT_NOFILE above " << target;
+    }
+  }
+
+  ares_socket_functions sock_funcs;
+  memset(&sock_funcs, 0, sizeof(sock_funcs));
+  sock_funcs.asocket = high_fd_asocket;
+  ares_set_socket_functions(channel_, &sock_funcs, NULL);
+
+  HostResult result;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                     &result);
+
+  fd_set readers;
+  fd_set writers;
+  FD_ZERO(&readers);
+  FD_ZERO(&writers);
+  int nfds = ares_fds(channel_, &readers, &writers);
+  EXPECT_EQ(0, nfds);
+
+  /* ares_process() must also ignore the high descriptor: FD_ISSET() on it
+   * would read past the end of these sets. */
+  EXPECT_NO_FATAL_FAILURE(ares_process(channel_, &readers, &writers));
+
+  ares_cancel(channel_);
+}
+#endif /* !_WIN32 */
 
 static int sock_config_cb_count = 0;
 static int SocketConfigureCallback(ares_socket_t fd, int type, void *data) {
@@ -825,6 +896,33 @@ TEST_P(CacheQueriesTest, CacheHitReportsRemainingTtl) {
   // original 100.
   EXPECT_GT(g_qcache_hit_ttl, (unsigned int)0);
   EXPECT_LT(g_qcache_hit_ttl, (unsigned int)100);
+}
+
+// A cached A answer must stop the AAAA query's retries, as a network one does
+TEST_P(CacheQueriesTest, CachedAStopsAAAARetries)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(&server_, &rsp));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_AAAA)).Times(1);
+
+  QueryResult qresult;
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &qresult, nullptr);
+  Process();
+
+  AddrInfoResult             result;
+  struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+  hints.ai_family                  = AF_UNSPEC;
+  ares_getaddrinfo(channel_, "www.example.com.", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
 TEST_P(CacheQueriesTest, CookieDoesNotSplitCacheEntries) {
@@ -3366,6 +3464,17 @@ struct FakeSockData {
   unsigned short     recv_port; /* network order; 0 reports the peer's port */
   bool               recv_no_port; /* report the peer's address with port 0 */
   size_t             recv_calls;
+  bool               recv_refuse_after_answer;
+  bool               recv_tcp_partial_then_close;
+  size_t             recv_tcp_stage;
+  size_t             query_callbacks;
+  bool               cb_reconfigure_twice;
+  size_t             cb_calls;
+  size_t             close_calls;
+  size_t             send_calls;
+  ares_socket_t      closed_fds[8];
+  size_t             n_closed;
+  bool               reuse_closed_fd;
   size_t             bad_fd_calls;
   size_t             sock_state_bad;
   bool               done;
@@ -3381,6 +3490,15 @@ static void FakeSockSetErrno(bool wouldblock)
 #endif
 }
 
+static void FakeSockSetErrnoRefused(void)
+{
+#ifdef USE_WINSOCK
+  WSASetLastError(WSAECONNREFUSED);
+#else
+  errno = ECONNREFUSED;
+#endif
+}
+
 static ares_socket_t FakeSockSocket(int domain, int type, int protocol,
                                     void *user_data)
 {
@@ -3388,12 +3506,32 @@ static ares_socket_t FakeSockSocket(int domain, int type, int protocol,
   (void)domain;
   (void)type;
   (void)protocol;
+  if (d->reuse_closed_fd && d->n_closed > 0) {
+    ares_socket_t fd = d->closed_fds[0];
+    size_t        i;
+    for (i = 1; i < d->n_closed; i++) {
+      if (d->closed_fds[i] < fd) {
+        fd = d->closed_fds[i];
+      }
+    }
+    for (i = 0; i < d->n_closed; i++) {
+      if (d->closed_fds[i] == fd) {
+        d->closed_fds[i] = d->closed_fds[--d->n_closed];
+        break;
+      }
+    }
+    return fd;
+  }
   return d->next_fd++;
 }
 
 static int FakeSockClose(ares_socket_t sock, void *user_data)
 {
   FakeSockData *d = static_cast<FakeSockData *>(user_data);
+  d->close_calls++;
+  if (sock != ARES_SOCKET_BAD && d->n_closed < 8) {
+    d->closed_fds[d->n_closed++] = sock;
+  }
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
   }
@@ -3444,6 +3582,38 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
   }
+  if (d->recv_tcp_partial_then_close) {
+    size_t frame_len;
+    if (d->recv_tcp_stage > 0) {
+      /* The peer has closed: every later read reports end of stream. */
+      return 0;
+    }
+    d->recv_tcp_stage = 1;
+        /* Deliver the first frame in the sent stream (2-byte length prefix plus
+     * the message) as an answer, with the first bytes of the second frame
+     * appended; the rest of the second frame never arrives. */
+    frame_len = 2 + (((size_t)d->query[0] << 8) | (size_t)d->query[1]);
+    if (d->query_len < frame_len + 4 || length < frame_len + 4) {
+      FakeSockSetErrno(true);
+      return -1;
+    }
+    memcpy(buffer, d->query, frame_len + 4);
+    static_cast<unsigned char *>(buffer)[4] |= 0x80; /* QR */
+    if (address != NULL && address_len != NULL &&
+        *address_len >= (ares_socklen_t)sizeof(d->peer)) {
+      memcpy(address, &d->peer, sizeof(d->peer));
+      *address_len = sizeof(d->peer);
+    }
+    return static_cast<ares_ssize_t>(frame_len + 4);
+  }
+  if (d->recv_refuse_after_answer && !d->recv_answer) {
+    /* Answer the first buffered query (recv_answer lets the generic answer
+     * path below run), then report ECONNREFUSED in the same pass.  The
+     * deferred error must be applied after the answer callback runs, not
+     * swallowed by read_answers()'s "drained" status. */
+    FakeSockSetErrnoRefused();
+    return -1;
+  }
   if (d->query_len < 12 || length < d->query_len) {
     FakeSockSetErrno(true);
     return -1;
@@ -3492,10 +3662,17 @@ static ares_ssize_t FakeSockSendto(ares_socket_t sock, const void *buffer,
   (void)flags;
   (void)address;
   (void)address_len;
+  d->send_calls++;
   if (sock == ARES_SOCKET_BAD) {
     d->bad_fd_calls++;
   }
-  if (length <= sizeof(d->query)) {
+  if (d->recv_tcp_partial_then_close) {
+    /* TCP: keep every frame written on the connection, in order. */
+    if (d->query_len + length <= sizeof(d->query)) {
+      memcpy(d->query + d->query_len, buffer, length);
+      d->query_len += length;
+    }
+  } else if (length <= sizeof(d->query)) {
     memcpy(d->query, buffer, length);
     d->query_len = length;
   }
@@ -3552,8 +3729,27 @@ static void FakeSockQueryCallback(void *arg, ares_status_t status,
   FakeSockData *d = static_cast<FakeSockData *>(arg);
   (void)timeouts;
   (void)dnsrec;
+  d->query_callbacks++;
   d->done   = true;
   d->status = static_cast<int>(status);
+}
+
+static void FakeSockReconfigureCallback(void *arg, ares_status_t status,
+                                        size_t                   timeouts,
+                                        const ares_dns_record_t *dnsrec)
+{
+  FakeSockData *d = static_cast<FakeSockData *>(arg);
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+  d->cb_calls++;
+  if (d->cb_reconfigure_twice && d->cb_calls == 1) {
+    /* Move the remaining query twice: the first move tears down the
+     * connection that reported the deferred error, and the second tears
+     * down the connection the first move created. */
+    ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+    ares_set_servers_csv(d->channel, "127.0.0.1:53057");
+  }
 }
 
 static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
@@ -3714,6 +3910,131 @@ TEST_F(LibraryTest, ReconfigureInRecvDropsBufferedAnswer) {
   ares_cancel(chan);
   EXPECT_TRUE(data.done);
   EXPECT_EQ(ARES_ECANCELLED, data.status);
+  ares_destroy(chan);
+}
+
+// A read pass that delivers an answer and then reports ECONNREFUSED on the
+// same connection must apply the deferred error after the answer callback
+// runs: the connection is closed and the other query is resent.  Before the
+// fix, read_answers() returned the buffer helpers' "bad response" status on
+// the normal drained exit and process_read() returned before the deferred
+// error could be applied, leaving the connection open.
+TEST_F(LibraryTest, UDPDeferredErrorAfterAnswerClosesConnection)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  data.recv_refuse_after_answer = true;
+  data.recv_answer              = true;
+
+  ares_query_dnsrec(chan, "one.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ares_query_dnsrec(chan, "two.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ASSERT_EQ((size_t)2, ares_queue_active_queries(chan));
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+
+  // The answer arrived, then the refusal: the connection must be gone and
+  // the remaining query must have been sent again on a new one.
+  EXPECT_GE(data.close_calls, (size_t)1);
+  EXPECT_GE(data.send_calls, (size_t)3);
+
+  ares_cancel(chan);
+  EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  EXPECT_EQ((size_t)0, data.sock_state_bad);
+  ares_destroy(chan);
+}
+
+// A read pass delivers an answer and then reports ECONNREFUSED on the same
+// connection, so the error is deferred until the answer has been delivered.
+// The first query's callback reconfigures the servers twice, tearing down
+// both the connection that reported the deferred error and the connection
+// the first move created; the socket layer hands the surviving connection
+// the original descriptor number.  The deferred error belongs to the first
+// connection and must not be applied to the one now using its descriptor:
+// it stays open, and the remaining query stays in flight on it.
+TEST_F(LibraryTest, DeferredErrorNotAppliedToReusedFd)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+
+  memset(&data, 0, sizeof(data));
+  // No socket-state callback: a torn-down connection's descriptor is closed
+  // inline, so it can be handed to the next connection right away.
+  FakeSockInit(&chan, &data, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING, false);
+  data.reuse_closed_fd          = true;
+  data.recv_answer              = true;
+  data.recv_refuse_after_answer = true;
+  data.cb_reconfigure_twice     = true;
+
+  ares_query_dnsrec(chan, "one.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockReconfigureCallback, &data, NULL);
+  ares_query_dnsrec(chan, "two.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockReconfigureCallback, &data, NULL);
+  ASSERT_EQ((size_t)2, ares_queue_active_queries(chan));
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+
+  // Only the answered query's callback ran; the other query is still in
+  // flight, and only the two torn-down connections were closed.
+  EXPECT_EQ((size_t)1, data.cb_calls);
+  EXPECT_FALSE(data.done);
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+  EXPECT_EQ((size_t)2, data.close_calls);
+
+  ares_cancel(chan);
+  EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  EXPECT_EQ((size_t)0, data.sock_state_bad);
+  ares_destroy(chan);
+}
+
+// A TCP peer sends one complete answer and the first bytes of a second,
+// then closes the connection.  The close reaches process_read() as a
+// deferred connection error with the partial frame still buffered, and
+// read_answers() stops at that partial frame; before the fix its "bad
+// response" status made process_read() return first, the error was
+// dropped, and the second query hung on the dead connection until it
+// timed out.  The connection must be closed once the close is seen.
+TEST_F(LibraryTest, TCPDeferredErrorAfterPartialAnswerClosesConnection)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, ARES_FLAG_USEVC, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  data.recv_tcp_partial_then_close = true;
+
+  ares_query_dnsrec(chan, "one.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ares_query_dnsrec(chan, "two.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ASSERT_EQ((size_t)2, ares_queue_active_queries(chan));
+
+  // Drive the writes: both queries go out on the one TCP connection.
+  ares_process_fd(chan, ARES_SOCKET_BAD, 100);
+  ASSERT_NE((size_t)0, data.query_len);
+
+  // First pass: the complete answer is delivered.  The read did not fill
+  // the buffer, so the close is not seen yet and the connection stays up.
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_EQ((size_t)1, data.query_callbacks);
+  EXPECT_EQ((size_t)0, data.close_calls);
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  // Second pass: the read reports the close, the deferred error is
+  // applied, and the connection is torn down; the query is not completed
+  // with the error but resent on a new connection.
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_GE(data.close_calls, (size_t)1);
+  EXPECT_EQ((size_t)1, data.query_callbacks);
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  ares_cancel(chan);
+  EXPECT_EQ((size_t)0, data.bad_fd_calls);
+  EXPECT_EQ((size_t)0, data.sock_state_bad);
   ares_destroy(chan);
 }
 
@@ -4712,13 +5033,14 @@ TEST_P(MockUDPChannelTest, DNSCookieMissingAfterGood) {
   EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
     .WillOnce(SetReply(&server_, &reply))
     .WillOnce(SetReply(&server_, &reply_nocookie))
+    .WillOnce(SetReply(&server_, &reply_nocookie))
     .WillOnce(SetReply(&server_, &reply_ensurecookie));
 
   /* This test will establish the server supports cookies, then the next reply
-   * will be missing the server cookie and therefore be rejected and timeout, then
-   * an internal retry will occur and the cookie will be present again and it
-   * will be verified a server cookie was actually present that matches the
-   * server cookie. */
+   * will be missing the server cookie and therefore be rejected.  The query is
+   * immediately retried over TCP, where the same reply is accepted.  The query
+   * after that goes over UDP again, and it will be verified a server cookie was
+   * actually present that matches the server cookie. */
   QueryResult result1;
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
   Process();
@@ -4729,18 +5051,67 @@ TEST_P(MockUDPChannelTest, DNSCookieMissingAfterGood) {
   ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result2, NULL);
   Process();
   EXPECT_TRUE(result2.done_);
-  EXPECT_EQ(1, result2.timeouts_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+
+  QueryResult result3;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result3, NULL);
+  Process();
+  EXPECT_TRUE(result3.done_);
+  EXPECT_EQ(ARES_SUCCESS, result3.status_);
+  EXPECT_EQ(0, result3.timeouts_);
+  EXPECT_FALSE(server_.LastRequestTCP());
 
   /* Client cookie should NOT have rotated */
   size_t len1;
   const unsigned char *client_cookie_1 = fetch_client_cookie(result1.dnsrec_.dnsrec_, &len1);
-  size_t len2;
-  const unsigned char *client_cookie_2 = fetch_client_cookie(result2.dnsrec_.dnsrec_, &len2);
+  size_t len3;
+  const unsigned char *client_cookie_3 = fetch_client_cookie(result3.dnsrec_.dnsrec_, &len3);
   EXPECT_EQ(len1, 8);
-  EXPECT_EQ(len1, len2);
-  EXPECT_TRUE(memcmp(client_cookie_1, client_cookie_2, len1) == 0);
+  EXPECT_EQ(len1, len3);
+  EXPECT_TRUE(memcmp(client_cookie_1, client_cookie_3, len1) == 0);
 }
 
+
+TEST_P(MockUDPChannelTest, DNSCookieMissingTCPFails) {
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+  DNSPacket reply_nocookie;
+  reply_nocookie.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, { }, false));
+
+  bool tcp_attempted = false;
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reply))
+    .WillOnce(SetReply(&server_, &reply_nocookie))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() { tcp_attempted = server_.LastRequestTCP(); }),
+                    Disconnect(&server_)))
+    .WillOnce(SetReply(&server_, &reply_nocookie));
+
+  /* Same as DNSCookieMissingAfterGood, but the server drops the connection when
+   * the query is retried over TCP.  The next try must stay on TCP, where the
+   * reply is accepted without a cookie. */
+  QueryResult result1;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
+  Process();
+  EXPECT_TRUE(result1.done_);
+
+  QueryResult result2;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result2, NULL);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+  EXPECT_TRUE(tcp_attempted);
+  EXPECT_TRUE(server_.LastRequestTCP());
+}
 
 TEST_P(MockUDPChannelTest, DNSCookieBadLen) {
   std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -5360,6 +5731,69 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeTimeout) {
   ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback, &result3);
   Process();
   EXPECT_TRUE(result3.done_);
+}
+
+// Refuses the next TCP connection if the bool passed as data is set, clears it
+static int RefuseTCPConfigureCallback(ares_socket_t fd, int type, void *data) {
+  bool *refuse_tcp = reinterpret_cast<bool *>(data);
+  (void)fd;
+  if (type != SOCK_STREAM || !*refuse_tcp) {
+    return 0;
+  }
+  *refuse_tcp = false;
+  return -1;
+}
+
+// Same as ProbeAfterProbeTimeout, but the reply to the probe is missing the DNS
+// Cookie the server is known to support, and connecting to it over TCP fails.
+TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeMissingDNSCookie) {
+  if (GetParam().second) {
+    return; /* DNS Cookies are only used over UDP */
+  }
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  DNSPacket cookiersp;
+  cookiersp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, {2,3,4,5}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+  DNSPacket nocookiersp;
+  nocookiersp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, {2,3,4,5}));
+  unsigned int delay_ms = SERVER_FAILOVER_RETRY_DELAY + (SERVER_FAILOVER_RETRY_DELAY / 10);
+
+  bool refuse_tcp = true;
+  ares_set_socket_configure_callback(channel_, RefuseTCPConfigureCallback, &refuse_tcp);
+
+  // Server #0 supports cookies, then fails as it doesn't return one.  The query
+  // stays on TCP when it moves on to server #1.
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &cookiersp))
+    .WillOnce(SetReply(servers_[0].get(), &nocookiersp));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
+  CheckExample();
+  CheckExample();
+  EXPECT_FALSE(refuse_tcp);
+  EXPECT_TRUE(servers_[1]->LastRequestTCP());
+
+  // Past the retry delay server #0 is probed, which fails the same way
+  refuse_tcp = true;
+  ares_sleep_time(delay_ms);
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &nocookiersp));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
+  CheckExample();
+  EXPECT_FALSE(refuse_tcp);
+
+  // Past the retry delay again, server #0 must be probed again and recover
+  ares_sleep_time(delay_ms);
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &cookiersp));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &nocookiersp));
+  CheckExample();
 }
 
 class ServerRecoveryMultiMockTest

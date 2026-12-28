@@ -8,6 +8,7 @@ on:
       - 'v*'
     tags:
       - 'v*'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.ref }}-build-release-package
@@ -29,10 +30,9 @@ jobs:
     name: "build"
     steps:
       - name: Install packages
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: autoconf automake libtool g++ libgmock-dev pkg-config gdb
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool g++ libgmock-dev pkg-config gdb
       - name: Checkout c-ares
         uses: actions/checkout@v4
       - name: Get Tag version
@@ -46,7 +46,7 @@ jobs:
       - name: "build c-ares tarball"
         run: |
           autoreconf -fi
-          ./configure
+          ./configure --enable-tests
           make dist
       - name: Upload artifact
         uses: actions/upload-artifact@v4
