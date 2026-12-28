@@ -517,22 +517,6 @@ TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {
   EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
-// A message without the QR bit is a query, not an answer, so it is dropped
-TEST_P(MockUDPChannelTest, QueryInsteadOfResponseIgnored) {
-  DNSPacket rsp;
-  rsp.set_aa()
-    .add_question(new DNSQuestion("www.google.com", T_A))
-    .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}));
-  ON_CALL(server_, OnRequest("www.google.com", T_A))
-    .WillByDefault(SetReply(&server_, &rsp));
-
-  HostResult result;
-  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
-}
-
 // UDP only so mock server doesn't get confused by concatenated requests
 TEST_P(MockUDPChannelTest, GetHostByNameParallelLookups) {
   DNSPacket rsp1;
@@ -2124,6 +2108,38 @@ TEST_P(CacheQueriesTest, EmptyRawAnswerCached)
 
   /* The second lookup must come from the cache, not the server. */
   EXPECT_EQ(1, sock_cb_count);
+}
+
+// Our own query reflected back (QR clear, same id and question, no answers)
+// used to be taken as a NODATA answer: the lookup failed with ARES_ENODATA and
+// the empty "answer" was cached, hiding the server's real answer.
+TEST_P(CacheQueriesTest, ReflectedQueryIgnored)
+{
+  DNSPacket reflected;
+  reflected.set_rd().add_question(new DNSQuestion("www.google.com", T_A));
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reflected))
+    .WillOnce(SetReply(&server_, &rsp));
+
+  QueryResult result;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, NULL);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(1, (int)result.timeouts_);
+
+  /* The real answer is what got cached: no further request is made. */
+  HostResult host;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &host);
+  Process();
+  EXPECT_TRUE(host.done_);
+  EXPECT_EQ(ARES_SUCCESS, host.status_);
 }
 
 /* The legacy ares_callback API (ares_query(), ares_search(), ares_send())
