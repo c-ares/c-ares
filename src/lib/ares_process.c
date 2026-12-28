@@ -1123,9 +1123,7 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
   /* If we use EDNS and server answers with FORMERR without an OPT RR, the
    * protocol extension is not understood by the responder. We must retry the
    * query without EDNS enabled. */
-  /* BADVERS shares the extended RCODE value ARES_RCODE_BADSIG. */
-  if (ares_dns_record_get_rcode(rsp) != ARES_RCODE_FORMERR &&
-      ares_dns_record_get_rcode(rsp) != ARES_RCODE_BADSIG) {
+  if (ares_dns_record_get_rcode(rsp) != ARES_RCODE_FORMERR) {
     return ARES_FALSE;
   }
 
@@ -1146,8 +1144,7 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
    * expect them to have also returned an EDNS opt record, but we may remove
    * that check in the future. Lets detect this situation if we're sending
    * option codes */
-  if (ares_dns_record_get_rcode(rsp) != ARES_RCODE_BADSIG &&
-      ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS) == 0) {
+  if (ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS) == 0) {
     /* We didn't send any option codes */
     return ARES_FALSE;
   }
@@ -1356,27 +1353,6 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    */
   if (!(channel->flags & ARES_FLAG_NOCHECKRESP)) {
     ares_dns_rcode_t rcode = ares_dns_record_get_rcode(rdnsrec);
-
-    /* Answer records in an error response are not usable data and must
-     * not be cached or returned to the caller.  An NXDOMAIN response
-     * may still carry the CNAME chain to the nonexistent name, and
-     * its TTL bounds the negative cache entry, so keep CNAMEs. */
-    if (rcode != ARES_RCODE_NOERROR) {
-      size_t i = 0;
-
-      while (i < ares_dns_record_rr_cnt(rdnsrec, ARES_SECTION_ANSWER)) {
-        const ares_dns_rr_t *rr =
-          ares_dns_record_rr_get(rdnsrec, ARES_SECTION_ANSWER, i);
-
-        if (rcode == ARES_RCODE_NXDOMAIN &&
-            ares_dns_rr_get_type(rr) == ARES_REC_TYPE_CNAME) {
-          i++;
-          continue;
-        }
-
-        ares_dns_record_rr_del(rdnsrec, ARES_SECTION_ANSWER, i);
-      }
-    }
     if (rcode == ARES_RCODE_SERVFAIL || rcode == ARES_RCODE_NOTIMP ||
         rcode == ARES_RCODE_REFUSED) {
       switch (rcode) {
