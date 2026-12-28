@@ -242,7 +242,7 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
 
   status = ares_tlsimp_set_cadata(crypto_ctx->imp_ctx, pem, len, &count);
   if (status != ARES_SUCCESS) {
-    return status;
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
   return count == 0 ? ARES_EBADSTR : ARES_SUCCESS;
 }
