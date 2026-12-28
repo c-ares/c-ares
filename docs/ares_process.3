@@ -98,6 +98,9 @@ The \fBares_process(3)\fP function works in the same manner, except it works
 on \fIfd_sets\fP as is used by \fBselect(3)\fP and retrieved by
 \fBares_fds(3)\fP.  This method is deprecated and should not be used in modern
 applications due to known limitations to the \fBselect(3)\fP implementation.
+On non-Windows systems, sockets whose descriptor is at or above
+\fBFD_SETSIZE\fP are ignored by this function, matching the guard in
+\fBares_fds(3)\fP.
 
 .SH AVAILABILITY
 \fBares_process_fds(3)\fP was introduced in c-ares 1.34.0.

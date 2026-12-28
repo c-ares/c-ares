@@ -28,7 +28,7 @@ jobs:
       matrix:
         include:
           - { msystem: CLANG64, env: clang-x86_64, extra_packages: "mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-clang-analyzer" }
-          - { msystem: MINGW64, env: x86_64,       extra_packages: "mingw-w64-x86_64-gcc"                                               }
+          - { msystem: UCRT64,  env: ucrt-x86_64,  extra_packages: "mingw-w64-ucrt-x86_64-gcc"                                          }
     defaults:
       run:
         shell: msys2 {0}

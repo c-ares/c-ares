@@ -22,10 +22,9 @@ jobs:
     name: "Android"
     steps:
       - name: Install packages
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: cmake ninja-build autoconf automake libtool pkg-config
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build autoconf automake libtool pkg-config
       - name: Checkout c-ares
         uses: actions/checkout@v4
       - name: Setup NDK

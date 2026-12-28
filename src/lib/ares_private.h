@@ -140,6 +140,12 @@ W32_FUNC const char *_w32_GetHostsFile(void);
 
 typedef void (*ares_query_enqueue_cb)(void *data);
 
+/* Maximum number of search domains kept from any configuration source; the
+ * rest are ignored.  A lookup whose names are all answered from the query
+ * cache recurses once per search domain, so this bounds the stack depth.
+ * glibc historically allowed only 6 (MAXDNSRCH). */
+#define ARES_MAX_SEARCH_DOMAINS 64
+
 struct ares_query;
 typedef struct ares_query ares_query_t;
 
@@ -366,6 +372,18 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_bool_t              inc_try_count,
                                  ares_dns_record_t       *dnsrec,
                                  ares_array_t           **requeue);
+
+/*! Detach a query from its connection and queue it to be sent again.  Unlike
+ *  ares_requeue_query() this always resends, it is not limited by the number of
+ *  tries or query->no_retries.
+ *
+ *  \param[in,out] requeue Requeue list, created if it doesn't exist
+ *  \param[in]     query   Query to send again
+ *  \param[in]     server  Server to send to, or NULL to select one
+ *  \return ARES_SUCCESS or ARES_ENOMEM
+ */
+ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
+                                  ares_server_t *server);
 
 /*! Count the number of labels (dots+1) in a domain */
 size_t        ares_name_label_cnt(const char *name);
