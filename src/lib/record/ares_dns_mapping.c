@@ -1216,6 +1216,9 @@ ares_status_t ares_dns_query_reply_tostatus(ares_dns_rcode_t rcode,
     case ARES_RCODE_REFUSED:
       status = ARES_EREFUSED;
       break;
+    case ARES_RCODE_YXDOMAIN:
+      status = ARES_ENODATA;
+      break;
     default:
       break;
   }
