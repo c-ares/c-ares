@@ -65,7 +65,6 @@ struct ares_cryptoimp_ctx {
   CredHandle         cred;      /* Client credential handle */
   ares_bool_t        have_cred; /* Whether cred was acquired */
   HCERTSTORE         ca_store;  /* Custom CA store (set_cadata), or NULL */
-  ares_crypto_ctx_t *parent;
 };
 
 struct ares_tls {
@@ -102,7 +101,7 @@ struct ares_tls {
    * The caller re-presents the identical buffer on retry, so these must be
    * skipped rather than re-encrypted -- re-encrypting would duplicate data on
    * the wire and desync the DoT framing. */
-  size_t         plain_pending;
+  size_t         encrypted_prefix_len;
 
   /* The close_notify alert has been generated into enc_out by
    * ares_tlsimp_shutdown(), so a later call only has to flush it.  Until
@@ -374,16 +373,18 @@ static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
 }
 
 ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
-                                      ares_crypto_ctx_t     *parent)
+                                      ares_crypto_ctx_t     *crypto)
 {
   ares_status_t status;
+
+  /* The session cache is unused: Schannel resumes sessions through the
+   * credential handle */
+  (void)crypto;
 
   *ctx = ares_malloc_zero(sizeof(**ctx));
   if (*ctx == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
-
-  (*ctx)->parent = parent;
 
   status = schan_acquire_cred(*ctx);
   if (status != ARES_SUCCESS) {
@@ -416,19 +417,17 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
 }
 
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
-                                     const unsigned char *pem, size_t len)
+                                     const unsigned char *pem, size_t len,
+                                     size_t *count)
 {
   /* Custom CAs are provided as PEM; convert each certificate to DER and add
    * it to an in-memory store, which certificate verification trusts in
    * addition to the system roots (see schan_verify_cert()). */
   static const char begin_marker[] = "-----BEGIN CERTIFICATE-----";
   static const char end_marker[]   = "-----END CERTIFICATE-----";
-  size_t            count          = 0;
   ares_buf_t       *buf;
 
-  if (pem == NULL || len == 0) {
-    return ARES_EFORMERR;
-  }
+  *count = 0;
 
   if (ctx->ca_store == NULL) {
     ctx->ca_store =
@@ -486,16 +485,13 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
       if (CertAddEncodedCertificateToStore(
             ctx->ca_store, X509_ASN_ENCODING, der, derlen,
             CERT_STORE_ADD_REPLACE_EXISTING, NULL)) {
-        count++;
+        (*count)++;
       }
     }
     ares_free(der);
   }
   ares_buf_destroy(buf);
 
-  if (count == 0) {
-    return ARES_EBADSTR;
-  }
   return ARES_SUCCESS;
 }
 
@@ -780,7 +776,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
   /* Set when ISC returned SEC_I_MESSAGE_FRAGMENT: the next iteration must
    * re-invoke ISC to emit the next output fragment without waiting to read
    * the server (which would otherwise deadlock on WANTREAD). */
-  ares_bool_t producing = ARES_FALSE;
+  ares_bool_t fragment_pending = ARES_FALSE;
 
   /* If the final flight was produced but not yet fully flushed, just finish
    * flushing and complete. */
@@ -817,7 +813,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
 
     /* Every non-initial step needs inbound data -- unless we're re-invoking
      * ISC only to emit a further output fragment (no server read). */
-    if (!initial && !producing && tls->enc_in_len == 0) {
+    if (!initial && !fragment_pending && tls->enc_in_len == 0) {
       rerr = schan_hs_fill(tls);
       if (rerr != ARES_CONN_ERR_SUCCESS) {
         return rerr;
@@ -913,7 +909,8 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       /* SEC_I_MESSAGE_FRAGMENT: the output token was fragmented -- loop to
        * re-invoke ISC and emit the next fragment without reading the server.
        * SEC_I_CONTINUE_NEEDED: read the server's next flight. */
-      producing = (ss == SEC_I_MESSAGE_FRAGMENT) ? ARES_TRUE : ARES_FALSE;
+      fragment_pending =
+        (ss == SEC_I_MESSAGE_FRAGMENT) ? ARES_TRUE : ARES_FALSE;
       continue;
     }
 
@@ -921,7 +918,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       /* The server requested a client certificate, which we don't have:
        * continue anonymously on the same server flight.  A repeat is fatal. */
       tls->use_supplied_creds = ARES_TRUE;
-      producing               = ARES_TRUE; /* re-invoke; no server read */
+      fragment_pending        = ARES_TRUE; /* re-invoke; no server read */
       continue;
     }
 
@@ -1128,9 +1125,9 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
   tls->flags &= ~((unsigned int)ARES_TLS_SF_WRITE);
 
   /* Flush any ciphertext left over from a prior partial write first.  Its
-   * plaintext (tls->plain_pending leading bytes of buf) was already encrypted
-   * on a prior call; only once that ciphertext fully drains are those bytes on
-   * the wire. */
+   * plaintext (the leading encrypted_prefix_len bytes of buf) was already
+   * encrypted on a prior call; only once that ciphertext fully drains are
+   * those bytes on the wire. */
   ferr = schan_flush(tls);
   if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
     tls->flags |= ARES_TLS_SF_WRITE_WANTWRITE;
@@ -1144,7 +1141,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 
   /* Resume after the already-encrypted-and-now-flushed prefix; the caller
    * re-presents the identical buffer, so we must not re-encrypt it. */
-  consumed = tls->plain_pending;
+  consumed = tls->encrypted_prefix_len;
 
   while (consumed < *buf_len) {
     size_t          chunk = *buf_len - consumed;
@@ -1199,13 +1196,14 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
      * WOULDBLOCK retry skips it instead of re-encrypting (which would put a
      * duplicate copy on the wire). */
     consumed           += chunk;
-    tls->plain_pending  = consumed;
+    tls->encrypted_prefix_len  = consumed;
 
     ferr = schan_flush(tls);
     if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
       tls->flags |= ARES_TLS_SF_WRITE_WANTWRITE;
       /* Report nothing consumed: the caller keeps the full buffer and
-       * re-presents it; plain_pending tracks the already-encrypted prefix. */
+       * re-presents it; encrypted_prefix_len tracks the already-encrypted
+       * prefix. */
       *buf_len = 0;
       return ferr;
     }
@@ -1216,7 +1214,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 
   /* Whole buffer encrypted and flushed. */
   *buf_len           = consumed;
-  tls->plain_pending = 0;
+  tls->encrypted_prefix_len = 0;
   return ARES_CONN_ERR_SUCCESS;
 }
 

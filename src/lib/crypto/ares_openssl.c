@@ -55,11 +55,11 @@
 #  endif
 
 struct ares_cryptoimp_ctx {
-  OSSL_LIB_CTX      *ctx;
+  OSSL_LIB_CTX      *libctx;
   OSSL_PROVIDER     *default_provider;
   SSL_CTX           *sslctx;
   BIO_METHOD        *bio_method;
-  ares_crypto_ctx_t *parent;
+  ares_crypto_ctx_t *crypto; /* Owning channel crypto context */
 };
 
 struct ares_tls {
@@ -72,7 +72,8 @@ struct ares_tls {
 };
 
 #  ifndef _WIN32
-static ares_bool_t file_exists(const char *path, ares_bool_t is_directory)
+/*! Whether path exists and its file type is \p type (S_IFREG, S_IFDIR) */
+static ares_bool_t ares_ossl_is_file_type(const char *path, mode_t type)
 {
 #    ifdef HAVE_STAT
   struct stat st;
@@ -84,10 +85,17 @@ static ares_bool_t file_exists(const char *path, ares_bool_t is_directory)
 #    endif
   /* The file type is a field selected by S_IFMT, not independent bits: a
    * socket (S_IFSOCK) has both the S_IFDIR and S_IFREG bits set */
-  if (is_directory) {
-    return ((st.st_mode & S_IFMT) == S_IFDIR) ? ARES_TRUE : ARES_FALSE;
-  }
-  return ((st.st_mode & S_IFMT) == S_IFREG) ? ARES_TRUE : ARES_FALSE;
+  return ((st.st_mode & S_IFMT) == type) ? ARES_TRUE : ARES_FALSE;
+}
+
+static ares_bool_t ares_ossl_is_regular_file(const char *path)
+{
+  return ares_ossl_is_file_type(path, S_IFREG);
+}
+
+static ares_bool_t ares_ossl_is_directory(const char *path)
+{
+  return ares_ossl_is_file_type(path, S_IFDIR);
 }
 
 /*! Load the certificates in one PEM file into the store.
@@ -95,7 +103,7 @@ static ares_bool_t file_exists(const char *path, ares_bool_t is_directory)
 static ares_bool_t ares_ossl_load_cafile(X509_STORE   *store,
                                          OSSL_LIB_CTX *libctx, const char *path)
 {
-  if (!file_exists(path, ARES_FALSE)) {
+  if (!ares_ossl_is_regular_file(path)) {
     return ARES_FALSE;
   }
   /* Reports success only if the file held at least one certificate or CRL */
@@ -119,7 +127,7 @@ static size_t ares_ossl_load_cadir(X509_STORE *store, OSSL_LIB_CTX *libctx,
   size_t         count = 0;
   size_t         prefix_len;
 
-  if (!file_exists(path, ARES_TRUE)) {
+  if (!ares_ossl_is_directory(path)) {
     return 0;
   }
 
@@ -214,8 +222,8 @@ static ares_status_t ares_ossl_load_ca_paths(X509_STORE   *store,
 ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
                                         const char *files, const char *dirs)
 {
-  return ares_ossl_load_ca_paths(SSL_CTX_get_cert_store(ctx->sslctx), ctx->ctx,
-                                 files, dirs);
+  return ares_ossl_load_ca_paths(SSL_CTX_get_cert_store(ctx->sslctx),
+                                 ctx->libctx, files, dirs);
 }
 #  endif
 
@@ -249,14 +257,14 @@ static ares_bool_t ares_ossl_store_add_der(X509_STORE          *store,
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 {
   CFArrayRef  anchors;
-  int         ret;
+  OSStatus    ret;
   CFIndex     i;
   CFIndex     num;
   size_t      count = 0;
   X509_STORE *store;
 
   ret = SecTrustCopyAnchorCertificates(&anchors);
-  if (ret != 0) {
+  if (ret != errSecSuccess) {
     return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
@@ -290,11 +298,6 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 
 #  elif defined(_WIN32)
 
-/* NOTE:  OpenSSL v3.2+ supposedly you can do something like:
- *   X509_STORE *vfy = X509_STORE_new();
- *   X509_STORE_load_store_ex(vfy, "org.openssl.winstore://", (*ctx)->ctx,
- * NULL); SSL_CTX_set1_verify_cert_store(ctx, vfy); X509_STORE_free(vfy);
- */
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 {
   HCERTSTORE     hStore;
@@ -390,13 +393,16 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 #  endif
 
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
-                                     const unsigned char *pem, size_t len)
+                                     const unsigned char *pem, size_t len,
+                                     size_t *count)
 {
   BIO        *bio;
   X509_STORE *store = SSL_CTX_get_cert_store(ctx->sslctx);
-  size_t      count = 0;
 
-  if (pem == NULL || len == 0 || len > INT_MAX) {
+  *count = 0;
+
+  /* A memory BIO takes an int length */
+  if (len > INT_MAX) {
     return ARES_EFORMERR;
   }
 
@@ -409,7 +415,7 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
     /* Allocated first so the certificate belongs to the private library
      * context.  A failed decode frees it and clears the pointer; reaching the
      * end of the data leaves it allocated. */
-    X509 *x509 = X509_new_ex(ctx->ctx, NULL);
+    X509 *x509 = X509_new_ex(ctx->libctx, NULL);
     if (x509 == NULL) {
       BIO_free(bio);      /* LCOV_EXCL_LINE: OutOfMemory */
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -421,15 +427,12 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
       break;
     }
     if (X509_STORE_add_cert(store, x509)) {
-      count++;
+      (*count)++;
     }
     X509_free(x509);
   }
   BIO_free(bio);
 
-  if (count == 0) {
-    return ARES_EBADSTR;
-  }
   return ARES_SUCCESS;
 }
 
@@ -443,7 +446,7 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)
   if (ctx->default_provider != NULL) {
     OSSL_PROVIDER_unload(ctx->default_provider);
   }
-  OSSL_LIB_CTX_free(ctx->ctx);
+  OSSL_LIB_CTX_free(ctx->libctx);
   ares_free(ctx);
 }
 
@@ -451,7 +454,7 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
 {
   /* Per-thread state tied to a non-default OSSL_LIB_CTX is not released
    * automatically on thread exit */
-  OPENSSL_thread_stop_ex(ctx->ctx);
+  OPENSSL_thread_stop_ex(ctx->libctx);
 }
 
 static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
@@ -541,7 +544,7 @@ static int ares_ossl_sslsess_new_cb(SSL *ssl, SSL_SESSION *sess)
   /* Set by ares_tlsimp_create() before any handshake can run */
   ares_tls_t *tls = SSL_get_app_data(ssl);
 
-  if (ares_tls_session_insert(tls->ctx->parent, tls->conn, sess) !=
+  if (ares_tls_session_insert(tls->ctx->crypto, tls->conn, sess) !=
       ARES_SUCCESS) {
     return 0; /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -553,11 +556,11 @@ static void ares_ossl_sslsess_remove_cb(SSL_CTX *ctx, SSL_SESSION *sess)
 {
   ares_cryptoimp_ctx_t *crypto_ctx = SSL_CTX_get_app_data(ctx);
 
-  ares_tls_session_remove(crypto_ctx->parent, sess);
+  ares_tls_session_remove(crypto_ctx->crypto, sess);
 }
 
 ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
-                                      ares_crypto_ctx_t     *parent)
+                                      ares_crypto_ctx_t     *crypto)
 {
   ares_status_t status;
 
@@ -566,7 +569,7 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
     return ARES_ENOMEM;
   }
 
-  (*ctx)->parent = parent;
+  (*ctx)->crypto = crypto;
 
   /* A private library context isolates c-ares from the host application's
    * OpenSSL configuration.  Accepted tradeoffs: only the "default" provider is
@@ -574,20 +577,20 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
    * and each thread that used it must call OPENSSL_thread_stop_ex() before it
    * is freed (see ares_cryptoimp_thread_cleanup(), done on the event thread).
    * Switch to the default (NULL) library context if FIPS is required. */
-  (*ctx)->ctx = OSSL_LIB_CTX_new();
-  if ((*ctx)->ctx == NULL) {
+  (*ctx)->libctx = OSSL_LIB_CTX_new();
+  if ((*ctx)->libctx == NULL) {
     /* Also fails when the process runs out of pthread keys: OpenSSL before
      * 3.6 takes three per library context, and musl allows only 128 */
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: UntestablePath */
     goto done;            /* LCOV_EXCL_LINE: UntestablePath */
   }
-  (*ctx)->default_provider = OSSL_PROVIDER_load((*ctx)->ctx, "default");
+  (*ctx)->default_provider = OSSL_PROVIDER_load((*ctx)->libctx, "default");
   if ((*ctx)->default_provider == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  (*ctx)->sslctx = SSL_CTX_new_ex((*ctx)->ctx, NULL, TLS_client_method());
+  (*ctx)->sslctx = SSL_CTX_new_ex((*ctx)->libctx, NULL, TLS_client_method());
   if ((*ctx)->sslctx == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -595,7 +598,7 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   /* Missing trust anchors are not fatal (minimal containers often have none):
    * a connection that needs verification fails at connect time instead */
-  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->ctx);
+  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->libctx);
 
   SSL_CTX_set_app_data((*ctx)->sslctx, *ctx);
   SSL_CTX_set_min_proto_version((*ctx)->sslctx, TLS1_2_VERSION);
@@ -705,13 +708,13 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
     SSL_set_verify(state->ssl, SSL_VERIFY_NONE, NULL);
   }
 
-  sess = ares_tls_session_get(crypto_ctx->parent, conn);
+  sess = ares_tls_session_get(crypto_ctx->crypto, conn);
   if (sess != NULL) {
     /* An unusable session just means a full handshake */
     (void)SSL_set_session(state->ssl, sess);
     /* Single use (RFC 8446 appendix C.4).  Not SSL_CTX_remove_session(),
      * which would also mark the session non-resumable. */
-    ares_tls_session_remove(crypto_ctx->parent, sess);
+    ares_tls_session_remove(crypto_ctx->crypto, sess);
   }
 
 done:
@@ -741,9 +744,9 @@ void ares_tlsimp_destroy(ares_tls_t *tls)
 /*! Map a failed SSL_*() operation.  Records which socket direction a retry
  *  needs in the given want-flags, otherwise moves the session to the error
  *  state and reports the transport error behind it, if any. */
-static ares_conn_err_t ares_ossl_op_fail(ares_tls_t *tls, int ssl_err,
-                                         unsigned int want_read,
-                                         unsigned int want_write)
+static ares_conn_err_t ares_ossl_map_op_error(ares_tls_t *tls, int ssl_err,
+                                              unsigned int want_read,
+                                              unsigned int want_write)
 {
   /* Nothing consults the thread's error queue after SSL_get_error(), and the
    * application may use OpenSSL on the same thread */
@@ -763,9 +766,9 @@ static ares_conn_err_t ares_ossl_op_fail(ares_tls_t *tls, int ssl_err,
 
 /* Handshake and shutdown progress needs the indicated socket direction
  * whichever logical operation comes next, so both want-flag groups are set */
-#  define ARES_OSSL_HS_WANTREAD \
+#  define ARES_OSSL_HANDSHAKE_WANTREAD \
     (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD)
-#  define ARES_OSSL_HS_WANTWRITE \
+#  define ARES_OSSL_HANDSHAKE_WANTWRITE \
     (ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE)
 
 ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
@@ -784,8 +787,9 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  err = ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
-                          ARES_OSSL_HS_WANTREAD, ARES_OSSL_HS_WANTWRITE);
+  err = ares_ossl_map_op_error(tls, SSL_get_error(tls->ssl, rv),
+                               ARES_OSSL_HANDSHAKE_WANTREAD,
+                               ARES_OSSL_HANDSHAKE_WANTWRITE);
 
   /* A verification failure is reported as such, but only when verifying and
    * no transport error was recorded: a reset before the peer's Certificate
@@ -815,8 +819,9 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  return ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
-                           ARES_OSSL_HS_WANTREAD, ARES_OSSL_HS_WANTWRITE);
+  return ares_ossl_map_op_error(tls, SSL_get_error(tls->ssl, rv),
+                                ARES_OSSL_HANDSHAKE_WANTREAD,
+                                ARES_OSSL_HANDSHAKE_WANTWRITE);
 }
 
 ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
@@ -835,9 +840,9 @@ ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  return ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
-                           ARES_TLS_SF_WRITE_WANTREAD,
-                           ARES_TLS_SF_WRITE_WANTWRITE);
+  return ares_ossl_map_op_error(tls, SSL_get_error(tls->ssl, rv),
+                                ARES_TLS_SF_WRITE_WANTREAD,
+                                ARES_TLS_SF_WRITE_WANTWRITE);
 }
 
 ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
@@ -855,9 +860,9 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  return ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
-                           ARES_TLS_SF_WRITE_WANTREAD,
-                           ARES_TLS_SF_WRITE_WANTWRITE);
+  return ares_ossl_map_op_error(tls, SSL_get_error(tls->ssl, rv),
+                                ARES_TLS_SF_WRITE_WANTREAD,
+                                ARES_TLS_SF_WRITE_WANTWRITE);
 }
 
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
@@ -887,8 +892,8 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
     return ARES_CONN_ERR_CONNCLOSED;
   }
 
-  return ares_ossl_op_fail(tls, err, ARES_TLS_SF_READ_WANTREAD,
-                           ARES_TLS_SF_READ_WANTWRITE);
+  return ares_ossl_map_op_error(tls, err, ARES_TLS_SF_READ_WANTREAD,
+                                ARES_TLS_SF_READ_WANTWRITE);
 }
 
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)

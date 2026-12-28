@@ -239,11 +239,11 @@ typedef struct ares_cryptoimp_ctx ares_cryptoimp_ctx_t;
  *  anchors).
  *
  *  \param[out] ctx    Returned context
- *  \param[in]  parent Owning channel crypto context
+ *  \param[in]  crypto Owning channel crypto context
  *  \return ARES_SUCCESS, or an ares_status_t error (ARES_ENOMEM, ...)
  */
 ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
-                                      ares_crypto_ctx_t     *parent);
+                                      ares_crypto_ctx_t     *crypto);
 
 /*! Destroy a backend crypto context.
  *
@@ -261,16 +261,19 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
 #ifdef CARES_USE_CRYPTO
 /*! Add trusted CA certificate(s) in PEM form to the backend trust store, in
  *  addition to the system roots.  Not needed (and not provided) without
- *  crypto support.
+ *  crypto support.  ares_tls_set_cadata() validates the arguments and maps
+ *  no certificate added to ARES_EBADSTR.
  *
- *  \param[in] ctx Backend crypto context
- *  \param[in] pem PEM data containing one or more certificates
- *  \param[in] len Length of pem data in bytes
- *  \return ARES_SUCCESS if at least one was added, ARES_EBADSTR if none could
- *          be parsed, otherwise an ares_status_t error
+ *  \param[in]  ctx   Backend crypto context
+ *  \param[in]  pem   PEM data containing one or more certificates, non-NULL
+ *  \param[in]  len   Length of pem data in bytes, non-zero
+ *  \param[out] count Number of certificates added
+ *  \return ARES_SUCCESS (even if none could be parsed), otherwise an
+ *          ares_status_t error
  */
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
-                                     const unsigned char *pem, size_t len);
+                                     const unsigned char *pem, size_t len,
+                                     size_t *count);
 #endif
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 /*! OpenSSL backend implementation of ares_tls_load_ca_paths().

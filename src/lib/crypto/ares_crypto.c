@@ -228,13 +228,23 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
                                   const unsigned char *pem, size_t len)
 {
-  ares_status_t status = ares_crypto_ctx_ensure_backend(crypto_ctx);
+  ares_status_t status;
+  size_t        count = 0;
 
+  if (pem == NULL || len == 0) {
+    return ARES_EFORMERR;
+  }
+
+  status = ares_crypto_ctx_ensure_backend(crypto_ctx);
   if (status != ARES_SUCCESS) {
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  return ares_tlsimp_set_cadata(crypto_ctx->imp_ctx, pem, len);
+  status = ares_tlsimp_set_cadata(crypto_ctx->imp_ctx, pem, len, &count);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+  return count == 0 ? ARES_EBADSTR : ARES_SUCCESS;
 }
 
 #  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)

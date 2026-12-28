@@ -30,9 +30,9 @@
 #ifndef CARES_USE_CRYPTO
 
 ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
-                                      ares_crypto_ctx_t     *parent)
+                                      ares_crypto_ctx_t     *crypto)
 {
-  (void)parent;
+  (void)crypto;
   *ctx = NULL;
   return ARES_SUCCESS;
 }
