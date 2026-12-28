@@ -105,6 +105,10 @@ only occur if the
 flag was specified at channel initialization time; otherwise, such
 responses are ignored at the \fBares_send_dnsrec(3)\fP level.)
 .TP 19
+.B ARES_EBADRESP
+The server returned a response with an error code that has no more
+specific status mapping, or the response was malformed.
+.TP 19
 .B ARES_EBADNAME
 The query name
 .I name
