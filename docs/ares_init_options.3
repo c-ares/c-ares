@@ -210,6 +210,8 @@ instead.
 .br
 The domains to search, instead of the domains specified in resolv.conf
 or the domain derived from the kernel hostname variable.
+Only the first 64 search domains, from this option or the system configuration,
+are used; the rest are ignored.
 .TP 18
 .B ARES_OPT_LOOKUPS
 .B char *\fIlookups\fP;

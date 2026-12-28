@@ -183,6 +183,32 @@ TEST_F(LibraryTest, DefaultQueryCacheNotSaved) {
   ares_destroy(channel);
 }
 
+// Search domains beyond the cap are ignored rather than failing init.
+TEST_F(LibraryTest, OptionsChannelCapsSearchDomains)
+{
+  struct ares_options      opts;
+  struct ares_options      saved;
+  int                      saved_optmask = 0;
+  ares_channel_t          *channel       = nullptr;
+  std::vector<std::string> names;
+  std::vector<char *>      domains;
+
+  names.reserve(100); /* domains points into names */
+  for (int i = 0; i < 100; i++) {
+    names.push_back("d" + std::to_string(i) + ".example");
+    domains.push_back(&names.back()[0]);
+  }
+  memset(&opts, 0, sizeof(opts));
+  opts.ndomains = (int)domains.size();
+  opts.domains  = domains.data();
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_DOMAINS));
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_optmask));
+  EXPECT_EQ(64, saved.ndomains);
+  EXPECT_EQ(std::string("d63.example"), saved.domains[63]);
+  ares_destroy_options(&saved);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, ChannelAllocFail) {
   ares_channel_t *channel;
   for (int ii = 1; ii <= 25; ii++) {
