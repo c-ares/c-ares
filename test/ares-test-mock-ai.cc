@@ -679,6 +679,44 @@ TEST_P(MockChannelTestAI, FamilyV6IgnoresARecords) {
   EXPECT_EQ(ARES_ENODATA, result.status_);
 }
 
+TEST_P(MockChannelTestAI, InvalidCnameTarget) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSCnameRR("example.com", 100, "bad host"))
+    .add_answer(new DNSARR("bad host", 100, {1, 2, 3, 4}));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "example.com.", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+}
+
+TEST_P(MockChannelTestAI, InvalidCnameOwner) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSCnameRR("bad owner", 100, "target.example.com"))
+    .add_answer(new DNSARR("target.example.com", 100, {1, 2, 3, 4}));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "example.com.", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+}
+
 // An IPv4 address literal is not an answer to a request for AF_INET6.  It used
 // to be accepted, handing back a struct sockaddr_in with ai_family AF_INET to
 // a caller that had excluded that family.

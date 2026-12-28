@@ -282,6 +282,20 @@ TEST_F(LibraryTest, ParseAReplyInvalidCnameTarget) {
   EXPECT_EQ(nullptr, host);
 }
 
+TEST_F(LibraryTest, ParseAReplyInvalidCnameOwner) {
+  DNSPacket pkt;
+  pkt.set_qid(6366).set_rd().set_ra()
+    .add_question(new DNSQuestion("mit.edu", T_A))
+    .add_answer(new DNSCnameRR("bad owner", 52, "mit.edu"))
+    .add_answer(new DNSARR("mit.edu", 52, {18, 7, 22, 69}));
+  struct hostent *host = nullptr;
+  std::vector<byte> data = pkt.data();
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_a_reply(data.data(), (int)data.size(), &host,
+                               nullptr, nullptr));
+  EXPECT_EQ(nullptr, host);
+}
+
 TEST_F(LibraryTest, ParseAReplyVariantA) {
   DNSPacket pkt;
   pkt.set_qid(6366).set_rd().set_ra()
