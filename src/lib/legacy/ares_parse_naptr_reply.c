@@ -58,6 +58,7 @@ int ares_parse_naptr_reply(const unsigned char *abuf, int alen_int,
   for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER); i++) {
     const ares_dns_rr_t *rr =
       ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+    const char *replacement;
 
     if (rr == NULL) {
       /* Shouldn't be possible */
@@ -68,6 +69,15 @@ int ares_parse_naptr_reply(const unsigned char *abuf, int alen_int,
     if (ares_dns_rr_get_class(rr) != ARES_CLASS_IN ||
         ares_dns_rr_get_type(rr) != ARES_REC_TYPE_NAPTR) {
       continue;
+    }
+
+    replacement = ares_dns_rr_get_str(rr, ARES_RR_NAPTR_REPLACEMENT);
+    /* The replacement is returned to the application as a hostname.  Reject
+     * characters outside the hostname set so a malicious response cannot
+     * inject them (CVE-2021-3672); see ares_is_hostnamech(). */
+    if (!ares_is_hostname(replacement)) {
+      status = ARES_EBADRESP;
+      goto done;
     }
 
     /* Allocate storage for this NAPTR answer appending it to the list */
@@ -109,8 +119,7 @@ int ares_parse_naptr_reply(const unsigned char *abuf, int alen_int,
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    naptr_curr->replacement =
-      ares_strdup(ares_dns_rr_get_str(rr, ARES_RR_NAPTR_REPLACEMENT));
+    naptr_curr->replacement = ares_strdup(replacement);
     if (naptr_curr->replacement == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */

@@ -59,6 +59,7 @@ int ares_parse_mx_reply(const unsigned char *abuf, int alen_int,
   for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER); i++) {
     const ares_dns_rr_t *rr =
       ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
+    const char *host;
 
     if (rr == NULL) {
       /* Shouldn't be possible */
@@ -69,6 +70,15 @@ int ares_parse_mx_reply(const unsigned char *abuf, int alen_int,
     if (ares_dns_rr_get_class(rr) != ARES_CLASS_IN ||
         ares_dns_rr_get_type(rr) != ARES_REC_TYPE_MX) {
       continue;
+    }
+
+    host = ares_dns_rr_get_str(rr, ARES_RR_MX_EXCHANGE);
+    /* The exchange is returned to the application as a hostname.  Reject
+     * characters outside the hostname set so a malicious response cannot
+     * inject them (CVE-2021-3672); see ares_is_hostnamech(). */
+    if (!ares_is_hostname(host)) {
+      status = ARES_EBADRESP;
+      goto done;
     }
 
     /* Allocate storage for this MX answer appending it to the list */
@@ -87,7 +97,7 @@ int ares_parse_mx_reply(const unsigned char *abuf, int alen_int,
     mx_last = mx_curr;
 
     mx_curr->priority = ares_dns_rr_get_u16(rr, ARES_RR_MX_PREFERENCE);
-    mx_curr->host = ares_strdup(ares_dns_rr_get_str(rr, ARES_RR_MX_EXCHANGE));
+    mx_curr->host     = ares_strdup(host);
 
     if (mx_curr->host == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
