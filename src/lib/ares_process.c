@@ -1358,10 +1358,23 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     ares_dns_rcode_t rcode = ares_dns_record_get_rcode(rdnsrec);
 
     /* Answer records in an error response are not usable data and must
-     * not be cached or returned to the caller. */
+     * not be cached or returned to the caller.  An NXDOMAIN response
+     * may still carry the CNAME chain to the nonexistent name, and
+     * its TTL bounds the negative cache entry, so keep CNAMEs. */
     if (rcode != ARES_RCODE_NOERROR) {
-      while (ares_dns_record_rr_cnt(rdnsrec, ARES_SECTION_ANSWER) > 0) {
-        ares_dns_record_rr_del(rdnsrec, ARES_SECTION_ANSWER, 0);
+      size_t i = 0;
+
+      while (i < ares_dns_record_rr_cnt(rdnsrec, ARES_SECTION_ANSWER)) {
+        const ares_dns_rr_t *rr =
+          ares_dns_record_rr_get(rdnsrec, ARES_SECTION_ANSWER, i);
+
+        if (rcode == ARES_RCODE_NXDOMAIN &&
+            ares_dns_rr_get_type(rr) == ARES_REC_TYPE_CNAME) {
+          i++;
+          continue;
+        }
+
+        ares_dns_record_rr_del(rdnsrec, ARES_SECTION_ANSWER, i);
       }
     }
     if (rcode == ARES_RCODE_SERVFAIL || rcode == ARES_RCODE_NOTIMP ||
