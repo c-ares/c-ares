@@ -287,7 +287,7 @@ int ares_init_options(ares_channel_t           **channelptr,
   if (channel->rand_state == NULL) {
     status = ARES_ENOMEM;
     DEBUGF(fprintf(stderr, "Error: init_id_key failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     goto done;
   }
 
@@ -340,7 +340,7 @@ int ares_init_options(ares_channel_t           **channelptr,
   status = ares_init_by_options(channel, options, optmask);
   if (status != ARES_SUCCESS) {
     DEBUGF(fprintf(stderr, "Error: init_by_options failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     /* If we fail to apply user-specified options, fail the whole init process
      */
     goto done;
@@ -359,7 +359,7 @@ int ares_init_options(ares_channel_t           **channelptr,
     status = ares_init_by_sysconfig(channel);
     if (status != ARES_SUCCESS) {
       DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
   }
 
@@ -370,7 +370,7 @@ int ares_init_options(ares_channel_t           **channelptr,
   status = init_by_defaults(channel);
   if (status != ARES_SUCCESS) {
     DEBUGF(fprintf(stderr, "Error: init_by_defaults failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     goto done;
   }
 
@@ -389,7 +389,7 @@ int ares_init_options(ares_channel_t           **channelptr,
     status = ares_event_configchg_init(&e->configchg, e);
     if (status != ARES_SUCCESS && status != ARES_ENOTIMP) {
       DEBUGF(fprintf(stderr, "Error: ares_event_configchg_init failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
     status = ARES_SUCCESS;
   }
@@ -416,7 +416,7 @@ static void *ares_reinit_thread(void *arg)
     status = ares_init_by_sysconfig(channel);
     if (status != ARES_SUCCESS) {
       DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
 
     ares_channel_lock(channel);

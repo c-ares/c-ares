@@ -56,6 +56,9 @@ jobs:
       - name: "CMake: (no threads) build and test c-ares"
         env:
           BUILD_TYPE: CMAKE
+          # Also build with debug output (DEBUGF) enabled so it keeps compiling
+          # cleanly under -Werror.
+          CFLAGS: "-DDEBUGBUILD"
           CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_THREADS=OFF -G Ninja"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
           TEST_DEBUGGER: gdb
