@@ -290,8 +290,7 @@ TEST_F(LibraryTest, ParseUriReplyErrors) {
   data = pkt.data();
   for (size_t len = 1; len < data.size(); len++) {
     int rc = ares_parse_uri_reply(data.data(), (int)len, &uri);
-    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME ||
-                rc == ARES_ENODATA);
+    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME);
   }
 
   // Negative Length

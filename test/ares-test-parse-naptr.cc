@@ -118,8 +118,7 @@ TEST_F(LibraryTest, ParseNaptrReplyErrors) {
   data = pkt.data();
   for (size_t len = 1; len < data.size(); len++) {
     int rc = ares_parse_naptr_reply(data.data(), (int)len, &naptr);
-    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME ||
-                rc == ARES_ENODATA);
+    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME);
   }
 
   // Negative Length

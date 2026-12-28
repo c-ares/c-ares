@@ -142,8 +142,7 @@ TEST_F(LibraryTest, ParseMxReplyErrors) {
   for (size_t len = 1; len < data.size(); len++) {
     int rc = ares_parse_mx_reply(data.data(), (int)len, &mx);
     EXPECT_EQ(nullptr, mx);
-    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME ||
-                rc == ARES_ENODATA);
+    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME);
   }
 
   // Negative Length

@@ -103,7 +103,7 @@ TEST_F(LibraryTest, ParseSoaAnyReplyErrors) {
   // No answer.
   pkt.answers_.clear();
   data = pkt.data();
-  EXPECT_EQ(ARES_EBADRESP, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
   pkt.add_answer(new DNSSoaRR("example.com", 100,
                              "soa1.example.com", "fred.example.com",
                              1, 2, 3, 4, 5));
@@ -111,8 +111,7 @@ TEST_F(LibraryTest, ParseSoaAnyReplyErrors) {
   // Truncated packets.
   data = pkt.data();
   for (size_t len = 1; len < data.size(); len++) {
-    int rc = ares_parse_soa_reply(data.data(), (int)len, &soa);
-    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_ENODATA);
+    EXPECT_EQ(ARES_EBADRESP, ares_parse_soa_reply(data.data(), (int)len, &soa));
   }
 
   // Negative Length
