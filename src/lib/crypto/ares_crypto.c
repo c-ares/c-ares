@@ -86,8 +86,8 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
 
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
 {
-  return ares_tls_fold_verify(conn->server->tls_verify,
-                              ares_strlen(conn->server->tls_hostname) > 0);
+  return ares_tls_verify_resolve_default(
+    conn->server->tls_verify, ares_strlen(conn->server->tls_hostname) > 0);
 }
 
 /* Format: verify;hostname@[ip]:port.  The authentication name (blank when

@@ -48,21 +48,23 @@ typedef enum {
   ARES_TLS_VERIFY_OPPORTUNISTIC = 2
 } ares_tls_verify_t;
 
-/*! Fold a configured verification mode to its effective mode (RFC 8310
- *  section 5): ARES_TLS_VERIFY_DEFAULT becomes strict when an authentication
- *  name is configured, opportunistic otherwise.  Used for server identity and
- *  by ares_tls_effective_verify(), so the session cache and enforcement agree.
+/*! Return the configured verification mode, with ARES_TLS_VERIFY_DEFAULT
+ *  replaced by the mode it stands for: strict when an authentication name is
+ *  configured, opportunistic otherwise (RFC 8310 section 5).  Used for server
+ *  identity and by ares_tls_effective_verify(), so the session cache and
+ *  enforcement agree.
  *
  *  \param[in] verify        Configured verification mode
  *  \param[in] have_hostname Whether an authentication name is configured
  *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
  */
-ares_tls_verify_t ares_tls_fold_verify(ares_tls_verify_t verify,
-                                       ares_bool_t       have_hostname);
+ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
+                                                  ares_bool_t have_hostname);
 
 #ifdef CARES_USE_CRYPTO
-/*! Resolve a connection's configured verify mode to the effective mode with
- *  ares_tls_fold_verify().  Only built with crypto support.
+/*! Return a connection's effective verification mode: its server's
+ *  configured mode passed through ares_tls_verify_resolve_default().  Only
+ *  built with crypto support.
  *
  *  \param[in] conn  Connection to a dns+tls:// server
  *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT

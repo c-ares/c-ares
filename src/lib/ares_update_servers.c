@@ -777,8 +777,8 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
   return port;
 }
 
-ares_tls_verify_t ares_tls_fold_verify(ares_tls_verify_t verify,
-                                       ares_bool_t       have_hostname)
+ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
+                                                  ares_bool_t have_hostname)
 {
   if (verify == ARES_TLS_VERIFY_DEFAULT) {
     return have_hostname ? ARES_TLS_VERIFY_STRICT
@@ -801,8 +801,8 @@ static ares_bool_t
   if (!use_tls_a) {
     return ARES_TRUE;
   }
-  if (ares_tls_fold_verify(verify_a, ares_strlen(hostname_a) > 0) !=
-      ares_tls_fold_verify(verify_b, ares_strlen(hostname_b) > 0)) {
+  if (ares_tls_verify_resolve_default(verify_a, ares_strlen(hostname_a) > 0) !=
+      ares_tls_verify_resolve_default(verify_b, ares_strlen(hostname_b) > 0)) {
     return ARES_FALSE;
   }
   return ares_strcaseeq(hostname_a, hostname_b);
