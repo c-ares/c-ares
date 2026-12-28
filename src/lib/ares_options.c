@@ -442,7 +442,8 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       (options->domains == NULL && options->ndomains > 0)) {
     optmask &= ~(ARES_OPT_DOMAINS);
   }
-  if (optmask & ARES_OPT_DOMAINS && options->ndomains > 0) {
+  if (optmask & ARES_OPT_DOMAINS && options->domains != NULL &&
+      options->ndomains > 0) {
     size_t ndomains = (size_t)options->ndomains;
     if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
       ndomains = ARES_MAX_SEARCH_DOMAINS;
@@ -478,7 +479,8 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       (options->sortlist == NULL && options->nsort > 0)) {
     optmask &= ~(ARES_OPT_SORTLIST);
   }
-  if (optmask & ARES_OPT_SORTLIST && options->nsort > 0) {
+  if (optmask & ARES_OPT_SORTLIST && options->sortlist != NULL &&
+      options->nsort > 0) {
     channel->nsort = (size_t)options->nsort;
     channel->sortlist =
       ares_malloc_array((size_t)options->nsort, sizeof(struct apattern));
