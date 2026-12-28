@@ -41,9 +41,7 @@ jobs:
       - name: "CMake: (crypto/DoT) build and test c-ares"
         env:
           BUILD_TYPE: CMAKE
-          # Exercises the OpenSSL backend and the macOS Security.framework
-          # trust-anchor loading path, and runs the DoT mock tests.  Point at
-          # brew's OpenSSL so CMake doesn't pick up the system LibreSSL.
+          # brew's OpenSSL, not the system LibreSSL
           CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 -G Ninja"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
           TEST_DEBUGGER: lldb
@@ -53,9 +51,7 @@ jobs:
       - name: "CMake: (crypto/DoT, OpenSSL 4) build and test c-ares"
         env:
           BUILD_TYPE: CMAKE
-          # OpenSSL 4 deprecates APIs that OpenSSL 3 still uses (-Werror catches
-          # any use) and changed teardown and name-check behavior, so the
-          # backend is built and its tests run against both major versions.
+          # OpenSSL 4 deprecates APIs OpenSSL 3 needs and changed behavior
           CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@4 -G Ninja"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
           TEST_DEBUGGER: lldb
@@ -65,13 +61,8 @@ jobs:
       - name: "Autotools: (crypto/DoT) build and test c-ares"
         env:
           BUILD_TYPE: autotools
-          # Gates the autotools+OpenSSL link on macOS: CARES_CRYPTO_LIBS carries
-          # the Security/CoreFoundation frameworks, and libtool's two-token
-          # "-framework X" handling in the .la dependency_libs is fragile.
-          # arestest is itself a libcares consumer, so its link would fail if the
-          # crypto libs/frameworks weren't recorded -- the CMake crypto leg does
-          # not exercise this path.  Point pkg-config at brew's OpenSSL so
-          # PKG_CHECK_MODULES finds it instead of the system LibreSSL.
+          # Checks libtool records the "-framework X" crypto libs in the .la
+          # (arestest links through it).  brew's OpenSSL, not LibreSSL.
           CONFIG_OPTS: "--enable-cares-crypto"
           PKG_CONFIG_PATH: "/opt/homebrew/opt/openssl@3/lib/pkgconfig"
           TEST_DEBUGGER: lldb

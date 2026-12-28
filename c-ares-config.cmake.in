@@ -9,12 +9,8 @@
 include(CMakeFindDependencyMacro)
 if("@CARES_CRYPTO_OPENSSL@" AND "@CARES_STATIC@")
 	find_dependency(OpenSSL)
-	# Only a static c-ares needs this: its consumers link OpenSSL themselves,
-	# and OpenSSL's ABI changes between major versions, so the OpenSSL found
-	# here must be the major version c-ares was built against.  (A shared
-	# c-ares carries its own OpenSSL dependency.)  When both libraries are
-	# installed the check applies to either, as the package can't tell which
-	# one the consumer will link.
+	# Consumers of a static c-ares link OpenSSL themselves, so it must be the
+	# major version c-ares was built against (its ABI changes between them)
 	if(NOT OPENSSL_VERSION MATCHES "^@CARES_OPENSSL_VERSION_MAJOR@\\.")
 		set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)
 		set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE

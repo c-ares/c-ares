@@ -47,16 +47,10 @@ include(${CMAKE_CURRENT_BINARY_DIR}/Makefile.inc.cmake)
 add_executable(arestest ${TESTSOURCES} ${TESTHEADERS})
 target_include_directories(arestest PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
-# The mock DoT server terminates TLS with the same crypto backend c-ares was
-# built against, so the test binary links that backend directly in crypto
-# builds.  The OpenSSL include directory must precede every other dependency's
-# include directory: GTest's (and similar) imported targets carry generic
-# prefixes such as /opt/homebrew/include, which may hold a different OpenSSL
-# major version's headers than the one selected via OPENSSL_ROOT_DIR.  A
-# target's own include directories are emitted before the usage requirements
-# of the targets it links, so keep the explicit target_include_directories()
-# even though OpenSSL::SSL also carries it, and link OpenSSL before GTest so
-# the order holds even without it.
+# The mock DoT server terminates TLS with the crypto backend c-ares was built
+# against.  The explicit OpenSSL include directory comes before those of
+# linked targets, so a generic prefix from GTest (e.g. /opt/homebrew/include)
+# holding another OpenSSL version's headers can't shadow it.
 IF (CARES_CRYPTO_OPENSSL)
   target_include_directories(arestest PRIVATE "${OPENSSL_INCLUDE_DIR}")
   target_link_libraries(arestest PRIVATE OpenSSL::SSL OpenSSL::Crypto)
