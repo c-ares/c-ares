@@ -45,10 +45,8 @@ namespace test {
 
 namespace {
 
-/* Runtime self-signed CA + server leaf (P-256, which satisfies the client
- * backend's security level).  Mirrors the socketpair harness generator. */
 X509 *MkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer, long serial,
-             bool is_ca, TlsCertKind kind = kTlsCertValid)
+             bool is_ca, TlsCertKind kind)
 {
   X509           *x = X509_new();
   X509_NAME      *name;
@@ -262,65 +260,22 @@ class OpenSSLServerCtx : public TlsServerCtx {
 public:
   ~OpenSSLServerCtx() override
   {
-    if (ctx_ != nullptr) {
-      SSL_CTX_free(ctx_);
-    }
-    if (srv_cert_ != nullptr) {
-      X509_free(srv_cert_);
-    }
-    if (ca_cert_ != nullptr) {
-      X509_free(ca_cert_);
-    }
-    if (srv_key_ != nullptr) {
-      EVP_PKEY_free(srv_key_);
-    }
-    if (ca_key_ != nullptr) {
-      EVP_PKEY_free(ca_key_);
-    }
+    SSL_CTX_free(ctx_);
   }
 
   bool Init(TlsCertKind kind)
   {
-    BIO  *bio;
-    char *pem = nullptr;
-    long  len;
-
-    ca_key_  = EVP_EC_gen("P-256");
-    srv_key_ = EVP_EC_gen("P-256");
-    if (ca_key_ == nullptr || srv_key_ == nullptr) {
+    if (!pki_.Init(kind)) {
       return false;
     }
-    ca_cert_ = MkCert(ca_key_, ca_key_, NULL, 1, true);
-    if (ca_cert_ == nullptr) {
-      return false;
-    }
-    srv_cert_ = MkCert(srv_key_, ca_key_, ca_cert_, 2, false, kind);
-    if (srv_cert_ == nullptr) {
-      return false;
-    }
-
     ctx_ = SSL_CTX_new(TLS_server_method());
-    if (ctx_ == nullptr) {
-      return false;
-    }
-    if (SSL_CTX_use_certificate(ctx_, srv_cert_) != 1 ||
-        SSL_CTX_use_PrivateKey(ctx_, srv_key_) != 1) {
+    if (ctx_ == nullptr || SSL_CTX_use_certificate(ctx_, pki_.srv_cert) != 1 ||
+        SSL_CTX_use_PrivateKey(ctx_, pki_.srv_key) != 1) {
       return false;
     }
     SSL_CTX_set_min_proto_version(ctx_, TLS1_2_VERSION);
-
-    /* Capture the CA in PEM so the client can trust it */
-    bio = BIO_new(BIO_s_mem());
-    if (bio == nullptr || !PEM_write_bio_X509(bio, ca_cert_)) {
-      if (bio != nullptr) {
-        BIO_free(bio);
-      }
-      return false;
-    }
-    len = BIO_get_mem_data(bio, &pem);
-    ca_pem_.assign(pem, pem + len);
-    BIO_free(bio);
-    return true;
+    ca_pem_ = pki_.CaPEM();
+    return !ca_pem_.empty();
   }
 
   std::unique_ptr<TlsServerConn> NewConn() override
@@ -334,15 +289,49 @@ public:
   }
 
 private:
-  EVP_PKEY   *ca_key_   = nullptr;
-  EVP_PKEY   *srv_key_  = nullptr;
-  X509       *ca_cert_  = nullptr;
-  X509       *srv_cert_ = nullptr;
-  SSL_CTX    *ctx_      = nullptr;
+  TlsTestPki  pki_;
+  SSL_CTX    *ctx_ = nullptr;
   std::string ca_pem_;
 };
 
 }  // namespace
+
+TlsTestPki::~TlsTestPki()
+{
+  X509_free(srv_cert);
+  X509_free(ca_cert);
+  EVP_PKEY_free(srv_key);
+  EVP_PKEY_free(ca_key);
+}
+
+bool TlsTestPki::Init(TlsCertKind kind)
+{
+  ca_key  = EVP_EC_gen("P-256");
+  srv_key = EVP_EC_gen("P-256");
+  if (ca_key == nullptr || srv_key == nullptr) {
+    return false;
+  }
+  ca_cert = MkCert(ca_key, ca_key, NULL, 1, true, kTlsCertValid);
+  if (ca_cert == nullptr) {
+    return false;
+  }
+  srv_cert = MkCert(srv_key, ca_key, ca_cert, 2, false, kind);
+  return srv_cert != nullptr;
+}
+
+std::string TlsTestPki::CaPEM() const
+{
+  std::string pem;
+  BIO        *bio  = BIO_new(BIO_s_mem());
+  char       *data = nullptr;
+
+  if (bio != nullptr && PEM_write_bio_X509(bio, ca_cert)) {
+    long len = BIO_get_mem_data(bio, &data);
+    pem.assign(data, (size_t)len);
+  }
+  BIO_free(bio);
+  return pem;
+}
 
 std::unique_ptr<TlsServerCtx> TlsServerCtx::Create(TlsCertKind kind)
 {

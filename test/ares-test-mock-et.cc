@@ -2047,7 +2047,8 @@ static std::string PrintEvsysFamilyMode(const testing::TestParamInfo<std::tuple<
   return name;
 }
 
-static std::string PrintEvsysFamily(const testing::TestParamInfo<std::tuple<ares_evsys_t, int>> &info)
+std::string PrintEvsysFamily(
+  const testing::TestParamInfo<std::tuple<ares_evsys_t, int>> &info)
 {
   std::string name;
 

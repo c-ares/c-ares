@@ -34,6 +34,10 @@
 #  include <memory>
 #  include <string>
 #  include <vector>
+#  ifdef CARES_CRYPTO_OPENSSL
+#    include <openssl/evp.h>
+#    include <openssl/x509.h>
+#  endif
 
 namespace ares {
 namespace test {
@@ -112,6 +116,29 @@ public:
    * backend can't generate that kind of certificate. */
   static std::unique_ptr<TlsServerCtx> Create(TlsCertKind kind = kTlsCertValid);
 };
+
+#  ifdef CARES_CRYPTO_OPENSSL
+/* Runtime-generated test PKI: a self-signed P-256 CA (P-256 satisfies the
+ * client's security level) and a server certificate of the given kind signed
+ * by it, for kMockDoTHostname. */
+class TlsTestPki {
+public:
+  TlsTestPki() = default;
+  ~TlsTestPki();
+  TlsTestPki(const TlsTestPki &)            = delete;
+  TlsTestPki &operator=(const TlsTestPki &) = delete;
+
+  bool Init(TlsCertKind kind = kTlsCertValid);
+
+  /* The CA certificate in PEM form, for ares_tls_set_cadata() */
+  std::string CaPEM() const;
+
+  EVP_PKEY *ca_key   = nullptr;
+  X509     *ca_cert  = nullptr;
+  EVP_PKEY *srv_key  = nullptr;
+  X509     *srv_cert = nullptr;
+};
+#  endif
 
 }  // namespace test
 }  // namespace ares

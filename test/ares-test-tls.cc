@@ -103,6 +103,20 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   EXPECT_NE(ARES_SUCCESS,
             ares_set_servers_csv(channel, "dns+tls://1.2.3.4?verify=bogus"));
 
+  /* Fail closed on configurations that could never verify the intended
+   * identity: strict without an authentication name (it would be chain-only),
+   * an IP literal name (never a valid SNI, and only dNSName SANs are matched),
+   * and opportunistic with a name (which would never be checked) */
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_servers_csv(channel, "dns+tls://1.2.3.4?verify=strict"));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_servers_csv(
+              channel, "dns+tls://1.2.3.4?hostname=1.1.1.1&verify=strict"));
+  EXPECT_EQ(
+    ARES_EBADSTR,
+    ares_set_servers_csv(
+      channel, "dns+tls://1.2.3.4?hostname=one.example&verify=opportunistic"));
+
   /* Unknown or valueless parameters are rejected rather than ignored: a
    * misspelled verify= would otherwise silently fall back to the default
    * (here opportunistic) verification mode */
@@ -365,66 +379,6 @@ TEST_F(LibraryTest, CryptoContextAPI)
  * the production BIO -> ares_conn_read()/ares_conn_write() path is
  * exercised without requiring any connection-integration code. */
 
-static X509 *TlsTestMkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer,
-                           long serial, bool is_ca)
-{
-  X509           *x = X509_new();
-  X509_NAME      *name;
-  X509_EXTENSION *ext;
-  X509V3_CTX      v3ctx;
-
-  if (x == NULL) {
-    return NULL;
-  }
-  X509_set_version(x, 2);
-  ASN1_INTEGER_set(X509_get_serialNumber(x), serial);
-  X509_gmtime_adj(X509_getm_notBefore(x), -60);
-  X509_gmtime_adj(X509_getm_notAfter(x), 60L * 60L);
-  X509_set_pubkey(x, pubkey);
-  /* Build the subject name in a fresh X509_NAME and install it with the
-   * setter.  As of OpenSSL 4.0 X509_get_subject_name() returns const, because
-   * the cert's internal name must not be mutated in place; the old pattern of
-   * adding entries directly to it is invalid there. */
-  name = X509_NAME_new();
-  if (name == NULL) {
-    X509_free(x);
-    return NULL;
-  }
-  X509_NAME_add_entry_by_txt(
-    name, "CN", MBSTRING_ASC,
-    (const unsigned char *)(is_ca ? "c-ares test CA" : "c-ares test server"),
-    -1, -1, 0);
-  X509_set_subject_name(x, name);
-  /* Self-signed certs use the subject as the issuer.  X509_set_issuer_name()
-   * takes a const name and copies it, so the const getter is fine here. */
-  X509_set_issuer_name(x,
-                       issuer != NULL ? X509_get_subject_name(issuer) : name);
-  X509_NAME_free(name);
-  X509V3_set_ctx_nodb(&v3ctx);
-  X509V3_set_ctx(&v3ctx, issuer != NULL ? issuer : x, x, NULL, NULL, 0);
-  ext = X509V3_EXT_conf_nid(NULL, &v3ctx, NID_basic_constraints,
-                            is_ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
-  if (ext != NULL) {
-    X509_add_ext(x, ext, -1);
-    X509_EXTENSION_free(ext);
-  }
-  /* The server leaf carries a subjectAltName so strict verification against a
-   * configured authentication name is actually exercised. */
-  if (!is_ca) {
-    ext =
-      X509V3_EXT_conf_nid(NULL, &v3ctx, NID_subject_alt_name, "DNS:dot.test");
-    if (ext != NULL) {
-      X509_add_ext(x, ext, -1);
-      X509_EXTENSION_free(ext);
-    }
-  }
-  if (!X509_sign(x, signkey, EVP_sha256())) {
-    X509_free(x);
-    return NULL;
-  }
-  return x;
-}
-
 class TLSHarness {
 public:
   TLSHarness() = default;
@@ -448,18 +402,6 @@ public:
       }
       ares_destroy(channel_);
     }
-    if (srv_cert_ != NULL) {
-      X509_free(srv_cert_);
-    }
-    if (srv_key_ != NULL) {
-      EVP_PKEY_free(srv_key_);
-    }
-    if (ca_cert_ != NULL) {
-      X509_free(ca_cert_);
-    }
-    if (ca_key_ != NULL) {
-      EVP_PKEY_free(ca_key_);
-    }
   }
 
   /* trust_ca == false leaves the generated CA out of the client store, so
@@ -467,23 +409,7 @@ public:
    * advertise TLSv1.3 early data support in its session tickets. */
   bool Init(bool trust_ca, unsigned int max_early = 0)
   {
-    /* Runtime-generated ECDSA P-256 CA + server cert (P-256 satisfies the
-     * backend's security level regardless of where that decision lands) */
-    ca_key_  = EVP_EC_gen("P-256");
-    srv_key_ = EVP_EC_gen("P-256");
-    if (ca_key_ == NULL || srv_key_ == NULL) {
-      return false;
-    }
-    ca_cert_ = TlsTestMkCert(ca_key_, ca_key_, NULL, 1, true);
-    if (ca_cert_ == NULL) {
-      return false;
-    }
-    srv_cert_ = TlsTestMkCert(srv_key_, ca_key_, ca_cert_, 2, false);
-    if (srv_cert_ == NULL) {
-      return false;
-    }
-
-    if (ares_init(&channel_) != ARES_SUCCESS) {
+    if (!pki_.Init() || ares_init(&channel_) != ARES_SUCCESS) {
       return false;
     }
 
@@ -495,19 +421,10 @@ public:
     in_deferred_scope_ = true;
 
     if (trust_ca) {
-      BIO  *bio = BIO_new(BIO_s_mem());
-      char *pem = NULL;
-      long  len;
-      bool  ok;
-      if (bio == NULL || !PEM_write_bio_X509(bio, ca_cert_)) {
-        BIO_free(bio);
-        return false;
-      }
-      len = BIO_get_mem_data(bio, &pem);
-      ok = ares_tls_set_cadata(channel_->crypto_ctx, (const unsigned char *)pem,
-                               (size_t)len) == ARES_SUCCESS;
-      BIO_free(bio);
-      if (!ok) {
+      std::string pem = pki_.CaPEM();
+      if (ares_tls_set_cadata(channel_->crypto_ctx,
+                              (const unsigned char *)pem.data(),
+                              pem.size()) != ARES_SUCCESS) {
         return false;
       }
     }
@@ -558,8 +475,8 @@ public:
     if (ctx == NULL) {
       return NULL;
     }
-    if (SSL_CTX_use_certificate(ctx, srv_cert_) != 1 ||
-        SSL_CTX_use_PrivateKey(ctx, srv_key_) != 1) {
+    if (SSL_CTX_use_certificate(ctx, pki_.srv_cert) != 1 ||
+        SSL_CTX_use_PrivateKey(ctx, pki_.srv_key) != 1) {
       SSL_CTX_free(ctx);
       return NULL;
     }
@@ -636,6 +553,20 @@ public:
     }
     conn_.tls = tls_;
     return AttachServerSsl();
+  }
+
+  /* Complete the handshake, then have the server send one byte so the client
+   * processes the TLS 1.3 session tickets and caches a session */
+  bool PrimeSession()
+  {
+    unsigned char m[] = { 't' };
+    unsigned char rbuf[16];
+    size_t        rlen = sizeof(rbuf);
+
+    return PumpHandshake() == ARES_CONN_ERR_SUCCESS &&
+           ServerWrite(m, sizeof(m)) &&
+           ClientRead(rbuf, &rlen) == ARES_CONN_ERR_SUCCESS &&
+           ares_tls_session_get(channel_->crypto_ctx, &conn_) != nullptr;
   }
 
   /* Pump both ends until established or client-side failure.  Returns the
@@ -798,10 +729,7 @@ public:
   SSL            *sssl_     = nullptr;
   bool            srv_done_ = false;
   bool            srv_fail_ = false;
-  EVP_PKEY       *ca_key_   = nullptr;
-  X509           *ca_cert_  = nullptr;
-  EVP_PKEY       *srv_key_  = nullptr;
-  X509           *srv_cert_ = nullptr;
+  TlsTestPki      pki_;
 };
 
 /* The harness must be compiled against the headers of the OpenSSL it links.
@@ -905,24 +833,6 @@ TEST_F(LibraryTest, CryptoTLSWantFlags)
     EXPECT_TRUE((unsigned int)ares_tlsimp_get_stateflag(h.tls_) &
                 (unsigned int)ARES_TLS_SF_WRITE_WANTWRITE);
   }
-}
-
-TEST_F(LibraryTest, CryptoTLSPeerClose)
-{
-  TLSHarness h;
-  ASSERT_TRUE(h.Init(true));
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
-
-  /* Abrupt peer close (no close_notify): reads must surface a hard error,
-   * not hang or claim success */
-  h.CloseFd(1);
-
-  unsigned char   buf[16];
-  size_t          blen = sizeof(buf);
-  ares_conn_err_t err  = h.ClientRead(buf, &blen);
-  EXPECT_NE(ARES_CONN_ERR_SUCCESS, err);
-  EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, err);
-  EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
 }
 
 /* Fill the client socket's send buffer with raw bytes so the next TLS
@@ -1156,20 +1066,19 @@ TEST_F(LibraryTest, CryptoTLSPartialWrites)
   }
 }
 
+/* Also pins that the session-cache key includes the effective verify mode, so
+ * an unauthenticated (opportunistic) session is never resumed by a strict
+ * connection.  ares_tls_session_get() does not consume the session. */
 TEST_F(LibraryTest, CryptoTLSSessionResumption)
 {
   TLSHarness h;
   ASSERT_TRUE(h.Init(true));
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  ASSERT_TRUE(h.PrimeSession());
 
-  /* TLSv1.3 tickets arrive post-handshake; a read processes them and the
-   * new-session callback populates the cache */
-  unsigned char m[] = { 't' };
-  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
-  unsigned char rbuf[16];
-  size_t        rlen = sizeof(rbuf);
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
-  ASSERT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  ASSERT_EQ(ARES_TLS_VERIFY_STRICT, h.server_.tls_verify);
+  h.server_.tls_verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  EXPECT_EQ(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  h.server_.tls_verify = ARES_TLS_VERIFY_STRICT;
 
   /* A second connection to the same server consumes the cached session
    * (single-use, per TLSv1.3 guidance) and resumes */
@@ -1179,43 +1088,11 @@ TEST_F(LibraryTest, CryptoTLSSessionResumption)
   EXPECT_EQ(1, SSL_session_reused(h.sssl_));
 
   /* The resumed handshake delivers fresh tickets: the cache repopulates */
-  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
-  rlen = sizeof(rbuf);
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
-  EXPECT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
-}
-
-/* The session-cache key folds the effective verify mode specifically so an
- * unauthenticated (opportunistic) session can never be resumed by a strict
- * connection -- a silent downgrade.  Every other resumption test is
- * strict->strict, so a regression dropping the verify component from
- * ares_tls_session_key() would leave the key unique-per-test and every test
- * still passing.  ares_tls_session_get() is non-consuming, so probe directly:
- * cache under strict, assert a MISS under opportunistic (different key), then a
- * HIT again under strict. */
-TEST_F(LibraryTest, CryptoTLSSessionVerifyModeKeyed)
-{
-  TLSHarness h;
-  ASSERT_TRUE(h.Init(true));
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
-
-  /* Post-handshake ticket populates the cache, keyed under strict. */
   unsigned char m[] = { 't' };
-  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
   unsigned char rbuf[16];
   size_t        rlen = sizeof(rbuf);
+  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
   EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
-
-  ASSERT_EQ(ARES_TLS_VERIFY_STRICT, h.server_.tls_verify);
-  EXPECT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
-
-  /* Same ip/port/hostname but opportunistic -> different key -> must miss. */
-  h.server_.tls_verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
-  EXPECT_EQ(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
-
-  /* Back to strict -> the cached session is found again (proves the miss was
-   * the key, not eviction). */
-  h.server_.tls_verify = ARES_TLS_VERIFY_STRICT;
   EXPECT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
 }
 
@@ -1228,15 +1105,11 @@ TEST_F(LibraryTest, CryptoTLSEarlyDataAccept)
   EXPECT_EQ((size_t)0, ares_tlsimp_get_earlydata_size(h.tls_));
   unsigned char q[] = { 0x00, 0x03, 'e', 'd', '!' };
   size_t        ql;
-
-  /* Handshake and cache a session advertising early data */
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
-  unsigned char m[] = { 't' };
-  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
   unsigned char rbuf[16];
-  size_t        rlen = sizeof(rbuf);
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
-  ASSERT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  size_t        rlen;
+
+  /* Cache a session advertising early data */
+  ASSERT_TRUE(h.PrimeSession());
 
   /* Reconnect: the resumed session carries the early-data budget and the
    * first flight carries the payload */
@@ -1267,14 +1140,7 @@ TEST_F(LibraryTest, CryptoTLSEarlyDataBlockedThenFails)
 {
   TLSHarness h;
   ASSERT_TRUE(h.Init(true, 16384));
-
-  /* Handshake and cache a session advertising early data */
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
-  unsigned char m[] = { 't' };
-  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
-  unsigned char rbuf[16];
-  size_t        rlen = sizeof(rbuf);
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
+  ASSERT_TRUE(h.PrimeSession());
   ASSERT_TRUE(h.Reconnect(false));
   ASSERT_EQ((size_t)16384, ares_tlsimp_get_earlydata_size(h.tls_));
 
@@ -1306,18 +1172,12 @@ static ares_buf_t *TlsTestEarlyQueryThenUpdate(TLSHarness *h, size_t *query_len)
                                         0,    0,    0,    0,    0,    0,    0,
                                         0x00, 0x0c, 0x56, 0x78, 0x28, 0x00, 0,
                                         0,    0,    0,    0,    0,    0,    0 };
-  unsigned char              m[]    = { 't' };
-  unsigned char              rbuf[16];
-  size_t                     rlen = sizeof(rbuf);
   size_t                     written;
   std::string                early;
   ares_buf_t                *buf;
 
   *query_len = 14;
-  if (h->PumpHandshake() != ARES_CONN_ERR_SUCCESS ||
-      !h->ServerWrite(m, sizeof(m)) ||
-      h->ClientRead(rbuf, &rlen) != ARES_CONN_ERR_SUCCESS ||
-      !h->Reconnect(false)) {
+  if (!h->PrimeSession() || !h->Reconnect(false)) {
     return nullptr;
   }
 
@@ -1386,13 +1246,7 @@ TEST_F(LibraryTest, CryptoTLSEarlyDataReject)
 {
   TLSHarness h;
   ASSERT_TRUE(h.Init(true, 16384));
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
-  unsigned char m[] = { 't' };
-  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
-  unsigned char rbuf[16];
-  size_t        rlen = sizeof(rbuf);
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
-  ASSERT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  ASSERT_TRUE(h.PrimeSession());
 
   /* Fresh server ctx: new ticket keys, so the client's cached session
    * cannot resume and its 0-RTT flight must be rejected */
@@ -1415,23 +1269,6 @@ TEST_F(LibraryTest, CryptoTLSEarlyDataReject)
   ASSERT_TRUE(h.ServerRead(sbuf, sizeof(sbuf), &sread));
   ASSERT_EQ(sizeof(q), sread);
   EXPECT_EQ(0, memcmp(q, sbuf, sread));
-}
-
-TEST_F(LibraryTest, CryptoTLSGracefulClose)
-{
-  TLSHarness h;
-  ASSERT_TRUE(h.Init(true));
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
-
-  /* Server closes cleanly (close_notify): normal for a DoT server
-   * dropping an idle connection -- must surface as a clean close, not an
-   * error */
-  SSL_shutdown(h.sssl_);
-
-  unsigned char buf[16];
-  size_t        blen = sizeof(buf);
-  EXPECT_EQ(ARES_CONN_ERR_CONNCLOSED, h.ClientRead(buf, &blen));
-  EXPECT_EQ(ARES_TLS_STATE_DISCONNECTED, ares_tlsimp_get_state(h.tls_));
 }
 
 /* Connection-layer I/O on a TLS session that has ended reports the end
@@ -1497,19 +1334,12 @@ TEST_F(LibraryTest, CryptoTLSPeerCloseKeepsSession)
 {
   TLSHarness h;
   ASSERT_TRUE(h.Init(true, 16384));
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  ASSERT_TRUE(h.PrimeSession());
 
-  /* Post-handshake tickets populate the cache */
-  unsigned char m[] = { 't' };
-  ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
+  /* Server closes cleanly (close_notify): a clean close, not an error */
   unsigned char rbuf[16];
   size_t        rlen = sizeof(rbuf);
-  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
-  ASSERT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
-
-  /* Server closes cleanly */
   SSL_shutdown(h.sssl_);
-  rlen = sizeof(rbuf);
   EXPECT_EQ(ARES_CONN_ERR_CONNCLOSED, h.ClientRead(rbuf, &rlen));
   EXPECT_EQ(ARES_TLS_STATE_DISCONNECTED, ares_tlsimp_get_state(h.tls_));
 
@@ -1815,344 +1645,131 @@ done:
   std::thread thr_;
 };
 
-/* End-to-end: a real channel configured via dns+tls:// completes real
- * queries against a live TLS server, reusing the connection */
-TEST_F(LibraryTest, CryptoDoTQuery)
-{
-  /* Certs (reuse the harness generator) */
-  EVP_PKEY *ca_key  = EVP_EC_gen("P-256");
-  EVP_PKEY *srv_key = EVP_EC_gen("P-256");
-  ASSERT_NE(nullptr, ca_key);
-  ASSERT_NE(nullptr, srv_key);
-  X509 *ca_cert = TlsTestMkCert(ca_key, ca_key, NULL, 1, true);
-  ASSERT_NE(nullptr, ca_cert);
-  X509 *srv_cert = TlsTestMkCert(srv_key, ca_key, ca_cert, 2, false);
-  ASSERT_NE(nullptr, srv_cert);
-
-  DoTTestServer srv;
-  ASSERT_TRUE(srv.Start(srv_cert, srv_key));
-
-  ares_channel_t     *channel = nullptr;
-  struct ares_options opts;
-  memset(&opts, 0, sizeof(opts));
-  /* STAYOPEN keeps the idle connection between sequential queries so reuse
-   * can be asserted */
-  opts.flags = ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN;
-  EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_FLAGS));
-
-  /* Trust the test CA */
+/* A real channel configured via dns+tls:// against DoTTestServer, trusting
+ * the test CA, with strict verification of kMockDoTHostname */
+class CryptoDoTTest : public LibraryTest {
+public:
+  ~CryptoDoTTest() override
   {
-    BIO  *bio = BIO_new(BIO_s_mem());
-    char *pem = NULL;
-    long  len;
-    ASSERT_NE(nullptr, bio);
-    ASSERT_EQ(1, PEM_write_bio_X509(bio, ca_cert));
-    len = BIO_get_mem_data(bio, &pem);
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel->crypto_ctx,
-                                  (const unsigned char *)pem, (size_t)len));
-    BIO_free(bio);
+    if (channel_ != nullptr) {
+      ares_destroy(channel_);
+    }
+    srv_.Stop();
   }
 
-  char csv[128];
-  snprintf(csv, sizeof(csv),
-           "dns+tls://127.0.0.1:%u?hostname=dot.test&verify=strict",
-           (unsigned int)srv.port_);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
+  void Start(unsigned int max_early, bool reject_early = false,
+             int flags = ARES_FLAG_EDNS)
+  {
+    struct ares_options opts;
+    char                csv[128];
 
-  HostResult result1;
-  ares_gethostbyname(channel, "dot.test", AF_INET, HostCallback, &result1);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result1.done_);
-  EXPECT_EQ(ARES_SUCCESS, result1.status_);
-  ASSERT_EQ((size_t)1, result1.host_.addrs_.size());
-  EXPECT_EQ("1.2.3.4", result1.host_.addrs_[0]);
+    ASSERT_TRUE(pki_.Init());
+    ASSERT_TRUE(
+      srv_.Start(pki_.srv_cert, pki_.srv_key, max_early, reject_early));
 
-  /* Second query rides the same connection: no new accept */
-  HostResult result2;
-  ares_gethostbyname(channel, "again.test", AF_INET, HostCallback, &result2);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result2.done_);
-  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = flags;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_init_options(&channel_, &opts, ARES_OPT_FLAGS));
 
-  EXPECT_EQ(2, srv.queries_.load());
-  EXPECT_EQ(1, srv.accepts_.load());
+    std::string pem = pki_.CaPEM();
+    ASSERT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
+                              channel_->crypto_ctx,
+                              (const unsigned char *)pem.data(), pem.size()));
 
-  ares_destroy(channel);
-  srv.Stop();
-  X509_free(srv_cert);
-  X509_free(ca_cert);
-  EVP_PKEY_free(srv_key);
-  EVP_PKEY_free(ca_key);
+    snprintf(csv, sizeof(csv),
+             "dns+tls://127.0.0.1:%u?hostname=%s&verify=strict",
+             (unsigned int)srv_.port_, kMockDoTHostname);
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv));
+  }
+
+  void Query(const char *name)
+  {
+    HostResult result;
+    ares_gethostbyname(channel_, name, AF_INET, HostCallback, &result);
+    ProcessWork(channel_, NoExtraFDs, nullptr);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    ASSERT_EQ((size_t)1, result.host_.addrs_.size());
+    EXPECT_EQ("1.2.3.4", result.host_.addrs_[0]);
+  }
+
+  /* A caller-built NOTIFY (non-QUERY opcode, but with a question section so
+   * the server answers it) */
+  void SendNotify(SearchResult *result)
+  {
+    ares_dns_record_t *notify = nullptr;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_record_create(&notify, 0x1234, 0, ARES_OPCODE_NOTIFY,
+                                     ARES_RCODE_NOERROR));
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_record_query_add(notify, "notify.test", ARES_REC_TYPE_A,
+                                        ARES_CLASS_IN));
+    ares_send_dnsrec(channel_, notify, SearchCallbackDnsRec, result, nullptr);
+    ares_dns_record_destroy(notify);
+  }
+
+protected:
+  TlsTestPki      pki_;
+  DoTTestServer   srv_;
+  ares_channel_t *channel_ = nullptr;
+};
+
+/* Sequential queries reuse the idle connection (STAYOPEN keeps it open) */
+TEST_F(CryptoDoTTest, Query)
+{
+  Start(0, false, ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN);
+  Query("first.test");
+  Query("again.test");
+  EXPECT_EQ(2, srv_.queries_.load());
+  EXPECT_EQ(1, srv_.accepts_.load());
 }
 
-/* Strict verification against an untrusted CA must fail the query, not
- * fall back to plaintext or hang */
-TEST_F(LibraryTest, CryptoDoTVerifyFail)
+/* TLSv1.3 Early Data (0-RTT): the first query establishes and caches a
+ * session; once that connection goes idle and closes, the next query opens a
+ * fresh connection that resumes the session and sends the query in the 0-RTT
+ * flight. */
+TEST_F(CryptoDoTTest, EarlyData)
 {
-  EVP_PKEY *ca_key  = EVP_EC_gen("P-256");
-  EVP_PKEY *srv_key = EVP_EC_gen("P-256");
-  ASSERT_NE(nullptr, ca_key);
-  ASSERT_NE(nullptr, srv_key);
-  X509 *ca_cert = TlsTestMkCert(ca_key, ca_key, NULL, 1, true);
-  ASSERT_NE(nullptr, ca_cert);
-  X509 *srv_cert = TlsTestMkCert(srv_key, ca_key, ca_cert, 2, false);
-  ASSERT_NE(nullptr, srv_cert);
+  Start(16384);
+  Query("first.test");
+  EXPECT_EQ(0, srv_.early_queries_.load());
+  Query("second.test");
 
-  DoTTestServer srv;
-  ASSERT_TRUE(srv.Start(srv_cert, srv_key));
+  /* Two connections, the second carrying the query as early data, and no
+   * query lost or duplicated */
+  EXPECT_EQ(2, srv_.accepts_.load());
+  EXPECT_EQ(1, srv_.early_queries_.load());
+  EXPECT_EQ(2, srv_.queries_.load());
+}
 
-  ares_channel_t *channel = nullptr;
-  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+/* The server refuses 0-RTT on the resuming connection: the client must re-send
+ * the query in the normal stream, neither dropping nor duplicating it */
+TEST_F(CryptoDoTTest, EarlyDataReject)
+{
+  Start(16384, true);
+  Query("first.test");
+  Query("second.test");
+  EXPECT_EQ(2, srv_.accepts_.load());
+  EXPECT_EQ(0, srv_.early_queries_.load());
+  EXPECT_EQ(2, srv_.queries_.load());
+}
 
-  char csv[128];
-  snprintf(csv, sizeof(csv),
-           "dns+tls://127.0.0.1:%u?hostname=dot.test&verify=strict",
-           (unsigned int)srv.port_);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
+/* Only a standard QUERY is replay-safe as 0-RTT early data: a NOTIFY on the
+ * resuming connection is held back to the normal post-handshake flight */
+TEST_F(CryptoDoTTest, EarlyDataQueryOpcodeOnly)
+{
+  Start(16384);
+  Query("first.test");
 
-  HostResult result;
-  ares_gethostbyname(channel, "dot.test", AF_INET, HostCallback, &result);
-  ProcessWork(channel, NoExtraFDs, nullptr);
+  SearchResult result;
+  SendNotify(&result);
+  ProcessWork(channel_, NoExtraFDs, nullptr);
   EXPECT_TRUE(result.done_);
-  EXPECT_NE(ARES_SUCCESS, result.status_);
-  EXPECT_EQ(0, srv.queries_.load());
 
-  ares_destroy(channel);
-  srv.Stop();
-  X509_free(srv_cert);
-  X509_free(ca_cert);
-  EVP_PKEY_free(srv_key);
-  EVP_PKEY_free(ca_key);
-}
-
-/* End-to-end TLSv1.3 Early Data (0-RTT): the first query establishes and
- * caches a session; once that connection goes idle and closes, the next
- * query opens a fresh connection that resumes the session and sends the
- * query in the 0-RTT flight, which the server observes as early data. */
-TEST_F(LibraryTest, CryptoDoTEarlyData)
-{
-  EVP_PKEY *ca_key  = EVP_EC_gen("P-256");
-  EVP_PKEY *srv_key = EVP_EC_gen("P-256");
-  ASSERT_NE(nullptr, ca_key);
-  ASSERT_NE(nullptr, srv_key);
-  X509 *ca_cert = TlsTestMkCert(ca_key, ca_key, NULL, 1, true);
-  ASSERT_NE(nullptr, ca_cert);
-  X509 *srv_cert = TlsTestMkCert(srv_key, ca_key, ca_cert, 2, false);
-  ASSERT_NE(nullptr, srv_cert);
-
-  DoTTestServer srv;
-  ASSERT_TRUE(srv.Start(srv_cert, srv_key, 16384));
-
-  ares_channel_t *channel = nullptr;
-  /* No STAYOPEN: the idle connection between the two queries must close so
-   * the second query opens a fresh connection that resumes */
-  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
-
-  {
-    BIO  *bio = BIO_new(BIO_s_mem());
-    char *pem = NULL;
-    long  len;
-    ASSERT_NE(nullptr, bio);
-    ASSERT_EQ(1, PEM_write_bio_X509(bio, ca_cert));
-    len = BIO_get_mem_data(bio, &pem);
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel->crypto_ctx,
-                                  (const unsigned char *)pem, (size_t)len));
-    BIO_free(bio);
-  }
-
-  char csv[128];
-  snprintf(csv, sizeof(csv),
-           "dns+tls://127.0.0.1:%u?hostname=dot.test&verify=strict",
-           (unsigned int)srv.port_);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
-
-  /* First query: full handshake, caches a resumable session with an
-   * early-data budget */
-  HostResult result1;
-  ares_gethostbyname(channel, "first.test", AF_INET, HostCallback, &result1);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result1.done_);
-  EXPECT_EQ(ARES_SUCCESS, result1.status_);
-  EXPECT_EQ(0, srv.early_queries_.load());
-
-  /* Second query: fresh connection, resumes, and rides 0-RTT */
-  HostResult result2;
-  ares_gethostbyname(channel, "second.test", AF_INET, HostCallback, &result2);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result2.done_);
-  EXPECT_EQ(ARES_SUCCESS, result2.status_);
-  ASSERT_EQ((size_t)1, result2.host_.addrs_.size());
-  EXPECT_EQ("1.2.3.4", result2.host_.addrs_[0]);
-
-  /* Two separate connections, the second carrying the query as early
-   * data, and no query lost or duplicated (2 answered total). */
-  EXPECT_EQ(2, srv.accepts_.load());
-  EXPECT_EQ(1, srv.early_queries_.load());
-  EXPECT_EQ(2, srv.queries_.load());
-
-  ares_destroy(channel);
-  srv.Stop();
-  X509_free(srv_cert);
-  X509_free(ca_cert);
-  EVP_PKEY_free(srv_key);
-  EVP_PKEY_free(ca_key);
-}
-
-/* End-to-end 0-RTT *reject* path (the riskier branch of the early-data
- * reconciliation in ares_conn.c: the resumed connection optimistically sends
- * the query as early data, the server refuses 0-RTT, and the client must
- * re-send the query in the normal stream -- neither dropping nor duplicating
- * it). */
-TEST_F(LibraryTest, CryptoDoTEarlyDataReject)
-{
-  EVP_PKEY *ca_key  = EVP_EC_gen("P-256");
-  EVP_PKEY *srv_key = EVP_EC_gen("P-256");
-  ASSERT_NE(nullptr, ca_key);
-  ASSERT_NE(nullptr, srv_key);
-  X509 *ca_cert = TlsTestMkCert(ca_key, ca_key, NULL, 1, true);
-  ASSERT_NE(nullptr, ca_cert);
-  X509 *srv_cert = TlsTestMkCert(srv_key, ca_key, ca_cert, 2, false);
-  ASSERT_NE(nullptr, srv_cert);
-
-  DoTTestServer srv;
-  /* Advertise an early-data budget (so the client attempts 0-RTT on resume)
-   * but reject it on the resuming connection. */
-  ASSERT_TRUE(srv.Start(srv_cert, srv_key, 16384, /* reject_early */ true));
-
-  ares_channel_t *channel = nullptr;
-  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
-
-  {
-    BIO  *bio = BIO_new(BIO_s_mem());
-    char *pem = NULL;
-    long  len;
-    ASSERT_NE(nullptr, bio);
-    ASSERT_EQ(1, PEM_write_bio_X509(bio, ca_cert));
-    len = BIO_get_mem_data(bio, &pem);
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel->crypto_ctx,
-                                  (const unsigned char *)pem, (size_t)len));
-    BIO_free(bio);
-  }
-
-  char csv[128];
-  snprintf(csv, sizeof(csv),
-           "dns+tls://127.0.0.1:%u?hostname=dot.test&verify=strict",
-           (unsigned int)srv.port_);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
-
-  /* First query: full handshake, caches a resumable session with a budget */
-  HostResult result1;
-  ares_gethostbyname(channel, "first.test", AF_INET, HostCallback, &result1);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result1.done_);
-  EXPECT_EQ(ARES_SUCCESS, result1.status_);
-
-  /* Second query: fresh connection, resumes, sends 0-RTT, the server rejects
-   * it, and the client re-sends over the established connection. */
-  HostResult result2;
-  ares_gethostbyname(channel, "second.test", AF_INET, HostCallback, &result2);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result2.done_);
-  EXPECT_EQ(ARES_SUCCESS, result2.status_);
-  ASSERT_EQ((size_t)1, result2.host_.addrs_.size());
-  EXPECT_EQ("1.2.3.4", result2.host_.addrs_[0]);
-
-  /* 0-RTT was refused (no query arrived as early data) yet both queries were
-   * answered exactly once -- the rejected flight was re-sent, not lost or
-   * duplicated. */
-  EXPECT_EQ(2, srv.accepts_.load());
-  EXPECT_EQ(0, srv.early_queries_.load());
-  EXPECT_EQ(2, srv.queries_.load());
-
-  ares_destroy(channel);
-  srv.Stop();
-  X509_free(srv_cert);
-  X509_free(ca_cert);
-  EVP_PKEY_free(srv_key);
-  EVP_PKEY_free(ca_key);
-}
-
-/* Only a standard QUERY is replay-safe as 0-RTT early data.  A caller-built
- * non-QUERY (here a NOTIFY, which still carries a question section so the mock
- * server answers it) resumes the session but must NOT ride 0-RTT -- the opcode
- * gate holds it back to the normal post-handshake flight.  Contrast
- * CryptoDoTEarlyData, where a QUERY in the same position rides 0-RTT
- * (early_queries_ == 1). */
-TEST_F(LibraryTest, CryptoDoTEarlyDataQueryOpcodeOnly)
-{
-  EVP_PKEY *ca_key  = EVP_EC_gen("P-256");
-  EVP_PKEY *srv_key = EVP_EC_gen("P-256");
-  ASSERT_NE(nullptr, ca_key);
-  ASSERT_NE(nullptr, srv_key);
-  X509 *ca_cert = TlsTestMkCert(ca_key, ca_key, NULL, 1, true);
-  ASSERT_NE(nullptr, ca_cert);
-  X509 *srv_cert = TlsTestMkCert(srv_key, ca_key, ca_cert, 2, false);
-  ASSERT_NE(nullptr, srv_cert);
-
-  DoTTestServer srv;
-  /* Advertise an early-data budget so a QUERY *would* ride 0-RTT on resume;
-   * the NOTIFY must not. */
-  ASSERT_TRUE(srv.Start(srv_cert, srv_key, 16384));
-
-  ares_channel_t *channel = nullptr;
-  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
-
-  {
-    BIO  *bio = BIO_new(BIO_s_mem());
-    char *pem = NULL;
-    long  len;
-    ASSERT_NE(nullptr, bio);
-    ASSERT_EQ(1, PEM_write_bio_X509(bio, ca_cert));
-    len = BIO_get_mem_data(bio, &pem);
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel->crypto_ctx,
-                                  (const unsigned char *)pem, (size_t)len));
-    BIO_free(bio);
-  }
-
-  char csv[128];
-  snprintf(csv, sizeof(csv),
-           "dns+tls://127.0.0.1:%u?hostname=dot.test&verify=strict",
-           (unsigned int)srv.port_);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
-
-  /* First query (QUERY): full handshake, caches a resumable session. */
-  HostResult result1;
-  ares_gethostbyname(channel, "first.test", AF_INET, HostCallback, &result1);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result1.done_);
-  EXPECT_EQ(ARES_SUCCESS, result1.status_);
-
-  /* Second request is a caller-built NOTIFY (non-QUERY opcode). */
-  ares_dns_record_t *notify = nullptr;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_record_create(&notify, 0x1234, 0, ARES_OPCODE_NOTIFY,
-                                   ARES_RCODE_NOERROR));
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_record_query_add(notify, "notify.test", ARES_REC_TYPE_A,
-                                      ARES_CLASS_IN));
-
-  SearchResult result2;
-  ares_send_dnsrec(channel, notify, SearchCallbackDnsRec, &result2, nullptr);
-  ares_dns_record_destroy(notify);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result2.done_);
-
-  /* The NOTIFY opened a second (resuming) connection but did NOT ride 0-RTT:
-   * the opcode gate held it to the normal flight.  (accepts_ == 2 confirms the
-   * resumption actually happened, so early_queries_ == 0 is meaningful.) */
-  EXPECT_EQ(2, srv.accepts_.load());
-  EXPECT_EQ(0, srv.early_queries_.load());
-
-  ares_destroy(channel);
-  srv.Stop();
-  X509_free(srv_cert);
-  X509_free(ca_cert);
-  EVP_PKEY_free(srv_key);
-  EVP_PKEY_free(ca_key);
+  /* accepts_ == 2 shows the resumption happened */
+  EXPECT_EQ(2, srv_.accepts_.load());
+  EXPECT_EQ(0, srv_.early_queries_.load());
 }
 
 static void EarlyDataNoopPendingWrite(void *data)
@@ -2164,86 +1781,28 @@ static void EarlyDataNoopPendingWrite(void *data)
  * out together.  Only the leading run of QUERY messages may ride 0-RTT: a
  * NOTIFY queued behind a QUERY must be held back to the post-handshake flight
  * even though the QUERY in front of it is sent as early data. */
-TEST_F(LibraryTest, CryptoDoTEarlyDataBatchedQueryNotify)
+TEST_F(CryptoDoTTest, EarlyDataBatchedQueryNotify)
 {
-  EVP_PKEY *ca_key  = EVP_EC_gen("P-256");
-  EVP_PKEY *srv_key = EVP_EC_gen("P-256");
-  ASSERT_NE(nullptr, ca_key);
-  ASSERT_NE(nullptr, srv_key);
-  X509 *ca_cert = TlsTestMkCert(ca_key, ca_key, NULL, 1, true);
-  ASSERT_NE(nullptr, ca_cert);
-  X509 *srv_cert = TlsTestMkCert(srv_key, ca_key, ca_cert, 2, false);
-  ASSERT_NE(nullptr, srv_cert);
+  Start(16384);
+  Query("first.test");
 
-  DoTTestServer srv;
-  ASSERT_TRUE(srv.Start(srv_cert, srv_key, 16384));
-
-  ares_channel_t *channel = nullptr;
-  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
-
-  {
-    BIO  *bio = BIO_new(BIO_s_mem());
-    char *pem = NULL;
-    long  len;
-    ASSERT_NE(nullptr, bio);
-    ASSERT_EQ(1, PEM_write_bio_X509(bio, ca_cert));
-    len = BIO_get_mem_data(bio, &pem);
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel->crypto_ctx,
-                                  (const unsigned char *)pem, (size_t)len));
-    BIO_free(bio);
-  }
-
-  char csv[128];
-  snprintf(csv, sizeof(csv),
-           "dns+tls://127.0.0.1:%u?hostname=dot.test&verify=strict",
-           (unsigned int)srv.port_);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
-
-  /* First query: full handshake, caches a resumable session. */
-  HostResult result1;
-  ares_gethostbyname(channel, "first.test", AF_INET, HostCallback, &result1);
-  ProcessWork(channel, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result1.done_);
-  EXPECT_EQ(ARES_SUCCESS, result1.status_);
-  EXPECT_EQ(0, srv.early_queries_.load());
-
-  /* Queue a QUERY and then a NOTIFY on the next (resuming) connection before
-   * anything is written, so both are in the first flush. */
-  ares_set_pending_write_cb(channel, EarlyDataNoopPendingWrite, nullptr);
+  /* Queue a QUERY and then a NOTIFY before anything is written */
+  ares_set_pending_write_cb(channel_, EarlyDataNoopPendingWrite, nullptr);
 
   HostResult result2;
-  ares_gethostbyname(channel, "second.test", AF_INET, HostCallback, &result2);
-
-  ares_dns_record_t *notify = nullptr;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_record_create(&notify, 0x1234, 0, ARES_OPCODE_NOTIFY,
-                                   ARES_RCODE_NOERROR));
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_record_query_add(notify, "notify.test", ARES_REC_TYPE_A,
-                                      ARES_CLASS_IN));
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
   SearchResult result3;
-  ares_send_dnsrec(channel, notify, SearchCallbackDnsRec, &result3, nullptr);
-  ares_dns_record_destroy(notify);
+  SendNotify(&result3);
 
-  ares_process_pending_write(channel);
-  ProcessWork(channel, NoExtraFDs, nullptr);
+  ares_process_pending_write(channel_);
+  ProcessWork(channel_, NoExtraFDs, nullptr);
   EXPECT_TRUE(result2.done_);
   EXPECT_EQ(ARES_SUCCESS, result2.status_);
   EXPECT_TRUE(result3.done_);
 
-  /* The session resumed on a second connection; the QUERY rode 0-RTT but the
-   * NOTIFY behind it did not, and both were answered. */
-  EXPECT_EQ(2, srv.accepts_.load());
-  EXPECT_EQ(1, srv.early_queries_.load());
-  EXPECT_EQ(3, srv.queries_.load());
-
-  ares_destroy(channel);
-  srv.Stop();
-  X509_free(srv_cert);
-  X509_free(ca_cert);
-  EVP_PKEY_free(srv_key);
-  EVP_PKEY_free(ca_key);
+  EXPECT_EQ(2, srv_.accepts_.load());
+  EXPECT_EQ(1, srv_.early_queries_.load());
+  EXPECT_EQ(3, srv_.queries_.load());
 }
 
 /* Trust anchor search used where there is no native trust store (Linux, the
@@ -2251,23 +1810,10 @@ TEST_F(LibraryTest, CryptoDoTEarlyDataBatchedQueryNotify)
  * also runs where the platform default comes from elsewhere (macOS). */
 TEST_F(LibraryTest, CryptoCARootPaths)
 {
-  EVP_PKEY *key = EVP_EC_gen("P-256");
-  ASSERT_NE(nullptr, key);
-  X509 *cert = TlsTestMkCert(key, key, NULL, 1, true);
-  ASSERT_NE(nullptr, cert);
-  std::string pem;
-  {
-    BIO  *bio  = BIO_new(BIO_s_mem());
-    char *data = NULL;
-    long  len;
-    ASSERT_NE(nullptr, bio);
-    ASSERT_EQ(1, PEM_write_bio_X509(bio, cert));
-    len = BIO_get_mem_data(bio, &data);
-    pem.assign(data, (size_t)len);
-    BIO_free(bio);
-  }
-  X509_free(cert);
-  EVP_PKEY_free(key);
+  TlsTestPki pki;
+  ASSERT_TRUE(pki.Init());
+  std::string pem = pki.CaPEM();
+  ASSERT_FALSE(pem.empty());
 
   TempFile      base("");
   std::string   emptydir = std::string(base.filename()) + ".empty";

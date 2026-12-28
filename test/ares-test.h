@@ -103,6 +103,9 @@ extern const std::vector<std::tuple<ares_evsys_t, int>> all_evsys_both_families;
 // Which parameters to use in tests
 extern std::vector<int>                                 families;
 extern std::vector<std::tuple<ares_evsys_t, int>>       evsys_families;
+/* Test name for an evsys_families parameter (ares-test-mock-et.cc) */
+std::string PrintEvsysFamily(
+  const testing::TestParamInfo<std::tuple<ares_evsys_t, int>> &info);
 extern std::vector<std::pair<int, bool>>                families_modes;
 extern std::vector<std::tuple<ares_evsys_t, int, bool>> evsys_families_modes;
 

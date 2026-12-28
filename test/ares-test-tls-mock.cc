@@ -55,31 +55,50 @@ extern "C" {
 namespace ares {
 namespace test {
 
+/* Trust the server's CA (when tls_ctx is non-NULL) and point the channel at a
+ * mock DoT server.  hostname (optional) sets SNI / the authentication name. */
+static bool DoTChannelSetup(ares_channel_t     *channel,
+                            const TlsServerCtx *tls_ctx, const char *ip,
+                            unsigned short port, const char *verify,
+                            const char *hostname)
+{
+  char csv[192];
+
+  if (tls_ctx != nullptr) {
+    std::string ca = tls_ctx->CaPEM();
+    if (ares_tls_set_cadata(channel->crypto_ctx,
+                            (const unsigned char *)ca.data(),
+                            ca.size()) != ARES_SUCCESS) {
+      return false;
+    }
+  }
+  if (hostname != nullptr) {
+    snprintf(csv, sizeof(csv), "dns+tls://%s:%u?hostname=%s&verify=%s", ip,
+             (unsigned int)port, hostname, verify);
+  } else {
+    snprintf(csv, sizeof(csv), "dns+tls://%s:%u?verify=%s", ip,
+             (unsigned int)port, verify);
+  }
+  return ares_set_servers_csv(channel, csv) == ARES_SUCCESS;
+}
+
 class MockDoTServerTest : public LibraryTest {
 public:
-  MockDoTServerTest()
-  {
-    tls_ctx_ = TlsServerCtx::Create();
-    if (tls_ctx_ == nullptr) {
-      return;
-    }
-    server_.reset(new testing::NiceMock<MockServer>(AF_INET, mock_port));
-    server_->SetTLSCtx(tls_ctx_);
-  }
-
-  ~MockDoTServerTest()
+  ~MockDoTServerTest() override
   {
     if (channel_ != nullptr) {
       ares_destroy(channel_);
     }
   }
 
-  bool HasBackend() const
+  void SetUp() override
   {
-    return tls_ctx_ != nullptr;
+    if (!UseCert(kTlsCertValid)) {
+      GTEST_SKIP() << "no mock DoT server backend for this crypto build";
+    }
   }
 
-  /* Present a different server certificate.  Must be called before
+  /* Present a certificate of the given kind.  Must be called before
    * BuildChannel().  Returns false if the backend can't generate it. */
   bool UseCert(TlsCertKind kind)
   {
@@ -92,35 +111,15 @@ public:
     return true;
   }
 
-  /* Strict verification of a certificate that chains to the trusted CA but
-   * must be rejected: the query must never reach the server and must fail. */
-  void ExpectStrictRejects(TlsCertKind kind)
-  {
-    if (!HasBackend() || !UseCert(kind)) {
-      GTEST_SKIP() << "backend can't generate this certificate";
-    }
-    ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
-
-    EXPECT_CALL(*server_, OnRequest("dot.example.com", T_A)).Times(0);
-
-    HostResult result;
-    ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                       &result);
-    Process();
-    EXPECT_TRUE(result.done_);
-    EXPECT_NE(ARES_SUCCESS, result.status_);
-  }
-
   /* Build a channel pointed at the mock DoT server.  trust=true injects the
    * server's CA into the client trust store; verify selects the URI
    * verification mode; hostname (optional) sets SNI / the session-cache key. */
   bool BuildChannel(bool trust, const char *verify,
-                    const char  *hostname   = nullptr,
+                    const char  *hostname   = kMockDoTHostname,
                     unsigned int timeout_ms = 1000)
   {
     struct ares_options opts;
     int                 optmask = 0;
-    char                csv[192];
 
     memset(&opts, 0, sizeof(opts));
     /* Deterministic: no search domains, short timeout, no query cache */
@@ -133,27 +132,21 @@ public:
     opts.qcache_max_ttl  = 0;
     optmask             |= ARES_OPT_QUERY_CACHE;
 
-    if (ares_init_options(&channel_, &opts, optmask) != ARES_SUCCESS) {
-      return false;
-    }
+    return ares_init_options(&channel_, &opts, optmask) == ARES_SUCCESS &&
+           DoTChannelSetup(channel_, trust ? tls_ctx_.get() : nullptr,
+                           "127.0.0.1", server_->tcpport(), verify, hostname);
+  }
 
-    if (trust) {
-      std::string ca = tls_ctx_->CaPEM();
-      if (ares_tls_set_cadata(channel_->crypto_ctx,
-                              (const unsigned char *)ca.data(),
-                              ca.size()) != ARES_SUCCESS) {
-        return false;
-      }
-    }
-
-    if (hostname != nullptr) {
-      snprintf(csv, sizeof(csv), "dns+tls://127.0.0.1:%u?hostname=%s&verify=%s",
-               (unsigned int)server_->tcpport(), hostname, verify);
-    } else {
-      snprintf(csv, sizeof(csv), "dns+tls://127.0.0.1:%u?verify=%s",
-               (unsigned int)server_->tcpport(), verify);
-    }
-    return ares_set_servers_csv(channel_, csv) == ARES_SUCCESS;
+  /* Answer A queries for name with 1.2.3.4 */
+  void ReplyA(const char *name)
+  {
+    rsp_.reset(new DNSPacket());
+    rsp_->set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 1, 2, 3, 4 }));
+    ON_CALL(*server_, OnRequest(name, T_A))
+      .WillByDefault(SetReply(server_.get(), rsp_.get()));
   }
 
   void Process(unsigned int cancel_ms = 0)
@@ -164,38 +157,106 @@ public:
                 cancel_ms);
   }
 
+  void Query(HostResult *result, const char *name = kMockDoTHostname)
+  {
+    ares_gethostbyname(channel_, name, AF_INET, HostCallback, result);
+    Process();
+    EXPECT_TRUE(result->done_);
+  }
+
+  /* The query must fail, and promptly: a failure mishandled as WOULDBLOCK
+   * would only end at the (long) query timeout */
+  void ExpectPromptFailure(unsigned int timeout_ms)
+  {
+    HostResult result;
+    auto       start = std::chrono::steady_clock::now();
+    Query(&result);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    EXPECT_NE(ARES_SUCCESS, result.status_);
+    EXPECT_LT(elapsed_ms, timeout_ms);
+  }
+
 protected:
   std::shared_ptr<TlsServerCtx>                  tls_ctx_;
   std::unique_ptr<testing::NiceMock<MockServer>> server_;
+  std::unique_ptr<DNSPacket>                     rsp_;
   ares_channel_t                                *channel_ = nullptr;
 };
 
-/* Handshake + framed query/response over the encrypted channel. */
-TEST_F(MockDoTServerTest, Query)
+/* Verification modes against certificates that chain to the test CA */
+struct DoTVerifyCase {
+  const char *name;
+  TlsCertKind cert;
+  bool        trust;
+  const char *verify;
+  const char *hostname;
+  bool        succeeds;
+};
+
+class MockDoTVerifyTest : public MockDoTServerTest,
+                          public ::testing::WithParamInterface<DoTVerifyCase> {
+};
+
+TEST_P(MockDoTVerifyTest, Query)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
+  const DoTVerifyCase &c = GetParam();
+  HostResult           result;
+
+  if (c.cert != kTlsCertValid && !UseCert(c.cert)) {
+    GTEST_SKIP() << "backend can't generate this certificate";
   }
-  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
+  ASSERT_TRUE(BuildChannel(c.trust, c.verify, c.hostname));
 
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 1, 2, 3, 4 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
+  if (c.succeeds) {
+    ReplyA(kMockDoTHostname);
+  } else {
+    /* Verification fails during the handshake, before the query is sent */
+    EXPECT_CALL(*server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  }
 
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
-  std::stringstream ss;
-  ss << result.host_;
-  EXPECT_EQ("{'dot.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  Query(&result);
+  if (c.succeeds) {
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ("{'dot.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  } else {
+    EXPECT_NE(ARES_SUCCESS, result.status_);
+  }
 }
+
+static const DoTVerifyCase kDoTVerifyCases[] = {
+  { "Strict",                 kTlsCertValid,           true,  "strict",        kMockDoTHostname,    true  },
+  /* default resolves to strict with a name, opportunistic without (RFC 8310) */
+  { "DefaultWithName",        kTlsCertValid,           true,  "default",       kMockDoTHostname,    true  },
+  { "DefaultNoNameUntrusted", kTlsCertValid,           false, "default",       nullptr,             true  },
+  /* Opportunistic encrypts without verifying */
+  { "OpportunisticUntrusted", kTlsCertValid,           false, "opportunistic", nullptr,
+   true                                                                                                   },
+  { "StrictUntrusted",        kTlsCertValid,           false, "strict",        kMockDoTHostname,
+   false                                                                                                  },
+  { "StrictNameMismatch",     kTlsCertValid,           true,  "strict",        "wrong.example.com",
+   false                                                                                                  },
+  { "DefaultNameMismatch",    kTlsCertValid,           true,  "default",       "wrong.example.com",
+   false                                                                                                  },
+  { "StrictExpired",          kTlsCertExpired,         true,  "strict",        kMockDoTHostname,    false },
+  { "StrictNotYetValid",      kTlsCertNotYetValid,     true,  "strict",        kMockDoTHostname,
+   false                                                                                                  },
+  /* The name only in the subject CN, and a partial wildcard: the reference
+   * identity is matched against SAN dNSName entries only, and a wildcard must
+   * be a whole label (RFC 9525 section 6.3) */
+  { "StrictCNOnly",           kTlsCertCNOnly,          true,  "strict",        kMockDoTHostname,    false },
+  { "StrictPartialWildcard",  kTlsCertPartialWildcard, true,  "strict",
+   kMockDoTHostname,                                                                                false },
+};
+
+INSTANTIATE_TEST_SUITE_P(Modes, MockDoTVerifyTest,
+                         ::testing::ValuesIn(kDoTVerifyCases),
+                         [](const testing::TestParamInfo<DoTVerifyCase> &info) {
+                           return std::string(info.param.name);
+                         });
 
 /* The channel's send function before DoTFailEstablishedSendto() replaced it
  * (the default one, which ignores its user data) */
@@ -230,9 +291,6 @@ static ares_ssize_t DoTFailEstablishedSendto(ares_socket_t s, const void *buf,
  * query being taken as sent and waiting out its timeout. */
 TEST_F(MockDoTServerTest, QueuedQueryWriteFails)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
   const unsigned int kTimeoutMs = 5000;
   ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname, kTimeoutMs));
 
@@ -242,170 +300,15 @@ TEST_F(MockDoTServerTest, QueuedQueryWriteFails)
   ASSERT_EQ(ARES_SUCCESS,
             ares_set_socket_functions_ex(channel_, &funcs, channel_));
 
-  EXPECT_CALL(*server_, OnRequest("dot.example.com", T_A)).Times(0);
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  auto start = std::chrono::steady_clock::now();
-  Process();
-  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-  EXPECT_TRUE(result.done_);
-  EXPECT_NE(ARES_SUCCESS, result.status_);
-  EXPECT_LT(elapsed_ms, kTimeoutMs);
+  EXPECT_CALL(*server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  ExpectPromptFailure(kTimeoutMs);
   EXPECT_LT(0, server_->TLSFullHandshakes() + server_->TLSResumedHandshakes());
-}
-
-/* Strict verification against an untrusted server cert must fail the query,
- * not fall back to plaintext or hang. */
-TEST_F(MockDoTServerTest, VerifyFailStrict)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(false, "strict", kMockDoTHostname));
-
-  /* The query must never reach the server: verification fails during the
-   * handshake, before any application data is transmitted. */
-  EXPECT_CALL(*server_, OnRequest("dot.example.com", T_A)).Times(0);
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_NE(ARES_SUCCESS, result.status_);
-}
-
-/* Strict verification with a name that does NOT match the certificate's SAN
- * must fail, even though the cert chains to a trusted CA. */
-TEST_F(MockDoTServerTest, StrictNameMismatch)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(true, "strict", "wrong.example.com"));
-
-  /* As above, a name mismatch must abort before the query is transmitted. */
-  EXPECT_CALL(*server_, OnRequest("dot.example.com", T_A)).Times(0);
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_NE(ARES_SUCCESS, result.status_);
-}
-
-/* Certificate validity and identity checks beyond chain trust: each of these
- * leaf certificates is signed by the trusted CA but must not be accepted. */
-TEST_F(MockDoTServerTest, StrictRejectsExpiredCert)
-{
-  ExpectStrictRejects(kTlsCertExpired);
-}
-
-TEST_F(MockDoTServerTest, StrictRejectsNotYetValidCert)
-{
-  ExpectStrictRejects(kTlsCertNotYetValid);
-}
-
-/* The name is only in the subject CN: the reference identity is matched
- * against SAN dNSName entries only, never the CN (RFC 9525 section 6.3) */
-TEST_F(MockDoTServerTest, StrictRejectsCNOnlyCert)
-{
-  ExpectStrictRejects(kTlsCertCNOnly);
-}
-
-/* "*ot.example.com" is a partial wildcard, which must not match
- * "dot.example.com" (RFC 9525 section 6.3) */
-TEST_F(MockDoTServerTest, StrictRejectsPartialWildcardCert)
-{
-  ExpectStrictRejects(kTlsCertPartialWildcard);
-}
-
-/* verify=default with an authentication name resolves to strict, so a
- * matching name succeeds and a mismatched one fails (enforcement == strict). */
-TEST_F(MockDoTServerTest, DefaultWithNameMatches)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(true, "default", kMockDoTHostname));
-
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 1, 2, 3, 4 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
-}
-
-TEST_F(MockDoTServerTest, DefaultWithNameMismatch)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(true, "default", "wrong.example.com"));
-
-  /* verify=default + hostname resolves to strict, so a name mismatch must abort
-   * before the query is transmitted (mirrors StrictNameMismatch). */
-  EXPECT_CALL(*server_, OnRequest("dot.example.com", T_A)).Times(0);
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_NE(ARES_SUCCESS, result.status_);
-}
-
-/* Strict verification with no authentication name must be rejected at config
- * time (fail-closed), not silently degraded to chain-only. */
-TEST_F(MockDoTServerTest, StrictRequiresHostname)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  EXPECT_FALSE(BuildChannel(true, "strict"));
-}
-
-/* An IP literal is not a usable TLS authentication name: RFC 6066 forbids an
- * IP-literal SNI, and the reference identity matches only dNSName SANs (never
- * iPAddress), so a numeric hostname= is rejected at config time rather than
- * deferred to a guaranteed handshake failure. */
-TEST_F(MockDoTServerTest, IPLiteralHostnameRejected)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  EXPECT_FALSE(BuildChannel(true, "strict", "1.1.1.1"));
-}
-
-/* verify=opportunistic with a hostname is contradictory (the name would be
- * sent as SNI but never authenticated), so it is rejected at config time. */
-TEST_F(MockDoTServerTest, OpportunisticWithHostnameRejected)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  EXPECT_FALSE(BuildChannel(true, "opportunistic", "dot.example.com"));
 }
 
 /* A dns+tls:// server with no explicit port must default to 853 (RFC 7858) and
  * never inherit the channel-wide ARES_OPT_TCP_PORT/ARES_OPT_UDP_PORT plaintext
  * ports.  Inheriting only one would also desync udp/tcp so ares_get_servers_csv
- * emits a ?tcpport= that re-parse rejects (broken round-trip).  No live server
- * or backend needed -- this is pure config. */
+ * emits a ?tcpport= that re-parse rejects (broken round-trip). */
 TEST_F(LibraryTest, DoTPortDefaults853IgnoringChannelPortOpts)
 {
   ares_channel_t     *channel = nullptr;
@@ -429,8 +332,6 @@ TEST_F(LibraryTest, DoTPortDefaults853IgnoringChannelPortOpts)
   std::string s(csv);
   ares_free_string(csv);
 
-  /* Did not inherit the channel plaintext ports, and udp/tcp stayed in sync
-   * (no tcpport=), so the CSV round-trips. */
   EXPECT_EQ(std::string::npos, s.find("5353"));
   EXPECT_EQ(std::string::npos, s.find("5354"));
   EXPECT_EQ(std::string::npos, s.find("tcpport"));
@@ -439,125 +340,23 @@ TEST_F(LibraryTest, DoTPortDefaults853IgnoringChannelPortOpts)
   ares_destroy(channel);
 }
 
-/* Opportunistic mode encrypts without verifying, so an untrusted cert still
- * yields a successful query. */
-TEST_F(MockDoTServerTest, Opportunistic)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(false, "opportunistic"));
-
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 5, 6, 7, 8 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
-}
-
-/* verify=default with no hostname resolves to opportunistic (RFC 8310), so an
- * untrusted cert still yields a successful query.  Exercises the DEFAULT ->
- * opportunistic arm of the effective-verify folding, which the other default
- * tests (which all supply a hostname, hitting DEFAULT -> strict) never reach.
- */
-TEST_F(MockDoTServerTest, DefaultNoHostnameOpportunistic)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(false, "default"));
-
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 9, 10, 11, 12 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
-}
-
-/* Server closes the connection after replying; a subsequent query must open a
- * fresh connection, re-handshake and still succeed. */
-TEST_F(MockDoTServerTest, ServerCloseThenReconnect)
-{
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
-
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 1, 2, 3, 4 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
-
-  server_->DisconnectAfterReply();
-  HostResult r1;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback, &r1);
-  Process();
-  EXPECT_TRUE(r1.done_);
-  EXPECT_EQ(ARES_SUCCESS, r1.status_);
-
-  HostResult r2;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback, &r2);
-  Process();
-  EXPECT_TRUE(r2.done_);
-  EXPECT_EQ(ARES_SUCCESS, r2.status_);
-}
-
-/* The first query establishes and caches a TLS session; after that connection
- * closes, a second query opens a fresh connection that must resume the cached
- * session rather than perform another full handshake. */
+/* The first query establishes and caches a TLS session; after the server
+ * closes that connection, a second query opens a fresh connection that must
+ * resume the cached session rather than perform another full handshake. */
 TEST_F(MockDoTServerTest, SessionResumption)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  /* Strict verification with the matching hostname (the cert's SAN) so this
-   * also covers session resumption under full certificate verification. */
-  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
+  ASSERT_TRUE(BuildChannel(true, "strict"));
+  ReplyA(kMockDoTHostname);
 
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 1, 2, 3, 4 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
-
-  /* First query: full handshake, then close so the next query must reconnect */
   server_->DisconnectAfterReply();
   HostResult r1;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback, &r1);
-  Process();
-  ASSERT_TRUE(r1.done_);
+  Query(&r1);
   ASSERT_EQ(ARES_SUCCESS, r1.status_);
   EXPECT_EQ(1, server_->TLSFullHandshakes());
   EXPECT_EQ(0, server_->TLSResumedHandshakes());
 
-  /* Second query on a fresh connection must resume the cached session */
   HostResult r2;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback, &r2);
-  Process();
-  ASSERT_TRUE(r2.done_);
+  Query(&r2);
   ASSERT_EQ(ARES_SUCCESS, r2.status_);
   EXPECT_EQ(1, server_->TLSResumedHandshakes())
     << "second connection did not resume the TLS session";
@@ -569,10 +368,7 @@ TEST_F(MockDoTServerTest, SessionResumption)
  * read path (two responses over one connection). */
 TEST_F(MockDoTServerTest, ConnectionReuse)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
+  ASSERT_TRUE(BuildChannel(true, "strict"));
 
   DNSPacket rsp1;
   rsp1.set_response()
@@ -603,96 +399,42 @@ TEST_F(MockDoTServerTest, ConnectionReuse)
   EXPECT_EQ(0, server_->TLSResumedHandshakes());
 }
 
-/* A tampered application-data record must fail the query cleanly (a security
- * / connection error), not hang waiting on an event that never fires nor be
- * misclassified as a retriable transport error. */
+/* A tampered application-data record must fail the query promptly, not hang
+ * or be misclassified as a retriable transport error. */
 TEST_F(MockDoTServerTest, TamperedRecord)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  /* Use a deliberately large timeout so the "did it fail promptly vs hang"
-   * distinguisher has wide margin even on the slow valgrind/ASAN CI legs: a
-   * silent degrade-to-timeout stalls >= kTimeoutMs, while the real fast-fail
-   * path (a couple of in-process P-256 handshakes) is far below it. */
+  /* A large timeout gives the promptness check a wide margin on slow
+   * (valgrind/ASAN) CI legs */
   const unsigned int kTimeoutMs = 5000;
   ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname, kTimeoutMs));
-
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 1, 2, 3, 4 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
+  ReplyA(kMockDoTHostname);
   server_->SetTLSCorruptAppData();
 
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  auto start = std::chrono::steady_clock::now();
-  Process();
-  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-  EXPECT_TRUE(result.done_);
-  EXPECT_NE(ARES_SUCCESS, result.status_);
-  /* The handshake itself completes; the tampered record fails afterward.  At
-   * least one full handshake proves the failure is at the application-data
-   * layer (exercising the decrypt-failure classification), not a handshake
-   * failure.  How many times it then retries is backend-specific -- OpenSSL
-   * tears the connection down and reconnects, Schannel fails terminally -- so
-   * assert only that the handshake was reached, not an exact count. */
+  ExpectPromptFailure(kTimeoutMs);
+  /* The failure is at the application-data layer, after a handshake.  How
+   * often it then retries is backend-specific. */
   EXPECT_GE(server_->TLSFullHandshakes(), 1);
-  /* Prove it failed *promptly* rather than degrading to a hang until the query
-   * timed out: a silent mishandling of the decrypt failure as WOULDBLOCK would
-   * stall for at least one full timeout period.  A bound below a single timeout
-   * cleanly distinguishes the two with margin for slow (valgrind) legs. */
-  EXPECT_LT(elapsed_ms, kTimeoutMs);
 }
 
-/* Server drops the connection mid-handshake: the query must fail cleanly and
- * *promptly*, not hang or fall back to plaintext.  A regression that
- * misclassified the EOF as WOULDBLOCK would degrade to a hang-until-timeout
- * that still ends != SUCCESS, so a promptness bound (large timeout, assert far
- * below it) is what actually proves the "fail fast" intent. */
+/* Server drops the connection mid-handshake: the query must fail promptly,
+ * not hang or fall back to plaintext. */
 TEST_F(MockDoTServerTest, MidHandshakeClose)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
   const unsigned int kTimeoutMs = 5000;
   ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname, kTimeoutMs));
   server_->SetTLSHandshakeMode(MockServer::kTlsHsCloseDuringHandshake);
-
-  HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  auto start = std::chrono::steady_clock::now();
-  Process();
-  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-  EXPECT_TRUE(result.done_);
-  EXPECT_NE(ARES_SUCCESS, result.status_);
-  EXPECT_LT(elapsed_ms, kTimeoutMs);
+  ExpectPromptFailure(kTimeoutMs);
 }
 
 /* Server accepts but never responds to the ClientHello: the handshake must
  * time out and the query fail. */
 TEST_F(MockDoTServerTest, HandshakeStallTimeout)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
+  ASSERT_TRUE(BuildChannel(true, "strict"));
   server_->SetTLSHandshakeMode(MockServer::kTlsHsStall);
 
   HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
-                     &result);
-  Process();
-  EXPECT_TRUE(result.done_);
+  Query(&result);
   EXPECT_NE(ARES_SUCCESS, result.status_);
 }
 
@@ -712,22 +454,12 @@ TEST_F(MockDoTServerTest, HandshakeStallTimeout)
  * the queued query, or it would strand and time out. */
 TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
 {
-  if (!HasBackend()) {
-    GTEST_SKIP() << "no mock DoT server backend for this crypto build";
-  }
-  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname));
+  ASSERT_TRUE(BuildChannel(true, "strict"));
   server_->SetTLSHandshakeMode(MockServer::kTlsHsStall);
-
-  DNSPacket rsp;
-  rsp.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("dot.example.com", T_A))
-    .add_answer(new DNSARR("dot.example.com", 100, { 1, 2, 3, 4 }));
-  ON_CALL(*server_, OnRequest("dot.example.com", T_A))
-    .WillByDefault(SetReply(server_.get(), &rsp));
+  ReplyA(kMockDoTHostname);
 
   HostResult result;
-  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
                      &result);
 
   /* Pump while the server stalls the handshake.  With the busy-spin the
@@ -810,35 +542,6 @@ TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
 
 #  ifdef CARES_THREADS
 /* The event thread does not exist when threading is disabled */
-namespace {
-const char *DoTEvsysName(ares_evsys_t evsys)
-{
-  switch (evsys) {
-    case ARES_EVSYS_WIN32:
-      return "WIN32";
-    case ARES_EVSYS_EPOLL:
-      return "EPOLL";
-    case ARES_EVSYS_KQUEUE:
-      return "KQUEUE";
-    case ARES_EVSYS_POLL:
-      return "POLL";
-    case ARES_EVSYS_SELECT:
-      return "SELECT";
-    default:
-      return "DEFAULT";
-  }
-}
-
-std::string DoTPrintEvsysFamily(
-  const testing::TestParamInfo<std::tuple<ares_evsys_t, int>> &info)
-{
-  std::string name  = DoTEvsysName(std::get<0>(info.param));
-  name             += "_";
-  name             += af_tostr(std::get<1>(info.param));
-  return name;
-}
-}  // namespace
-
 /* Run a DoT query under c-ares's own event thread, parametrized over every
  * event backend the platform supports (epoll / kqueue / poll / select / IOCP).
  * The want-flag remapping the TLS layer performs is exactly the kind of thing
@@ -865,17 +568,11 @@ public:
     }
   }
 
-  bool HasBackend() const
-  {
-    return tls_ctx_ != nullptr;
-  }
-
   bool BuildChannel()
   {
     struct ares_options opts;
     int                 optmask = 0;
-    char                csv[160];
-    int                 family = std::get<1>(GetParam());
+    int                 family  = std::get<1>(GetParam());
     const char         *ip     = (family == AF_INET) ? "127.0.0.1" : "[::1]";
 
     memset(&opts, 0, sizeof(opts));
@@ -890,22 +587,9 @@ public:
     opts.qcache_max_ttl  = 0;
     optmask             |= ARES_OPT_QUERY_CACHE;
 
-    if (ares_init_options(&channel_, &opts, optmask) != ARES_SUCCESS) {
-      return false;
-    }
-
-    {
-      std::string ca = tls_ctx_->CaPEM();
-      if (ares_tls_set_cadata(channel_->crypto_ctx,
-                              (const unsigned char *)ca.data(),
-                              ca.size()) != ARES_SUCCESS) {
-        return false;
-      }
-    }
-
-    snprintf(csv, sizeof(csv), "dns+tls://%s:%u?hostname=%s&verify=strict", ip,
-             (unsigned int)server_->tcpport(), kMockDoTHostname);
-    return ares_set_servers_csv(channel_, csv) == ARES_SUCCESS;
+    return ares_init_options(&channel_, &opts, optmask) == ARES_SUCCESS &&
+           DoTChannelSetup(channel_, tls_ctx_.get(), ip, server_->tcpport(),
+                           "strict", kMockDoTHostname);
   }
 
   /* c-ares drives the client via its own event thread; we only pump the mock
@@ -946,7 +630,7 @@ protected:
 
 TEST_P(MockDoTEventThreadTest, Query)
 {
-  if (!HasBackend()) {
+  if (tls_ctx_ == nullptr) {
     GTEST_SKIP() << "no mock DoT server backend for this crypto build";
   }
   ASSERT_TRUE(BuildChannel());
@@ -969,7 +653,7 @@ TEST_P(MockDoTEventThreadTest, Query)
 
 INSTANTIATE_TEST_SUITE_P(EventBackends, MockDoTEventThreadTest,
                          ::testing::ValuesIn(ares::test::evsys_families),
-                         DoTPrintEvsysFamily);
+                         PrintEvsysFamily);
 #  endif /* CARES_THREADS */
 
 /* Opt-in live tests against real public DoT resolvers.  DISABLED_ so they
