@@ -25,6 +25,13 @@ The resultant options and optmask are then able to be
 passed directly to ares_init_options.  When the options
 are no longer needed, ares_destroy_options should be called
 to free any associated memory.
+If \fIoptions\fP or \fIoptmask\fP is NULL, the function returns
+\fBARES_ENODATA\fP; if \fIoptmask\fP is not NULL, it is set to 0.
+When both are not NULL, the pointer members of \fIoptions\fP are set
+to NULL and the associated counts (\fInservers\fP, \fIndomains\fP
+and \fInsort\fP) are set to 0 before the channel is validated, so
+on failure, including an invalid channel, the struct remains safe to
+pass to \fBares_destroy_options(3)\fP.
 .SH RETURN VALUES
 .B ares_save_options(3)
 can return any of the following values:
@@ -38,7 +45,7 @@ The memory was exhausted
 .B ARES_ENODATA
 The channel data identified by
 .IR channel
-were invalid.
+were invalid, or \fIoptions\fP or \fIoptmask\fP was NULL.
 .SH NOTE
 Since c-ares 1.6.0 the ares_options struct has been "locked" meaning that it
 won't be extended to cover new functions. This function will remain
