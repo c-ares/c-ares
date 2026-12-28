@@ -44,6 +44,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
   inet_net_pton.c			\
   inet_ntop.c				\
   windows_port.c			\
+  crypto/ares_conn_tls.c		\
   crypto/ares_crypto.c			\
   crypto/ares_crypto_stubs.c		\
   crypto/ares_openssl.c			\

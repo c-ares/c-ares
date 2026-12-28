@@ -1,0 +1,276 @@
+/* MIT License
+ *
+ * Copyright (c) 2026 Brad House
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/* The connection layer's TLS handling: ares_conn.c hands TLS connections to
+ * these.  Built with or without crypto support; without it the ares_tlsimp_*()
+ * stubs are used, though no TLS connection can then be created. */
+#include "ares_private.h"
+
+/*! Drive the TLS handshake as needed; ARES_CONN_ERR_SUCCESS means the
+ *  session is established and application I/O may proceed */
+static ares_conn_err_t ares_conn_tls_advance_handshake(ares_conn_t *conn)
+{
+  switch (ares_tlsimp_get_state(conn->tls)) {
+    case ARES_TLS_STATE_INIT:
+    case ARES_TLS_STATE_EARLYDATA:
+    case ARES_TLS_STATE_CONNECT:
+      return ares_tlsimp_connect(conn->tls);
+    case ARES_TLS_STATE_ESTABLISHED:
+      return ARES_CONN_ERR_SUCCESS;
+    case ARES_TLS_STATE_SHUTDOWN:
+    case ARES_TLS_STATE_DISCONNECTED:
+      return ARES_CONN_ERR_CONNCLOSED;
+    case ARES_TLS_STATE_ERROR:
+    default:
+      return ARES_CONN_ERR_CONNRESET;
+  }
+}
+
+ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn)
+{
+  /* A TLS connection always has its session: ares_open_connection() fails
+   * if it can't be created */
+  if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
+    return ARES_FALSE;
+  }
+  return ares_tlsimp_get_read_pending(conn->tls);
+}
+
+ares_conn_err_t ares_conn_tls_read(ares_conn_t *conn, void *data, size_t len,
+                                   size_t *read_bytes)
+{
+  ares_conn_err_t err;
+
+  err = ares_conn_tls_advance_handshake(conn);
+  if (err != ARES_CONN_ERR_SUCCESS) {
+    return err;
+  }
+
+  *read_bytes = len;
+  err         = ares_tlsimp_read(conn->tls, data, read_bytes);
+  if (err != ARES_CONN_ERR_SUCCESS) {
+    *read_bytes = 0;
+    return err;
+  }
+  conn->state_flags |= ARES_CONN_STATE_CONNECTED;
+  return err;
+}
+
+/* Length of the leading run of whole TCP-framed DNS messages at the current
+ * position of buf that may be sent as TLS 1.3 early data, at most max bytes.
+ *
+ * Early data can be replayed, so it may only carry requests that are safe to
+ * replay (RFC 8446 section 8): the run stops at the first message that is not
+ * a standard QUERY (e.g. an RFC 2136 UPDATE or a NOTIFY), and before a message
+ * that would not fit, so none is split between early data and the normal
+ * flight.  Each message is a 2-byte length (RFC 7766 section 8), a 2-byte ID,
+ * then the flags byte holding the opcode (RFC 1035 section 4.1.1).
+ *
+ * Measured from the current position, which early data does not advance until
+ * accepted, so a partial flight resumes at an offset within this run.  Uses
+ * the buffer tag: TLS connections are TCP-only, so this never overlaps the UDP
+ * flush path's use of it. */
+static size_t ares_conn_earlydata_len(ares_buf_t *buf, size_t max)
+{
+  size_t total = 0;
+
+  ares_buf_tag(buf);
+  while (1) {
+    unsigned short len;
+    unsigned short id;
+    unsigned char  flags;
+
+    if (ares_buf_fetch_be16(buf, &len) != ARES_SUCCESS || len < 3) {
+      break;
+    }
+    if (ares_buf_fetch_be16(buf, &id) != ARES_SUCCESS ||
+        ares_buf_fetch_bytes(buf, &flags, 1) != ARES_SUCCESS) {
+      break;
+    }
+    if (((flags >> 3) & 0x0F) != (unsigned char)ARES_OPCODE_QUERY) {
+      break;
+    }
+    if (total + 2 + (size_t)len > max) {
+      break;
+    }
+    /* The rest of the message (a message not yet completely queued is not
+     * included) */
+    if (ares_buf_consume(buf, (size_t)len - 3) != ARES_SUCCESS) {
+      break;
+    }
+    total += 2 + (size_t)len;
+  }
+  ares_buf_tag_rollback(buf);
+
+  return total;
+}
+
+/* Pointer to the queued data offset bytes past the current position of buf,
+ * or NULL if there is none.  Uses the buffer tag the same way, and rolls it
+ * back before returning, so the position is unchanged.  The pointer stays
+ * valid until buf is next modified. */
+static const unsigned char *ares_conn_tls_peek_at(ares_buf_t *buf,
+                                                  size_t      offset)
+{
+  const unsigned char *ptr   = NULL;
+  size_t               avail = 0;
+
+  ares_buf_tag(buf);
+  if (ares_buf_consume(buf, offset) == ARES_SUCCESS) {
+    ptr = ares_buf_peek(buf, &avail);
+  }
+  ares_buf_tag_rollback(buf);
+
+  return ptr;
+}
+
+ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
+                                    size_t len, size_t *written)
+{
+  ares_conn_err_t  err;
+  ares_tls_state_t state;
+  size_t           accepted = 0;
+  size_t           w;
+
+  /* len never exceeds what ares_conn_flush() found queued */
+  *written = 0;
+
+  /* TLS 1.3 early data (0-RTT), when a resumed session allows it.  Bytes sent
+   * this way are not reported written until the handshake confirms they were
+   * accepted, so a rejected flight is replayed from out_buf. */
+  state = ares_tlsimp_get_state(conn->tls);
+  if (state == ARES_TLS_STATE_INIT || state == ARES_TLS_STATE_EARLYDATA) {
+    size_t budget = ares_tlsimp_get_earlydata_size(conn->tls);
+    size_t ed_len = ares_conn_earlydata_len(buf, budget < len ? budget : len);
+
+    if (ed_len > conn->tls_earlydata_sent) {
+      size_t ew = ed_len - conn->tls_earlydata_sent;
+
+      err = ares_tlsimp_earlydata_write(
+        conn->tls, ares_conn_tls_peek_at(buf, conn->tls_earlydata_sent), &ew);
+      if (err != ARES_CONN_ERR_SUCCESS) {
+        return err;
+      }
+      conn->tls_earlydata_sent += ew;
+    }
+  }
+
+  err = ares_conn_tls_advance_handshake(conn);
+  if (err != ARES_CONN_ERR_SUCCESS) {
+    return err;
+  }
+
+  /* Early data the server accepted is delivered; rejected data is re-sent */
+  if (conn->tls_earlydata_sent > 0) {
+    if (ares_tlsimp_earlydata_accepted(conn->tls)) {
+      accepted = conn->tls_earlydata_sent;
+    }
+    conn->tls_earlydata_sent = 0;
+  }
+
+  if (accepted >= len) {
+    *written = accepted;
+    return ARES_CONN_ERR_SUCCESS;
+  }
+
+  w   = len - accepted;
+  err = ares_tlsimp_write(conn->tls, ares_conn_tls_peek_at(buf, accepted), &w);
+  if (err != ARES_CONN_ERR_SUCCESS) {
+    /* Report a delivered early-data prefix if only the remainder blocked */
+    if (accepted > 0 && err == ARES_CONN_ERR_WOULDBLOCK) {
+      *written = accepted;
+      return ARES_CONN_ERR_SUCCESS;
+    }
+    *written = 0;
+    return err;
+  }
+
+  *written = accepted + w;
+  return ARES_CONN_ERR_SUCCESS;
+}
+
+ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
+{
+  ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
+
+  /* Queued data alone is the wrong signal for TLS: arming WRITE while TLS
+   * waits for a readable socket (handshake, post-handshake messages)
+   * busy-spins a level-triggered loop on the writable fd.  Arm it when
+   * TLS wants to write, or once established for a partial write that set
+   * no want-flag.  process_read() flushes after a handshake completes. */
+  if (sf & (ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE)) {
+    return ARES_TRUE;
+  }
+  if (ares_tlsimp_get_state(conn->tls) == ARES_TLS_STATE_ESTABLISHED &&
+      ares_buf_len(conn->out_buf) > 0 &&
+      !(sf & (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD))) {
+    return ARES_TRUE;
+  }
+  return ARES_FALSE;
+}
+
+unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
+                                           unsigned int       events)
+{
+  ares_tls_stateflag_t sf;
+  unsigned int         out = ARES_FD_EVENT_NONE;
+
+  if (conn == NULL || !(conn->flags & ARES_CONN_FLAG_TLS)) {
+    return events;
+  }
+
+  /* Want-flags redirect events while an operation is blocked inside TLS (e.g.
+   * a write needing a readable socket during a handshake).  An empty
+   * want-group passes the event through with its natural meaning. */
+  sf = ares_tlsimp_get_stateflag(conn->tls);
+  if (events & ARES_FD_EVENT_READ) {
+    if (sf & ARES_TLS_SF_READ_WANTREAD || !(sf & ARES_TLS_SF_READ)) {
+      out |= ARES_FD_EVENT_READ;
+    }
+    if (sf & ARES_TLS_SF_WRITE_WANTREAD) {
+      out |= ARES_FD_EVENT_WRITE;
+    }
+  }
+  if (events & ARES_FD_EVENT_WRITE) {
+    if (sf & ARES_TLS_SF_READ_WANTWRITE) {
+      out |= ARES_FD_EVENT_READ;
+    }
+    if (sf & ARES_TLS_SF_WRITE_WANTWRITE || !(sf & ARES_TLS_SF_WRITE)) {
+      out |= ARES_FD_EVENT_WRITE;
+    }
+  }
+
+  /* Before the socket is connected a write event is the connect notification
+   * (with TFO, after the SYN carried the ClientHello).  The remapping above
+   * can swallow it when the handshake already waits to read, leaving the
+   * write event armed and the loop busy-spinning, so pass it through. */
+  if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED) &&
+      (events & ARES_FD_EVENT_WRITE)) {
+    out |= ARES_FD_EVENT_WRITE;
+  }
+
+  return out;
+}

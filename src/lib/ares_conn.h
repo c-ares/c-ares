@@ -299,6 +299,46 @@ ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
 ares_conn_err_t ares_conn_write_raw(ares_conn_t *conn, const void *data,
                                     size_t len, size_t *written);
 
+/*! Read from a TLS connection: drive the handshake as needed, then read
+ *  decrypted application data.  Called by ares_conn_read() for connections
+ *  with ARES_CONN_FLAG_TLS set.
+ *
+ *  \param[in]  conn       TLS connection to read from
+ *  \param[out] data       Buffer to fill
+ *  \param[in]  len        Size of \p data
+ *  \param[out] read_bytes Number of bytes read
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ *          (ARES_CONN_ERR_WOULDBLOCK if nothing is ready, including while the
+ *          handshake is in progress)
+ */
+ares_conn_err_t ares_conn_tls_read(ares_conn_t *conn, void *data, size_t len,
+                                   size_t *read_bytes);
+
+/*! Write to a TLS connection: send what may go as TLS 1.3 early data, drive
+ *  the handshake as needed, then write the rest.  Called by ares_conn_write()
+ *  for connections with ARES_CONN_FLAG_TLS set.
+ *
+ *  \param[in]  conn     TLS connection to write to
+ *  \param[in]  buf      Buffer holding the data at its current position,
+ *                       which is not changed.  Non-const: choosing what may
+ *                       be sent as early data uses the buffer tag
+ *  \param[in]  len      Number of bytes at the current position to write
+ *  \param[out] written  Number of bytes written, including early data the
+ *                       server accepted
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ */
+ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
+                                    size_t len, size_t *written);
+
+/*! Whether a TLS connection needs a write event after a flush.  Decided from
+ *  the TLS layer's state rather than from queued data alone, which would
+ *  busy-spin a level-triggered event loop while TLS waits to read.
+ *
+ *  \param[in] conn TLS connection that was flushed
+ *  \return ARES_TRUE if the write event should be armed, ARES_FALSE otherwise
+ */
+ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn);
+
 /*! Whether the TLS backend holds buffered decrypted data or complete records
  *  that won't refire a socket read event; the read loop must keep reading
  *  while this is true.
