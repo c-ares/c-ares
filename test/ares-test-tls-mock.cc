@@ -178,6 +178,52 @@ public:
     EXPECT_LT(elapsed_ms, timeout_ms);
   }
 
+  /* Drive the client and server by hand while the server stalls the TLS
+   * handshake (kTlsHsStall).  Returns true once select() idles to its timeout
+   * with the ClientHello delivered: the client is blocked waiting to read, not
+   * spinning on a writable socket. */
+  bool PumpUntilHandshakeIdle()
+  {
+    bool saw_idle = false;
+    for (int iter = 0; iter < 200 && !saw_idle; iter++) {
+      fd_set                  readers;
+      fd_set                  writers;
+      int                     nfds = 0;
+      struct timeval          tv;
+      std::set<ares_socket_t> sfds = server_->fds();
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      for (ares_socket_t f : sfds) {
+        FD_SET(f, &readers);
+        if ((int)f + 1 > nfds) {
+          nfds = (int)f + 1;
+        }
+      }
+
+      tv.tv_sec  = 0;
+      tv.tv_usec = 20 * 1000;
+      if (select(nfds, &readers, &writers, nullptr, &tv) == 0) {
+        /* Nothing ready within the timeout: the client is blocked on read, not
+         * spinning on a writable socket.  Only accept this once the ClientHello
+         * has reached the server, so a pre-connect lull can't masquerade as the
+         * settled state. */
+        if (server_->PendingTLSHandshakes() > 0) {
+          saw_idle = true;
+        }
+        continue;
+      }
+      ares_process(channel_, &readers, &writers);
+      for (ares_socket_t f : sfds) {
+        if (FD_ISSET(f, &readers)) {
+          server_->ProcessFD(f);
+        }
+      }
+    }
+    return saw_idle;
+  }
+
 protected:
   std::shared_ptr<TlsServerCtx>                  tls_ctx_;
   std::unique_ptr<testing::NiceMock<MockServer>> server_;
@@ -467,43 +513,7 @@ TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
    * select() returns immediately every iteration and never idles.  With the
    * fix the handshake blocks on read, so once the ClientHello is sent (and the
    * TFO connect-notification write consumed) select() blocks to its timeout. */
-  bool saw_idle = false;
-  for (int iter = 0; iter < 200 && !saw_idle; iter++) {
-    fd_set                  readers;
-    fd_set                  writers;
-    int                     nfds = 0;
-    struct timeval          tv;
-    std::set<ares_socket_t> sfds = server_->fds();
-
-    FD_ZERO(&readers);
-    FD_ZERO(&writers);
-    nfds = ares_fds(channel_, &readers, &writers);
-    for (ares_socket_t f : sfds) {
-      FD_SET(f, &readers);
-      if ((int)f + 1 > nfds) {
-        nfds = (int)f + 1;
-      }
-    }
-
-    tv.tv_sec  = 0;
-    tv.tv_usec = 20 * 1000;
-    if (select(nfds, &readers, &writers, nullptr, &tv) == 0) {
-      /* Nothing ready within the timeout: the client is blocked on read, not
-       * spinning on a writable socket.  Only accept this once the ClientHello
-       * has reached the server, so a pre-connect lull can't masquerade as the
-       * settled state. */
-      if (server_->PendingTLSHandshakes() > 0) {
-        saw_idle = true;
-      }
-      continue;
-    }
-    ares_process(channel_, &readers, &writers);
-    for (ares_socket_t f : sfds) {
-      if (FD_ISSET(f, &readers)) {
-        server_->ProcessFD(f);
-      }
-    }
-  }
+  bool saw_idle = PumpUntilHandshakeIdle();
   EXPECT_TRUE(saw_idle) << "DoT handshake busy-spun on a writable socket "
                            "instead of blocking on read";
 
@@ -538,6 +548,76 @@ TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
+/* The channel's receive function before DoTRecvWouldBlock() replaced it (the
+ * default one, which ignores its user data), and how many more calls to
+ * report as would-block without reading */
+static decltype(ares_socket_functions_ex::arecvfrom) dot_orig_arecvfrom =
+  nullptr;
+static int dot_recv_wouldblock = 0;
+
+/* Receive function that reports would-block for the next dot_recv_wouldblock
+ * calls without reading anything, leaving the data in the socket */
+static ares_ssize_t DoTRecvWouldBlock(ares_socket_t s, void *buf, size_t len,
+                                      int flags, struct sockaddr *addr,
+                                      ares_socklen_t *addr_len, void *user_data)
+{
+  (void)user_data;
+  if (dot_recv_wouldblock > 0) {
+    dot_recv_wouldblock--;
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EWOULDBLOCK;
+#  endif
+    return -1;
+  }
+  return dot_orig_arecvfrom(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* A handshake that completes in the read pass must flush the query queued
+ * behind it from there.  The server's flight is held back (kTlsHsStall) until
+ * the client has settled on read-only interest, then released.  The readable
+ * event is also mapped to a logical write (the handshake wants to read) and
+ * the write pass runs first, so the receive function reports would-block once
+ * to keep the handshake from completing there; it completes in the read pass
+ * instead, with the write event unarmed.  Without the flush in process_read()
+ * the query would only go out on its retry, after the timeout.  The timeout
+ * is long so a slow runner can't time the query out either way. */
+TEST_F(MockDoTServerTest, HandshakeCompletesOnReadFlushesQuery)
+{
+  const unsigned int kTimeoutMs = 5000;
+  ASSERT_TRUE(BuildChannel(true, "strict", kMockDoTHostname, kTimeoutMs));
+  server_->SetTLSHandshakeMode(MockServer::kTlsHsStall);
+  ReplyA(kMockDoTHostname);
+
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_orig_arecvfrom                    = funcs.arecvfrom;
+  dot_recv_wouldblock                   = 0;
+  funcs.arecvfrom                       = DoTRecvWouldBlock;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, channel_));
+
+  HostResult result;
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  ASSERT_TRUE(PumpUntilHandshakeIdle());
+
+  server_->SetTLSHandshakeMode(MockServer::kTlsHsNormal);
+  dot_recv_wouldblock = 1;
+  server_->ResumeStalledHandshakes();
+
+  Process();
+
+  /* The write pass's receive was the one held back */
+  EXPECT_EQ(0, dot_recv_wouldblock);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  /* Answered on the first attempt, not after the query timed out and was
+   * resent */
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_EQ(1, server_->TLSFullHandshakes());
 }
 
 #  ifdef CARES_THREADS

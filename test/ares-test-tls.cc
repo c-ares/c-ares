@@ -1066,6 +1066,43 @@ TEST_F(LibraryTest, CryptoTLSPartialWrites)
   }
 }
 
+/* A flush that leaves data queued on an established session must arm the
+ * write event even when TLS set no want-flag.  With partial writes enabled an
+ * SSL_write() returns once one record is out, so a flush of more than one
+ * record's worth writes part of it and succeeds.  Nothing else would send the
+ * rest: no want-flag remaps a socket event to a logical write. */
+TEST_F(LibraryTest, CryptoTLSFlushPartialWriteArmsWrite)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true));
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  /* Room in the socket for every record, so each SSL_write() completes one
+   * record and none blocks (the default AF_UNIX buffer can be smaller than a
+   * record) */
+  int sndbuf = 256 * 1024;
+  ASSERT_EQ(
+    0, setsockopt(h.sv_[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)));
+
+  h.conn_.out_buf = ares_buf_create();
+  ASSERT_NE(nullptr, h.conn_.out_buf);
+  std::string data(40000, 'x');
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_buf_append(h.conn_.out_buf, (const unsigned char *)data.data(),
+                            data.size()));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_conn_flush(&h.conn_));
+  size_t remaining = ares_buf_len(h.conn_.out_buf);
+  EXPECT_LT(remaining, data.size());
+  EXPECT_GT(remaining, (size_t)0);
+  EXPECT_EQ(0U, (unsigned int)ares_tlsimp_get_stateflag(h.tls_) &
+                  (unsigned int)ARES_TLS_SF_WRITE);
+  EXPECT_TRUE(h.conn_.state_flags & ARES_CONN_STATE_WRITE);
+
+  ares_buf_destroy(h.conn_.out_buf);
+  h.conn_.out_buf = nullptr;
+}
+
 /* Also pins that the session-cache key includes the effective verify mode, so
  * an unauthenticated (opportunistic) session is never resumed by a strict
  * connection.  ares_tls_session_get() does not consume the session. */
