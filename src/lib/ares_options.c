@@ -104,6 +104,13 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
 {
   size_t i;
 
+  if (options == NULL || optmask == NULL) {
+    if (optmask != NULL) {
+      *optmask = 0;
+    }
+    return ARES_ENODATA;
+  }
+
   /* NOTE: We can't zero the whole thing out, this is because the size of the
    *       struct ares_options changes over time, so if someone compiled
    *       with an older version, their struct size might be smaller and
@@ -114,13 +121,6 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
    *       there are a few pointers we *must* zero out otherwise we won't
    *       know if they were allocated or not
    */
-  if (options == NULL || optmask == NULL) {
-    if (optmask != NULL) {
-      *optmask = 0;
-    }
-    return ARES_ENODATA;
-  }
-
   *optmask = 0;
 
   options->servers         = NULL;
@@ -442,7 +442,7 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       (options->domains == NULL && options->ndomains > 0)) {
     optmask &= ~(ARES_OPT_DOMAINS);
   }
-  if (optmask & ARES_OPT_DOMAINS && options->domains != NULL &&
+  if (optmask & ARES_OPT_DOMAINS &&
       options->ndomains > 0) {
     size_t ndomains = (size_t)options->ndomains;
     if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
@@ -479,7 +479,7 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       (options->sortlist == NULL && options->nsort > 0)) {
     optmask &= ~(ARES_OPT_SORTLIST);
   }
-  if (optmask & ARES_OPT_SORTLIST && options->sortlist != NULL &&
+  if (optmask & ARES_OPT_SORTLIST &&
       options->nsort > 0) {
     channel->nsort = (size_t)options->nsort;
     channel->sortlist =
