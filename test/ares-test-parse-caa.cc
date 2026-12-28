@@ -200,5 +200,17 @@ TEST_F(LibraryTest, ParseNegativeReply) {
   EXPECT_EQ(ARES_EBADRESP, ares_parse_caa_reply(data.data(), -1, &caa));
 }
 
+
+TEST_F(LibraryTest, ParseCaaReplyNoData) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_CAA))
+    .add_answer(new DNSCnameRR("example.com", 100, "target.example.com"));
+  std::vector<byte> data = rsp.data();
+  struct ares_caa_reply *caa = nullptr;
+  EXPECT_EQ(ARES_ENODATA, ares_parse_caa_reply(data.data(), (int)data.size(), &caa));
+  EXPECT_EQ(nullptr, caa);
+}
+
 }  // namespace test
 }  // namespace ares

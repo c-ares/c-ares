@@ -96,6 +96,9 @@ int ares_parse_mx_reply(const unsigned char *abuf, int alen_int,
   }
 
 done:
+  if (status == ARES_SUCCESS && mx_head == NULL) {
+    status = ARES_ENODATA;
+  }
   /* clean up on error */
   if (status != ARES_SUCCESS) {
     if (mx_head) {

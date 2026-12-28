@@ -101,7 +101,7 @@ TEST_F(LibraryTest, ParseNaptrReplyErrors) {
   pkt.answers_.clear();
   pkt.add_answer(new DNSMxRR("example.com", 100, 100, "mx1.example.com"));
   data = pkt.data();
-  EXPECT_EQ(ARES_SUCCESS, ares_parse_naptr_reply(data.data(), (int)data.size(), &naptr));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_naptr_reply(data.data(), (int)data.size(), &naptr));
   EXPECT_EQ(nullptr, naptr);
   pkt.answers_.clear();
   pkt.add_answer(new DNSNaptrRR("example.com", 100,
@@ -118,7 +118,8 @@ TEST_F(LibraryTest, ParseNaptrReplyErrors) {
   data = pkt.data();
   for (size_t len = 1; len < data.size(); len++) {
     int rc = ares_parse_naptr_reply(data.data(), (int)len, &naptr);
-    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME);
+    EXPECT_TRUE(rc == ARES_EBADRESP || rc == ARES_EBADNAME ||
+                rc == ARES_ENODATA);
   }
 
   // Negative Length
@@ -170,6 +171,18 @@ TEST_F(LibraryTest, ParseNaptrReplyAllocFail) {
     SetAllocFail(ii);
     EXPECT_EQ(ARES_ENOMEM, ares_parse_naptr_reply(data.data(), (int)data.size(), &naptr));
   }
+}
+
+
+TEST_F(LibraryTest, ParseNaptrReplyNoData) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_NAPTR))
+    .add_answer(new DNSCnameRR("example.com", 100, "target.example.com"));
+  std::vector<byte> data = rsp.data();
+  struct ares_naptr_reply *naptr = nullptr;
+  EXPECT_EQ(ARES_ENODATA, ares_parse_naptr_reply(data.data(), (int)data.size(), &naptr));
+  EXPECT_EQ(nullptr, naptr);
 }
 
 }  // namespace test

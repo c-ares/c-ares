@@ -95,7 +95,7 @@ int ares_parse_soa_reply(const unsigned char *abuf, int alen_int,
   }
 
   if (soa == NULL) {
-    status = ARES_EBADRESP;
+    status = ARES_ENODATA;
   }
 
 done:

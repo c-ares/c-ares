@@ -599,5 +599,19 @@ TEST_F(LibraryTest, ParseAReplyAllocFailMany) {
   EXPECT_TRUE(succeeded);
 }
 
+
+TEST_F(LibraryTest, ParseAReplyNoMatchingAnswer) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSTxtRR("example.com", 100, {"hello"}));
+  std::vector<byte> data = rsp.data();
+  struct hostent *host = nullptr;
+  EXPECT_EQ(ARES_ENODATA,
+            ares_parse_a_reply(data.data(), (int)data.size(), &host, nullptr,
+                               nullptr));
+  EXPECT_EQ(nullptr, host);
+}
+
 }  // namespace test
 }  // namespace ares
