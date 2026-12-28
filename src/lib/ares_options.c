@@ -129,6 +129,9 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
   options->lookups         = NULL;
   options->resolvconf_path = NULL;
   options->hosts_path      = NULL;
+  options->nservers        = 0;
+  options->ndomains        = 0;
+  options->nsort           = 0;
 
   if (!ARES_CONFIG_CHECK(channel)) {
     return ARES_ENODATA;
