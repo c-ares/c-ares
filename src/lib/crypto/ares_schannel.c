@@ -62,9 +62,9 @@
 #  define ARES_SCHAN_READ_CHUNK 16384
 
 struct ares_cryptoimp_ctx {
-  CredHandle         cred;      /* Client credential handle */
-  ares_bool_t        have_cred; /* Whether cred was acquired */
-  HCERTSTORE         ca_store;  /* Custom CA store (set_cadata), or NULL */
+  CredHandle  cred;      /* Client credential handle */
+  ares_bool_t have_cred; /* Whether cred was acquired */
+  HCERTSTORE  ca_store;  /* Custom CA store (set_cadata), or NULL */
 };
 
 struct ares_tls {
@@ -1203,7 +1203,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
     /* This chunk's plaintext is now encrypted into enc_out.  Record it so a
      * WOULDBLOCK retry skips it instead of re-encrypting (which would put a
      * duplicate copy on the wire). */
-    consumed           += chunk;
+    consumed                  += chunk;
     tls->encrypted_prefix_len  = consumed;
 
     ferr = schan_flush(tls);
@@ -1221,7 +1221,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
   }
 
   /* Whole buffer encrypted and flushed. */
-  *buf_len           = consumed;
+  *buf_len                  = consumed;
   tls->encrypted_prefix_len = 0;
   return ARES_CONN_ERR_SUCCESS;
 }
