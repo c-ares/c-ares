@@ -272,6 +272,11 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   num   = CFArrayGetCount(anchors);
   for (i = 0; i < num; i++) {
     const void       *ptr = CFArrayGetValueAtIndex(anchors, i);
+    /* CFArrayGetValueAtIndex() returns const void * because CoreFoundation
+     * containers store every element that way, but SecCertificateRef is a
+     * non-const pointer type.  The certificate is only read here.  A direct
+     * cast would trip -Wcast-qual, so go through an integer, as
+     * ares_set_socket_functions.c does. */
     SecCertificateRef cr  = (SecCertificateRef)((void *)((size_t)ptr));
     CFDataRef         dref;
 
