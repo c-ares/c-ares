@@ -1364,22 +1364,12 @@ static void ares_dns_opt_free_cb(void *arg)
   ares_free(opt->val);
 }
 
-/* Number of options a record may hold before the parser's code to position
- * lookup table is built.  Below this the duplicate scan is cheap and avoids
- * the table allocation entirely. */
-#define ARES_DNS_OPT_LOOKUP_THRESHOLD 64
-
-ares_status_t ares_dns_rr_set_opt_own_lookup(ares_dns_rr_t    *dns_rr,
-                                             ares_dns_rr_key_t key,
-                                             unsigned short    opt,
-                                             unsigned char *val, size_t val_len,
-                                             unsigned short **lookup)
+/* Return the option array for key, creating it if needed */
+static ares_status_t ares_dns_rr_opt_array(ares_dns_rr_t    *dns_rr,
+                                           ares_dns_rr_key_t key,
+                                           ares_array_t    **out)
 {
-  ares_array_t     **options;
-  ares_dns_optval_t *optptr = NULL;
-  size_t             idx;
-  size_t             cnt;
-  ares_status_t      status;
+  ares_array_t **options;
 
   if (ares_dns_rr_key_datatype(key) != ARES_DATATYPE_OPT) {
     return ARES_EFORMERR;
@@ -1395,67 +1385,47 @@ ares_status_t ares_dns_rr_set_opt_own_lookup(ares_dns_rr_t    *dns_rr,
       ares_array_create(sizeof(ares_dns_optval_t), ares_dns_opt_free_cb);
   }
   if (*options == NULL) {
-    return ARES_ENOMEM;
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  cnt = ares_array_len(*options);
+  *out = *options;
+  return ARES_SUCCESS;
+}
 
-  /* The lookup table stores position + 1 in an unsigned short, so it can only
-   * index the first 0xFFFE entries; a wire record holds at most 16383. */
-  if (lookup != NULL && cnt >= 0xFFFF) {
-    lookup = NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
+ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
+                                      ares_dns_rr_key_t key, unsigned short opt,
+                                      unsigned char *val, size_t val_len)
+{
+  ares_array_t      *options = NULL;
+  ares_dns_optval_t *optptr  = NULL;
+  size_t             idx;
+  size_t             cnt;
+  ares_status_t      status;
 
-  /* Build the code to position table once the record has enough options that
-   * a scan per insert would be quadratic.  Codes in the array are unique. */
-  if (lookup != NULL && *lookup == NULL &&
-      cnt >= ARES_DNS_OPT_LOOKUP_THRESHOLD) {
-    *lookup = ares_malloc_zero_array(65536, sizeof(**lookup));
-    if (*lookup == NULL) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-    for (idx = 0; idx < cnt; idx++) {
-      optptr = ares_array_at(*options, idx);
-      if (optptr == NULL) {
-        return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-      }
-      (*lookup)[optptr->opt] = (unsigned short)(idx + 1);
-    }
-  }
-
-  if (lookup != NULL && *lookup != NULL) {
-    if ((*lookup)[opt] != 0) {
-      optptr = ares_array_at(*options, (size_t)(*lookup)[opt] - 1);
-      if (optptr == NULL) {
-        return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-      }
-      /* Duplicate entry, replace */
-      goto done;
-    }
-  } else {
-    for (idx = 0; idx < cnt; idx++) {
-      optptr = ares_array_at(*options, idx);
-      if (optptr == NULL) {
-        return ARES_EFORMERR;
-      }
-      if (optptr->opt == opt) {
-        break;
-      }
-    }
-
-    /* Duplicate entry, replace */
-    if (idx != cnt && optptr != NULL) {
-      goto done;
-    }
-  }
-
-  status = ares_array_insert_last((void **)&optptr, *options);
+  status = ares_dns_rr_opt_array(dns_rr, key, &options);
   if (status != ARES_SUCCESS) {
     return status;
   }
 
-  if (lookup != NULL && *lookup != NULL) {
-    (*lookup)[opt] = (unsigned short)(cnt + 1);
+  cnt = ares_array_len(options);
+  for (idx = 0; idx < cnt; idx++) {
+    optptr = ares_array_at(options, idx);
+    if (optptr == NULL) {
+      return ARES_EFORMERR;
+    }
+    if (optptr->opt == opt) {
+      break;
+    }
+  }
+
+  /* Duplicate entry, replace */
+  if (idx != cnt && optptr != NULL) {
+    goto done;
+  }
+
+  status = ares_array_insert_last((void **)&optptr, options);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
 done:
@@ -1467,11 +1437,170 @@ done:
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
-                                      ares_dns_rr_key_t key, unsigned short opt,
-                                      unsigned char *val, size_t val_len)
+ares_status_t ares_dns_rr_append_opt_own(ares_dns_rr_t    *dns_rr,
+                                         ares_dns_rr_key_t key,
+                                         unsigned short opt, unsigned char *val,
+                                         size_t val_len)
 {
-  return ares_dns_rr_set_opt_own_lookup(dns_rr, key, opt, val, val_len, NULL);
+  ares_array_t      *options = NULL;
+  ares_dns_optval_t *optptr  = NULL;
+  ares_status_t      status;
+
+  status = ares_dns_rr_opt_array(dns_rr, key, &options);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  status = ares_array_insert_last((void **)&optptr, options);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  optptr->opt     = opt;
+  optptr->val     = val;
+  optptr->val_len = val_len;
+  return ARES_SUCCESS;
+}
+
+typedef struct {
+  unsigned short opt;
+  size_t         idx;
+  ares_bool_t    keep;
+} ares_dns_opt_pos_t;
+
+static int ares_dns_opt_pos_cmp_opt(const void *a, const void *b)
+{
+  const ares_dns_opt_pos_t *pa = a;
+  const ares_dns_opt_pos_t *pb = b;
+
+  if (pa->opt != pb->opt) {
+    return pa->opt < pb->opt ? -1 : 1;
+  }
+  if (pa->idx != pb->idx) {
+    return pa->idx < pb->idx ? -1 : 1;
+  }
+  return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
+}
+
+static int ares_dns_opt_pos_cmp_idx(const void *a, const void *b)
+{
+  const ares_dns_opt_pos_t *pa = a;
+  const ares_dns_opt_pos_t *pb = b;
+
+  if (pa->idx != pb->idx) {
+    return pa->idx < pb->idx ? -1 : 1;
+  }
+  return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
+}
+
+ares_status_t ares_dns_rr_opt_dedup(ares_dns_rr_t    *dns_rr,
+                                    ares_dns_rr_key_t key)
+{
+  ares_array_t *options = NULL;
+  ares_array_t *pos     = NULL;
+  size_t        cnt;
+  size_t        i;
+  size_t        j;
+  size_t        w;
+  ares_status_t status;
+
+  status = ares_dns_rr_opt_array(dns_rr, key, &options);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  cnt = ares_array_len(options);
+  if (cnt < 2) {
+    return ARES_SUCCESS; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  pos = ares_array_create(sizeof(ares_dns_opt_pos_t), NULL);
+  if (pos == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_array_set_size(pos, cnt);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (i = 0; i < cnt; i++) {
+    const ares_dns_optval_t *optptr = ares_array_at_const(options, i);
+    ares_dns_opt_pos_t      *p      = NULL;
+
+    status = ares_array_insert_last((void **)&p, pos);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    p->opt  = optptr->opt;
+    p->idx  = i;
+    p->keep = ARES_FALSE;
+  }
+
+  /* Group equal codes together, each group in wire order. */
+  status = ares_array_sort(pos, ares_dns_opt_pos_cmp_opt);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* A repeated code keeps the position of its first occurrence and the value
+   * of its last, as replacing in place on every insert would. */
+  for (i = 0; i < cnt; i = j) {
+    ares_dns_opt_pos_t *first = ares_array_at(pos, i);
+    ares_dns_optval_t  *dst   = ares_array_at(options, first->idx);
+
+    first->keep = ARES_TRUE;
+    for (j = i + 1; j < cnt; j++) {
+      const ares_dns_opt_pos_t *p = ares_array_at_const(pos, j);
+      ares_dns_optval_t        *src;
+
+      if (p->opt != first->opt) {
+        break;
+      }
+      src = ares_array_at(options, p->idx);
+      ares_free(dst->val);
+      dst->val     = src->val;
+      dst->val_len = src->val_len;
+      src->val     = NULL;
+      src->val_len = 0;
+    }
+  }
+
+  /* Back to wire order, then drop the repeats keeping relative order. */
+  status = ares_array_sort(pos, ares_dns_opt_pos_cmp_idx);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  w = 0;
+  for (i = 0; i < cnt; i++) {
+    const ares_dns_opt_pos_t *p = ares_array_at_const(pos, i);
+    ares_dns_optval_t        *src;
+    ares_dns_optval_t        *dst;
+
+    if (!p->keep) {
+      continue;
+    }
+    if (w != i) {
+      src          = ares_array_at(options, i);
+      dst          = ares_array_at(options, w);
+      *dst         = *src;
+      src->val     = NULL;
+      src->val_len = 0;
+    }
+    w++;
+  }
+
+  while (ares_array_len(options) > w) {
+    status = ares_array_remove_last(options);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+  }
+
+done:
+  ares_array_destroy(pos);
+  return status;
 }
 
 ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,

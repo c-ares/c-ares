@@ -459,16 +459,31 @@ static ares_status_t ares_dns_parse_rr_naptr(ares_buf_t *buf, ares_dns_rr_t *rr,
                                          ARES_RR_NAPTR_REPLACEMENT);
 }
 
+/* Options are scanned for duplicates on insert only while there are fewer
+ * than this many; past that, duplicates are collapsed once at the end. */
+#define ARES_DNS_OPT_SCAN_MAX 32
+
 /* Parse a list of { be16 code, be16 length, value } options, as used by OPT
  * (RFC 6891 Section 6.1.2) and SVCB/HTTPS SvcParams (RFC 9460 Section 2.2),
- * preserving wire order.  A repeated code replaces the earlier value in place.
- * The lookup table keeps this linear in the number of options. */
+ * keeping wire order.  A repeated code replaces the earlier value at the
+ * earlier position, as ares_dns_rr_set_opt_own() does.
+ *
+ * RFC 9460 Section 2.2: "SvcParamKeys SHALL appear in increasing numeric
+ * order", and a client must treat keys "not in strictly increasing numeric
+ * order" as malformed.  So in the expected case each code is larger than every
+ * earlier one, cannot be a duplicate, and is appended with no lookup.  We
+ * still parse other orders tolerantly (OPT has no ordering rule): while the
+ * list is short an out-of-order code is checked by a scan; past that it is
+ * appended and duplicates are collapsed by one O(n log n) pass at the end,
+ * keeping the whole parse sub-quadratic with no per-record lookup table. */
 static ares_status_t ares_dns_parse_rr_opts(ares_buf_t *buf, ares_dns_rr_t *rr,
                                             ares_dns_rr_key_t key,
                                             size_t orig_len, size_t rdlength)
 {
-  ares_status_t   status = ARES_SUCCESS;
-  unsigned short *lookup = NULL;
+  ares_status_t  status   = ARES_SUCCESS;
+  ares_bool_t    have_max = ARES_FALSE;
+  ares_bool_t    deferred = ARES_FALSE;
+  unsigned short max_opt  = 0;
 
   while (ares_dns_rr_remaining_len(buf, orig_len, rdlength)) {
     unsigned short opt = 0;
@@ -478,32 +493,43 @@ static ares_status_t ares_dns_parse_rr_opts(ares_buf_t *buf, ares_dns_rr_t *rr,
     /* Fetch be16 option */
     status = ares_buf_fetch_be16(buf, &opt);
     if (status != ARES_SUCCESS) {
-      goto done;
+      return status;
     }
 
     /* Fetch be16 length */
     status = ares_buf_fetch_be16(buf, &len);
     if (status != ARES_SUCCESS) {
-      goto done;
+      return status;
     }
 
     if (len) {
       status = ares_buf_fetch_bytes_dup(buf, len, ARES_TRUE, &val);
       if (status != ARES_SUCCESS) {
-        goto done;
+        return status;
       }
     }
 
-    status = ares_dns_rr_set_opt_own_lookup(rr, key, opt, val, len, &lookup);
+    if (!have_max || opt > max_opt) {
+      status   = ares_dns_rr_append_opt_own(rr, key, opt, val, len);
+      have_max = ARES_TRUE;
+      max_opt  = opt;
+    } else if (!deferred &&
+               ares_dns_rr_get_opt_cnt(rr, key) < ARES_DNS_OPT_SCAN_MAX) {
+      status = ares_dns_rr_set_opt_own(rr, key, opt, val, len);
+    } else {
+      status   = ares_dns_rr_append_opt_own(rr, key, opt, val, len);
+      deferred = ARES_TRUE;
+    }
     if (status != ARES_SUCCESS) {
       ares_free(val);
-      goto done;
+      return status;
     }
   }
 
-done:
-  ares_free(lookup);
-  return status;
+  if (deferred) {
+    return ares_dns_rr_opt_dedup(rr, key);
+  }
+  return ARES_SUCCESS;
 }
 
 static ares_status_t ares_dns_parse_rr_opt(ares_buf_t *buf, ares_dns_rr_t *rr,

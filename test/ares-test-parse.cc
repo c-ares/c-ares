@@ -597,78 +597,102 @@ static std::vector<byte> BuildOptListMessage(
   return data;
 }
 
+// Check that the single RR in dnsrec holds exactly the expected options in
+// order, and that writing it reproduces BuildOptListMessage(type, expect).
+// Kept separate so a failed ASSERT_* only returns from here and the caller
+// still destroys the record.
+static void CheckOptList(
+  const ares_dns_record_t *dnsrec, ares_dns_rec_type_t type,
+  ares_dns_rr_key_t                                             key,
+  const std::vector<std::pair<unsigned short, unsigned short>> &expect)
+{
+  const ares_dns_rr_t *rr = ares_dns_record_rr_get_const(
+    dnsrec,
+    (type == ARES_REC_TYPE_OPT) ? ARES_SECTION_ADDITIONAL : ARES_SECTION_ANSWER,
+    0);
+  ASSERT_NE(nullptr, rr);
+  ASSERT_EQ(expect.size(), ares_dns_rr_get_opt_cnt(rr, key));
+  for (size_t i = 0; i < expect.size(); i++) {
+    const unsigned char *val     = nullptr;
+    size_t               val_len = 0;
+    ASSERT_EQ(expect[i].first, ares_dns_rr_get_opt(rr, key, i, &val, &val_len));
+    ASSERT_EQ(2u, val_len);
+    ASSERT_EQ(expect[i].second,
+              static_cast<unsigned short>((val[0] << 8) | val[1]));
+  }
+
+  // Round trip: writing emits the de-duplicated list in the same order.
+  unsigned char *out     = nullptr;
+  size_t         out_len = 0;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &out, &out_len));
+  std::vector<byte> written(out, out + out_len);
+  ares_free_string(out);
+  EXPECT_EQ(BuildOptListMessage(type, expect), written);
+}
+
 // A repeated option code replaces the earlier value at the earlier position
 // and all other options keep wire order, for OPT (RFC 6891 Section 6.1.2) and
-// SvcParams (RFC 9460 Section 2.2).  Sizes cover both the small-record scan
-// and the lookup table used for larger records, including duplicates of codes
-// first seen before the table is built, and a maximum size record.
+// SvcParams (RFC 9460 Section 2.2).  Shapes and sizes cover the in-order
+// append, the duplicate scan used for short lists (fewer than 32 options),
+// the deferred de-duplication pass used for longer ones (including repeats of
+// codes first seen before deferring), and a maximum size record.
 TEST_F(LibraryTest, ParseManyOptionsDuplicatesReplaceInPlace)
 {
   const ares_dns_rec_type_t types[] = { ARES_REC_TYPE_OPT, ARES_REC_TYPE_SVCB,
                                         ARES_REC_TYPE_HTTPS };
-  const size_t              sizes[] = { 10, 63, 64, 65, 300, 10900 };
+  const size_t sizes[] = { 10, 31, 32, 33, 63, 64, 65, 300, 10900 };
+
+  enum {
+    SHAPE_UNSORTED,      // scattered codes, every 5th repeats an earlier one
+    SHAPE_INCREASING,    // increasing codes, every 5th repeats an earlier one
+    SHAPE_STRICTLY_INCR  // strictly increasing, no repeats (RFC 9460 order)
+  };
+
+  const int shapes[] = { SHAPE_UNSORTED, SHAPE_INCREASING,
+                         SHAPE_STRICTLY_INCR };
 
   for (ares_dns_rec_type_t type : types) {
-    for (size_t n : sizes) {
-      SCOPED_TRACE(std::to_string(type) + "/" + std::to_string(n));
-      ares_dns_rr_key_t key = (type == ARES_REC_TYPE_OPT) ? ARES_RR_OPT_OPTIONS
-                              : (type == ARES_REC_TYPE_SVCB)
-                                ? ARES_RR_SVCB_PARAMS
-                                : ARES_RR_HTTPS_PARAMS;
+    for (int shape : shapes) {
+      for (size_t n : sizes) {
+        SCOPED_TRACE(std::to_string(type) + "/" + std::to_string(shape) + "/" +
+                     std::to_string(n));
+        ares_dns_rr_key_t key =
+          (type == ARES_REC_TYPE_OPT)    ? ARES_RR_OPT_OPTIONS
+          : (type == ARES_REC_TYPE_SVCB) ? ARES_RR_SVCB_PARAMS
+                                         : ARES_RR_HTTPS_PARAMS;
 
-      // Unsorted codes; every 5th entry repeats a code from earlier on,
-      // alternating between the first few entries and the most recent one.
-      std::vector<std::pair<unsigned short, unsigned short>> wire;
-      std::vector<std::pair<unsigned short, unsigned short>> expect;
-      std::map<unsigned short, size_t>                       expect_pos;
-      for (size_t i = 0; i < n; i++) {
-        unsigned short code = static_cast<unsigned short>(i * 7919 + 13);
-        if (i % 5 == 4) {
-          code = wire[(i % 10 == 4) ? (i / 10) % 3 : i - 1].first;
+        // Repeats alternate between the first few entries and the most
+        // recent one.
+        std::vector<std::pair<unsigned short, unsigned short>> wire;
+        std::vector<std::pair<unsigned short, unsigned short>> expect;
+        std::map<unsigned short, size_t>                       expect_pos;
+        for (size_t i = 0; i < n; i++) {
+          unsigned short code = static_cast<unsigned short>(
+            (shape == SHAPE_UNSORTED) ? i * 7919 + 13 : i + 1);
+          if (shape != SHAPE_STRICTLY_INCR && i % 5 == 4) {
+            code = wire[(i % 10 == 4) ? (i / 10) % 3 : i - 1].first;
+          }
+          unsigned short val = static_cast<unsigned short>(i);
+          wire.push_back({ code, val });
+
+          auto pos = expect_pos.find(code);
+          if (pos != expect_pos.end()) {
+            expect[pos->second].second = val;
+          } else {
+            expect_pos[code] = expect.size();
+            expect.push_back({ code, val });
+          }
         }
-        unsigned short val = static_cast<unsigned short>(i);
-        wire.push_back({ code, val });
 
-        auto pos = expect_pos.find(code);
-        if (pos != expect_pos.end()) {
-          expect[pos->second].second = val;
-        } else {
-          expect_pos[code] = expect.size();
-          expect.push_back({ code, val });
+        std::vector<byte>  data   = BuildOptListMessage(type, wire);
+        ares_dns_record_t *dnsrec = nullptr;
+        EXPECT_EQ(ARES_SUCCESS,
+                  ares_dns_parse(data.data(), data.size(), 0, &dnsrec));
+        if (dnsrec != nullptr) {
+          CheckOptList(dnsrec, type, key, expect);
         }
+        ares_dns_record_destroy(dnsrec);
       }
-
-      std::vector<byte>  data   = BuildOptListMessage(type, wire);
-      ares_dns_record_t *dnsrec = nullptr;
-      ASSERT_EQ(ARES_SUCCESS,
-                ares_dns_parse(data.data(), data.size(), 0, &dnsrec));
-      const ares_dns_rr_t *rr = ares_dns_record_rr_get_const(
-        dnsrec,
-        (type == ARES_REC_TYPE_OPT) ? ARES_SECTION_ADDITIONAL
-                                    : ARES_SECTION_ANSWER,
-        0);
-      ASSERT_NE(nullptr, rr);
-      ASSERT_EQ(expect.size(), ares_dns_rr_get_opt_cnt(rr, key));
-      for (size_t i = 0; i < expect.size(); i++) {
-        const unsigned char *val     = nullptr;
-        size_t               val_len = 0;
-        EXPECT_EQ(expect[i].first,
-                  ares_dns_rr_get_opt(rr, key, i, &val, &val_len));
-        ASSERT_EQ(2u, val_len);
-        EXPECT_EQ(expect[i].second,
-                  static_cast<unsigned short>((val[0] << 8) | val[1]));
-      }
-
-      // Round trip: writing emits the de-duplicated list in the same order.
-      unsigned char *out     = nullptr;
-      size_t         out_len = 0;
-      EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &out, &out_len));
-      std::vector<byte> expected_wire = BuildOptListMessage(type, expect);
-      if (out != nullptr) {
-        EXPECT_EQ(expected_wire, std::vector<byte>(out, out + out_len));
-      }
-      ares_free_string(out);
-      ares_dns_record_destroy(dnsrec);
     }
   }
 }
