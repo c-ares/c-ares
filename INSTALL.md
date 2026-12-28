@@ -116,9 +116,10 @@ backend is chosen with `--with-cares-crypto-backend=BACKEND`, one of `auto`
 `schannel`.  The OpenSSL backend needs OpenSSL 3.0 or newer, found through
 `pkg-config` (set `PKG_CONFIG_PATH` to point at a non-default installation).
 The Schannel backend is part of Windows and needs nothing extra.  On iOS,
-tvOS, watchOS and visionOS the OpenSSL backend cannot use the system trust
-anchors, so `strict` DoT verification needs a CA bundle supplied through
-`SSL_CERT_FILE`.  See the DNS-over-TLS section of [FEATURES.md](FEATURES.md).
+tvOS, watchOS, visionOS and Mac Catalyst the OpenSSL backend cannot use the
+system trust anchors, so `strict` DoT verification needs a CA bundle supplied
+through `SSL_CERT_FILE`.  See the DNS-over-TLS section of
+[FEATURES.md](FEATURES.md).
 
 If you're a c-ares developer and use gcc, you might want to enable more
 debug options with the `--enable-debug` option.
@@ -300,8 +301,8 @@ With `CARES_CRYPTO` on, `CARES_CRYPTO_BACKEND=auto` selects `schannel` (the
 native Windows TLS stack, no extra dependency) on Windows and `openssl`
 everywhere else.  The OpenSSL backend needs OpenSSL 3.0 or newer, located with
 CMake's `FindOpenSSL` (set `OPENSSL_ROOT_DIR` for a non-default installation).
-On iOS, tvOS, watchOS and visionOS it cannot use the system trust anchors (see
-the DNS-over-TLS section of [FEATURES.md](FEATURES.md)).
+On iOS, tvOS, watchOS, visionOS and Mac Catalyst it cannot use the system trust
+anchors (see the DNS-over-TLS section of [FEATURES.md](FEATURES.md)).
 A static c-ares built with OpenSSL must be linked against the same OpenSSL
 major version; the installed CMake package config checks this.  Crypto support
 is only available in the CMake and autotools builds: the `Makefile.msvc`,
