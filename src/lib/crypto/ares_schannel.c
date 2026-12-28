@@ -80,7 +80,6 @@ struct ares_tls {
   char                     *target_name; /* SNI / verification name, or NULL */
 
   SecPkgContext_StreamSizes sizes;
-  ares_bool_t               have_sizes;
 
   ares_bool_t hs_complete; /* ISC returned SEC_E_OK; only flush remains */
   ares_bool_t
@@ -125,16 +124,8 @@ struct ares_tls {
 /* ------------------------------------------------------------------------- *
  * Byte-buffer helpers
  *
- * The inbound (enc_in), outbound (enc_out) and decrypted (dec_in) staging
- * buffers are hand-managed rather than ares_buf_t on purpose.  SSPI's
- * DecryptMessage() decrypts the inbound record *in place* and hands back
- * SecBuffer pointers into that same memory -- the decrypted SECBUFFER_DATA and
- * the still-unconsumed SECBUFFER_EXTRA suffix.  That requires mutable access to
- * the raw buffered bytes, which ares_buf deliberately does not expose:
- * ares_buf_peek() returns a read-only pointer, and mutating an ares_buf's
- * internal storage behind its back would violate its invariants.  So these
- * three buffers use a plain append + consume-from-front model; the growth
- * below is overflow-guarded.
+ * Not ares_buf_t: DecryptMessage() decrypts in place and returns pointers into
+ * the buffer, which needs mutable access ares_buf does not expose.
  * ------------------------------------------------------------------------- */
 
 static ares_bool_t schan_buf_append(unsigned char **buf, size_t *len,
@@ -146,8 +137,6 @@ static ares_bool_t schan_buf_append(unsigned char **buf, size_t *len,
   if (datalen == 0) {
     return ARES_TRUE;
   }
-  /* Overflow-safe growth.  In practice these buffers are bounded by ~16 KB
-   * TLS records, but guard the size arithmetic anyway. */
   if (datalen > (size_t)-1 - *len) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
@@ -175,10 +164,8 @@ static ares_bool_t schan_buf_append(unsigned char **buf, size_t *len,
 }
 
 /* Write as much pending outbound ciphertext to the socket as possible.
- * Returns SUCCESS when fully drained, WOULDBLOCK when the socket can't take
- * more right now, or a transport error.  A transport error moves the session
- * to ARES_TLS_STATE_ERROR (as the OpenSSL backend does for any non-retry
- * failure). */
+ * Returns SUCCESS when fully drained, WOULDBLOCK, or a transport error, which
+ * moves the session to ARES_TLS_STATE_ERROR. */
 static ares_conn_err_t schan_flush(ares_tls_t *tls)
 {
   while (tls->enc_out_off < tls->enc_out_len) {
@@ -189,19 +176,16 @@ static ares_conn_err_t schan_flush(ares_tls_t *tls)
     if (err != ARES_CONN_ERR_SUCCESS) {
       /* WOULDBLOCK is normal flow control, not a failure to remember */
       if (err != ARES_CONN_ERR_WOULDBLOCK) {
-        /* The stream is broken.  What is left in enc_out -- possibly an
-         * application record whose write was already reported as failed, so
-         * its query has been requeued elsewhere -- must never be sent later,
-         * and no close_notify must be attempted on this connection. */
+        /* The rest of enc_out (possibly a record whose query was requeued)
+         * must never be sent, nor a close_notify */
         tls->last_io_error = err;
         tls->state         = ARES_TLS_STATE_ERROR;
       }
       return err;
     }
     if (wrote == 0) {
-      /* Socket accepted nothing without signaling wouldblock; treat as
-       * wouldblock to avoid spinning */
-      return ARES_CONN_ERR_WOULDBLOCK; /* LCOV_EXCL_LINE: DefensiveCoding */
+      /* An application send function may report 0 bytes written */
+      return ARES_CONN_ERR_WOULDBLOCK;
     }
     tls->enc_out_off += wrote;
   }
@@ -210,11 +194,9 @@ static ares_conn_err_t schan_flush(ares_tls_t *tls)
   return ARES_CONN_ERR_SUCCESS;
 }
 
-/* Pull more inbound ciphertext from the socket into enc_in.  Returns SUCCESS
- * if any bytes were read, WOULDBLOCK if none available, CONNCLOSED on EOF, or
- * a transport error.  A transport error moves the session to
- * ARES_TLS_STATE_ERROR, matching schan_flush(); the caller decides what EOF
- * means for the state. */
+/* Pull more inbound ciphertext from the socket into enc_in.  Returns SUCCESS,
+ * WOULDBLOCK, CONNCLOSED on EOF (the caller decides what that means for the
+ * state), or a transport error, which moves the session to the error state. */
 static ares_conn_err_t schan_fill(ares_tls_t *tls)
 {
   unsigned char   tmp[ARES_SCHAN_READ_CHUNK];
@@ -237,6 +219,53 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
     return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
   return ARES_CONN_ERR_SUCCESS;
+}
+
+/* schan_flush() / schan_fill() during a handshake or shutdown, recording the
+ * socket direction a retry needs for either logical operation */
+static ares_conn_err_t schan_hs_flush(ares_tls_t *tls)
+{
+  ares_conn_err_t err = schan_flush(tls);
+  if (err == ARES_CONN_ERR_WOULDBLOCK) {
+    tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
+  }
+  return err;
+}
+
+static ares_conn_err_t schan_hs_fill(ares_tls_t *tls)
+{
+  ares_conn_err_t err = schan_fill(tls);
+  if (err == ARES_CONN_ERR_WOULDBLOCK) {
+    tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
+  }
+  return err;
+}
+
+/* schan_fill() for an application read */
+static ares_conn_err_t schan_read_fill(ares_tls_t *tls)
+{
+  ares_conn_err_t err = schan_fill(tls);
+  if (err == ARES_CONN_ERR_WOULDBLOCK) {
+    tls->flags |= ARES_TLS_SF_READ_WANTREAD;
+  } else if (err == ARES_CONN_ERR_CONNCLOSED) {
+    tls->state = ARES_TLS_STATE_DISCONNECTED;
+  }
+  return err;
+}
+
+/* Queue an SSPI-allocated output token for sending and free it.  Returns
+ * ARES_FALSE only if it could not be queued (out of memory). */
+static ares_bool_t schan_queue_output(ares_tls_t *tls, const SecBuffer *sb)
+{
+  ares_bool_t ok;
+
+  if (sb->cbBuffer == 0 || sb->pvBuffer == NULL) {
+    return ARES_TRUE;
+  }
+  ok = schan_buf_append(&tls->enc_out, &tls->enc_out_len, &tls->enc_out_alloc,
+                        sb->pvBuffer, sb->cbBuffer);
+  FreeContextBuffer(sb->pvBuffer);
+  return ok;
 }
 
 /* Keep only the trailing `extra` bytes of enc_in (the unconsumed remainder
@@ -275,9 +304,7 @@ static ares_conn_err_t schan_map_error(ares_tls_t *tls, SECURITY_STATUS ss)
     default:
       break;
   }
-  /* last_io_error only holds a genuine transport failure -- WOULDBLOCK is not
-   * stored there (see schan_flush/schan_fill) -- so fall back to it, else a
-   * generic reset. */
+  /* last_io_error never holds WOULDBLOCK */
   if (tls->last_io_error != ARES_CONN_ERR_SUCCESS) {
     return tls->last_io_error;
   }
@@ -308,11 +335,8 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
   memset(&tls_params, 0, sizeof(tls_params));
   creds.dwVersion = SCH_CREDENTIALS_VERSION;
   creds.dwFlags   = ARES_SCHAN_CRED_FLAGS;
-  /* Pin a TLS 1.2 minimum (RFC 8310 / BCP 195): SCH_USE_STRONG_CRYPTO only
-   * restricts ciphers, not protocol versions, so on a host policy that still
-   * enables TLS 1.0/1.1 a DoT connection could otherwise negotiate below 1.2.
-   * Disable everything below 1.2; 1.3 (and any future version) stays enabled,
-   * matching the OpenSSL backend's SSL_CTX_set_min_proto_version(TLS1_2). */
+  /* TLS 1.2 minimum (RFC 8310, BCP 195): SCH_USE_STRONG_CRYPTO only restricts
+   * ciphers, so disable everything older; 1.3 and later stay enabled */
   tls_params.grbitDisabledProtocols =
     (DWORD)(SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT | SP_PROT_TLS1_0_CLIENT |
             SP_PROT_TLS1_1_CLIENT);
@@ -349,12 +373,9 @@ static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
 
 #  ifdef SCH_CREDENTIALS_VERSION
   ss = schan_acquire_cred_modern(ctx);
-  /* The build supports Windows 8 / Server 2012 (_WIN32_WINNT 0x0602), but
-   * Schannel before Windows 10 1809 / Server 2019 rejects SCH_CREDENTIALS.
-   * Fall back to SCHANNEL_CRED there, which still enforces the TLS 1.2 floor
-   * and leaves certificate validation (manual, below) unchanged; only TLS 1.3
-   * (and with it 0-RTT) is lost.  Running out of memory is not a reason to
-   * try again. */
+  /* Schannel before Windows 10 1809 / Server 2019 rejects SCH_CREDENTIALS:
+   * fall back to SCHANNEL_CRED, which keeps the TLS 1.2 floor and only loses
+   * TLS 1.3.  Running out of memory is not a reason to try again. */
   if (ss != SEC_E_OK && ss != SEC_E_INSUFFICIENT_MEMORY) {
     ss = schan_acquire_cred_legacy(ctx);
   }
@@ -407,7 +428,7 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)
 
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
 {
-  /* Schannel keeps no per-thread state of ours to release */
+  /* No per-thread state */
   (void)ctx;
 }
 
@@ -422,7 +443,7 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   size_t            count          = 0;
   ares_buf_t       *buf;
 
-  if (ctx == NULL || pem == NULL || len == 0) {
+  if (pem == NULL || len == 0) {
     return ARES_EFORMERR;
   }
 
@@ -430,7 +451,7 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
     ctx->ca_store =
       CertOpenStore(CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0, 0, NULL);
     if (ctx->ca_store == NULL) {
-      return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: DefensiveCoding */
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
@@ -459,7 +480,7 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
     }
 
     block = ares_buf_tag_fetch(buf, &block_len);
-    if (block == NULL || (size_t)((DWORD)block_len) != block_len) {
+    if ((size_t)((DWORD)block_len) != block_len) {
       break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
@@ -518,12 +539,8 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
   chainpara.RequestedUsage.Usage.cUsageIdentifier     = 1;
   chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)&usage;
 
-  /* CERT_CHAIN_CACHE_END_CERT caches the end certificate in the engine.  That
-   * only helps the shared default engine, where reconnecting to the same
-   * server (or re-validating after a renegotiation flight) then doesn't
-   * rebuild its chain from scratch; the engine for supplied CAs is created
-   * per verification and freed after it, cache and all.  Missing
-   * intermediates are still fetched via AIA, as the default engine does. */
+  /* CERT_CHAIN_CACHE_END_CERT only helps the shared default engine; the
+   * engine for supplied CAs is per verification */
   if (!CertGetCertificateChain(engine, cert, NULL, cert->hCertStore, &chainpara,
                                CERT_CHAIN_CACHE_END_CERT, NULL, &chain)) {
     goto done;
@@ -569,10 +586,8 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
     return ARES_CONN_ERR_SECURITY;
   }
 
-  if (tls->target_name != NULL && ares_strlen(tls->target_name) > 0) {
-    /* Use CP_UTF8 (locale-independent) rather than CP_ACP: the authentication
-     * name is an ASCII/punycode DNS hostname, so the ANSI code page would only
-     * introduce locale-dependent behavior for non-ASCII input. */
+  if (tls->target_name != NULL) {
+    /* CP_UTF8, not the locale-dependent CP_ACP (the name is LDH anyway) */
     int wlen = MultiByteToWideChar(CP_UTF8, 0, tls->target_name, -1, NULL, 0);
     if (wlen > 0) {
       wname = ares_malloc_zero_array((size_t)wlen, sizeof(WCHAR));
@@ -581,9 +596,7 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
       }
     }
     if (wname == NULL) {
-      /* An authentication name was configured but couldn't be converted;
-       * fail closed rather than silently skipping the name check (which a
-       * NULL pwszServerName would do). */
+      /* Fail closed: a NULL pwszServerName would skip the name check */
       rv = ARES_CONN_ERR_SECURITY;
       goto done;
     }
@@ -596,14 +609,9 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
     goto done;
   }
 
-  /* Supplied CAs (ares_tlsimp_set_cadata()) are trusted in addition to the
-   * system roots.  A chain engine can't merge both: hExclusiveRoot makes its
-   * store the *only* trust anchors, while rghAdditionalStore only supplies
-   * intermediates, never trust.  So a chain the system roots don't accept
-   * gets a second chance against an engine whose exclusive roots are the
-   * supplied CAs: the certificate is accepted if either trusts it.
-   * https://learn.microsoft.com/windows/win32/api/wincrypt/ns-wincrypt-cert_chain_engine_config
-   */
+  /* Supplied CAs are trusted in addition to the system roots.  One engine
+   * can't do both (hExclusiveRoot is the only trust; rghAdditionalStore never
+   * supplies trust), so try a second engine whose exclusive roots they are. */
   if (tls->ctx->ca_store != NULL) {
     CERT_CHAIN_ENGINE_CONFIG cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -640,11 +648,8 @@ done:
 #    define TLS1_ALERT_BAD_CERTIFICATE 42
 #  endif
 
-/* Emit a fatal TLS alert to the peer for a locally-detected handshake failure
- * (notably our manual certificate-verification rejection, which happens after
- * the Schannel handshake itself has completed).  Purely for diagnosability /
- * conformance -- the connection is torn down regardless -- so every step is
- * best-effort and failures are ignored. */
+/* Best effort fatal alert for a locally-detected failure (our manual
+ * certificate rejection, after Schannel's handshake completed) */
 static void schan_send_alert(ares_tls_t *tls, DWORD alert_number)
 {
   SCHANNEL_ALERT_TOKEN token;
@@ -685,55 +690,20 @@ static void schan_send_alert(ares_tls_t *tls, DWORD alert_number)
                              (SEC_CHAR *)tls->target_name, ARES_SCHAN_ISC_FLAGS,
                              0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
 
-  if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL) {
-    (void)schan_buf_append(&tls->enc_out, &tls->enc_out_len,
-                           &tls->enc_out_alloc, outbuf[0].pvBuffer,
-                           outbuf[0].cbBuffer);
-    FreeContextBuffer(outbuf[0].pvBuffer);
-  }
-  if (outbuf[1].BufferType == SECBUFFER_ALERT && outbuf[1].cbBuffer != 0 &&
-      outbuf[1].pvBuffer != NULL) {
-    (void)schan_buf_append(&tls->enc_out, &tls->enc_out_len,
-                           &tls->enc_out_alloc, outbuf[1].pvBuffer,
-                           outbuf[1].cbBuffer);
-    FreeContextBuffer(outbuf[1].pvBuffer);
+  (void)schan_queue_output(tls, &outbuf[0]);
+  if (outbuf[1].BufferType == SECBUFFER_ALERT) {
+    (void)schan_queue_output(tls, &outbuf[1]);
   }
   (void)schan_flush(tls);
 }
 
-static ares_conn_err_t schan_finish_handshake(ares_tls_t *tls)
-{
-  SECURITY_STATUS ss;
-
-  ss =
-    QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_STREAM_SIZES, &tls->sizes);
-  if (ss != SEC_E_OK) {
-    tls->state = ARES_TLS_STATE_ERROR;
-    return ARES_CONN_ERR_CONNRESET;
-  }
-  tls->have_sizes = ARES_TRUE;
-
-  if (tls->verify != ARES_TLS_VERIFY_OPPORTUNISTIC) {
-    ares_conn_err_t verr = schan_verify_cert(tls);
-    if (verr != ARES_CONN_ERR_SUCCESS) {
-      schan_send_alert(tls, TLS1_ALERT_BAD_CERTIFICATE);
-      tls->state = ARES_TLS_STATE_ERROR;
-      return verr;
-    }
-  }
-
-  tls->state       = ARES_TLS_STATE_ESTABLISHED;
-  tls->hs_complete = ARES_FALSE;
-  return ARES_CONN_ERR_SUCCESS;
-}
-
-/* Re-validate the peer certificate after a post-handshake (SEC_I_RENEGOTIATE)
- * flight.  Harmless for TLS 1.3 (cert can't change; a NewSessionTicket uses
- * the same path), and closes the TLS 1.2 gap where a server-initiated
- * renegotiation could present a different, unchecked certificate. */
-static ares_conn_err_t schan_reneg_revalidate(ares_tls_t *tls)
+/* Verify the peer certificate unless opportunistic, after the handshake and
+ * again after any post-handshake (SEC_I_RENEGOTIATE) flight, so a TLS 1.2
+ * renegotiation can never present a different, unchecked certificate */
+static ares_conn_err_t schan_check_cert(ares_tls_t *tls)
 {
   ares_conn_err_t verr;
+
   if (tls->verify == ARES_TLS_VERIFY_OPPORTUNISTIC) {
     return ARES_CONN_ERR_SUCCESS;
   }
@@ -745,18 +715,37 @@ static ares_conn_err_t schan_reneg_revalidate(ares_tls_t *tls)
   return verr;
 }
 
+static ares_conn_err_t schan_finish_handshake(ares_tls_t *tls)
+{
+  SECURITY_STATUS ss;
+  ares_conn_err_t verr;
+
+  ss =
+    QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_STREAM_SIZES, &tls->sizes);
+  if (ss != SEC_E_OK) {
+    tls->state = ARES_TLS_STATE_ERROR;
+    return ARES_CONN_ERR_CONNRESET;
+  }
+
+  verr = schan_check_cert(tls);
+  if (verr != ARES_CONN_ERR_SUCCESS) {
+    return verr;
+  }
+
+  tls->state       = ARES_TLS_STATE_ESTABLISHED;
+  tls->hs_complete = ARES_FALSE;
+  return ARES_CONN_ERR_SUCCESS;
+}
+
 /* Older SDKs (legacy SCHANNEL_CRED path, TLS 1.2 only) don't define this. */
 #  ifndef SP_PROT_TLS1_3_CLIENT
 #    define SP_PROT_TLS1_3_CLIENT 0x00002000
 #  endif
 
-/* Whether a SEC_I_RENEGOTIATE is a genuine server-initiated renegotiation that
- * must be refused, as opposed to a TLS 1.3 post-handshake flight (which
- * Schannel also surfaces as SEC_I_RENEGOTIATE).  Returns TRUE only when the
- * negotiated protocol can be *positively* confirmed to be pre-TLS-1.3; if the
- * version query fails it returns FALSE so a real TLS 1.3 NewSessionTicket /
- * KeyUpdate is never mistakenly refused (the flight is instead processed and
- * the certificate re-validated defensively). */
+/* Whether a SEC_I_RENEGOTIATE is a genuine (pre-TLS-1.3) renegotiation to
+ * refuse rather than a TLS 1.3 post-handshake flight.  Only when positively
+ * confirmed: an unknown version is processed and the certificate
+ * re-checked. */
 static ares_bool_t schan_reneg_must_refuse(ares_tls_t *tls)
 {
   SecPkgContext_ConnectionInfo ci;
@@ -787,11 +776,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
   /* If the final flight was produced but not yet fully flushed, just finish
    * flushing and complete. */
   if (tls->hs_complete) {
-    ares_conn_err_t ferr = schan_flush(tls);
-    if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
-      tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-      return ferr;
-    }
+    ares_conn_err_t ferr = schan_hs_flush(tls);
     if (ferr != ARES_CONN_ERR_SUCCESS) {
       return ferr;
     }
@@ -816,11 +801,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     ares_conn_err_t rerr;
 
     /* Flush any pending output before generating more */
-    ferr = schan_flush(tls);
-    if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
-      tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-      return ferr;
-    }
+    ferr = schan_hs_flush(tls);
     if (ferr != ARES_CONN_ERR_SUCCESS) {
       return ferr;
     }
@@ -828,11 +809,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     /* Every non-initial step needs inbound data -- unless we're re-invoking
      * ISC only to emit a further output fragment (no server read). */
     if (!initial && !producing && tls->enc_in_len == 0) {
-      rerr = schan_fill(tls);
-      if (rerr == ARES_CONN_ERR_WOULDBLOCK) {
-        tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
-        return rerr;
-      }
+      rerr = schan_hs_fill(tls);
       if (rerr != ARES_CONN_ERR_SUCCESS) {
         return rerr;
       }
@@ -871,53 +848,28 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       0, 0, initial ? NULL : &indesc, 0, initial ? &tls->ctxt : NULL, &outdesc,
       &ret_flags, NULL);
 
-    /* On the *initial* call, a hard ISC error leaves the output context handle
-     * invalid (MSDN), so it must not be handed to DeleteSecurityContext later.
-     * Only mark it valid on a status that actually created/continued it.  On
-     * subsequent calls the context already exists, so have_ctxt stays set. */
+    /* A hard error on the initial call leaves the context handle invalid, so
+     * it must not reach DeleteSecurityContext() */
     if (!initial || ss == SEC_E_OK || ss == SEC_I_CONTINUE_NEEDED ||
         ss == SEC_I_MESSAGE_FRAGMENT || ss == SEC_I_INCOMPLETE_CREDENTIALS) {
       tls->have_ctxt = ARES_TRUE;
     }
 
-    /* Queue any produced handshake token */
-    if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL) {
-      ares_bool_t ok =
-        schan_buf_append(&tls->enc_out, &tls->enc_out_len, &tls->enc_out_alloc,
-                         outbuf[0].pvBuffer, outbuf[0].cbBuffer);
-      FreeContextBuffer(outbuf[0].pvBuffer);
-      if (!ok) {
-        return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
+    if (!schan_queue_output(tls, &outbuf[0])) {
+      return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-
-    /* Queue any generated TLS alert; the fatal branch below flushes it before
-     * surfacing the error.  Best-effort: on a failing handshake we return the
-     * error regardless of whether the alert could be buffered. */
-    if (outbuf[1].BufferType == SECBUFFER_ALERT && outbuf[1].cbBuffer != 0 &&
-        outbuf[1].pvBuffer != NULL) {
-      (void)schan_buf_append(&tls->enc_out, &tls->enc_out_len,
-                             &tls->enc_out_alloc, outbuf[1].pvBuffer,
-                             outbuf[1].cbBuffer);
-      FreeContextBuffer(outbuf[1].pvBuffer);
+    /* A generated alert is flushed by the fatal branch below (best effort) */
+    if (outbuf[1].BufferType == SECBUFFER_ALERT) {
+      (void)schan_queue_output(tls, &outbuf[1]);
     }
 
     if (ss == SEC_E_INCOMPLETE_MESSAGE) {
-      /* Keep enc_in intact; need more ciphertext.  Flush anything queued
-       * first, then read. */
-      ferr = schan_flush(tls);
-      if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
-        tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-        return ferr;
-      }
+      /* Keep enc_in intact: flush anything queued, then read more */
+      ferr = schan_hs_flush(tls);
       if (ferr != ARES_CONN_ERR_SUCCESS) {
         return ferr;
       }
-      rerr = schan_fill(tls);
-      if (rerr == ARES_CONN_ERR_WOULDBLOCK) {
-        tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
-        return rerr;
-      }
+      rerr = schan_hs_fill(tls);
       if (rerr != ARES_CONN_ERR_SUCCESS) {
         return rerr;
       }
@@ -939,12 +891,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
         tls->hs_complete = ARES_TRUE;
       }
 
-      /* Flush the produced flight */
-      ferr = schan_flush(tls);
-      if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
-        tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-        return ferr;
-      }
+      ferr = schan_hs_flush(tls);
       if (ferr != ARES_CONN_ERR_SUCCESS) {
         return ferr;
       }
@@ -965,14 +912,8 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     }
 
     if (ss == SEC_I_INCOMPLETE_CREDENTIALS && !tls->use_supplied_creds) {
-      /* The server sent a CertificateRequest but our credential carries no
-       * client certificate (SCH_CRED_NO_DEFAULT_CREDS; mTLS is deferred).
-       * Continue the handshake anonymously by re-invoking ISC with
-       * ISC_REQ_USE_SUPPLIED_CREDS on the same server flight (enc_in is not
-       * consumed here), matching mature Schannel clients.  A server that
-       * merely *requests* -- rather than *requires* -- a client cert then
-       * proceeds; if it recurs after we set the flag it falls through to the
-       * fatal branch below rather than looping. */
+      /* The server requested a client certificate, which we don't have:
+       * continue anonymously on the same server flight.  A repeat is fatal. */
       tls->use_supplied_creds = ARES_TRUE;
       producing               = ARES_TRUE; /* re-invoke; no server read */
       continue;
@@ -996,10 +937,6 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
 {
   ares_tls_t *state;
 
-  if (tls == NULL || crypto_ctx == NULL || conn == NULL) {
-    return ARES_EFORMERR;
-  }
-
   state = ares_malloc_zero(sizeof(*state));
   if (state == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1017,9 +954,6 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
     }
   }
 
-  /* Resolve the verification mode via the shared helper so it can't drift
-   * from the session-cache key's folding (default is strict with a name,
-   * opportunistic without, per RFC 8310). */
   state->verify = ares_tls_effective_verify(conn);
 
   *tls = state;
@@ -1043,11 +977,6 @@ void ares_tlsimp_destroy(ares_tls_t *tls)
 
 ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
 {
-  if (tls == NULL || (tls->state != ARES_TLS_STATE_INIT &&
-                      tls->state != ARES_TLS_STATE_CONNECT)) {
-    return ARES_CONN_ERR_INVALID;
-  }
-
   tls->state  = ARES_TLS_STATE_CONNECT;
   tls->flags &= ~((unsigned int)(ARES_TLS_SF_READ | ARES_TLS_SF_WRITE));
 
@@ -1059,24 +988,17 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
 {
   size_t want;
 
-  if (tls == NULL || tls->state != ARES_TLS_STATE_ESTABLISHED) {
-    return ARES_CONN_ERR_INVALID;
-  }
-
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
 
   /* Resume any in-flight post-handshake negotiation before touching app
    * data */
   if (tls->in_post_handshake) {
     ares_conn_err_t herr = schan_handshake(tls, ARES_TRUE);
-    if (herr == ARES_CONN_ERR_WOULDBLOCK) {
-      return herr;
-    }
     if (herr != ARES_CONN_ERR_SUCCESS) {
       return herr;
     }
     tls->in_post_handshake = ARES_FALSE;
-    herr                   = schan_reneg_revalidate(tls);
+    herr                   = schan_check_cert(tls);
     if (herr != ARES_CONN_ERR_SUCCESS) {
       return herr;
     }
@@ -1095,15 +1017,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       ares_conn_err_t herr;
 
       if (tls->enc_in_len == 0) {
-        ares_conn_err_t rerr = schan_fill(tls);
-        if (rerr == ARES_CONN_ERR_WOULDBLOCK) {
-          tls->flags |= ARES_TLS_SF_READ_WANTREAD;
-          return rerr;
-        }
-        if (rerr == ARES_CONN_ERR_CONNCLOSED) {
-          tls->state = ARES_TLS_STATE_DISCONNECTED;
-          return ARES_CONN_ERR_CONNCLOSED;
-        }
+        ares_conn_err_t rerr = schan_read_fill(tls);
         if (rerr != ARES_CONN_ERR_SUCCESS) {
           return rerr;
         }
@@ -1124,15 +1038,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       ss = DecryptMessage(&tls->ctxt, &desc, 0, NULL);
 
       if (ss == SEC_E_INCOMPLETE_MESSAGE) {
-        ares_conn_err_t rerr = schan_fill(tls);
-        if (rerr == ARES_CONN_ERR_WOULDBLOCK) {
-          tls->flags |= ARES_TLS_SF_READ_WANTREAD;
-          return rerr;
-        }
-        if (rerr == ARES_CONN_ERR_CONNCLOSED) {
-          tls->state = ARES_TLS_STATE_DISCONNECTED;
-          return ARES_CONN_ERR_CONNCLOSED;
-        }
+        ares_conn_err_t rerr = schan_read_fill(tls);
         if (rerr != ARES_CONN_ERR_SUCCESS) {
           return rerr;
         }
@@ -1146,15 +1052,8 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       }
 
       if (ss == SEC_I_RENEGOTIATE) {
-        /* Schannel surfaces both a TLS 1.3 post-handshake message
-         * (NewSessionTicket / KeyUpdate) and a genuine pre-1.3
-         * server-initiated renegotiation as SEC_I_RENEGOTIATE.  A DoT client
-         * never needs renegotiation, and a TLS 1.2 renegotiation could present
-         * a *different*, unvalidated certificate -- so refuse it fail-closed
-         * when the protocol is positively pre-1.3.  A TLS 1.3 flight (or one
-         * whose version can't be confirmed) is processed normally below (the
-         * cert cannot change under 1.3) and re-validated defensively via
-         * schan_reneg_revalidate(). */
+        /* Both a TLS 1.3 post-handshake message and a pre-1.3 renegotiation,
+         * which a DoT client never needs and refuses fail-closed */
         size_t extra = 0;
         if (schan_reneg_must_refuse(tls)) {
           tls->state = ARES_TLS_STATE_ERROR;
@@ -1169,14 +1068,11 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
         schan_enc_in_keep_tail(tls, extra);
         tls->in_post_handshake = ARES_TRUE;
         herr                   = schan_handshake(tls, ARES_TRUE);
-        if (herr == ARES_CONN_ERR_WOULDBLOCK) {
-          return herr;
-        }
         if (herr != ARES_CONN_ERR_SUCCESS) {
           return herr;
         }
         tls->in_post_handshake = ARES_FALSE;
-        herr                   = schan_reneg_revalidate(tls);
+        herr                   = schan_check_cert(tls);
         if (herr != ARES_CONN_ERR_SUCCESS) {
           return herr;
         }
@@ -1244,11 +1140,6 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 {
   size_t          consumed = 0;
   ares_conn_err_t ferr;
-
-  if (tls == NULL || tls->state != ARES_TLS_STATE_ESTABLISHED ||
-      !tls->have_sizes) {
-    return ARES_CONN_ERR_INVALID;
-  }
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_WRITE);
 
@@ -1354,15 +1245,9 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
   SecBufferDesc   indesc;
   SecBuffer       outbuf[1];
   SecBufferDesc   outdesc;
-  SECURITY_STATUS ss;
   unsigned long   ret_flags = 0;
   DWORD           token     = SCHANNEL_SHUTDOWN;
   ares_conn_err_t ferr;
-
-  if (tls == NULL || (tls->state != ARES_TLS_STATE_ESTABLISHED &&
-                      tls->state != ARES_TLS_STATE_SHUTDOWN)) {
-    return ARES_CONN_ERR_INVALID;
-  }
 
   tls->state  = ARES_TLS_STATE_SHUTDOWN;
   tls->flags &= ~((unsigned int)(ARES_TLS_SF_READ | ARES_TLS_SF_WRITE));
@@ -1372,14 +1257,9 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
    * application record whose write returned WOULDBLOCK: the record must be
    * completed before an alert can follow it, as the peer would otherwise
    * parse the alert as the rest of that record (RFC 8446 section 5.1), and
-   * the close_notify is generated below.  A transport error leaves the
-   * session in ARES_TLS_STATE_ERROR (see schan_flush()). */
+   * the close_notify is generated below. */
   if (tls->enc_out_len > tls->enc_out_off) {
-    ferr = schan_flush(tls);
-    if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
-      tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-      return ferr;
-    }
+    ferr = schan_hs_flush(tls);
     if (ferr != ARES_CONN_ERR_SUCCESS) {
       return ferr;
     }
@@ -1408,19 +1288,14 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
   outdesc.cBuffers     = 1;
   outdesc.pBuffers     = outbuf;
 
-  ss = InitializeSecurityContextA(
+  (void)InitializeSecurityContextA(
     &tls->ctx->cred, &tls->ctxt, (SEC_CHAR *)tls->target_name,
     ARES_SCHAN_ISC_FLAGS, 0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
 
-  if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL) {
-    if (schan_buf_append(&tls->enc_out, &tls->enc_out_len, &tls->enc_out_alloc,
-                         outbuf[0].pvBuffer, outbuf[0].cbBuffer)) {
-      tls->close_notify_queued = ARES_TRUE;
-    }
-    FreeContextBuffer(outbuf[0].pvBuffer);
+  if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL &&
+      schan_queue_output(tls, &outbuf[0])) {
+    tls->close_notify_queued = ARES_TRUE;
   }
-
-  (void)ss;
 
   /* Best-effort: nothing to send if no close_notify could be produced */
   if (!tls->close_notify_queued) {
@@ -1428,11 +1303,7 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  ferr = schan_flush(tls);
-  if (ferr == ARES_CONN_ERR_WOULDBLOCK) {
-    tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-    return ferr;
-  }
+  ferr = schan_hs_flush(tls);
   if (ferr != ARES_CONN_ERR_SUCCESS) {
     return ferr;
   }
@@ -1443,28 +1314,14 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
 
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)
 {
-  if (tls == NULL) {
-    return ARES_FALSE;
-  }
-  if (tls->dec_in_len > tls->dec_in_off) {
-    return ARES_TRUE;
-  }
-  if (tls->enc_in_len > 0) {
-    return ARES_TRUE;
-  }
-  if (tls->in_post_handshake) {
-    return ARES_TRUE;
-  }
-  return ARES_FALSE;
+  return (tls->dec_in_len > tls->dec_in_off || tls->enc_in_len > 0 ||
+          tls->in_post_handshake)
+           ? ARES_TRUE
+           : ARES_FALSE;
 }
 
-/* --- Early data (0-RTT) ---------------------------------------------------
- * Schannel does not support TLS 1.3 early data (0-RTT): it exposes no
- * client-side early-data write primitive.  Microsoft's own MsQuic
- * documentation calls this out and directs callers that need 0-RTT to
- * OpenSSL.  Reporting a zero early-data size makes the connection layer skip
- * early data entirely and perform an ordinary 1-RTT handshake (see
- * ares_conn_write()); 0-RTT is available only with the OpenSSL backend. */
+/* Schannel has no client-side early data (0-RTT) primitive.  A zero size makes
+ * the connection layer skip early data. */
 
 size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls)
 {
@@ -1490,26 +1347,18 @@ ares_bool_t ares_tlsimp_earlydata_accepted(ares_tls_t *tls)
 
 ares_tls_state_t ares_tlsimp_get_state(ares_tls_t *tls)
 {
-  if (tls == NULL) {
-    /* Fail safe: a NULL handle must not be treated as a fresh INIT state that
-     * the connection layer would route into a connect attempt. */
-    return ARES_TLS_STATE_ERROR;
-  }
   return tls->state;
 }
 
 ares_tls_stateflag_t ares_tlsimp_get_stateflag(ares_tls_t *tls)
 {
-  if (tls == NULL) {
-    return 0;
-  }
   return tls->flags;
 }
 
 void ares_tlsimp_session_free(void *arg)
 {
-  /* Schannel manages session resumption internally via the credential
-   * handle; the generic session cache is unused by this backend */
+  /* Schannel resumes sessions through the credential handle; the session
+   * cache is unused */
   (void)arg;
 }
 
