@@ -324,18 +324,15 @@ TEST_F(LibraryTest, CryptoManyContexts)
   }
 }
 
-/* Crypto context API edge cases: argument checks, lazily created state, and
+/* Crypto context API edge cases: lazily created state, argument checks, and
  * allocation failures while creating the context and its backend */
 TEST_F(LibraryTest, CryptoContextAPI)
 {
   static const unsigned char notpem[] = "not a certificate";
   ares_crypto_ctx_t         *ctx      = nullptr;
-  ares_tls_t                *tls      = nullptr;
   int                        dummy    = 0;
 
-  EXPECT_EQ(ARES_EFORMERR, ares_crypto_ctx_init(nullptr));
   ares_crypto_ctx_destroy(nullptr);
-  ares_crypto_thread_cleanup(nullptr);
 
   SetAllocFail(1);
   EXPECT_EQ(ARES_ENOMEM, ares_crypto_ctx_init(&ctx));
@@ -346,14 +343,6 @@ TEST_F(LibraryTest, CryptoContextAPI)
   ares_crypto_thread_cleanup(ctx);
   EXPECT_EQ(nullptr, ares_tls_session_get(ctx, nullptr));
   EXPECT_EQ(ARES_ENOTFOUND, ares_tls_session_remove(ctx, &dummy));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_session_remove(nullptr, &dummy));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_session_remove(ctx, nullptr));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_session_insert(ctx, nullptr, &dummy));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_create(&tls, nullptr, nullptr));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(nullptr, notpem, 1));
-#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_load_ca_paths(nullptr, nullptr, nullptr));
-#  endif
 
   /* Backend creation fails cleanly when out of memory, and is retried by the
    * next caller */
