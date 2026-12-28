@@ -26,7 +26,8 @@ concurrency:
 jobs:
   backport:
     name: Backport
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     # Cheap pre-filter. Real authorization happens in the "Authorize" step.
     if: >
       github.event.issue.pull_request != null &&
