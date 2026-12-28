@@ -213,6 +213,11 @@ certificates (e.g. `/etc/ssl/certs/ca-certificates.crt`,
 certificate directory (`/etc/ssl/certs`, or the Android system CA
 directories).
 
+Verification never performs network I/O, with either backend.  In particular
+the Windows Schannel backend does not fetch missing intermediate certificates
+(AIA) or roots (automatic root update): the server must send its full
+certificate chain, and the root must already be in the system store.
+
 On iOS, tvOS, watchOS, visionOS and Mac Catalyst, the OpenSSL backend has no
 access to the system trust anchors: those platforms don't let applications
 enumerate them.  Only certificates found through OpenSSL's defaults (for

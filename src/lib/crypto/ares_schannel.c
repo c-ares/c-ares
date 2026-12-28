@@ -519,10 +519,15 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
   chainpara.RequestedUsage.Usage.cUsageIdentifier     = 1;
   chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)&usage;
 
-  /* CERT_CHAIN_CACHE_END_CERT only helps the shared default engine; the
-   * engine for supplied CAs is per verification */
+  /* Verification never does network I/O: CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
+   * keeps chain building from fetching missing intermediates (AIA) or roots
+   * (automatic root update), like the OpenSSL backend.  The server must send
+   * its full chain.  CERT_CHAIN_CACHE_END_CERT only helps the shared default
+   * engine; the engine for supplied CAs is per verification. */
   if (!CertGetCertificateChain(engine, cert, NULL, cert->hCertStore, &chainpara,
-                               CERT_CHAIN_CACHE_END_CERT, NULL, &chain)) {
+                               CERT_CHAIN_CACHE_END_CERT |
+                                 CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+                               NULL, &chain)) {
     goto done;
   }
 
@@ -583,8 +588,8 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
     }
   }
 
-  /* System roots first, through the default chain engine (which also keeps
-   * Windows' automatic root update working) */
+  /* System roots first, through the default chain engine (roots already in
+   * the store only: see schan_verify_chain()) */
   if (schan_verify_chain(cert, NULL, wname)) {
     rv = ARES_CONN_ERR_SUCCESS;
     goto done;
@@ -702,24 +707,6 @@ static void schan_send_alert(ares_tls_t *tls, DWORD alert_number)
   (void)schan_flush(tls);
 }
 
-/* Verify the peer certificate unless opportunistic, after the handshake and
- * again after any post-handshake (SEC_I_RENEGOTIATE) flight, so a TLS 1.2
- * renegotiation can never present a different, unchecked certificate */
-static ares_conn_err_t schan_check_cert(ares_tls_t *tls)
-{
-  ares_conn_err_t verr;
-
-  if (tls->verify == ARES_TLS_VERIFY_OPPORTUNISTIC) {
-    return ARES_CONN_ERR_SUCCESS;
-  }
-  verr = schan_verify_cert(tls);
-  if (verr != ARES_CONN_ERR_SUCCESS) {
-    schan_send_alert(tls, TLS1_ALERT_BAD_CERTIFICATE);
-    tls->state = ARES_TLS_STATE_ERROR;
-  }
-  return verr;
-}
-
 static ares_conn_err_t schan_finish_handshake(ares_tls_t *tls)
 {
   SECURITY_STATUS ss;
@@ -732,9 +719,16 @@ static ares_conn_err_t schan_finish_handshake(ares_tls_t *tls)
     return ARES_CONN_ERR_CONNRESET;
   }
 
-  verr = schan_check_cert(tls);
-  if (verr != ARES_CONN_ERR_SUCCESS) {
-    return verr;
+  /* Verify the peer certificate unless opportunistic.  This is the only
+   * check needed: a renegotiation, which could present another certificate,
+   * is refused (see schan_reneg_must_refuse()). */
+  if (tls->verify != ARES_TLS_VERIFY_OPPORTUNISTIC) {
+    verr = schan_verify_cert(tls);
+    if (verr != ARES_CONN_ERR_SUCCESS) {
+      schan_send_alert(tls, TLS1_ALERT_BAD_CERTIFICATE);
+      tls->state = ARES_TLS_STATE_ERROR;
+      return verr;
+    }
   }
 
   tls->state       = ARES_TLS_STATE_ESTABLISHED;
@@ -747,10 +741,13 @@ static ares_conn_err_t schan_finish_handshake(ares_tls_t *tls)
 #    define SP_PROT_TLS1_3_CLIENT 0x00002000
 #  endif
 
-/* Whether a SEC_I_RENEGOTIATE is a genuine (pre-TLS-1.3) renegotiation to
- * refuse rather than a TLS 1.3 post-handshake flight.  Only when positively
- * confirmed: an unknown version is processed and the certificate
- * re-checked. */
+/* Whether a SEC_I_RENEGOTIATE must be refused: anything but a TLS 1.3
+ * post-handshake flight.  TLS 1.3 post-handshake messages (NewSessionTicket,
+ * KeyUpdate, a CertificateRequest) can't change the server certificate
+ * (RFC 8446 section 4.6), so processing them needs no new verification.  A
+ * pre-1.3 renegotiation, which a DoT client never needs and which could
+ * present another certificate, is refused, and so is a flight whose
+ * protocol version can't be determined (fail closed). */
 static ares_bool_t schan_reneg_must_refuse(ares_tls_t *tls)
 {
   SecPkgContext_ConnectionInfo ci;
@@ -758,7 +755,7 @@ static ares_bool_t schan_reneg_must_refuse(ares_tls_t *tls)
   memset(&ci, 0, sizeof(ci));
   if (QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_CONNECTION_INFO, &ci) !=
       SEC_E_OK) {
-    return ARES_FALSE;
+    return ARES_TRUE;
   }
   return (ci.dwProtocol & SP_PROT_TLS1_3_CLIENT) ? ARES_FALSE : ARES_TRUE;
 }
@@ -991,11 +988,10 @@ static ares_conn_err_t schan_post_handshake(ares_tls_t *tls)
 
   tls->in_post_handshake = ARES_TRUE;
   herr                   = schan_handshake(tls, ARES_TRUE);
-  if (herr != ARES_CONN_ERR_SUCCESS) {
-    return herr;
+  if (herr == ARES_CONN_ERR_SUCCESS) {
+    tls->in_post_handshake = ARES_FALSE;
   }
-  tls->in_post_handshake = ARES_FALSE;
-  return schan_check_cert(tls);
+  return herr;
 }
 
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
