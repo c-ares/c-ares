@@ -255,13 +255,22 @@ static SecBuffer *schan_find_secbuf(SecBuffer *bufs, size_t cnt,
 }
 
 /* The SNI / verification name for InitializeSecurityContextA(), or NULL.
- * Borrowed from the server, which outlives its connections; the name is
- * part of the server's identity, so it never changes under a live
- * connection. */
-static SEC_CHAR *schan_target_name(const ares_tls_t *tls)
+ * InitializeSecurityContextA() does not modify pszTargetName, but the SDK's
+ * prototype isn't const-qualified, and casting const away trips
+ * -Wcast-qual; so copy the server's name into the caller's buffer, which
+ * must be at least ARES_SCHAN_TARGET_LEN bytes (the size of the config's
+ * hostname field, so the copy never truncates). */
+#  define ARES_SCHAN_TARGET_LEN 256
+
+static SEC_CHAR *schan_target_name(const ares_tls_t *tls, char *buf)
 {
-  /* Cast off const: the API takes a non-const name it does not modify */
-  return (SEC_CHAR *)((size_t)ares_tls_auth_name(&tls->conn->server->tls));
+  const char *name = ares_tls_auth_name(&tls->conn->server->tls);
+
+  if (name == NULL) {
+    return NULL;
+  }
+  ares_strcpy(buf, name, ARES_SCHAN_TARGET_LEN);
+  return buf;
 }
 
 static ares_conn_err_t schan_map_error(ares_tls_t *tls, SECURITY_STATUS ss)
@@ -656,6 +665,7 @@ static ares_bool_t schan_queue_control_token(ares_tls_t *tls, void *token,
   SecBufferDesc outdesc;
   unsigned long ret_flags = 0;
   ares_bool_t   queued;
+  char          target[ARES_SCHAN_TARGET_LEN];
 
   inbuf[0].BufferType = SECBUFFER_TOKEN;
   inbuf[0].pvBuffer   = token;
@@ -680,8 +690,8 @@ static ares_bool_t schan_queue_control_token(ares_tls_t *tls, void *token,
 
   /* One ISC call turns the applied token into an outbound record */
   (void)InitializeSecurityContextA(
-    &tls->ctx->cred, &tls->ctxt, schan_target_name(tls), ARES_SCHAN_ISC_FLAGS,
-    0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
+    &tls->ctx->cred, &tls->ctxt, schan_target_name(tls, target),
+    ARES_SCHAN_ISC_FLAGS, 0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
 
   /* The record may come back in either buffer */
   queued = schan_queue_record(tls, &outbuf[0]);
@@ -799,6 +809,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     SECURITY_STATUS ss;
     unsigned long   ret_flags = 0;
     ares_bool_t     initial   = (tls->have_ctxt ? ARES_FALSE : ARES_TRUE);
+    char            target[ARES_SCHAN_TARGET_LEN];
     ares_conn_err_t ferr;
     ares_conn_err_t rerr;
 
@@ -843,7 +854,8 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     outdesc.pBuffers     = outbuf;
 
     ss = InitializeSecurityContextA(
-      &tls->ctx->cred, initial ? NULL : &tls->ctxt, schan_target_name(tls),
+      &tls->ctx->cred, initial ? NULL : &tls->ctxt,
+      schan_target_name(tls, target),
       ARES_SCHAN_ISC_FLAGS |
         (tls->use_supplied_creds ? ISC_REQ_USE_SUPPLIED_CREDS : 0),
       0, 0, initial ? NULL : &indesc, 0, initial ? &tls->ctxt : NULL, &outdesc,
