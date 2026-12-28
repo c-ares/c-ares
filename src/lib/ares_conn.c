@@ -488,12 +488,9 @@ static ares_conn_err_t ares_conn_tls_advance_handshake(ares_conn_t *conn)
 
 ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn)
 {
-  /* The TLS backend may hold buffered decrypted data or complete records that
-   * won't produce a new socket read event (e.g. Schannel bulk-reads several
-   * records in one recv), so the read loop must keep reading while this is
-   * true rather than waiting on the fd. */
-  if (conn == NULL || !(conn->flags & ARES_CONN_FLAG_TLS) ||
-      conn->tls == NULL) {
+  /* A TLS connection always has its session: ares_open_connection() fails
+   * if it can't be created */
+  if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
     return ARES_FALSE;
   }
   return ares_tlsimp_get_read_pending(conn->tls);
@@ -524,27 +521,18 @@ ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
 }
 
 /* Length of the leading run of whole TCP-framed DNS messages at the current
- * position of buf that may be sent as TLS 1.3 early data, without exceeding
- * max bytes.
+ * position of buf that may be sent as TLS 1.3 early data, at most max bytes.
  *
- * Early data can be replayed by an attacker, so it may only carry requests
- * that are safe to replay (RFC 8446 section 8).  A standard QUERY is; any
- * other opcode (e.g. an RFC 2136 UPDATE or a NOTIFY via ares_send_dnsrec())
- * is not necessarily, so the run stops at the first non-QUERY message: it and
- * everything queued behind it go in the normal post-handshake flight.  The run
- * also stops before a message that would not fit in max, so a message is never
- * split between early data and the normal flight.
+ * Early data can be replayed, so it may only carry requests that are safe to
+ * replay (RFC 8446 section 8): the run stops at the first message that is not
+ * a standard QUERY (e.g. an RFC 2136 UPDATE or a NOTIFY), and before a message
+ * that would not fit, so none is split between early data and the normal
+ * flight.  Each message is a 2-byte length (RFC 7766 section 8), a 2-byte ID,
+ * then the flags byte holding the opcode (RFC 1035 section 4.1.1).
  *
- * Each message carries the 2-byte length prefix used for DNS over TCP and TLS
- * (RFC 7766 section 8), followed by the DNS header: a 2-byte ID, then the
- * flags byte holding QR and the 4-bit opcode (RFC 1035 section 4.1.1).
- *
- * The run is always measured from the current position (the first unwritten
- * byte, as early data is not consumed from the buffer until the handshake
- * confirms it was accepted), so a partially-written early-data flight is
- * resumed at a byte offset within this run rather than re-parsed from the
- * middle of a message.  Uses the buffer tag, which is free here: DoT only runs
- * over TCP, and the caller only tags the buffer for UDP. */
+ * Measured from the current position, which early data does not advance until
+ * accepted, so a partial flight resumes at an offset within this run.  Uses
+ * the buffer tag, which only UDP flushes use. */
 static size_t ares_conn_earlydata_len(ares_buf_t *buf, size_t max)
 {
   size_t total = 0;
@@ -590,29 +578,16 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
   size_t               avail = 0;
   const unsigned char *data  = ares_buf_peek(buf, &avail);
 
+  /* len never exceeds what ares_conn_flush() found queued */
   *written = 0;
-
-  if (len > avail) {
-    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
     return ares_conn_write_raw(conn, data, len, written);
   }
 
-  /* TLSv1.3 Early Data (0-RTT): while the handshake is still in progress and
-   * the resumed session advertises early-data capacity, feed the leading
-   * queued queries into the early-data flight.  Bytes sent this way are
-   * tracked in conn->tls_earlydata_sent but NOT reported written until the
-   * handshake confirms acceptance below, so out_buf keeps them and a rejected
-   * flight replays.
-   *
-   * A cache miss (no resumable session) reports an early-data size of 0, so
-   * this whole block is skipped and the connection does an ordinary 1-RTT
-   * handshake.
-   *
-   * Only whole standard QUERY messages may ride 0-RTT; see
-   * ares_conn_earlydata_len(). */
+  /* TLS 1.3 early data (0-RTT), when a resumed session allows it.  Bytes sent
+   * this way are not reported written until the handshake confirms they were
+   * accepted, so a rejected flight is replayed from out_buf. */
   state = ares_tlsimp_get_state(conn->tls);
   if (state == ARES_TLS_STATE_INIT || state == ARES_TLS_STATE_EARLYDATA) {
     size_t budget = ares_tlsimp_get_earlydata_size(conn->tls);
@@ -624,26 +599,19 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
       err = ares_tlsimp_earlydata_write(
         conn->tls, ares_buf_peek_offset(buf, conn->tls_earlydata_sent, &avail),
         &ew);
-      if (err == ARES_CONN_ERR_SUCCESS) {
-        conn->tls_earlydata_sent += ew;
-      } else if (err == ARES_CONN_ERR_WOULDBLOCK) {
-        return ARES_CONN_ERR_WOULDBLOCK;
+      if (err != ARES_CONN_ERR_SUCCESS) {
+        return err;
       }
-      /* Any other early-data error (e.g. budget exhausted) just falls
-       * through to the normal handshake + write path. */
+      conn->tls_earlydata_sent += ew;
     }
   }
 
-  /* Drive the handshake to completion. */
   err = ares_conn_tls_advance_handshake(conn);
   if (err != ARES_CONN_ERR_SUCCESS) {
     return err;
   }
 
-  /* Handshake established.  Reconcile any early data we sent: if the server
-   * accepted it, those leading out_buf bytes are delivered and only the
-   * remainder needs writing; if it rejected them, everything is re-sent
-   * through the normal write path. */
+  /* Early data the server accepted is delivered; rejected data is re-sent */
   if (conn->tls_earlydata_sent > 0) {
     if (ares_tlsimp_earlydata_accepted(conn->tls)) {
       accepted = conn->tls_earlydata_sent;
@@ -660,10 +628,7 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
   err = ares_tlsimp_write(conn->tls,
                           ares_buf_peek_offset(buf, accepted, &avail), &w);
   if (err != ARES_CONN_ERR_SUCCESS) {
-    /* If early data was delivered but the remainder blocked, report the
-     * delivered prefix so it is consumed and the rest retried from the
-     * correct offset.  Any other error is a connection failure and is
-     * reported as such. */
+    /* Report a delivered early-data prefix if only the remainder blocked */
     if (accepted > 0 && err == ARES_CONN_ERR_WOULDBLOCK) {
       *written = accepted;
       return ARES_CONN_ERR_SUCCESS;
@@ -733,12 +698,8 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     }
     if (err != ARES_CONN_ERR_SUCCESS) {
       if (err != ARES_CONN_ERR_WOULDBLOCK) {
-        /* Every fatal transport error -- including ARES_CONN_ERR_SECURITY from
-         * a failed TLS handshake / certificate verification -- currently
-         * collapses to ARES_ECONNREFUSED, so a strict verification failure is
-         * retried like a connection refusal.  A distinct terminal status that
-         * suppresses retry (and a no-downgrade security tier) is deferred to
-         * the follow-up tracked in #1255. */
+        /* Including ARES_CONN_ERR_SECURITY: a failed verification is retried
+         * like a refused connection (a terminal status is #1255) */
         status = ARES_ECONNREFUSED;
         goto done;
       }
@@ -769,42 +730,20 @@ done:
       flags |= ARES_CONN_STATE_WRITE;
     }
 
-    if (conn->flags & ARES_CONN_FLAG_TLS &&
-        ares_tlsimp_get_state(conn->tls) != ARES_TLS_STATE_ESTABLISHED) {
-      /* While the TLS handshake is still in progress the queued query can't
-       * drain until it completes, so buffer-emptiness is the wrong signal for
-       * arming the write event: it would keep ARES_CONN_STATE_WRITE set while
-       * the handshake is blocked on a *readable* socket, and every
-       * level-triggered event loop would then spin at 100% CPU on the
-       * persistently-writable fd.  Instead, arm the write event only when the
-       * TLS layer actually wants to write.  (When it wants to read, we fall
-       * through with just ARES_CONN_STATE_READ, and process_read() re-flushes
-       * this buffer once the handshake finishes.) */
+    if (conn->flags & ARES_CONN_FLAG_TLS) {
+      /* Queued data alone is the wrong signal for TLS: arming WRITE while TLS
+       * waits for a readable socket (handshake, post-handshake messages)
+       * busy-spins a level-triggered loop on the writable fd.  Arm it when
+       * TLS wants to write, or once established for a partial write that set
+       * no want-flag.  process_read() flushes after a handshake completes. */
       ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
       if (sf & (ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE)) {
         flags |= ARES_CONN_STATE_WRITE;
-      }
-    } else if (conn->flags & ARES_CONN_FLAG_TLS) {
-      /* Established TLS: buffer-emptiness is still the wrong signal to arm the
-       * write event.  A write can block on a *readable* socket (TLS 1.3
-       * post-handshake message or TLS 1.2 renegotiation set
-       * ARES_TLS_SF_WRITE_WANTREAD) while the query remains in out_buf; arming
-       * WRITE there would spin at 100% CPU on the persistently-writable fd.
-       * Arm WRITE only when the TLS layer actually wants to write -- which also
-       * covers the ordinary partial-write case (WANT_WRITE on a full socket
-       * buffer). */
-      ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
-      if (sf & (ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE)) {
-        flags |= ARES_CONN_STATE_WRITE;
-      } else if (ares_buf_len(conn->out_buf) > 0 &&
+      } else if (ares_tlsimp_get_state(conn->tls) ==
+                   ARES_TLS_STATE_ESTABLISHED &&
+                 ares_buf_len(conn->out_buf) > 0 &&
                  !(sf &
                    (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD))) {
-        /* SSL_MODE_ENABLE_PARTIAL_WRITE lets a write succeed with only part of
-         * the record sent (the socket buffer filled), leaving data in out_buf
-         * but setting no want-flag.  The socket is genuinely full, so arming
-         * WRITE drains the tail without busy-spinning.  Excluded when TLS is
-         * blocked on a *read* (renegotiation), where WRITE must stay disarmed.
-         */
         flags |= ARES_CONN_STATE_WRITE;
       }
     } else if (ares_buf_len(conn->out_buf)) {
@@ -872,28 +811,18 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
     /* LCOV_EXCL_STOP */
   }
 
+  /* is_tcp is always set for a TLS server: ares_send_query_int() forces TCP */
   if (server->use_tls) {
-    if (!is_tcp) {
-      /* DoT is TLS over TCP; UDP connections must never be requested for a
-       * TLS server */
-      status = ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-      goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
-    }
     conn->flags |= ARES_CONN_FLAG_TLS;
     status       = ares_tls_create(&conn->tls, channel->crypto_ctx, conn);
     if (status != ARES_SUCCESS) {
-      /* ARES_ENOTIMP when built without crypto support */
       goto done;
     }
   }
 
   /* Try to enable TFO always if using TCP. it will fail later on if its
-   * really not supported when we try to enable it on the socket.
-   * For TLS this composes with the handshake: the first BIO write (the
-   * ClientHello, carrying 0-RTT early data when a session is resumed)
-   * rides the SYN via the same ares_conn_write_raw() TFO_INITIAL path,
-   * giving true 0-RTT including the TCP round trip.  Falls back to an
-   * ordinary connect where TFO is unavailable. */
+   * really not supported when we try to enable it on the socket.  With TLS
+   * the ClientHello (and any early data) rides the SYN. */
   if (conn->flags & ARES_CONN_FLAG_TCP) {
     conn->flags |= ARES_CONN_FLAG_TFO;
   }
@@ -1057,12 +986,9 @@ unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
     return events;
   }
 
-  /* Want-flags redirect events while an operation is blocked inside the
-   * TLS layer (e.g. a logical write needing a readable socket during a
-   * handshake).  When an operation's want-group is empty the TLS layer
-   * has no opinion and the event passes through with its natural
-   * meaning, so pending upper-layer work (like a queued query right
-   * after the handshake completes) still gets dispatched. */
+  /* Want-flags redirect events while an operation is blocked inside TLS (e.g.
+   * a write needing a readable socket during a handshake).  An empty
+   * want-group passes the event through with its natural meaning. */
   sf = ares_tlsimp_get_stateflag(conn->tls);
   if (events & ARES_FD_EVENT_READ) {
     if (sf & ARES_TLS_SF_READ_WANTREAD || !(sf & ARES_TLS_SF_READ)) {
@@ -1081,15 +1007,10 @@ unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
     }
   }
 
-  /* Before the socket is connected a write event is the connect
-   * notification -- with TCP FastOpen, the ack of the SYN that already
-   * carried the ClientHello.  The want-flag remapping above can map it to
-   * nothing when the just-started handshake is already blocked on read,
-   * which would swallow the notification: process_write() would never run to
-   * mark the connection connected and re-derive the socket wait-set, so the
-   * write event stays armed on a persistently-writable socket and the event
-   * loop busy-spins.  Pass a connect-time write event through so the
-   * connection makes progress and the wait-set is recomputed. */
+  /* Before the socket is connected a write event is the connect notification
+   * (with TFO, after the SYN carried the ClientHello).  The remapping above
+   * can swallow it when the handshake already waits to read, leaving the
+   * write event armed and the loop busy-spinning, so pass it through. */
   if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED) &&
       (events & ARES_FD_EVENT_WRITE)) {
     out |= ARES_FD_EVENT_WRITE;

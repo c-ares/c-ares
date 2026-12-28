@@ -69,7 +69,6 @@ struct ares_tls {
   ares_conn_err_t       last_io_error;
   ares_tls_state_t      state;
   ares_tls_stateflag_t  flags;
-  size_t                earlydata_sent_len;
 };
 
 #  ifndef _WIN32
@@ -209,10 +208,6 @@ static ares_status_t ares_ossl_load_ca_paths(X509_STORE   *store,
   size_t        i;
   ares_bool_t   loaded = ARES_FALSE;
 
-  if (store == NULL) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
   /* Bundle files first: an empty, unhashed or differently-hashed directory
    * earlier in the search must never shadow a usable bundle */
   arr = ares_ossl_split_paths(files);
@@ -238,9 +233,6 @@ static ares_status_t ares_ossl_load_ca_paths(X509_STORE   *store,
 ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
                                         const char *files, const char *dirs)
 {
-  if (ctx == NULL) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
   return ares_ossl_load_ca_paths(SSL_CTX_get_cert_store(ctx->sslctx), ctx->ctx,
                                  files, dirs);
 }
@@ -257,10 +249,6 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   X509_STORE *store;
 
   (void)libctx;
-
-  if (ctx == NULL) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   ret = SecTrustCopyAnchorCertificates(&anchors);
   if (ret != 0) {
@@ -322,10 +310,6 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   size_t         count = 0;
 
   (void)libctx;
-
-  if (ctx == NULL) {
-    return ARES_EFORMERR;
-  }
 
   hStore = CertOpenSystemStoreA(0, "ROOT");
   if (hStore == NULL) {
@@ -403,23 +387,12 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
     "/etc/ssl/certs"
     ":/apex/com.android.conscrypt/cacerts" /* Android 14+ (updatable) */
     ":/system/etc/security/cacerts";       /* Android before 14 */
-  X509_STORE *store;
+  X509_STORE *store = SSL_CTX_get_cert_store(ctx);
   size_t      before;
 
-  /* Operate on the ctx's own certificate store (like the macOS and Windows
-   * paths) so ares_tlsimp_set_cadata() additions land in the same store the
-   * verifier consults */
-  store = SSL_CTX_get_cert_store(ctx);
-  if (store == NULL) {
-    return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  /* OpenSSL's own defaults first: they honor the SSL_CERT_FILE and
-   * SSL_CERT_DIR environment variables and the OPENSSLDIR OpenSSL was built
-   * with, which is the right answer whenever the platform's OpenSSL is
-   * configured properly.  This always reports success (missing files are
-   * not an error) and the directory part is a lazy lookup, so judge it by
-   * whether any certificate was actually loaded. */
+  /* OpenSSL's own defaults first (SSL_CERT_FILE, SSL_CERT_DIR, OPENSSLDIR).
+   * This always reports success and the directory part is a lazy lookup, so
+   * judge it by whether any certificate was actually loaded. */
   before = ares_ossl_store_count(store);
   (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
   ERR_clear_error();
@@ -435,16 +408,11 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len)
 {
   BIO        *bio;
-  X509_STORE *store;
+  X509_STORE *store = SSL_CTX_get_cert_store(ctx->sslctx);
   size_t      count = 0;
 
-  if (ctx == NULL || pem == NULL || len == 0 || len > INT_MAX) {
+  if (pem == NULL || len == 0 || len > INT_MAX) {
     return ARES_EFORMERR;
-  }
-
-  store = SSL_CTX_get_cert_store(ctx->sslctx);
-  if (store == NULL) {
-    return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   bio = BIO_new_mem_buf(pem, (int)len);
@@ -455,8 +423,7 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   while (1) {
     X509 *x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
     if (x509 == NULL) {
-      /* End of data (or undecodable remainder); either way the PEM parser
-       * pushed an error we don't want lingering on the stack */
+      /* End of data, or an undecodable remainder */
       ERR_clear_error();
       break;
     }
@@ -478,30 +445,19 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)
   if (ctx == NULL) {
     return;
   }
-  if (ctx->bio_method != NULL) {
-    BIO_meth_free(ctx->bio_method);
-  }
-  if (ctx->sslctx != NULL) {
-    SSL_CTX_free(ctx->sslctx);
-  }
+  BIO_meth_free(ctx->bio_method);
+  SSL_CTX_free(ctx->sslctx);
   if (ctx->default_provider != NULL) {
     OSSL_PROVIDER_unload(ctx->default_provider);
   }
-  if (ctx->ctx != NULL) {
-    OSSL_LIB_CTX_free(ctx->ctx);
-  }
+  OSSL_LIB_CTX_free(ctx->ctx);
   ares_free(ctx);
 }
 
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
 {
-  if (ctx == NULL || ctx->ctx == NULL) {
-    return; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-  /* OpenSSL keeps per-thread state tied to a (non-default) OSSL_LIB_CTX that
-   * is not released automatically on thread exit; the thread must release it
-   * before the library context is freed, or teardown can leak or crash.
-   * c-ares calls this on its own event thread. */
+  /* Per-thread state tied to a non-default OSSL_LIB_CTX is not released
+   * automatically on thread exit */
   OPENSSL_thread_stop_ex(ctx->ctx);
 }
 
@@ -510,15 +466,6 @@ static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
 {
   ares_tls_t *tls = BIO_get_data(b);
   BIO_clear_retry_flags(b);
-
-  *readbytes = 0;
-
-  /* Defensive: BIO_set_data() always runs before SSL_set_bio(), but
-   * ares_ossl_bio_create() inits the data to NULL, so guard against a future
-   * ordering change rather than dereferencing NULL. */
-  if (tls == NULL) {
-    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   tls->last_io_error = ares_conn_read_raw(tls->conn, buf, len, readbytes);
   if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
@@ -542,16 +489,9 @@ static int ares_ossl_bio_write(BIO *b, const char *buf, int len)
 {
   ares_tls_t *tls     = BIO_get_data(b);
   size_t      written = 0;
-  /* Clear any sticky retry bit from a prior WOULDBLOCK: if this write hits a
-   * fatal transport error (returns -1 with no retry bit set), a stale
-   * BIO_set_retry_write() would make OpenSSL report SSL_ERROR_WANT_WRITE and
-   * defer the failure to a timeout instead of failing promptly.  OpenSSL's own
-   * sock_write clears at the top of every write for this reason. */
+  /* A stale retry bit from a prior WOULDBLOCK would turn a fatal error below
+   * into SSL_ERROR_WANT_WRITE.  BIO_write() never passes a negative len. */
   BIO_clear_retry_flags(b);
-
-  if (tls == NULL || len < 0) {
-    return -1; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   tls->last_io_error =
     ares_conn_write_raw(tls->conn, buf, (size_t)len, &written);
@@ -572,36 +512,14 @@ static long ares_ossl_bio_ctrl(BIO *b, int cmd, long num, void *ptr)
   (void)b;
   (void)num;
   (void)ptr;
-  /* Only what OpenSSL's TLS layer sends to its transport BIO.  Anything else
-   * (e.g. BIO_get_close(), which only an application holding the BIO would
-   * use) is reported as unsupported. */
-  switch (cmd) {
-    case BIO_CTRL_DUP:
-    case BIO_CTRL_FLUSH:
-      /* Required internally by OpenSSL, no-op though */
-      return 1;
-  }
-  return 0;
+  /* The TLS layer flushes its transport BIO; nothing else is supported */
+  return cmd == BIO_CTRL_FLUSH ? 1 : 0;
 }
 
 static int ares_ossl_bio_create(BIO *b)
 {
-  BIO_set_data(b, NULL);
+  /* BIO_new() zeroes the data pointer and flags */
   BIO_set_init(b, 1);
-  BIO_clear_flags(b, INT_MAX);
-  return 1;
-}
-
-static int ares_ossl_bio_destroy(BIO *b)
-{
-  if (b == NULL) {
-    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  BIO_set_data(b, NULL);
-  BIO_set_init(b, 0);
-  BIO_clear_flags(b, INT_MAX);
-
   return 1;
 }
 
@@ -609,16 +527,9 @@ static BIO_METHOD *ares_ossl_create_bio_method(void)
 {
   BIO_METHOD *bio_method;
 
-  /* Deliberately a fixed type rather than one from BIO_get_new_index():
-   * OpenSSL hands out only ~127 dynamic BIO type indices per process and
-   * never returns them, so taking one per channel made every DoT channel
-   * after the first ~127 fail forever.  A process-wide method would need
-   * global state whose lifetime must outlast every channel (and OpenSSL
-   * itself may be unloaded independently of c-ares).  The type is only a
-   * label reported by BIO_method_type()/BIO_find_type(); it does not affect
-   * dispatch, and no OpenSSL code looks for a bare BIO_TYPE_SOURCE_SINK (it
-   * looks for specific types such as BIO_TYPE_DESCRIPTOR, which this is
-   * not). */
+  /* A fixed type, not BIO_get_new_index(): OpenSSL hands out only ~127
+   * dynamic indices per process and never returns them.  The type is only a
+   * label; it does not affect dispatch. */
   bio_method = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "c-ares tls io glue");
   if (bio_method == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -628,18 +539,14 @@ static BIO_METHOD *ares_ossl_create_bio_method(void)
   BIO_meth_set_read_ex(bio_method, ares_ossl_bio_read_ex);
   BIO_meth_set_ctrl(bio_method, ares_ossl_bio_ctrl);
   BIO_meth_set_create(bio_method, ares_ossl_bio_create);
-  BIO_meth_set_destroy(bio_method, ares_ossl_bio_destroy);
 
   return bio_method;
 }
 
 static int ares_ossl_sslsess_new_cb(SSL *ssl, SSL_SESSION *sess)
 {
+  /* Set by ares_tlsimp_create() before any handshake can run */
   ares_tls_t *tls = SSL_get_app_data(ssl);
-
-  if (tls == NULL || tls->conn == NULL) {
-    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   if (ares_tls_session_insert(tls->ctx->parent, tls->conn, sess) !=
       ARES_SUCCESS) {
@@ -652,10 +559,6 @@ static int ares_ossl_sslsess_new_cb(SSL *ssl, SSL_SESSION *sess)
 static void ares_ossl_sslsess_remove_cb(SSL_CTX *ctx, SSL_SESSION *sess)
 {
   ares_cryptoimp_ctx_t *crypto_ctx = SSL_CTX_get_app_data(ctx);
-
-  if (crypto_ctx == NULL) {
-    return; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   ares_tls_session_remove(crypto_ctx->parent, sess);
 }
@@ -672,81 +575,50 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   (*ctx)->parent = parent;
 
-  /* Create a private library context so c-ares' TLS use is isolated from the
-   * host application's OpenSSL configuration.
-   *
-   * Tradeoffs of a non-default OSSL_LIB_CTX, deliberately accepted here:
-   *   - It loads only the "default" provider below, so the host's openssl.cnf
-   *     and any system providers (notably FIPS) do not apply -- DoT crypto is
-   *     predictable but not FIPS-validated even in a FIPS deployment.
-   *   - OpenSSL keeps per-thread state tied to a lib ctx; it must be released
-   *     with OPENSSL_thread_stop_ex() on each thread that used this ctx before
-   *     the ctx is freed.  c-ares does this on its own event thread (see
-   *     ares_cryptoimp_thread_cleanup()).  This private ctx handle is not
-   *     exposed, so an application that instead drives c-ares TLS on its own
-   *     short-lived threads should reuse one thread for the channel's lifetime
-   *     to avoid a small per-thread leak; the event thread handles this
-   *     automatically.
-   * If host-config/FIPS integration is required, switch this to the default
-   * (NULL) library context. */
+  /* A private library context isolates c-ares from the host application's
+   * OpenSSL configuration.  Accepted tradeoffs: only the "default" provider is
+   * loaded, so openssl.cnf and system providers (notably FIPS) do not apply;
+   * and each thread that used it must call OPENSSL_thread_stop_ex() before it
+   * is freed (see ares_cryptoimp_thread_cleanup(), done on the event thread).
+   * Switch to the default (NULL) library context if FIPS is required. */
   (*ctx)->ctx = OSSL_LIB_CTX_new();
   if ((*ctx)->ctx == NULL) {
-    /* Besides memory exhaustion, this fails when the process runs out of
-     * pthread keys: OpenSSL before 3.6 takes three per library context, and
-     * musl allows only 128 per process (~40 live DoT channels). */
+    /* Also fails when the process runs out of pthread keys: OpenSSL before
+     * 3.6 takes three per library context, and musl allows only 128 */
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: UntestablePath */
     goto done;            /* LCOV_EXCL_LINE: UntestablePath */
   }
-  /* Load default provider */
   (*ctx)->default_provider = OSSL_PROVIDER_load((*ctx)->ctx, "default");
   if ((*ctx)->default_provider == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Create SSL Client CTX */
   (*ctx)->sslctx = SSL_CTX_new_ex((*ctx)->ctx, NULL, TLS_client_method());
   if ((*ctx)->sslctx == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Load system trust anchors into the client ctx.  Failure is NOT fatal:
-   * the crypto context initializes with every channel and the channel may
-   * never use TLS, and minimal environments (containers, embedded) often
-   * carry no CA bundle at all.  A TLS connection that actually needs
-   * verification without trust anchors fails at connect time with
-   * ARES_CONN_ERR_SECURITY instead. */
+  /* Missing trust anchors are not fatal (minimal containers often have none):
+   * a connection that needs verification fails at connect time instead */
   (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->ctx);
 
   SSL_CTX_set_app_data((*ctx)->sslctx, *ctx);
   SSL_CTX_set_min_proto_version((*ctx)->sslctx, TLS1_2_VERSION);
-  /* Resumption is fully managed via c-ares' own session htable and an explicit
-   * SSL_set_session(), so disable OpenSSL's internal session store: it would
-   * otherwise independently retain every negotiated SSL_SESSION (default cap
-   * ~20k) and its timeout-driven eviction would fire remove_cb and drop the
-   * c-ares entry too.  The new/remove callbacks still fire with the store off.
-   */
+  /* Resumption is managed by c-ares' own session cache; OpenSSL's internal
+   * store would retain every session and evict c-ares entries on timeout.  The
+   * new/remove callbacks still fire with the store off. */
   SSL_CTX_set_session_cache_mode(
     (*ctx)->sslctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
-  /* Security level 2 (112-bit minimum; no RC4, no compression).  Level 3
-   * would be preferable but it disables session tickets, which TLSv1.3
-   * session resumption -- and therefore 0-RTT early data -- is built on,
-   * and it rejects the RSA-2048 certificates still common on public
-   * resolvers */
+  /* Level 2 (112-bit).  Level 3 disables session tickets, and so 0-RTT, and
+   * rejects the RSA-2048 certificates common on public resolvers. */
   SSL_CTX_set_security_level((*ctx)->sslctx, 2);
   SSL_CTX_set_mode((*ctx)->sslctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
                                      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                                      SSL_MODE_AUTO_RETRY);
-  /* A DoT client never needs renegotiation.  Refuse a server-initiated TLS 1.2
-   * renegotiation outright (also a known DoS vector; matches the Schannel
-   * backend, which refuses rather than re-validating a possibly different
-   * cert).  Harmless on TLS 1.3, which has no renegotiation. */
+  /* A DoT client never needs TLS 1.2 renegotiation (also a DoS vector) */
   SSL_CTX_set_options((*ctx)->sslctx, SSL_OP_NO_RENEGOTIATION);
-  /* SSL_VERIFY_FAIL_IF_NO_PEER_CERT is a server-side-only flag (ignored on a
-   * client), so it would imply an enforcement that does not exist here.  A
-   * TLS server is always required to present a certificate, and a missing one
-   * fails the handshake regardless. */
   SSL_CTX_set_verify((*ctx)->sslctx, SSL_VERIFY_PEER, NULL);
   SSL_CTX_sess_set_new_cb((*ctx)->sslctx, ares_ossl_sslsess_new_cb);
   SSL_CTX_sess_set_remove_cb((*ctx)->sslctx, ares_ossl_sslsess_remove_cb);
@@ -771,11 +643,8 @@ done:
 }
 
 /*! Set the DNS name the peer certificate must match.  OpenSSL 4.0 deprecated
- *  SSL_set1_host() (which accepted either a DNS name or an IP literal) in favor
- *  of SSL_set1_dnsname(), which accepts only a DNS name.  Config validation
- *  only accepts LDH hostnames of two or more labels (never IP literals), which
- *  both accept, so both configure the same check, including the
- *  SSL_set_hostflags() flags. */
+ *  SSL_set1_host() for SSL_set1_dnsname(); configuration only accepts LDH
+ *  hostnames, which both treat the same. */
 static int ares_ossl_set_peer_dnsname(SSL *ssl, const char *name)
 {
 #  if OPENSSL_VERSION_NUMBER >= 0x40000000L
@@ -790,18 +659,13 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_conn_t          *conn)
 {
   ares_status_t status = ARES_SUCCESS;
-  ares_tls_t   *state  = NULL;
-  BIO          *bio    = NULL;
-  SSL_SESSION  *sess   = NULL;
-
-  if (tls == NULL || conn == NULL || crypto_ctx == NULL) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
+  ares_tls_t   *state;
+  BIO          *bio;
+  SSL_SESSION  *sess;
 
   state = ares_malloc_zero(sizeof(*state));
   if (state == NULL) {
-    status = ARES_ENOMEM;
-    goto done;
+    return ARES_ENOMEM;
   }
 
   state->state = ARES_TLS_STATE_INIT;
@@ -824,63 +688,44 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SSL object owns the bio (both directions) from here on */
   SSL_set_bio(state->ssl, bio, bio);
 
-  /* SNI and peer hostname verification from the server's authentication
-   * name, when configured.  Config validation (ares_update_servers.c) requires
-   * this to be an LDH hostname and rejects IP literals, so it is safe to use as
-   * both an SNI value (RFC 6066 3 forbids an IP-literal SNI) and a dNSName
-   * reference identity. */
+  /* SNI and peer name verification.  Configuration only accepts LDH hostnames
+   * (never IP literals, which RFC 6066 section 3 forbids as SNI), so only
+   * allocation can fail here. */
   if (ares_strlen(conn->server->tls_hostname) > 0) {
-    /* Match the reference identity only against SAN dNSName entries, never the
-     * legacy CN fallback (RFC 6125/8310).  Certs without a SAN are effectively
-     * extinct on public resolvers, and the Schannel backend behaves
-     * equivalently.  A wildcard must be the complete left-most label: a
-     * partial wildcard such as "d*.example.com" must not match
-     * "dns.example.com" (RFC 9525 section 6.3). */
+    /* Match SAN dNSName entries only, never the CN (RFC 6125, RFC 8310), and
+     * no partial wildcards such as "d*.example.com" (RFC 9525 section 6.3) */
     SSL_set_hostflags(state->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
                                     X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
     if (SSL_set_tlsext_host_name(state->ssl, conn->server->tls_hostname) != 1 ||
         ares_ossl_set_peer_dnsname(state->ssl, conn->server->tls_hostname) !=
           1) {
-      ERR_clear_error();       /* LCOV_EXCL_LINE: DefensiveCoding */
-      status = ARES_ESERVFAIL; /* LCOV_EXCL_LINE: DefensiveCoding */
-      goto done;               /* LCOV_EXCL_LINE: DefensiveCoding */
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
-  /* Verification mode.  Opportunistic disables verification; strict/default
-   * (default resolves to strict only when an auth name is configured -- which
-   * config guarantees for strict) leave OpenSSL's SSL_VERIFY_PEER in force. */
+  /* Strict keeps the context's SSL_VERIFY_PEER */
   if (ares_tls_effective_verify(conn) == ARES_TLS_VERIFY_OPPORTUNISTIC) {
     SSL_set_verify(state->ssl, SSL_VERIFY_NONE, NULL);
   }
 
-  /* Session handling */
   sess = ares_tls_session_get(crypto_ctx->parent, conn);
   if (sess != NULL) {
-    /* Resumption is an optimization: if the cached session is
-     * expired/incompatible, ignore the failure and do a full handshake
-     * rather than failing the connection.  The borrowed sess stays in the
-     * cache (removed below), so nothing leaks. */
+    /* An unusable session just means a full handshake */
     (void)SSL_set_session(state->ssl, sess);
-    /* TLS v1.3 recommends sessions only be used once: drop it from the
-     * c-ares cache so the next connection can't reuse it.  Deliberately
-     * NOT SSL_CTX_remove_session(): that also marks the session
-     * non-resumable, which would defeat the resumption just set up. */
+    /* Single use (RFC 8446 appendix C.4).  Not SSL_CTX_remove_session(),
+     * which would also mark the session non-resumable. */
     ares_tls_session_remove(crypto_ctx->parent, sess);
   }
 
 done:
   if (status != ARES_SUCCESS) {
-    if (state == NULL) {
-      return status;
-    }
-    if (state->ssl) {
-      SSL_free(state->ssl);
-    }
-
+    /* LCOV_EXCL_START: OutOfMemory */
+    SSL_free(state->ssl);
     ares_free(state);
     ERR_clear_error();
     return status;
+    /* LCOV_EXCL_STOP */
   }
 
   SSL_set_app_data(state->ssl, state);
@@ -897,16 +742,40 @@ void ares_tlsimp_destroy(ares_tls_t *tls)
   ares_free(tls);
 }
 
+/*! Map a failed SSL_*() operation.  Records which socket direction a retry
+ *  needs in the given want-flags, otherwise moves the session to the error
+ *  state and reports the transport error behind it, if any. */
+static ares_conn_err_t ares_ossl_op_fail(ares_tls_t *tls, int ssl_err,
+                                         unsigned int want_read,
+                                         unsigned int want_write)
+{
+  /* Nothing consults the thread's error queue after SSL_get_error(), and the
+   * application may use OpenSSL on the same thread */
+  ERR_clear_error();
+  if (ssl_err == SSL_ERROR_WANT_READ) {
+    tls->flags |= (ares_tls_stateflag_t)want_read;
+    return ARES_CONN_ERR_WOULDBLOCK;
+  }
+  if (ssl_err == SSL_ERROR_WANT_WRITE) {
+    tls->flags |= (ares_tls_stateflag_t)want_write;
+    return ARES_CONN_ERR_WOULDBLOCK;
+  }
+  tls->state = ARES_TLS_STATE_ERROR;
+  return tls->last_io_error != ARES_CONN_ERR_SUCCESS ? tls->last_io_error
+                                                     : ARES_CONN_ERR_CONNRESET;
+}
+
+/* Handshake and shutdown progress needs the indicated socket direction
+ * whichever logical operation comes next, so both want-flag groups are set */
+#  define ARES_OSSL_HS_WANTREAD \
+    (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD)
+#  define ARES_OSSL_HS_WANTWRITE \
+    (ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE)
+
 ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
 {
-  int rv;
-  int err;
-
-  if (tls == NULL || (tls->state != ARES_TLS_STATE_INIT &&
-                      tls->state != ARES_TLS_STATE_EARLYDATA &&
-                      tls->state != ARES_TLS_STATE_CONNECT)) {
-    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
+  ares_conn_err_t err;
+  int             rv;
 
   tls->state  = ARES_TLS_STATE_CONNECT;
   tls->flags &= ~((unsigned int)(ARES_TLS_SF_READ | ARES_TLS_SF_WRITE));
@@ -916,72 +785,33 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   rv = SSL_connect(tls->ssl);
   if (rv == 1) {
     tls->state = ARES_TLS_STATE_ESTABLISHED;
-
-    /* If early data was sent, the caller must now consult
-     * ares_tlsimp_earlydata_accepted() and re-send the flight through the
-     * normal write path if the server rejected it */
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  err = SSL_get_error(tls->ssl, rv);
-  /* Whatever the outcome, nothing below consults the thread's OpenSSL error
-   * queue, and a failure must not leave entries on it for the application
-   * (which may use OpenSSL on the same thread) to trip over. */
-  ERR_clear_error();
-  /* Progressing the handshake requires the indicated socket direction no
-   * matter which logical operation the caller attempts next, so publish
-   * both read and write want-flags for ares_conn_tls_interpret_event() */
-  if (err == SSL_ERROR_WANT_READ) {
-    tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-  if (err == SSL_ERROR_WANT_WRITE) {
-    tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
+  err = ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
+                          ARES_OSSL_HS_WANTREAD, ARES_OSSL_HS_WANTWRITE);
 
-  tls->state = ARES_TLS_STATE_ERROR;
-
-  /* Distinguish certificate verification failures from transport errors:
-   * strict-mode diagnosis is impossible if both surface identically.  Only
-   * meaningful when verifying -- under SSL_VERIFY_NONE (opportunistic) the
-   * chain result is computed but not enforced, so a transport failure with a
-   * non-OK chain must not be relabeled a security error.  A server that
-   * presented no certificate at all yields X509_V_OK, so check for that
-   * explicitly as well.
-   *
-   * A real recorded I/O error takes precedence: a connection reset *during*
-   * the handshake (before the peer's Certificate message) also leaves no peer
-   * cert and a non-OK chain, but it is a transport failure, not a security
-   * one -- so only classify as SECURITY when no transport error was recorded.
-   */
-  if (tls->last_io_error == ARES_CONN_ERR_SUCCESS &&
+  /* A verification failure is reported as such, but only when verifying and
+   * no transport error was recorded: a reset before the peer's Certificate
+   * also leaves no peer certificate.  A server that presented none yields
+   * X509_V_OK, so check for that too. */
+  if (err != ARES_CONN_ERR_WOULDBLOCK &&
+      tls->last_io_error == ARES_CONN_ERR_SUCCESS &&
       SSL_get_verify_mode(tls->ssl) != SSL_VERIFY_NONE &&
       (SSL_get0_peer_certificate(tls->ssl) == NULL ||
        SSL_get_verify_result(tls->ssl) != X509_V_OK)) {
     return ARES_CONN_ERR_SECURITY;
   }
-
-  if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
-    tls->last_io_error = ARES_CONN_ERR_CONNRESET;
-  }
-  return tls->last_io_error;
+  return err;
 }
 
 ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
 {
   int rv;
-  int err;
-
-  if (tls == NULL || (tls->state != ARES_TLS_STATE_ESTABLISHED &&
-                      tls->state != ARES_TLS_STATE_SHUTDOWN)) {
-    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   tls->state  = ARES_TLS_STATE_SHUTDOWN;
   tls->flags &= ~((unsigned int)(ARES_TLS_SF_READ | ARES_TLS_SF_WRITE));
 
-  /* SSL_get_error() requires an empty thread error queue before the op */
   ERR_clear_error();
   rv = SSL_shutdown(tls->ssl);
   if (rv >= 0) {
@@ -989,22 +819,8 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  err = SSL_get_error(tls->ssl, rv);
-  ERR_clear_error(); /* see ares_tlsimp_connect() */
-  if (err == SSL_ERROR_WANT_READ) {
-    tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-  if (err == SSL_ERROR_WANT_WRITE) {
-    tls->flags |= ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-
-  tls->state = ARES_TLS_STATE_ERROR;
-  if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
-    tls->last_io_error = ARES_CONN_ERR_CONNRESET;
-  }
-  return tls->last_io_error;
+  return ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
+                           ARES_OSSL_HS_WANTREAD, ARES_OSSL_HS_WANTWRITE);
 }
 
 ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
@@ -1012,86 +828,40 @@ ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
                                             size_t              *buf_len)
 {
   int rv;
-  int err;
 
-  if (tls == NULL || (tls->state != ARES_TLS_STATE_INIT &&
-                      tls->state != ARES_TLS_STATE_EARLYDATA)) {
-    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  if (tls->earlydata_sent_len + *buf_len >
-      ares_tlsimp_get_earlydata_size(tls)) {
-    return ARES_CONN_ERR_TOOLARGE;
-  }
-
+  /* The caller never offers more than ares_tlsimp_get_earlydata_size() */
   tls->state  = ARES_TLS_STATE_EARLYDATA;
   tls->flags &= ~((unsigned int)ARES_TLS_SF_WRITE);
 
-  /* SSL_get_error() requires an empty thread error queue before the op */
   ERR_clear_error();
   rv = SSL_write_early_data(tls->ssl, buf, *buf_len, buf_len);
   if (rv == 1) {
-    tls->earlydata_sent_len += *buf_len;
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  err = SSL_get_error(tls->ssl, rv);
-  ERR_clear_error(); /* see ares_tlsimp_connect() */
-  if (err == SSL_ERROR_WANT_READ) {
-    tls->flags |= ARES_TLS_SF_WRITE_WANTREAD;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-  if (err == SSL_ERROR_WANT_WRITE) {
-    tls->flags |= ARES_TLS_SF_WRITE_WANTWRITE;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-
-  tls->state = ARES_TLS_STATE_ERROR;
-  if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
-    tls->last_io_error = ARES_CONN_ERR_CONNRESET;
-  }
-  return tls->last_io_error;
+  return ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
+                           ARES_TLS_SF_WRITE_WANTREAD,
+                           ARES_TLS_SF_WRITE_WANTWRITE);
 }
 
 ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
                                   size_t *buf_len)
 {
   int rv;
-  int err;
-
-  if (tls == NULL || tls->state != ARES_TLS_STATE_ESTABLISHED) {
-    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_WRITE);
 
-  /* On WOULDBLOCK the caller must retry with the same data: the buffer
-   * address may change (moving-write-buffer mode is enabled) but the
-   * contents and length of the unsent remainder must be re-presented
-   * as-is */
-  /* SSL_get_error() requires an empty thread error queue before the op */
+  /* On WOULDBLOCK the caller retries with the same unsent data (its address
+   * may change: moving-write-buffer mode is enabled) */
   ERR_clear_error();
   rv = SSL_write_ex(tls->ssl, buf, *buf_len, buf_len);
   if (rv == 1) {
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  err = SSL_get_error(tls->ssl, rv);
-  ERR_clear_error(); /* see ares_tlsimp_connect() */
-  if (err == SSL_ERROR_WANT_READ) {
-    tls->flags |= ARES_TLS_SF_WRITE_WANTREAD;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-  if (err == SSL_ERROR_WANT_WRITE) {
-    tls->flags |= ARES_TLS_SF_WRITE_WANTWRITE;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-
-  tls->state = ARES_TLS_STATE_ERROR;
-  if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
-    tls->last_io_error = ARES_CONN_ERR_CONNRESET;
-  }
-  return tls->last_io_error;
+  return ares_ossl_op_fail(tls, SSL_get_error(tls->ssl, rv),
+                           ARES_TLS_SF_WRITE_WANTREAD,
+                           ARES_TLS_SF_WRITE_WANTWRITE);
 }
 
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
@@ -1100,13 +870,8 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
   int rv;
   int err;
 
-  if (tls == NULL || tls->state != ARES_TLS_STATE_ESTABLISHED) {
-    return ARES_CONN_ERR_INVALID; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
 
-  /* SSL_get_error() requires an empty thread error queue before the op */
   ERR_clear_error();
   rv = SSL_read_ex(tls->ssl, buf, *buf_len, buf_len);
   if (rv == 1) {
@@ -1114,59 +879,31 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
   }
 
   err = SSL_get_error(tls->ssl, rv);
-  ERR_clear_error(); /* see ares_tlsimp_connect() */
   if (err == SSL_ERROR_ZERO_RETURN) {
-    /* Clean TLS-level close (close_notify): normal behavior for a DoT
-     * server closing an idle connection, not an error.
-     *
-     * Answer with our own close_notify (RFC 8446 section 6.1): it is the
-     * required response, and an SSL freed without having sent one (no
-     * SSL_SENT_SHUTDOWN, see SSL_set_shutdown(3)) is treated by OpenSSL as
-     * an abandoned connection, whose session it removes from the cache and
-     * marks non-resumable -- costing the next connection resumption and
-     * 0-RTT.  The connection layer only shuts down ESTABLISHED connections,
-     * so it has to happen here.  Best effort: the peer may already be gone,
-     * and the connection is closed either way. */
+    /* close_notify: a DoT server closing an idle connection.  Answer with our
+     * own (RFC 8446 section 6.1): OpenSSL marks the session of an SSL freed
+     * without having sent one non-resumable, and the connection layer only
+     * shuts down ESTABLISHED connections.  Best effort. */
+    ERR_clear_error();
     (void)SSL_shutdown(tls->ssl);
     ERR_clear_error();
     tls->state = ARES_TLS_STATE_DISCONNECTED;
     return ARES_CONN_ERR_CONNCLOSED;
   }
-  if (err == SSL_ERROR_WANT_READ) {
-    tls->flags |= ARES_TLS_SF_READ_WANTREAD;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
-  if (err == SSL_ERROR_WANT_WRITE) {
-    tls->flags |= ARES_TLS_SF_READ_WANTWRITE;
-    return ARES_CONN_ERR_WOULDBLOCK;
-  }
 
-  tls->state = ARES_TLS_STATE_ERROR;
-  if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
-    tls->last_io_error = ARES_CONN_ERR_CONNRESET;
-  }
-  return tls->last_io_error;
+  return ares_ossl_op_fail(tls, err, ARES_TLS_SF_READ_WANTREAD,
+                           ARES_TLS_SF_READ_WANTWRITE);
 }
 
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)
 {
-  if (tls == NULL || tls->ssl == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-  /* SSL_has_pending() is true when OpenSSL holds buffered decrypted data or
-   * a complete-but-unprocessed record with nothing left in the socket: the
-   * caller must consult this and keep reading rather than wait on socket
-   * events when it returns true.  (Read-ahead is not enabled, so on OpenSSL
-   * this is rarely set; the connection layer relies on it primarily for the
-   * bulk-reading Schannel backend.) */
+  /* Buffered decrypted data or an unprocessed record (rare without
+   * read-ahead; mainly needed by the Schannel backend) */
   return SSL_has_pending(tls->ssl) ? ARES_TRUE : ARES_FALSE;
 }
 
 ares_bool_t ares_tlsimp_earlydata_accepted(ares_tls_t *tls)
 {
-  if (tls == NULL || tls->ssl == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
   return SSL_get_early_data_status(tls->ssl) == SSL_EARLY_DATA_ACCEPTED
            ? ARES_TRUE
            : ARES_FALSE;
@@ -1174,14 +911,8 @@ ares_bool_t ares_tlsimp_earlydata_accepted(ares_tls_t *tls)
 
 size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls)
 {
-  const SSL_SESSION *sess;
+  const SSL_SESSION *sess = SSL_get0_session(tls->ssl);
 
-  if (tls == NULL || (tls->state != ARES_TLS_STATE_INIT &&
-                      tls->state != ARES_TLS_STATE_EARLYDATA)) {
-    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  sess = SSL_get0_session(tls->ssl);
   if (sess == NULL) {
     return 0;
   }
@@ -1191,28 +922,16 @@ size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls)
 
 ares_tls_state_t ares_tlsimp_get_state(ares_tls_t *tls)
 {
-  if (tls == NULL) {
-    /* Fail safe (and match the no-crypto stub): a caller must not treat a
-     * missing session as INIT and try to drive a connect on it. */
-    return ARES_TLS_STATE_ERROR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
   return tls->state;
 }
 
 ares_tls_stateflag_t ares_tlsimp_get_stateflag(ares_tls_t *tls)
 {
-  if (tls == NULL) {
-    return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
   return tls->flags;
 }
 
 void ares_tlsimp_session_free(void *arg)
 {
-  SSL_SESSION *sess = arg;
-  if (sess == NULL) {
-    return; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-  SSL_SESSION_free(sess);
+  SSL_SESSION_free(arg);
 }
 #endif

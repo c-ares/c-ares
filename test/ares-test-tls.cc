@@ -1224,12 +1224,10 @@ TEST_F(LibraryTest, CryptoTLSEarlyDataAccept)
   TLSHarness h;
   ASSERT_TRUE(h.Init(true, 16384));
 
-  /* No session yet: no early-data budget, writes are refused up front */
+  /* No session yet: no early-data budget */
   EXPECT_EQ((size_t)0, ares_tlsimp_get_earlydata_size(h.tls_));
   unsigned char q[] = { 0x00, 0x03, 'e', 'd', '!' };
-  size_t        ql  = sizeof(q);
-  EXPECT_EQ(ARES_CONN_ERR_TOOLARGE,
-            ares_tlsimp_earlydata_write(h.tls_, q, &ql));
+  size_t        ql;
 
   /* Handshake and cache a session advertising early data */
   EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
