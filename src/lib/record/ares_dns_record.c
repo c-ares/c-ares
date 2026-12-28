@@ -1364,9 +1364,16 @@ static void ares_dns_opt_free_cb(void *arg)
   ares_free(opt->val);
 }
 
-ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
-                                      ares_dns_rr_key_t key, unsigned short opt,
-                                      unsigned char *val, size_t val_len)
+/* Number of options a record may hold before the parser's code to position
+ * lookup table is built.  Below this the duplicate scan is cheap and avoids
+ * the table allocation entirely. */
+#define ARES_DNS_OPT_LOOKUP_THRESHOLD 64
+
+ares_status_t ares_dns_rr_set_opt_own_lookup(ares_dns_rr_t    *dns_rr,
+                                             ares_dns_rr_key_t key,
+                                             unsigned short    opt,
+                                             unsigned char *val, size_t val_len,
+                                             unsigned short **lookup)
 {
   ares_array_t     **options;
   ares_dns_optval_t *optptr = NULL;
@@ -1392,24 +1399,63 @@ ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
   }
 
   cnt = ares_array_len(*options);
-  for (idx = 0; idx < cnt; idx++) {
-    optptr = ares_array_at(*options, idx);
-    if (optptr == NULL) {
-      return ARES_EFORMERR;
+
+  /* The lookup table stores position + 1 in an unsigned short, so it can only
+   * index the first 0xFFFE entries; a wire record holds at most 16383. */
+  if (lookup != NULL && cnt >= 0xFFFF) {
+    lookup = NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* Build the code to position table once the record has enough options that
+   * a scan per insert would be quadratic.  Codes in the array are unique. */
+  if (lookup != NULL && *lookup == NULL &&
+      cnt >= ARES_DNS_OPT_LOOKUP_THRESHOLD) {
+    *lookup = ares_malloc_zero_array(65536, sizeof(**lookup));
+    if (*lookup == NULL) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    if (optptr->opt == opt) {
-      break;
+    for (idx = 0; idx < cnt; idx++) {
+      optptr = ares_array_at(*options, idx);
+      if (optptr == NULL) {
+        return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+      (*lookup)[optptr->opt] = (unsigned short)(idx + 1);
     }
   }
 
-  /* Duplicate entry, replace */
-  if (idx != cnt && optptr != NULL) {
-    goto done;
+  if (lookup != NULL && *lookup != NULL) {
+    if ((*lookup)[opt] != 0) {
+      optptr = ares_array_at(*options, (size_t)(*lookup)[opt] - 1);
+      if (optptr == NULL) {
+        return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+      /* Duplicate entry, replace */
+      goto done;
+    }
+  } else {
+    for (idx = 0; idx < cnt; idx++) {
+      optptr = ares_array_at(*options, idx);
+      if (optptr == NULL) {
+        return ARES_EFORMERR;
+      }
+      if (optptr->opt == opt) {
+        break;
+      }
+    }
+
+    /* Duplicate entry, replace */
+    if (idx != cnt && optptr != NULL) {
+      goto done;
+    }
   }
 
   status = ares_array_insert_last((void **)&optptr, *options);
   if (status != ARES_SUCCESS) {
     return status;
+  }
+
+  if (lookup != NULL && *lookup != NULL) {
+    (*lookup)[opt] = (unsigned short)(cnt + 1);
   }
 
 done:
@@ -1419,6 +1465,13 @@ done:
   optptr->val_len = val_len;
 
   return ARES_SUCCESS;
+}
+
+ares_status_t ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
+                                      ares_dns_rr_key_t key, unsigned short opt,
+                                      unsigned char *val, size_t val_len)
+{
+  return ares_dns_rr_set_opt_own_lookup(dns_rr, key, opt, val, val_len, NULL);
 }
 
 ares_status_t ares_dns_rr_set_opt(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,

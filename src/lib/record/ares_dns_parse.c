@@ -459,6 +459,53 @@ static ares_status_t ares_dns_parse_rr_naptr(ares_buf_t *buf, ares_dns_rr_t *rr,
                                          ARES_RR_NAPTR_REPLACEMENT);
 }
 
+/* Parse a list of { be16 code, be16 length, value } options, as used by OPT
+ * (RFC 6891 Section 6.1.2) and SVCB/HTTPS SvcParams (RFC 9460 Section 2.2),
+ * preserving wire order.  A repeated code replaces the earlier value in place.
+ * The lookup table keeps this linear in the number of options. */
+static ares_status_t ares_dns_parse_rr_opts(ares_buf_t *buf, ares_dns_rr_t *rr,
+                                            ares_dns_rr_key_t key,
+                                            size_t orig_len, size_t rdlength)
+{
+  ares_status_t   status = ARES_SUCCESS;
+  unsigned short *lookup = NULL;
+
+  while (ares_dns_rr_remaining_len(buf, orig_len, rdlength)) {
+    unsigned short opt = 0;
+    unsigned short len = 0;
+    unsigned char *val = NULL;
+
+    /* Fetch be16 option */
+    status = ares_buf_fetch_be16(buf, &opt);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+
+    /* Fetch be16 length */
+    status = ares_buf_fetch_be16(buf, &len);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+
+    if (len) {
+      status = ares_buf_fetch_bytes_dup(buf, len, ARES_TRUE, &val);
+      if (status != ARES_SUCCESS) {
+        goto done;
+      }
+    }
+
+    status = ares_dns_rr_set_opt_own_lookup(rr, key, opt, val, len, &lookup);
+    if (status != ARES_SUCCESS) {
+      ares_free(val);
+      goto done;
+    }
+  }
+
+done:
+  ares_free(lookup);
+  return status;
+}
+
 static ares_status_t ares_dns_parse_rr_opt(ares_buf_t *buf, ares_dns_rr_t *rr,
                                            size_t         rdlength,
                                            unsigned short raw_class,
@@ -491,38 +538,8 @@ static ares_status_t ares_dns_parse_rr_opt(ares_buf_t *buf, ares_dns_rr_t *rr,
   }
 
   /* Parse options */
-  while (ares_dns_rr_remaining_len(buf, orig_len, rdlength)) {
-    unsigned short opt = 0;
-    unsigned short len = 0;
-    unsigned char *val = NULL;
-
-    /* Fetch be16 option */
-    status = ares_buf_fetch_be16(buf, &opt);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    /* Fetch be16 length */
-    status = ares_buf_fetch_be16(buf, &len);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    if (len) {
-      status = ares_buf_fetch_bytes_dup(buf, len, ARES_TRUE, &val);
-      if (status != ARES_SUCCESS) {
-        return status;
-      }
-    }
-
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_OPT_OPTIONS, opt, val, len);
-    if (status != ARES_SUCCESS) {
-      ares_free(val);
-      return status;
-    }
-  }
-
-  return ARES_SUCCESS;
+  return ares_dns_parse_rr_opts(buf, rr, ARES_RR_OPT_OPTIONS, orig_len,
+                                rdlength);
 }
 
 static ares_status_t ares_dns_parse_rr_tlsa(ares_buf_t *buf, ares_dns_rr_t *rr,
@@ -585,38 +602,8 @@ static ares_status_t ares_dns_parse_rr_svcb(ares_buf_t *buf, ares_dns_rr_t *rr,
   }
 
   /* Parse params */
-  while (ares_dns_rr_remaining_len(buf, orig_len, rdlength)) {
-    unsigned short opt = 0;
-    unsigned short len = 0;
-    unsigned char *val = NULL;
-
-    /* Fetch be16 option */
-    status = ares_buf_fetch_be16(buf, &opt);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    /* Fetch be16 length */
-    status = ares_buf_fetch_be16(buf, &len);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    if (len) {
-      status = ares_buf_fetch_bytes_dup(buf, len, ARES_TRUE, &val);
-      if (status != ARES_SUCCESS) {
-        return status;
-      }
-    }
-
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_SVCB_PARAMS, opt, val, len);
-    if (status != ARES_SUCCESS) {
-      ares_free(val);
-      return status;
-    }
-  }
-
-  return ARES_SUCCESS;
+  return ares_dns_parse_rr_opts(buf, rr, ARES_RR_SVCB_PARAMS, orig_len,
+                                rdlength);
 }
 
 static ares_status_t ares_dns_parse_rr_https(ares_buf_t *buf, ares_dns_rr_t *rr,
@@ -637,38 +624,8 @@ static ares_status_t ares_dns_parse_rr_https(ares_buf_t *buf, ares_dns_rr_t *rr,
   }
 
   /* Parse params */
-  while (ares_dns_rr_remaining_len(buf, orig_len, rdlength)) {
-    unsigned short opt = 0;
-    unsigned short len = 0;
-    unsigned char *val = NULL;
-
-    /* Fetch be16 option */
-    status = ares_buf_fetch_be16(buf, &opt);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    /* Fetch be16 length */
-    status = ares_buf_fetch_be16(buf, &len);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    if (len) {
-      status = ares_buf_fetch_bytes_dup(buf, len, ARES_TRUE, &val);
-      if (status != ARES_SUCCESS) {
-        return status;
-      }
-    }
-
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_HTTPS_PARAMS, opt, val, len);
-    if (status != ARES_SUCCESS) {
-      ares_free(val);
-      return status;
-    }
-  }
-
-  return ARES_SUCCESS;
+  return ares_dns_parse_rr_opts(buf, rr, ARES_RR_HTTPS_PARAMS, orig_len,
+                                rdlength);
 }
 
 static ares_status_t ares_dns_parse_rr_uri(ares_buf_t *buf, ares_dns_rr_t *rr,

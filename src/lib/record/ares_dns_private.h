@@ -53,6 +53,29 @@ ares_status_t        ares_dns_rr_set_abin_own(ares_dns_rr_t          *dns_rr,
 ares_status_t        ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
                                              ares_dns_rr_key_t key, unsigned short opt,
                                              unsigned char *val, size_t val_len);
+/*! Same as ares_dns_rr_set_opt_own(), but with a caller-held option code to
+ *  position lookup table so that adding n options is O(n) rather than O(n^2).
+ *  Semantics are identical: a duplicate option code replaces the existing
+ *  value in place, otherwise the option is appended.
+ *
+ *  The table is allocated by this function once the option count is large
+ *  enough to make scanning expensive; the caller must start with *lookup set
+ *  to NULL, must not add or remove options for this key by any other means
+ *  while the table is in use, and must ares_free() *lookup when done.
+ *
+ *  \param[in]     dns_rr  Resource record
+ *  \param[in]     key     Option key (ARES_DATATYPE_OPT)
+ *  \param[in]     opt     Option code
+ *  \param[in]     val     Option value, ownership taken on success
+ *  \param[in]     val_len Length of val
+ *  \param[in,out] lookup  Lookup table state, or NULL to always scan
+ *  \return ARES_SUCCESS on success, ARES_ENOMEM on allocation failure,
+ *          ARES_EFORMERR on invalid key */
+ares_status_t ares_dns_rr_set_opt_own_lookup(ares_dns_rr_t    *dns_rr,
+                                             ares_dns_rr_key_t key,
+                                             unsigned short    opt,
+                                             unsigned char *val, size_t val_len,
+                                             unsigned short **lookup);
 ares_status_t        ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
                                                  ares_dns_section_t sect, size_t cnt);
 ares_dns_rr_t       *ares_dns_get_opt_rr(ares_dns_record_t *rec);
