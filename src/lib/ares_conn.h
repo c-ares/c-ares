@@ -50,9 +50,8 @@ typedef enum {
 
 /*! Fold a configured verification mode to its effective mode (RFC 8310
  *  section 5): ARES_TLS_VERIFY_DEFAULT becomes strict when an authentication
- *  name is configured, opportunistic otherwise.  The one definition of that
- *  rule, used by server-identity comparison (in every build) and by
- *  ares_tls_effective_verify().
+ *  name is configured, opportunistic otherwise.  Used for server identity and
+ *  by ares_tls_effective_verify(), so the session cache and enforcement agree.
  *
  *  \param[in] verify        Configured verification mode
  *  \param[in] have_hostname Whether an authentication name is configured
@@ -63,8 +62,7 @@ ares_tls_verify_t ares_tls_fold_verify(ares_tls_verify_t verify,
 
 #ifdef CARES_USE_CRYPTO
 /*! Resolve a connection's configured verify mode to the effective mode with
- *  ares_tls_fold_verify().  Shared by the session cache key and both crypto
- *  backends so enforcement can't drift.  Only built with crypto support.
+ *  ares_tls_fold_verify().  Only built with crypto support.
  *
  *  \param[in] conn  Connection to a dns+tls:// server
  *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
@@ -121,10 +119,8 @@ struct ares_conn {
   ares_conn_flags_t       flags;
   ares_conn_state_flags_t state_flags;
   ares_tls_t             *tls;
-  /*! Bytes at the head of out_buf provisionally sent as TLSv1.3 early data
-   *  (0-RTT) during the handshake but not yet consumed: they remain
-   *  buffered until the handshake confirms acceptance, so a rejected 0-RTT
-   *  flight replays through the normal write path. */
+  /*! Bytes at the head of out_buf sent as TLS 1.3 early data, kept queued
+   *  until the handshake confirms the server accepted them */
   size_t                  tls_earlydata_sent;
 
   /*! Outbound buffered data that is not yet sent.  Exists as one contiguous
@@ -262,11 +258,9 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
  *  uses TLS.
  *
  *  \param[in]  conn     Connection to write to
- *  \param[in]  buf      Buffer holding the data at its current position; the
- *                       position is not changed.  Non-const because a TLS
- *                       connection parses the queued messages to choose what
- *                       may be sent as early data, which uses (and clears)
- *                       the buffer tag
+ *  \param[in]  buf      Buffer holding the data at its current position,
+ *                       which is not changed.  Non-const: choosing what may
+ *                       be sent as TLS early data uses the buffer tag
  *  \param[in]  len      Number of bytes at the current position to write
  *  \param[out] written  Number of bytes written
  *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
@@ -277,9 +271,8 @@ ares_status_t ares_conn_flush(ares_conn_t *conn);
 ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
                                size_t *read_bytes);
 
-/*! Read from a connection's socket, bypassing any TLS layering.  This is
- *  what the TLS backend's I/O bridge calls; everything else uses
- *  ares_conn_read(), which routes through TLS when applicable.
+/*! Read from a connection's socket, bypassing any TLS layering (for the
+ *  TLS backends' I/O).
  *
  *  \param[in]  conn       Connection to read from
  *  \param[out] data       Buffer to fill
@@ -291,9 +284,8 @@ ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
 ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
                                    size_t *read_bytes);
 
-/*! Write to a connection's socket, bypassing any TLS layering.  This is what
- *  the TLS backend's I/O bridge calls; everything else uses
- *  ares_conn_write(), which routes through TLS when applicable.
+/*! Write to a connection's socket, bypassing any TLS layering (for the TLS
+ *  backends' I/O).
  *
  *  \param[in]  conn    Connection to write to
  *  \param[in]  data    Data to write

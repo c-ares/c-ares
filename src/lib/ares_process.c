@@ -274,15 +274,14 @@ unsigned int ares_process_interpret_event(const ares_channel_t   *channel,
                                           const ares_fd_events_t *event)
 {
 #ifdef CARES_USE_CRYPTO
-  if (event->fd == ARES_SOCKET_BAD || event->events == ARES_FD_EVENT_NONE) {
-    return event->events;
+  if (event->events == ARES_FD_EVENT_NONE) {
+    return ARES_FD_EVENT_NONE;
   }
-  /* Passes the events through as-is for a socket that isn't a TLS
-   * connection (including an unknown one) */
+  /* Events pass through as-is for a socket that isn't a TLS connection
+   * (including an unknown one or ARES_SOCKET_BAD) */
   return ares_conn_tls_interpret_event(ares_conn_from_fd(channel, event->fd),
                                        event->events);
 #else
-  /* No TLS connections without crypto support: skip the lookup */
   (void)channel;
   return event->events;
 #endif
@@ -304,11 +303,8 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
 
   ares_tvnow(&now);
 
-  /* Events on a TLS connection are remapped through its want-state (e.g. a
-   * readable socket may be what a blocked TLS write was waiting for).  Each
-   * pass remaps from the state current at that point: the write pass can
-   * advance a handshake, and the read pass must act on what the TLS layer
-   * wants after that, not before. */
+  /* TLS want-state remapping is done per pass: the write pass can advance a
+   * handshake, which changes what the read pass must act on */
 
   /* Process write events */
   for (i = 0; i < nevents; i++) {
@@ -1048,18 +1044,12 @@ static ares_status_t process_read(ares_channel_t       *channel,
     return ARES_SUCCESS;
   }
 
-  /* A read event can complete the TLS handshake.  A query queued behind that
-   * handshake sits in out_buf and is not sent by the read path, and the write
-   * event is intentionally not kept armed across a WANT_READ handshake (that
-   * would busy-spin), so nothing else would drive it out.  Flush here so the
-   * pending query is written as soon as the handshake finishes.  Skipped when
-   * the connection is already flagged for teardown. */
+  /* A read event can complete the TLS handshake, and nothing else would send
+   * a query queued behind it: the write event is not armed while the
+   * handshake waits to read (that would busy-spin).  A failed flush tears the
+   * connection down below, after read_answers(). */
   if (!conn_error && (conn->flags & ARES_CONN_FLAG_TLS) &&
       ares_buf_len(conn->out_buf) > 0) {
-    /* A fatal flush error must not be swallowed (deferring it to a later event
-     * or timeout).  ares_conn_flush() does not tear down the connection, so
-     * route it through the conn_error path below -- after read_answers() has
-     * drained anything already decoded -- rather than tearing down here. */
     if (ares_conn_flush(conn) != ARES_SUCCESS) {
       conn_error = ARES_TRUE;
     }

@@ -242,12 +242,9 @@ static ares_bool_t ares_server_blacklisted(const struct ares_addr *addr)
   return ARES_FALSE;
 }
 
-/* Check that every query parameter of a dns+tls:// URI is one this
- * implementation knows, with a value.  The TLS settings are fail-closed, so a
- * misspelled key (a typo in verify=strict) or a valueless one (?verify) must
- * not be silently dropped: either would leave the server at the default
- * verification mode instead of the one asked for.  Counting the known keys that
- * carry a value and comparing against the total catches both. */
+/* Every query parameter of a dns+tls:// URI must be a known one with a value:
+ * a misspelled or valueless verify= would otherwise silently leave the default
+ * verification mode in place */
 static ares_status_t ares_uri_tls_query_keys_check(const ares_uri_t *uri)
 {
   size_t known = 0;
@@ -315,10 +312,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   sconfig->tcp_port = sconfig->udp_port;
   port              = ares_uri_get_query_key(uri, "tcpport");
   if (port != NULL) {
-    /* tcpport overrides only the TCP port of a dns:// server (whose authority
-     * port otherwise applies to both UDP and TCP).  DoT is a single
-     * TLS-over-TCP connection on the authority port, so the override is
-     * meaningless there -- reject it rather than silently honoring it. */
+    /* Meaningless for DoT, which only uses TCP on the authority port */
     if (sconfig->use_tls) {
       status = ARES_EBADSTR;
       goto done;
@@ -353,22 +347,17 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       ares_strcpy(sconfig->tls_hostname, hostname,
                   sizeof(sconfig->tls_hostname));
 
-      /* Accept a fully-qualified name with its trailing dot, but use it
-       * without: the SNI host_name is sent without a trailing dot (RFC 6066
-       * section 3), and certificate dNSName entries carry none, so it would
-       * otherwise never match.  Only one dot is stripped; anything left
-       * ending in a dot has an empty label and is rejected below. */
+      /* Use a fully-qualified name without its trailing dot, as SNI (RFC 6066
+       * section 3) and certificate dNSName entries carry none.  Only one dot
+       * is stripped; another is an empty label, rejected below. */
       if (ares_str_casestrip_suffix(sconfig->tls_hostname, ".")) {
         len = ares_strlen(sconfig->tls_hostname);
       }
 
       /* The authentication domain name (RFC 7858, RFC 8310 section 8) must be
        * an LDH hostname (RFC 1123 section 2.1, RFC 952) of at least two
-       * labels.  OpenSSL 4's SSL_set1_dnsname() rejects anything
-       * else (single label, leading hyphen, '/', wildcard), so checking here
-       * makes configuration behave the same on every backend and fails early
-       * with a clear error instead of failing every connection.  The name is
-       * kept as given: verification is case-insensitive. */
+       * labels, as OpenSSL 4's SSL_set1_dnsname() requires, so every backend
+       * behaves the same.  The case is kept: verification ignores it. */
       hbuf = ares_buf_create_const((const unsigned char *)sconfig->tls_hostname,
                                    len);
       if (hbuf == NULL && len != 0) {
@@ -382,11 +371,8 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
         goto done;
       }
 
-      /* An IP literal is not a usable authentication name: RFC 6066 3 forbids
-       * an IP-literal SNI, and the backends match the reference identity only
-       * against dNSName SANs (never iPAddress SANs), so a numeric hostname=
-       * would be guaranteed to fail strict verification.  Reject it fail-closed
-       * here rather than deferring to an unavoidable handshake failure. */
+      /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and only
+       * dNSName SANs are matched, so strict verification could never pass */
       if (ares_dns_pton(sconfig->tls_hostname, &ip, &addrlen) != NULL) {
         status = ARES_EBADSTR;
         goto done;
@@ -406,20 +392,16 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       }
     }
 
-    /* An explicit verify=opportunistic with a hostname is contradictory: the
-     * authentication name would be sent as SNI but never checked (opportunistic
-     * never enforces identity), so the configured name provides no security.
-     * Reject it so the intent is explicit -- use verify=strict/default to
-     * authenticate the name, or drop the name for pure opportunistic. */
+    /* verify=opportunistic with a hostname is contradictory: the name would
+     * never be checked */
     if (sconfig->tls_verify == ARES_TLS_VERIFY_OPPORTUNISTIC &&
         ares_strlen(sconfig->tls_hostname) > 0) {
       status = ARES_EBADSTR;
       goto done;
     }
 
-    /* Strict verification needs an authentication name to check the peer
-     * identity against (RFC 8310 6.6/8.1); without one it would silently
-     * degrade to chain-only in the backend.  Reject fail-closed here. */
+    /* Strict needs an authentication name (RFC 8310 sections 6.6 and 8.1),
+     * or it would silently be chain-only */
     if (sconfig->tls_verify == ARES_TLS_VERIFY_STRICT &&
         ares_strlen(sconfig->tls_hostname) == 0) {
       status = ARES_EBADSTR;
@@ -747,10 +729,8 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
     ares_sconfig_t s;
 
     status = parse_nameserver_uri(entry, &s);
-    /* ENOTIMP means a recognized URI scheme this build can't honor (e.g.
-     * dns+tls:// on a non-crypto build).  It parsed fine as a URI, so don't
-     * fall back to the plain nameserver parser -- that would only replace the
-     * informative ENOTIMP with EBADSTR. */
+    /* ENOTIMP is a URI scheme this build can't honor (dns+tls:// without
+     * crypto support); the plain parser would only turn it into EBADSTR */
     if (status != ARES_SUCCESS && status != ARES_ENOTIMP) {
       status = parse_nameserver(entry, &s);
     }
@@ -783,11 +763,8 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
 {
   unsigned short port = is_tcp ? s->tcp_port : s->udp_port;
 
-  /* A DoT server never inherits the channel-wide plaintext port options
-   * (ARES_OPT_TCP_PORT/ARES_OPT_UDP_PORT): only an explicit URI port or the
-   * RFC 7858 default (853) applies.  Inheriting them would connect DoT on the
-   * plaintext port and could also desync udp_port/tcp_port so CSV
-   * serialization emits a ?tcpport= that re-parse rejects. */
+  /* A DoT server never inherits the channel's plaintext ports
+   * (ARES_OPT_TCP_PORT/ARES_OPT_UDP_PORT) */
   if (port == 0 && !s->use_tls) {
     port = is_tcp ? channel->tcp_port : channel->udp_port;
   }
@@ -800,10 +777,6 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
   return port;
 }
 
-/* Server-identity dedup compares the effective mode (ares_tls_fold_verify()),
- * the same fold the session-cache key uses, so e.g. verify=strict and
- * verify=default+hostname, which behave identically, are the same server
- * rather than two entries sharing one cache identity. */
 ares_tls_verify_t ares_tls_fold_verify(ares_tls_verify_t verify,
                                        ares_bool_t       have_hostname)
 {
@@ -1476,10 +1449,8 @@ int ares_get_servers(const ares_channel_t   *channel,
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
-    /* The legacy structures can't represent DNS-over-TLS.  Leave such servers
-     * out rather than reporting them as plaintext servers: feeding the list
-     * back into ares_set_servers() must drop them, never silently downgrade
-     * them to plaintext DNS. */
+    /* The legacy structures can't represent DNS-over-TLS: leave such servers
+     * out rather than have a round trip downgrade them to plaintext */
     if (server->use_tls) {
       continue;
     }

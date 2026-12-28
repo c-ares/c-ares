@@ -51,9 +51,8 @@ void ares_conn_reap(ares_conn_t *conn)
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  /* Freed here rather than at teardown: a caller further up the stack may be
-   * inside the TLS layer for this connection when it is torn down (the
-   * backend's I/O bridge runs the application's socket functions). */
+  /* Not at teardown: the TLS layer may be further up the stack, running the
+   * application's socket functions */
   ares_tlsimp_destroy(conn->tls);
   ares_buf_destroy(conn->in_buf);
   ares_buf_destroy(conn->out_buf);
@@ -118,11 +117,8 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
 
   if (conn->flags & ARES_CONN_FLAG_TLS &&
       ares_tlsimp_get_state(conn->tls) == ARES_TLS_STATE_ESTABLISHED) {
-    /* Best-effort close_notify while the descriptor is still open: an
-     * abruptly-dropped connection causes the TLS backend to evict the session
-     * from the resumption cache, losing the warm-start (and eventually 0-RTT)
-     * benefit for the next connection.  The TLS object itself is released by
-     * ares_conn_reap(). */
+    /* Best-effort close_notify: the backend makes the session of an
+     * abruptly-dropped connection non-resumable */
     (void)ares_tlsimp_shutdown(conn->tls);
   }
 

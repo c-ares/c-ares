@@ -72,9 +72,7 @@ static struct in_addr *ares_save_opt_servers(const ares_channel_t *channel,
        snode = ares_slist_node_next(snode)) {
     const ares_server_t *server = ares_slist_node_val(snode);
 
-    /* Only plaintext IPv4 servers fit in the legacy option.  DNS-over-TLS
-     * servers are left out, so restoring the saved options drops them
-     * instead of silently downgrading them to plaintext DNS. */
+    /* Only plaintext IPv4 servers fit; see ares_get_servers() */
     if (server->addr.family != AF_INET || server->use_tls) {
       continue;
     }
