@@ -288,11 +288,13 @@ struct ares_channeldata {
    *  zero.  Shared by every deferred callback kind rather than one counter
    *  per kind, so the delivery rule exists in exactly one place.
    *
-   *  Every application callback runs while this is non-zero (public entry
-   *  points open the outermost region with ares_channel_lock_notify()), so
+   *  Every application callback runs while this is non-zero (see
+   *  ares_deferred_cb_enter() for where the outermost region is opened), so
    *  ares_destroy() also reads it: seen non-zero under the channel lock, it
    *  means the caller is inside a callback of this channel, and the call is
-   *  ignored. */
+   *  ignored.  The socket functions (ares_set_socket_functions()) are not
+   *  callbacks in this sense: they may run outside any region, e.g. while a
+   *  server string is parsed, and must not call into the channel at all. */
   size_t               deferred_cb_depth;
 
   /*! Servers and connections that have been unlinked from every lookup
@@ -926,15 +928,17 @@ void ares_server_reap(ares_server_t *server);
  *  Nesting is counted; queued notifications are delivered by the outermost
  *  leave.
  *
- *  The outermost region must be opened by the public entry point itself
+ *  The outermost region must be opened on behalf of the public entry point
  *  (ares_send_dnsrec(), ares_query_dnsrec(), ares_search(), ares_getaddrinfo(),
  *  ares_process_fds(), ares_set_servers_*(), ...), with the channel lock
- *  held, around everything it does.  A public entry point that takes the lock
- *  itself does so with ares_channel_lock_notify() and
+ *  held, around everything it does.  Most public entry points do so
+ *  themselves with ares_channel_lock_notify() and
  *  ares_channel_unlock_notify() rather than pairing this with
- *  ares_channel_lock() by hand; this function is for internals that already
- *  run with the lock held.  Internal helpers such as
- *  ares_send_nolock() open nested regions of their own, but their callers
+ *  ares_channel_lock() by hand.  The exceptions call this function once the
+ *  lock is held: ares_process_fds(), ares_process() and the event thread
+ *  open it in ares_process_fds_nolock(), ares_set_servers_*() in
+ *  ares_servers_update(), and ares_destroy() itself.  Internal helpers such
+ *  as ares_send_nolock() open nested regions of their own, but their callers
  *  often keep using lookup state afterwards -- a host or search query, a
  *  query id out-pointer -- that a callback reentering the library may end
  *  and free.  If such a helper were the outermost region, its leave would
@@ -943,8 +947,10 @@ void ares_server_reap(ares_server_t *server);
  *  Every application callback, including one a public entry point invokes
  *  for an argument or allocation failure, must run inside a region: that is
  *  how ares_destroy() recognizes being called from within a callback and
- *  ignores the call.  ares_channel_lock_notify() at the top of the entry
- *  point guarantees this.
+ *  ignores the call.  The socket functions (ares_set_socket_functions()) are
+ *  the exception: they may also run outside any region, e.g. from
+ *  ares_sconfig_linklocal() while ares_set_servers_csv() parses its input
+ *  before taking the lock, so they must not call into the channel at all.
  *
  *  \param[in] channel  Initialized ares channel.
  */
