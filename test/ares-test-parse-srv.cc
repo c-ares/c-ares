@@ -118,6 +118,22 @@ TEST_F(LibraryTest, ParseSrvReplyMalformed) {
   ASSERT_EQ(nullptr, srv);
 }
 
+TEST_F(LibraryTest, ParseSrvReplyInvalidHostname)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_SRV))
+    .add_answer(new DNSSrvRR("example.com", 100, 10, 20, 30, "bad host"));
+  std::vector<byte>      data = pkt.data();
+
+  struct ares_srv_reply *srv = nullptr;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_srv_reply(data.data(), (int)data.size(), &srv));
+  EXPECT_EQ(nullptr, srv);
+}
+
 TEST_F(LibraryTest, ParseSrvReplyMultiple) {
   DNSPacket pkt;
   pkt.set_qid(0x1234).set_response().set_ra().set_rd()
