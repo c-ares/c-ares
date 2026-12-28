@@ -1436,11 +1436,11 @@ static ares_bool_t read_rcfile(void)
 
 #endif
 
-  DEBUGF(fprintf(stderr, "read_cmdline() configdir: %s\n", configdir));
+  DEBUGF(fprintf(stderr, "read_rcfile() configdir: %s\n", configdir));
 
   if (cdlen == 0 || cdlen > sizeof(configdir)) {
     DEBUGF(
-      fprintf(stderr, "read_cmdline() skipping rcfile parsing on directory\n"));
+      fprintf(stderr, "read_rcfile() skipping rcfile parsing on directory\n"));
     return ARES_TRUE;
   }
 
@@ -1448,7 +1448,7 @@ static ares_bool_t read_rcfile(void)
     (unsigned int)snprintf(rcfile, sizeof(rcfile), "%s/adigrc", configdir);
 
   if (rclen > sizeof(rcfile)) {
-    DEBUGF(fprintf(stderr, "read_cmdline() skipping rcfile parsing on file\n"));
+    DEBUGF(fprintf(stderr, "read_rcfile() skipping rcfile parsing on file\n"));
     return ARES_TRUE;
   }
 
@@ -1473,7 +1473,7 @@ static ares_bool_t read_rcfile(void)
     }
 
   } else {
-    DEBUGF(fprintf(stderr, "read_cmdline() failed to load rcfile"));
+    DEBUGF(fprintf(stderr, "read_rcfile() failed to load rcfile"));
   }
   ares_buf_destroy(rcbuf);
 
