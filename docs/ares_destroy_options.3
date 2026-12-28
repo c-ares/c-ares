@@ -15,6 +15,11 @@ void ares_destroy_options(struct ares_options *\fIoptions\fP)
 The \fBares_destroy_options(3)\fP function destroys the options struct
 identified by \fIoptions\fP, freeing all memory allocated by
 \fBares_save_options(3)\fP.
+Passing NULL for \fIoptions\fP is safe and has no effect. After the
+memory is freed, the pointer members of the struct are set to NULL and
+the associated counts (\fInservers\fP, \fIndomains\fP and
+\fInsort\fP) are set to 0, so calling
+\fBares_destroy_options(3)\fP again on the same struct is safe.
 
 Only pass a structure that was filled in by \fBares_save_options(3)\fP.
 \fBares_destroy_options(3)\fP frees every pointer member using the library's
