@@ -121,6 +121,9 @@ int ares_parse_ns_reply(const unsigned char *abuf, int alen_int,
     }
 
     hostname = ares_dns_rr_get_str(rr, ARES_RR_NS_NSDNAME);
+    /* The target is returned to the application as a hostname. Reject
+     * characters outside the hostname set so a malicious response cannot
+     * inject them (CVE-2021-3672); see ares_is_hostnamech(). */
     if (hostname == NULL || !ares_is_hostname(hostname)) {
       status = ARES_EBADRESP;
       goto done;
