@@ -138,7 +138,7 @@ ares_conn_err_t ares_conn_tls_read(ares_conn_t *conn, void *data, size_t len,
  * a standard QUERY (e.g. an RFC 2136 UPDATE or a NOTIFY), and before a message
  * that would not fit, so none is split between early data and the normal
  * flight.  Each message is a 2-byte length (RFC 7766 section 8), a 2-byte ID,
- * then the flags byte holding the opcode (RFC 1035 section 4.1.1).
+ * then the 16-bit flags word holding the opcode (RFC 1035 section 4.1.1).
  *
  * Measured from the current position, which early data does not advance until
  * accepted, so a partial flight resumes at an offset within this run.  Uses
@@ -152,16 +152,16 @@ static size_t ares_conn_earlydata_len(ares_buf_t *buf, size_t max)
   while (1) {
     unsigned short len;
     unsigned short id;
-    unsigned char  flags;
+    unsigned short flags;
 
-    if (ares_buf_fetch_be16(buf, &len) != ARES_SUCCESS || len < 3) {
+    if (ares_buf_fetch_be16(buf, &len) != ARES_SUCCESS || len < 4) {
       break;
     }
     if (ares_buf_fetch_be16(buf, &id) != ARES_SUCCESS ||
-        ares_buf_fetch_bytes(buf, &flags, 1) != ARES_SUCCESS) {
+        ares_buf_fetch_be16(buf, &flags) != ARES_SUCCESS) {
       break;
     }
-    if (((flags >> 3) & 0x0F) != (unsigned char)ARES_OPCODE_QUERY) {
+    if (ares_dns_flags_get_opcode(flags) != ARES_OPCODE_QUERY) {
       break;
     }
     if (total + 2 + (size_t)len > max) {
@@ -169,7 +169,7 @@ static size_t ares_conn_earlydata_len(ares_buf_t *buf, size_t max)
     }
     /* The rest of the message (a message not yet completely queued is not
      * included) */
-    if (ares_buf_consume(buf, (size_t)len - 3) != ARES_SUCCESS) {
+    if (ares_buf_consume(buf, (size_t)len - 4) != ARES_SUCCESS) {
       break;
     }
     total += 2 + (size_t)len;
