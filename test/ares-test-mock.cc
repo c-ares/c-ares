@@ -300,6 +300,15 @@ static std::vector<byte> UnparsableReply(byte flags_hi)
            0x01, 0x00, 0x00,     0x00, 0x3C, 0x00, 0x04, 0x01, 0x02 };
 }
 
+// The same reply with all four bytes of RDATA, so that it parses.
+static std::vector<byte> ParsableReply(byte flags_hi)
+{
+  return {0x00, 0x00, flags_hi, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+          0x00, 0x00, 0x03, '0', '-', '0', 0x03, '1', '-', '1',
+          0x00, 0x00, 0x01, 0x00, 0x01, 0xC0, 0x0C, 0x00, 0x01, 0x00,
+          0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04};
+}
+
 // A UDP datagram that does not parse and cannot be matched to any query is
 // dropped like a reply to an unknown query id.  It used to tear the connection
 // down, which with tries=1 ended every query in flight on it with
@@ -415,6 +424,48 @@ TEST_P(MockUDPSingleTryTest, MalformedQueryMessageDropped)
   ON_CALL(server_, OnRequest("0-0.1-1", T_A))
     .WillByDefault(SetReplyData(&server_, truncated));
 
+  HostResult result;
+  ares_gethostbyname(channel_, "0-0.1-1.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+}
+
+// The same query message, but parsable: it must not be acted on as the
+// query's answer.
+TEST_P(MockUDPSingleTryTest, ParsableQueryMessageDropped)
+{
+  std::vector<byte> reply = ParsableReply(0x01);
+  ON_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillByDefault(SetReplyData(&server_, reply));
+  HostResult result;
+  ares_gethostbyname(channel_, "0-0.1-1.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+}
+
+// A response whose opcode differs from the query's (here UPDATE, opcode 5)
+// is not a response to this query, however well its id and question match.
+TEST_P(MockUDPSingleTryTest, ParsableWrongOpcodeReplyDropped)
+{
+  std::vector<byte> reply = ParsableReply(0xA9);
+  ON_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillByDefault(SetReplyData(&server_, reply));
+  HostResult result;
+  ares_gethostbyname(channel_, "0-0.1-1.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+}
+
+// The same wrong-opcode message, but unparsable: it is dropped like any
+// other unattributable datagram.
+TEST_P(MockUDPSingleTryTest, MalformedWrongOpcodeReplyDropped)
+{
+  std::vector<byte> truncated = UnparsableReply(0xA9);
+  ON_CALL(server_, OnRequest("0-0.1-1", T_A))
+    .WillByDefault(SetReplyData(&server_, truncated));
   HostResult result;
   ares_gethostbyname(channel_, "0-0.1-1.", AF_INET, HostCallback, &result);
   Process();
