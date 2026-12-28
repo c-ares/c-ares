@@ -219,6 +219,32 @@ ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
 }
 #  endif
 
+#  if defined(ARES_OSSL_APPLE_ANCHORS) || defined(_WIN32)
+/*! Decode one DER certificate in the private library context and add it to
+ *  the store.
+ *  \return ARES_TRUE if it was added */
+static ares_bool_t ares_ossl_store_add_der(X509_STORE          *store,
+                                           OSSL_LIB_CTX        *libctx,
+                                           const unsigned char *der, long len)
+{
+  /* Allocated first so the certificate belongs to libctx; d2i_X509() frees
+   * it and clears the pointer on failure */
+  X509       *x509  = X509_new_ex(libctx, NULL);
+  ares_bool_t added = ARES_FALSE;
+
+  if (x509 == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* d2i_X509() advances the pointer it is given; der is a local copy */
+  if (d2i_X509(&x509, &der, len) != NULL && X509_STORE_add_cert(store, x509)) {
+    added = ARES_TRUE;
+  }
+  X509_free(x509);
+  return added;
+}
+#  endif
+
 #  if defined(ARES_OSSL_APPLE_ANCHORS)
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 {
@@ -229,8 +255,6 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   size_t      count = 0;
   X509_STORE *store;
 
-  (void)libctx;
-
   ret = SecTrustCopyAnchorCertificates(&anchors);
   if (ret != 0) {
     return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
@@ -239,33 +263,21 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   store = SSL_CTX_get_cert_store(ctx);
   num   = CFArrayGetCount(anchors);
   for (i = 0; i < num; i++) {
-    const void          *ptr = CFArrayGetValueAtIndex(anchors, i);
-    SecCertificateRef    cr  = (SecCertificateRef)((void *)((size_t)ptr));
-    CFDataRef            dref;
-    X509                *x509;
-    const unsigned char *data;
+    const void       *ptr = CFArrayGetValueAtIndex(anchors, i);
+    SecCertificateRef cr  = (SecCertificateRef)((void *)((size_t)ptr));
+    CFDataRef         dref;
 
     dref = SecCertificateCopyData(cr);
     if (dref == NULL) {
       continue; /* LCOV_EXCL_LINE: UntestablePath */
     }
 
-    /* DER-encoded
-     *
-     * CFDataGetLength will be auto converted to long by
-     * the compiler (this is not undefined behavior). */
-    data = CFDataGetBytePtr(dref);
-    x509 = d2i_X509(NULL, &data, CFDataGetLength(dref));
-    CFRelease(dref);
-    if (x509 == NULL) {
-      continue; /* LCOV_EXCL_LINE: UntestablePath */
-    }
-
-    if (X509_STORE_add_cert(store, x509)) {
+    /* DER-encoded.  CFDataGetLength() returns a CFIndex, which is a long. */
+    if (ares_ossl_store_add_der(store, libctx, CFDataGetBytePtr(dref),
+                                CFDataGetLength(dref))) {
       count++;
     }
-
-    X509_free(x509);
+    CFRelease(dref);
   }
   CFRelease(anchors);
 
@@ -290,8 +302,6 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   X509_STORE    *store;
   size_t         count = 0;
 
-  (void)libctx;
-
   hStore = CertOpenSystemStoreA(0, "ROOT");
   if (hStore == NULL) {
     return ARES_ESERVFAIL;
@@ -300,15 +310,9 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   store = SSL_CTX_get_cert_store(ctx);
 
   while ((pContext = CertEnumCertificatesInStore(hStore, pContext)) != NULL) {
-    /* d2i_X509 advances the pointer it is given; use a local so the
-     * enumeration context isn't modified */
-    const unsigned char *der = pContext->pbCertEncoded;
-    X509 *x509 = d2i_X509(NULL, &der, (long)pContext->cbCertEncoded);
-    if (x509) {
-      if (X509_STORE_add_cert(store, x509)) {
-        count++;
-      }
-      X509_free(x509);
+    if (ares_ossl_store_add_der(store, libctx, pContext->pbCertEncoded,
+                                (long)pContext->cbCertEncoded)) {
+      count++;
     }
   }
 
@@ -402,9 +406,17 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   }
 
   while (1) {
-    X509 *x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    /* Allocated first so the certificate belongs to the private library
+     * context.  A failed decode frees it and clears the pointer; reaching the
+     * end of the data leaves it allocated. */
+    X509 *x509 = X509_new_ex(ctx->ctx, NULL);
     if (x509 == NULL) {
+      BIO_free(bio);      /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (PEM_read_bio_X509(bio, &x509, NULL, NULL) == NULL) {
       /* End of data, or an undecodable remainder */
+      X509_free(x509);
       ERR_clear_error();
       break;
     }
