@@ -1216,8 +1216,8 @@ ares_status_t ares_dns_query_reply_tostatus(ares_dns_rcode_t rcode,
     case ARES_RCODE_REFUSED:
       status = ARES_EREFUSED;
       break;
-    /* YXDOMAIN: the expanded name does not exist, so treat it like
-     * NXDOMAIN. */
+    /* RFC 6672 section 2.2: for a query, YXDOMAIN means DNAME substitution
+     * produced a name longer than allowed, so the name cannot exist. */
     case ARES_RCODE_YXDOMAIN:
       status = ARES_ENOTFOUND;
       break;
