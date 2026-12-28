@@ -245,7 +245,7 @@ static ares_bool_t ares_server_blacklisted(const struct ares_addr *addr)
 /* Every query parameter of a dns+tls:// URI must be a known one with a value:
  * a misspelled or valueless verify= would otherwise silently leave the default
  * verification mode in place */
-static ares_status_t ares_uri_tls_query_keys_check(const ares_uri_t *uri)
+static ares_status_t ares_sconfig_tls_query_keys_known(const ares_uri_t *uri)
 {
   size_t known = 0;
 
@@ -327,7 +327,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     const char *hostname = ares_uri_get_query_key(uri, "hostname");
     const char *verify   = ares_uri_get_query_key(uri, "verify");
 
-    status = ares_uri_tls_query_keys_check(uri);
+    status = ares_sconfig_tls_query_keys_known(uri);
     if (status != ARES_SUCCESS) {
       goto done;
     }
@@ -637,15 +637,13 @@ ares_status_t ares_sconfig_append(const ares_channel_t *channel,
 
   /* Handle link-local enumeration.  An interface specified on a non-link-local
    * address is ignored; a link-local address requires one to validate. */
-  if (!ares_addr_is_linklocal(&s->addr)) {
-    memset(s->ll_iface, 0, sizeof(s->ll_iface));
-  } else {
+  memset(s->ll_iface, 0, sizeof(s->ll_iface));
+  if (ares_addr_is_linklocal(&s->addr)) {
     if (ares_strlen(sconfig_entry->ll_iface) == 0) {
       /* Silently ignore this entry, we require an interface */
       status = ARES_SUCCESS;
       goto fail;
     }
-    memset(s->ll_iface, 0, sizeof(s->ll_iface));
     status = ares_sconfig_linklocal(channel, s, sconfig_entry->ll_iface);
     /* Silently ignore this entry, we can't validate the interface */
     if (status != ARES_SUCCESS) {
