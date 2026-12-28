@@ -27,7 +27,12 @@ The parameter
 .I name
 gives the hostname as a NUL-terminated C string, and
 .I family
-gives the desired type of address for the resulting host entry.  When the
+gives the desired type of address for the resulting host entry.  AF_INET6
+returns only IPv6 addresses, so an IPv4 address literal given as
+.I name
+completes with
+.BR ARES_ENODATA ;
+use AF_UNSPEC to accept either family.  When the
 query is complete or has failed, the ares library will invoke \fIcallback\fP.
 Completion or failure of the query may happen immediately, or may happen
 during a later call to \fIares_process(3)\fP, \fIares_destroy(3)\fP or
