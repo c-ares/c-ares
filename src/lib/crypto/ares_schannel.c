@@ -477,7 +477,8 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
     }
     der = ares_malloc(derlen);
     if (der == NULL) {
-      break; /* LCOV_EXCL_LINE: OutOfMemory */
+      ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_ENOMEM;    /* LCOV_EXCL_LINE: OutOfMemory */
     }
     if (CryptStringToBinaryA((LPCSTR)block, (DWORD)block_len,
                              CRYPT_STRING_BASE64HEADER, der, &derlen, NULL,

@@ -304,7 +304,7 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 
   hStore = CertOpenSystemStoreA(0, "ROOT");
   if (hStore == NULL) {
-    return ARES_ESERVFAIL;
+    return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
   store = SSL_CTX_get_cert_store(ctx);
@@ -316,11 +316,11 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
     }
   }
 
-  CertFreeCertificateContext(pContext);
+  /* The enumeration freed the last context when it returned NULL */
   CertCloseStore(hStore, 0);
 
   if (!count) {
-    return ARES_ENOTFOUND;
+    return ARES_ENOTFOUND; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
   return ARES_SUCCESS;
