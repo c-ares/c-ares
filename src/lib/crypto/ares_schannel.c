@@ -232,17 +232,27 @@ static ares_bool_t schan_queue_output(ares_tls_t *tls, const SecBuffer *sb)
 }
 
 /* Keep only the trailing `extra` bytes of enc_in (the unconsumed remainder
- * SSPI reported via a SECBUFFER_EXTRA). */
+ * SSPI reported via a SECBUFFER_EXTRA; 0 when there is none). */
 static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
 {
-  if (extra == 0 || extra >= tls->enc_in_len) {
-    if (extra == 0) {
-      tls->enc_in_len = 0;
-    }
-    return;
+  if (extra < tls->enc_in_len) {
+    memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
+    tls->enc_in_len = extra;
   }
-  memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
-  tls->enc_in_len = extra;
+}
+
+/* The first of cnt buffers of the given type, or NULL if there is none */
+static SecBuffer *schan_find_secbuf(SecBuffer *bufs, size_t cnt,
+                                    unsigned long type)
+{
+  size_t i;
+
+  for (i = 0; i < cnt; i++) {
+    if (bufs[i].BufferType == type) {
+      return &bufs[i];
+    }
+  }
+  return NULL;
 }
 
 /* The SNI / verification name for InitializeSecurityContextA(), or NULL.
@@ -622,31 +632,38 @@ done:
 #    define TLS1_ALERT_BAD_CERTIFICATE 42
 #  endif
 
-/* Best effort fatal alert for a locally-detected failure (our manual
- * certificate rejection, after Schannel's handshake completed) */
-static void schan_send_alert(ares_tls_t *tls, DWORD alert_number)
+/* Queue an SSPI-allocated output buffer that holds a record (and free it).
+ * Returns ARES_TRUE only if it held one and it was queued. */
+static ares_bool_t schan_queue_record(ares_tls_t *tls, const SecBuffer *sb)
 {
-  SCHANNEL_ALERT_TOKEN token;
-  SecBuffer            inbuf[1];
-  SecBufferDesc        indesc;
-  SecBuffer            outbuf[2];
-  SecBufferDesc        outdesc;
-  unsigned long        ret_flags = 0;
+  if (sb->cbBuffer == 0 || sb->pvBuffer == NULL) {
+    return ARES_FALSE;
+  }
+  return schan_queue_output(tls, sb);
+}
 
-  memset(&token, 0, sizeof(token));
-  token.dwTokenType   = SCHANNEL_ALERT;
-  token.dwAlertType   = TLS1_ALERT_FATAL;
-  token.dwAlertNumber = alert_number;
+/* Apply a control token (an alert, or SCHANNEL_SHUTDOWN for close_notify) to
+ * the context and queue the record Schannel generates for it.  Returns
+ * ARES_TRUE if a record was queued. */
+static ares_bool_t schan_queue_control_token(ares_tls_t *tls, void *token,
+                                             unsigned long token_len)
+{
+  SecBuffer     inbuf[1];
+  SecBufferDesc indesc;
+  SecBuffer     outbuf[2];
+  SecBufferDesc outdesc;
+  unsigned long ret_flags = 0;
+  ares_bool_t   queued;
 
   inbuf[0].BufferType = SECBUFFER_TOKEN;
-  inbuf[0].pvBuffer   = &token;
-  inbuf[0].cbBuffer   = sizeof(token);
+  inbuf[0].pvBuffer   = token;
+  inbuf[0].cbBuffer   = token_len;
   indesc.ulVersion    = SECBUFFER_VERSION;
   indesc.cBuffers     = 1;
   indesc.pBuffers     = inbuf;
 
   if (ApplyControlToken(&tls->ctxt, &indesc) != SEC_E_OK) {
-    return;
+    return ARES_FALSE;
   }
 
   outbuf[0].BufferType = SECBUFFER_TOKEN;
@@ -659,15 +676,32 @@ static void schan_send_alert(ares_tls_t *tls, DWORD alert_number)
   outdesc.cBuffers     = 2;
   outdesc.pBuffers     = outbuf;
 
-  /* One ISC call turns the queued alert into an outbound handshake token. */
-  InitializeSecurityContextA(&tls->ctx->cred, &tls->ctxt,
-                             schan_target_name(tls), ARES_SCHAN_ISC_FLAGS, 0, 0,
-                             NULL, 0, NULL, &outdesc, &ret_flags, NULL);
+  /* One ISC call turns the applied token into an outbound record */
+  (void)InitializeSecurityContextA(
+    &tls->ctx->cred, &tls->ctxt, schan_target_name(tls), ARES_SCHAN_ISC_FLAGS,
+    0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
 
-  (void)schan_queue_output(tls, &outbuf[0]);
-  if (outbuf[1].BufferType == SECBUFFER_ALERT) {
-    (void)schan_queue_output(tls, &outbuf[1]);
+  /* The record may come back in either buffer */
+  queued = schan_queue_record(tls, &outbuf[0]);
+  if (outbuf[1].BufferType == SECBUFFER_ALERT &&
+      schan_queue_record(tls, &outbuf[1])) {
+    queued = ARES_TRUE;
   }
+  return queued;
+}
+
+/* Best effort fatal alert for a locally-detected failure (our manual
+ * certificate rejection, after Schannel's handshake completed) */
+static void schan_send_alert(ares_tls_t *tls, DWORD alert_number)
+{
+  SCHANNEL_ALERT_TOKEN token;
+
+  memset(&token, 0, sizeof(token));
+  token.dwTokenType   = SCHANNEL_ALERT;
+  token.dwAlertType   = TLS1_ALERT_FATAL;
+  token.dwAlertNumber = alert_number;
+
+  (void)schan_queue_control_token(tls, &token, (unsigned long)sizeof(token));
   (void)schan_flush(tls);
 }
 
@@ -853,11 +887,9 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
         ss == SEC_I_MESSAGE_FRAGMENT) {
       /* Consume input, preserving any SECBUFFER_EXTRA remainder */
       if (!initial) {
-        if (inbuf[1].BufferType == SECBUFFER_EXTRA) {
-          schan_enc_in_keep_tail(tls, (size_t)inbuf[1].cbBuffer);
-        } else {
-          tls->enc_in_len = 0;
-        }
+        schan_enc_in_keep_tail(tls, inbuf[1].BufferType == SECBUFFER_EXTRA
+                                      ? (size_t)inbuf[1].cbBuffer
+                                      : 0);
       }
 
       if (ss == SEC_E_OK) {
@@ -953,6 +985,21 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   return schan_handshake(tls, ARES_FALSE);
 }
 
+/* Process (or resume processing) a post-handshake flight that
+ * DecryptMessage() reported with SEC_I_RENEGOTIATE */
+static ares_conn_err_t schan_post_handshake(ares_tls_t *tls)
+{
+  ares_conn_err_t herr;
+
+  tls->in_post_handshake = ARES_TRUE;
+  herr                   = schan_handshake(tls, ARES_TRUE);
+  if (herr != ARES_CONN_ERR_SUCCESS) {
+    return herr;
+  }
+  tls->in_post_handshake = ARES_FALSE;
+  return schan_check_cert(tls);
+}
+
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len)
 {
@@ -963,12 +1010,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
   /* Resume any in-flight post-handshake negotiation before touching app
    * data */
   if (tls->in_post_handshake) {
-    ares_conn_err_t herr = schan_handshake(tls, ARES_TRUE);
-    if (herr != ARES_CONN_ERR_SUCCESS) {
-      return herr;
-    }
-    tls->in_post_handshake = ARES_FALSE;
-    herr                   = schan_check_cert(tls);
+    ares_conn_err_t herr = schan_post_handshake(tls);
     if (herr != ARES_CONN_ERR_SUCCESS) {
       return herr;
     }
@@ -982,8 +1024,8 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       SecBufferDesc   desc;
       SECURITY_STATUS ss;
       size_t          i;
-      SecBuffer      *pdata  = NULL;
-      SecBuffer      *pextra = NULL;
+      SecBuffer      *pdata;
+      SecBuffer      *pextra;
       ares_conn_err_t herr;
 
       if (tls->enc_in_len == 0) {
@@ -1024,25 +1066,14 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       if (ss == SEC_I_RENEGOTIATE) {
         /* Both a TLS 1.3 post-handshake message and a pre-1.3 renegotiation,
          * which a DoT client never needs and refuses fail-closed */
-        size_t extra = 0;
         if (schan_reneg_must_refuse(tls)) {
           tls->state = ARES_TLS_STATE_ERROR;
           return ARES_CONN_ERR_SECURITY;
         }
-        for (i = 1; i < 4; i++) {
-          if (bufs[i].BufferType == SECBUFFER_EXTRA) {
-            extra = (size_t)bufs[i].cbBuffer;
-            break;
-          }
-        }
-        schan_enc_in_keep_tail(tls, extra);
-        tls->in_post_handshake = ARES_TRUE;
-        herr                   = schan_handshake(tls, ARES_TRUE);
-        if (herr != ARES_CONN_ERR_SUCCESS) {
-          return herr;
-        }
-        tls->in_post_handshake = ARES_FALSE;
-        herr                   = schan_check_cert(tls);
+        pextra = schan_find_secbuf(&bufs[1], 3, SECBUFFER_EXTRA);
+        schan_enc_in_keep_tail(tls,
+                               pextra != NULL ? (size_t)pextra->cbBuffer : 0);
+        herr = schan_post_handshake(tls);
         if (herr != ARES_CONN_ERR_SUCCESS) {
           return herr;
         }
@@ -1055,13 +1086,8 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       }
 
       /* Locate decrypted data and any leftover ciphertext */
-      for (i = 1; i < 4; i++) {
-        if (bufs[i].BufferType == SECBUFFER_DATA && pdata == NULL) {
-          pdata = &bufs[i];
-        } else if (bufs[i].BufferType == SECBUFFER_EXTRA && pextra == NULL) {
-          pextra = &bufs[i];
-        }
-      }
+      pdata  = schan_find_secbuf(&bufs[1], 3, SECBUFFER_DATA);
+      pextra = schan_find_secbuf(&bufs[1], 3, SECBUFFER_EXTRA);
 
       /* Copy plaintext out before we disturb enc_in (SECBUFFER_DATA and
        * SECBUFFER_EXTRA both point inside enc_in). */
@@ -1071,13 +1097,9 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
         return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       }
 
-      if (pextra != NULL && pextra->cbBuffer > 0) {
-        /* pextra->pvBuffer points within enc_in; move it to the front */
-        memmove(tls->enc_in, pextra->pvBuffer, (size_t)pextra->cbBuffer);
-        tls->enc_in_len = (size_t)pextra->cbBuffer;
-      } else {
-        tls->enc_in_len = 0;
-      }
+      /* The leftover ciphertext is the tail of enc_in */
+      schan_enc_in_keep_tail(tls,
+                             pextra != NULL ? (size_t)pextra->cbBuffer : 0);
 
       if (ares_buf_len(tls->dec_in) > 0) {
         break; /* have plaintext to return */
@@ -1199,12 +1221,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 
 ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
 {
-  SecBuffer       inbuf[1];
-  SecBufferDesc   indesc;
-  SecBuffer       outbuf[1];
-  SecBufferDesc   outdesc;
-  unsigned long   ret_flags = 0;
-  DWORD           token     = SCHANNEL_SHUTDOWN;
+  DWORD           token = SCHANNEL_SHUTDOWN;
   ares_conn_err_t ferr;
 
   tls->state  = ARES_TLS_STATE_SHUTDOWN;
@@ -1227,31 +1244,7 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
     return ARES_CONN_ERR_SUCCESS;
   }
 
-  inbuf[0].BufferType = SECBUFFER_TOKEN;
-  inbuf[0].pvBuffer   = &token;
-  inbuf[0].cbBuffer   = sizeof(token);
-  indesc.ulVersion    = SECBUFFER_VERSION;
-  indesc.cBuffers     = 1;
-  indesc.pBuffers     = inbuf;
-
-  if (ApplyControlToken(&tls->ctxt, &indesc) != SEC_E_OK) {
-    tls->state = ARES_TLS_STATE_DISCONNECTED;
-    return ARES_CONN_ERR_SUCCESS;
-  }
-
-  outbuf[0].BufferType = SECBUFFER_TOKEN;
-  outbuf[0].pvBuffer   = NULL;
-  outbuf[0].cbBuffer   = 0;
-  outdesc.ulVersion    = SECBUFFER_VERSION;
-  outdesc.cBuffers     = 1;
-  outdesc.pBuffers     = outbuf;
-
-  (void)InitializeSecurityContextA(
-    &tls->ctx->cred, &tls->ctxt, schan_target_name(tls), ARES_SCHAN_ISC_FLAGS,
-    0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
-
-  if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL &&
-      schan_queue_output(tls, &outbuf[0])) {
+  if (schan_queue_control_token(tls, &token, (unsigned long)sizeof(token))) {
     tls->close_notify_queued = ARES_TRUE;
   }
 
