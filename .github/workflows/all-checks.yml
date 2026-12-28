@@ -5,32 +5,223 @@
 name: All Checks
 
 # Single merge-status aggregator
-# It waits for every OTHER check on the commit to pass or be skipped, so it
-# is the one check to mark required on the `main` ruleset: any workflow added
-# in the future is then automatically gated through it — fail it, and this
-# blocks the PR — with no per-check ruleset edits.
+#
+# The "All Checks" check run is the one check the repository ruleset requires
+# (context "All Checks", source app GitHub Actions).  It passes only once
+# every OTHER check on the pull request's head commit has passed or been
+# skipped, so any workflow added in the future is automatically gated through
+# it with no per-check ruleset edits.
+#
+# Event driven, not polling:  rather than holding a runner for hours waiting
+# on the slowest CI job, a short evaluator job runs whenever something that
+# can change the answer happens:
+#
+#   * pull_request_target (opened/synchronize/reopened, base change):  posts
+#     "pending" for a new head commit right away.
+#   * workflow_run completed, for every workflow:  re-evaluates whenever any
+#     CI workflow run on the pull request finishes (including re-runs).
+#
+# Each evaluation reads the head commit's check runs and workflow runs once,
+# then creates or updates an "All Checks" check run on that commit (via the
+# Checks API with GITHUB_TOKEN, so it is owned by the GitHub Actions app,
+# exactly like a job check run):
+#
+#   * failure:  any watched check run completed with a conclusion other than
+#     success or skipped (cancelled, timed_out, neutral, action_required,
+#     ... all fail, matching the poseidon/wait-for-status-checks semantics
+#     this replaces), or a workflow run failed to start (startup_failure).
+#   * pending:  anything still queued/in progress, a workflow run awaiting
+#     approval, or no check runs at all yet.
+#   * success:  otherwise.
+#
+# For each check name only the most recently started check run counts, so a
+# successful re-run supersedes the failed attempt.  Ignored: "All Checks"
+# itself, this workflow's own job, and "Coveralls" (coverage upload flakes
+# intermittently and is informational only).
+#
+# Scope:  pull requests into main and into any v* release branch, matching
+# the ruleset (~DEFAULT_BRANCH and refs/heads/v*).  Both triggers always run
+# the default branch's copy of this file, whatever the pull request's base,
+# so main's copy serves every base branch.  Release branches carry the same
+# file only so that no base branch's copy (which pull_request workflows use)
+# still runs a job named "All Checks", and so new branches cut from main
+# inherit it.
+#
+# Security:  pull_request_target and workflow_run run in the base repository
+# context with a write token, even for pull requests from forks.  This
+# workflow therefore never checks out or executes pull request code; it only
+# calls the REST API with GITHUB_TOKEN, and every event-supplied value is
+# passed through env, never interpolated into the script.
+#
+# Note:  workflow_run and pull_request_target only use the workflow file on
+# the default branch, so changes to this file only take effect once merged
+# to main.
 
 on:
-  pull_request:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+    branches:
+      - main
+      - 'v*'
+  workflow_run:
+    workflows: ['**', '!All Checks']
+    types: [completed]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+permissions: {}
 
 jobs:
-  all-checks:
-    name: All Checks
-    runs-on: ubuntu-latest
+  evaluate:
+    name: Evaluate All Checks
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    # pull_request_target "edited" also fires for title/body edits; only a
+    # base branch change matters.  workflow_run: only runs that were triggered
+    # by a pull request (push/schedule/issue_comment runs are not gated), and
+    # never our own runs.
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       (github.event.action != 'edited' || github.event.changes.base != null)) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.name != 'All Checks')
+    # One evaluation per head commit at a time; the newest event wins.  Each
+    # evaluation reads the full current state, so dropping an older one loses
+    # nothing.  Job-level so that skipped runs never join the group.
+    concurrency:
+      group: all-checks-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+      cancel-in-progress: true
     permissions:
-      checks: read
+      checks: write          # create/update the "All Checks" check run
+      actions: read          # list workflow runs for the head commit
+      pull-requests: read    # map the head commit to its open pull request
     steps:
-      - name: Wait for all checks to pass or be skipped
-        uses: poseidon/wait-for-status-checks@990a77d11cde85fd8897cb1747d2701ea9565615  # v0.6.0 + #627
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # Ignore:
-          #   * "All Checks" — self (we set a name, so it isn't auto-ignored).
-          #   * "Coveralls"  — coverage reporting flakes intermittently (upload
-          #     failures) and must not gate merges; it is informational only.
-          ignore: "All Checks,Coveralls"
-          timeout: 10800
+      - name: Evaluate and publish All Checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Base branches whose pull requests are gated here: main and v*,
+          # as in the ruleset (where "*" does not match "/").
+          GATED_BASE_REGEX: '^(main|v[^/]*)$'
+          # Comma separated check run / workflow names that are not gated.
+          IGNORE: All Checks,Evaluate All Checks,Coveralls
+          SELF_PATH: .github/workflows/all-checks.yml
+          # Set to 1 to print the result without writing it.
+          DRY_RUN: "0"
+        run: |
+          set -euo pipefail
+
+          if ! grep -Eqx '[0-9a-f]{40}' <<<"${SHA}"; then
+            echo "::error::Invalid head SHA '${SHA}'"
+            exit 1
+          fi
+
+          # Only gate commits that are the head of an open pull request into a
+          # gated base branch.  (workflow_run's pull_requests list is empty for
+          # pull requests from forks, and commits/{sha}/pulls does not find
+          # fork commits, so match on the open pull request list instead.)
+          prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+                  --jq '.[] | {number, base: .base.ref, head: .head.sha}' |
+                jq -sc --arg sha "${SHA}" --arg re "${GATED_BASE_REGEX}" '
+                  map(select(.head == $sha and (.base | test($re))))')
+          if [ "$(jq 'length' <<<"${prs}")" -eq 0 ]; then
+            echo "${SHA} is not the head of an open pull request into a gated base (${GATED_BASE_REGEX})"
+            exit 0
+          fi
+          echo "Evaluating ${SHA} for pull request(s): $(jq -r 'map("#\(.number) -> \(.base)") | join(", ")' <<<"${prs}")"
+
+          checks=$(gh api --paginate \
+                     "repos/${REPO}/commits/${SHA}/check-runs?filter=all&per_page=100" \
+                     --jq '.check_runs[] | {id, name, status, conclusion,
+                           started_at, external_id}' | jq -sc '.')
+          wfruns=$(gh api --paginate \
+                     "repos/${REPO}/actions/runs?head_sha=${SHA}&per_page=100" \
+                     --jq '.workflow_runs[] | {name, path, status, conclusion}' |
+                   jq -sc '.')
+
+          result=$(jq -nc --argjson checks "${checks}" --argjson wf "${wfruns}" \
+                          --arg ignore "${IGNORE}" --arg self "${SELF_PATH}" '
+            ($ignore | split(",") | map(gsub("^ +| +$"; ""))) as $ign
+            # Latest started run per check name (re-runs supersede).
+            | ($checks
+               | map(select(.name as $n | $ign | index($n) | not))
+               | group_by(.name)
+               | map(max_by(.started_at // ""))) as $cr
+            | ($wf | map(select(.path != $self and
+                                (.name as $n | $ign | index($n) | not)))) as $wr
+            | ($cr | map(select(.status == "completed" and
+                                (.conclusion | IN("success", "skipped") | not))
+                         | "\(.name) (\(.conclusion))")) as $failed
+            | ($wr | map(select(.status == "completed" and
+                                .conclusion == "startup_failure")
+                         | "workflow \(.name) (startup_failure)")) as $wfailed
+            | ($cr | map(select(.status != "completed")
+                         | "\(.name) (\(.status))")) as $pending
+            | ($wr | map(select(.status != "completed" or
+                                .conclusion == "action_required")
+                         | "workflow \(.name) (\(.status)/\(.conclusion))")) as $wpending
+            | (($failed + $wfailed) | unique) as $f
+            | (($pending + $wpending) | unique) as $p
+            | if ($f | length) > 0 then
+                {state: "failure",
+                 title: "\($f | length) check(s) failed",
+                 summary: ("Failed:\n" + ($f | map("- " + .) | join("\n")))}
+              elif ($cr | length) == 0 then
+                {state: "pending", title: "Waiting for checks to start",
+                 summary: "No checks have been reported for this commit yet."}
+              elif ($p | length) > 0 then
+                {state: "pending",
+                 title: "Waiting for \($pending | length) check run(s), \($wpending | length) workflow run(s)",
+                 summary: ("Pending:\n" + ($p | map("- " + .) | join("\n")))}
+              else
+                {state: "success",
+                 title: "All \($cr | length) checks passed or were skipped",
+                 summary: ($cr | map("- \(.name) (\(.conclusion))") | join("\n"))}
+              end')
+
+          state=$(jq -r '.state' <<<"${result}")
+          echo "All Checks: ${state} - $(jq -r '.title' <<<"${result}")"
+          jq -r '.summary' <<<"${result}"
+
+          # Most recent existing "All Checks" check run on this commit.  Ours
+          # carry external_id "all-checks-evaluator"; any other is a legacy
+          # job check run from the polling workflow this replaced.
+          latest=$(jq -c '
+            map(select(.name == "All Checks")) | max_by(.id) // {}' <<<"${checks}")
+          latest_id=$(jq -r '.id // empty' <<<"${latest}")
+          latest_ours=$(jq -r '.external_id == "all-checks-evaluator"' <<<"${latest}")
+          latest_status=$(jq -r '.status // empty' <<<"${latest}")
+          latest_conclusion=$(jq -r '.conclusion // empty' <<<"${latest}")
+
+          body=$(jq -c --arg sha "${SHA}" --arg url "${RUN_URL}" '
+            {name: "All Checks", head_sha: $sha, details_url: $url,
+             external_id: "all-checks-evaluator",
+             output: {title: .title, summary: (.summary | .[0:60000])}}
+            + (if .state == "pending" then {status: "in_progress"}
+               else {status: "completed", conclusion: .state} end)' <<<"${result}")
+
+          if [ "${latest_ours}" = "true" ] && [ "${latest_status}" != "completed" ]; then
+            action="update check run ${latest_id}"
+            method=PATCH
+            endpoint="repos/${REPO}/check-runs/${latest_id}"
+            body=$(jq -c 'del(.head_sha)' <<<"${body}")
+          elif [ "${latest_ours}" = "true" ] && [ "${state}" != "pending" ] &&
+               [ "${latest_conclusion}" = "${state}" ]; then
+            echo "All Checks check run ${latest_id} is already ${state}"
+            exit 0
+          else
+            # A completed check run cannot go back to in progress, and a
+            # legacy one is not ours to edit: create a newer one.
+            action="create check run"
+            method=POST
+            endpoint="repos/${REPO}/check-runs"
+          fi
+
+          if [ "${DRY_RUN}" = "1" ]; then
+            echo "DRY RUN: would ${action} (${method} ${endpoint}): ${body}"
+            exit 0
+          fi
+          echo "${action}"
+          gh api -X "${method}" "${endpoint}" --input - <<<"${body}" \
+            --jq '"check run \(.id): \(.status) \(.conclusion // "")"'
