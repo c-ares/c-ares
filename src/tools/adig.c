@@ -799,8 +799,9 @@ static void print_record(const ares_dns_record_t *dnsrec)
   if (global_config.opts.display_stats) {
     unsigned char *abuf = NULL;
     size_t         alen = 0;
-    ares_dns_write(dnsrec, &abuf, &alen);
-    printf(";; MSG SIZE  rcvd: %d\n\n", (int)alen);
+    if (ares_dns_write(dnsrec, &abuf, &alen) == ARES_SUCCESS) {
+      printf(";; MSG SIZE  rcvd: %d\n\n", (int)alen);
+    }
     ares_free_string(abuf);
   }
 }
