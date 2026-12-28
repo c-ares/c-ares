@@ -43,6 +43,7 @@
 import os
 import string
 import sys
+import urllib.parse
 import urllib.request
 
 def is_hex(s: str) -> bool:
@@ -59,8 +60,15 @@ datatype = sys.argv[3]
 varname = sys.argv[4]
 outfile = sys.argv[5]
 
+# Only download over TLS; refuse clear-text HTTP rather than silently
+# accepting an unauthenticated data source.
+scheme = urllib.parse.urlparse(url).scheme.lower()
+if scheme == "http":
+    print("Refusing plain HTTP URL; use HTTPS or a local file")
+    sys.exit(1)
+
 try:
-    if url.startswith("http://") or url.startswith("https://"):
+    if scheme == "https":
         with urllib.request.urlopen(url) as response:
             data = response.read()
             contents = data.decode('utf-8')
