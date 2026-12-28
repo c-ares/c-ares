@@ -54,6 +54,23 @@ TEST_F(LibraryTest, ParseSoaReplyOK) {
   ares_free_data(soa);
 }
 
+TEST_F(LibraryTest, ParseSoaReplyInvalidHostname)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_SOA))
+    .add_answer(new DNSSoaRR("example.com", 100, "bad name.example.com",
+                             "fred.example.com", 1, 2, 3, 4, 5));
+  std::vector<byte>      data = pkt.data();
+
+  struct ares_soa_reply *soa = nullptr;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(nullptr, soa);
+}
+
 TEST_F(LibraryTest, ParseSoaReplyErrors) {
   DNSPacket pkt;
   pkt.set_qid(0x1234).set_response().set_aa()

@@ -69,6 +69,14 @@ int ares_parse_soa_reply(const unsigned char *abuf, int alen_int,
       continue;
     }
 
+    /* CVE-2021-3672: the primary name server is a hostname, so reject
+     * characters that are not valid in one.  hostmaster (RNAME) is a mailbox
+     * encoded as a domain name and is not restricted to hostname characters. */
+    if (!ares_is_hostname(ares_dns_rr_get_str(rr, ARES_RR_SOA_MNAME))) {
+      status = ARES_EBADRESP;
+      goto done;
+    }
+
     /* allocate result struct */
     soa = ares_malloc_data(ARES_DATATYPE_SOA_REPLY);
     if (soa == NULL) {
