@@ -532,7 +532,8 @@ ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
  *
  * Measured from the current position, which early data does not advance until
  * accepted, so a partial flight resumes at an offset within this run.  Uses
- * the buffer tag, which only UDP flushes use. */
+ * the buffer tag: TLS connections are TCP-only, so this never overlaps the UDP
+ * flush path's use of it. */
 static size_t ares_conn_earlydata_len(ares_buf_t *buf, size_t max)
 {
   size_t total = 0;
@@ -568,6 +569,25 @@ static size_t ares_conn_earlydata_len(ares_buf_t *buf, size_t max)
   return total;
 }
 
+/* Pointer to the queued data offset bytes past the current position of buf,
+ * or NULL if there is none.  Uses the buffer tag the same way, and rolls it
+ * back before returning, so the position is unchanged.  The pointer stays
+ * valid until buf is next modified. */
+static const unsigned char *ares_conn_tls_peek_at(ares_buf_t *buf,
+                                                  size_t      offset)
+{
+  const unsigned char *ptr   = NULL;
+  size_t               avail = 0;
+
+  ares_buf_tag(buf);
+  if (ares_buf_consume(buf, offset) == ARES_SUCCESS) {
+    ptr = ares_buf_peek(buf, &avail);
+  }
+  ares_buf_tag_rollback(buf);
+
+  return ptr;
+}
+
 ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
                                 size_t *written)
 {
@@ -576,13 +596,12 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
   size_t               accepted = 0;
   size_t               w;
   size_t               avail = 0;
-  const unsigned char *data  = ares_buf_peek(buf, &avail);
 
   /* len never exceeds what ares_conn_flush() found queued */
   *written = 0;
 
   if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
-    return ares_conn_write_raw(conn, data, len, written);
+    return ares_conn_write_raw(conn, ares_buf_peek(buf, &avail), len, written);
   }
 
   /* TLS 1.3 early data (0-RTT), when a resumed session allows it.  Bytes sent
@@ -597,8 +616,7 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
       size_t ew = ed_len - conn->tls_earlydata_sent;
 
       err = ares_tlsimp_earlydata_write(
-        conn->tls, ares_buf_peek_offset(buf, conn->tls_earlydata_sent, &avail),
-        &ew);
+        conn->tls, ares_conn_tls_peek_at(buf, conn->tls_earlydata_sent), &ew);
       if (err != ARES_CONN_ERR_SUCCESS) {
         return err;
       }
@@ -625,8 +643,7 @@ ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
   }
 
   w   = len - accepted;
-  err = ares_tlsimp_write(conn->tls,
-                          ares_buf_peek_offset(buf, accepted, &avail), &w);
+  err = ares_tlsimp_write(conn->tls, ares_conn_tls_peek_at(buf, accepted), &w);
   if (err != ARES_CONN_ERR_SUCCESS) {
     /* Report a delivered early-data prefix if only the remainder blocked */
     if (accepted > 0 && err == ARES_CONN_ERR_WOULDBLOCK) {
