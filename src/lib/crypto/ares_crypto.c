@@ -90,8 +90,10 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
 
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
 {
-  return ares_tls_verify_resolve_default(
-    conn->server->tls_verify, ares_strlen(conn->server->tls_hostname) > 0);
+  const ares_tls_config_t *cfg = &conn->server->tls;
+
+  return ares_tls_verify_resolve_default(cfg->verify,
+                                         ares_tls_auth_name(cfg) != NULL);
 }
 
 /* Format: verify;hostname@[ip]:port.  The authentication name (blank when
@@ -114,7 +116,7 @@ static char *ares_tls_session_key(ares_conn_t *conn)
   if (ares_buf_append_num_dec(buf, (size_t)ares_tls_effective_verify(conn),
                               0) != ARES_SUCCESS ||
       ares_buf_append_byte(buf, ';') != ARES_SUCCESS ||
-      ares_buf_append_str(buf, conn->server->tls_hostname) != ARES_SUCCESS ||
+      ares_buf_append_str(buf, conn->server->tls.hostname) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "@[") != ARES_SUCCESS ||
       ares_buf_append_str(buf, addr) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "]:") != ARES_SUCCESS ||

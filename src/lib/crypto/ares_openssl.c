@@ -662,6 +662,7 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   ares_tls_t   *state;
   BIO          *bio;
   SSL_SESSION  *sess;
+  const char   *auth_name;
 
   state = ares_malloc_zero(sizeof(*state));
   if (state == NULL) {
@@ -691,14 +692,16 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SNI and peer name verification.  Configuration only accepts LDH hostnames
    * (never IP literals, which RFC 6066 section 3 forbids as SNI), so only
    * allocation can fail here. */
-  if (ares_strlen(conn->server->tls_hostname) > 0) {
+  auth_name = ares_tls_auth_name(&conn->server->tls);
+  if (auth_name != NULL) {
     /* Match SAN dNSName entries only, never the CN (RFC 6125, RFC 8310), and
      * no partial wildcards such as "d*.example.com" (RFC 9525 section 6.3) */
     SSL_set_hostflags(state->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
                                     X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-    if (SSL_set_tlsext_host_name(state->ssl, conn->server->tls_hostname) != 1 ||
-        ares_ossl_set_peer_dnsname(state->ssl, conn->server->tls_hostname) !=
-          1) {
+    /* The SNI macro casts its argument to a non-const pointer, so it is given
+     * the (non-const) server field auth_name points to */
+    if (SSL_set_tlsext_host_name(state->ssl, conn->server->tls.hostname) != 1 ||
+        ares_ossl_set_peer_dnsname(state->ssl, auth_name) != 1) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
     }

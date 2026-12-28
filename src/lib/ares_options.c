@@ -73,7 +73,7 @@ static struct in_addr *ares_save_opt_servers(const ares_channel_t *channel,
     const ares_server_t *server = ares_slist_node_val(snode);
 
     /* Only plaintext IPv4 servers fit; see ares_get_servers() */
-    if (server->addr.family != AF_INET || server->use_tls) {
+    if (server->addr.family != AF_INET || server->tls.use_tls) {
       continue;
     }
 

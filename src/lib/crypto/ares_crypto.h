@@ -71,6 +71,19 @@ typedef enum {
   ARES_TLS_VERIFY_OPPORTUNISTIC = 2
 } ares_tls_verify_t;
 
+/*! DNS-over-TLS (RFC 7858) settings of a configured server.  Shared by the
+ *  parsed configuration (ares_sconfig_t) and the server (ares_server_t); they
+ *  are part of the server's identity, see ares_tls_config_match(). */
+typedef struct {
+  /*! Server speaks TLS (over TCP) */
+  ares_bool_t       use_tls;
+  /*! Configured certificate verification mode */
+  ares_tls_verify_t verify;
+  /*! Authentication name for SNI and certificate verification; blank for
+   *  none.  Read it through ares_tls_auth_name(). */
+  char              hostname[256];
+} ares_tls_config_t;
+
 struct ares_crypto_ctx;
 typedef struct ares_crypto_ctx ares_crypto_ctx_t;
 

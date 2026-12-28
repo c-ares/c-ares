@@ -282,7 +282,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
   if (ares_streq("dns+tls", ares_uri_get_scheme(uri))) {
 #ifdef CARES_USE_CRYPTO
-    sconfig->use_tls = ARES_TRUE;
+    sconfig->tls.use_tls = ARES_TRUE;
 #else
     /* Fail configuration up front rather than every connection attempt */
     status = ARES_ENOTIMP;
@@ -313,7 +313,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   port              = ares_uri_get_query_key(uri, "tcpport");
   if (port != NULL) {
     /* Meaningless for DoT, which only uses TCP on the authority port */
-    if (sconfig->use_tls) {
+    if (sconfig->tls.use_tls) {
       status = ARES_EBADSTR;
       goto done;
     }
@@ -323,7 +323,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     }
   }
 
-  if (sconfig->use_tls) {
+  if (sconfig->tls.use_tls) {
     const char *hostname = ares_uri_get_query_key(uri, "hostname");
     const char *verify   = ares_uri_get_query_key(uri, "verify");
 
@@ -338,24 +338,24 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       size_t           num_labels = 0;
 
       ip.family = AF_UNSPEC;
-      if (len == 0 || len >= sizeof(sconfig->tls_hostname)) {
+      if (len == 0 || len >= sizeof(sconfig->tls.hostname)) {
         status = ARES_EBADSTR;
         goto done;
       }
-      ares_strcpy(sconfig->tls_hostname, hostname,
-                  sizeof(sconfig->tls_hostname));
+      ares_strcpy(sconfig->tls.hostname, hostname,
+                  sizeof(sconfig->tls.hostname));
 
       /* Use a fully-qualified name without its trailing dot, as SNI (RFC 6066
        * section 3) and certificate dNSName entries carry none.  Only one dot
        * is stripped; another is an empty label, rejected below. */
-      ares_str_casestrip_suffix(sconfig->tls_hostname, ".");
+      ares_str_casestrip_suffix(sconfig->tls.hostname, ".");
 
       /* The authentication domain name (RFC 7858, RFC 8310 section 8) must be
        * an LDH hostname (RFC 1123 section 2.1, RFC 952) of at least two
        * labels, as OpenSSL 4's SSL_set1_dnsname() requires, so every backend
        * behaves the same.  The case is kept: verification ignores it. */
       status =
-        ares_dns_name_validate_ldh_hostname(sconfig->tls_hostname, &num_labels);
+        ares_dns_name_validate_ldh_hostname(sconfig->tls.hostname, &num_labels);
       if (status == ARES_ENOMEM) {
         goto done; /* LCOV_EXCL_LINE: OutOfMemory */
       }
@@ -366,7 +366,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
       /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and only
        * dNSName SANs are matched, so strict verification could never pass */
-      if (ares_dns_pton(sconfig->tls_hostname, &ip, &addrlen) != NULL) {
+      if (ares_dns_pton(sconfig->tls.hostname, &ip, &addrlen) != NULL) {
         status = ARES_EBADSTR;
         goto done;
       }
@@ -374,11 +374,11 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
     if (verify != NULL) {
       if (ares_strcaseeq(verify, "strict")) {
-        sconfig->tls_verify = ARES_TLS_VERIFY_STRICT;
+        sconfig->tls.verify = ARES_TLS_VERIFY_STRICT;
       } else if (ares_strcaseeq(verify, "opportunistic")) {
-        sconfig->tls_verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
+        sconfig->tls.verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
       } else if (ares_strcaseeq(verify, "default")) {
-        sconfig->tls_verify = ARES_TLS_VERIFY_DEFAULT;
+        sconfig->tls.verify = ARES_TLS_VERIFY_DEFAULT;
       } else {
         status = ARES_EBADSTR;
         goto done;
@@ -387,16 +387,16 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
     /* verify=opportunistic with a hostname is contradictory: the name would
      * never be checked */
-    if (sconfig->tls_verify == ARES_TLS_VERIFY_OPPORTUNISTIC &&
-        ares_strlen(sconfig->tls_hostname) > 0) {
+    if (sconfig->tls.verify == ARES_TLS_VERIFY_OPPORTUNISTIC &&
+        ares_tls_auth_name(&sconfig->tls) != NULL) {
       status = ARES_EBADSTR;
       goto done;
     }
 
     /* Strict needs an authentication name (RFC 8310 sections 6.6 and 8.1),
      * or it would silently be chain-only */
-    if (sconfig->tls_verify == ARES_TLS_VERIFY_STRICT &&
-        ares_strlen(sconfig->tls_hostname) == 0) {
+    if (sconfig->tls.verify == ARES_TLS_VERIFY_STRICT &&
+        ares_tls_auth_name(&sconfig->tls) == NULL) {
       status = ARES_EBADSTR;
       goto done;
     }
@@ -758,52 +758,16 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
 
   /* A DoT server never inherits the channel's plaintext ports
    * (ARES_OPT_TCP_PORT/ARES_OPT_UDP_PORT) */
-  if (port == 0 && !s->use_tls) {
+  if (port == 0 && !s->tls.use_tls) {
     port = is_tcp ? channel->tcp_port : channel->udp_port;
   }
 
   if (port == 0) {
     /* DNS-over-TLS standard port is 853 (RFC 7858) */
-    port = s->use_tls ? 853 : 53;
+    port = s->tls.use_tls ? 853 : 53;
   }
 
   return port;
-}
-
-/* TLS settings are part of a server's identity: the same ip:port with a
- * different authentication name or (effective) verification mode is a
- * different server. */
-static ares_bool_t
-  ares_tls_identity_match(ares_bool_t use_tls_a, ares_tls_verify_t verify_a,
-                          const char *hostname_a, ares_bool_t use_tls_b,
-                          ares_tls_verify_t verify_b, const char *hostname_b)
-{
-  if (use_tls_a != use_tls_b) {
-    return ARES_FALSE;
-  }
-  if (!use_tls_a) {
-    return ARES_TRUE;
-  }
-  if (ares_tls_verify_resolve_default(verify_a, ares_strlen(hostname_a) > 0) !=
-      ares_tls_verify_resolve_default(verify_b, ares_strlen(hostname_b) > 0)) {
-    return ARES_FALSE;
-  }
-  return ares_strcaseeq(hostname_a, hostname_b);
-}
-
-static ares_bool_t ares_server_tls_match(const ares_server_t  *server,
-                                         const ares_sconfig_t *s)
-{
-  return ares_tls_identity_match(server->use_tls, server->tls_verify,
-                                 server->tls_hostname, s->use_tls,
-                                 s->tls_verify, s->tls_hostname);
-}
-
-static ares_bool_t ares_sconfig_tls_match(const ares_sconfig_t *s1,
-                                          const ares_sconfig_t *s2)
-{
-  return ares_tls_identity_match(s1->use_tls, s1->tls_verify, s1->tls_hostname,
-                                 s2->use_tls, s2->tls_verify, s2->tls_hostname);
 }
 
 static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
@@ -831,7 +795,7 @@ static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
       continue;
     }
 
-    if (!ares_server_tls_match(server, s)) {
+    if (!ares_tls_config_match(&server->tls, &s->tls)) {
       continue;
     }
 
@@ -871,7 +835,7 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
       continue;
     }
 
-    if (!ares_sconfig_tls_match(server, p)) {
+    if (!ares_tls_config_match(&server->tls, &p->tls)) {
       continue;
     }
 
@@ -915,10 +879,7 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
   }
 
   /* Copy over DNS-over-TLS settings */
-  server->use_tls    = sconfig->use_tls;
-  server->tls_verify = sconfig->tls_verify;
-  ares_strcpy(server->tls_hostname, sconfig->tls_hostname,
-              sizeof(server->tls_hostname));
+  server->tls = sconfig->tls;
 
   server->connections = ares_llist_create(NULL);
   if (server->connections == NULL) {
@@ -967,7 +928,7 @@ static ares_bool_t ares_server_in_newconfig(const ares_server_t *server,
       continue;
     }
 
-    if (!ares_server_tls_match(server, s)) {
+    if (!ares_tls_config_match(&server->tls, &s->tls)) {
       continue;
     }
 
@@ -1270,7 +1231,7 @@ static ares_bool_t ares_server_use_uri(const ares_server_t *server)
   if (server->tcp_port != server->udp_port) {
     return ARES_TRUE;
   }
-  if (server->use_tls) {
+  if (server->tls.use_tls) {
     return ARES_TRUE;
   }
   return ARES_FALSE;
@@ -1288,7 +1249,7 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
     return ARES_ENOMEM;
   }
 
-  status = ares_uri_set_scheme(uri, server->use_tls ? "dns+tls" : "dns");
+  status = ares_uri_set_scheme(uri, server->tls.use_tls ? "dns+tls" : "dns");
   if (status != ARES_SUCCESS) {
     goto done;
   }
@@ -1322,17 +1283,19 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
     }
   }
 
-  if (server->use_tls) {
-    if (ares_strlen(server->tls_hostname)) {
-      status = ares_uri_set_query_key(uri, "hostname", server->tls_hostname);
+  if (server->tls.use_tls) {
+    const char *auth_name = ares_tls_auth_name(&server->tls);
+
+    if (auth_name != NULL) {
+      status = ares_uri_set_query_key(uri, "hostname", auth_name);
       if (status != ARES_SUCCESS) {
         goto done;
       }
     }
-    if (server->tls_verify != ARES_TLS_VERIFY_DEFAULT) {
+    if (server->tls.verify != ARES_TLS_VERIFY_DEFAULT) {
       status = ares_uri_set_query_key(
         uri, "verify",
-        server->tls_verify == ARES_TLS_VERIFY_STRICT ? "strict"
+        server->tls.verify == ARES_TLS_VERIFY_STRICT ? "strict"
                                                      : "opportunistic");
       if (status != ARES_SUCCESS) {
         goto done;
@@ -1434,7 +1397,7 @@ int ares_get_servers(const ares_channel_t   *channel,
 
     /* The legacy structures can't represent DNS-over-TLS: leave such servers
      * out rather than have a round trip downgrade them to plaintext */
-    if (server->use_tls) {
+    if (server->tls.use_tls) {
       continue;
     }
 
@@ -1498,7 +1461,7 @@ int ares_get_servers_ports(const ares_channel_t        *channel,
     const ares_server_t *server = ares_slist_node_val(node);
 
     /* DNS-over-TLS servers are left out; see ares_get_servers() */
-    if (server->use_tls) {
+    if (server->tls.use_tls) {
       continue;
     }
 

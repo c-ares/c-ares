@@ -648,7 +648,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   }
 
   /* is_tcp is always set for a TLS server: ares_send_query_int() forces TCP */
-  if (server->use_tls) {
+  if (server->tls.use_tls) {
     status = ares_conn_tls_create(conn);
     if (status != ARES_SUCCESS) {
       goto done;

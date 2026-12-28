@@ -54,6 +54,25 @@
 ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
                                                   ares_bool_t have_hostname);
 
+/*! The authentication name of a DoT server configuration.
+ *
+ *  \param[in] cfg Server TLS configuration
+ *  \return the name, or NULL when none is configured
+ */
+const char *ares_tls_auth_name(const ares_tls_config_t *cfg);
+
+/*! Whether two server TLS configurations are the same server identity: the
+ *  same ip:port with a different authentication name (compared
+ *  case-insensitively) or effective verification mode is a different
+ *  server.  Two non-TLS configurations always match.
+ *
+ *  \param[in] a First configuration
+ *  \param[in] b Second configuration
+ *  \return ARES_TRUE if they match, ARES_FALSE otherwise
+ */
+ares_bool_t ares_tls_config_match(const ares_tls_config_t *a,
+                                  const ares_tls_config_t *b);
+
 /*! Create the TLS session of a new connection to a dns+tls:// server and
  *  mark the connection as TLS.
  *

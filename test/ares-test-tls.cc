@@ -445,10 +445,10 @@ public:
     server_.addr.addr.addr4.s_addr = htonl(0x7f000001); /* 127.0.0.1 */
     server_.udp_port               = 853;
     server_.tcp_port               = 853;
-    server_.use_tls                = ARES_TRUE;
+    server_.tls.use_tls            = ARES_TRUE;
     /* No authentication name is configured here, so strict is chain-only
      * verification against the injected CA (the cert's SAN is not checked). */
-    server_.tls_verify = ARES_TLS_VERIFY_STRICT;
+    server_.tls.verify = ARES_TLS_VERIFY_STRICT;
 
     memset(&conn_, 0, sizeof(conn_));
     conn_.server = &server_;
@@ -871,7 +871,7 @@ TEST_F(LibraryTest, CryptoTLSConnectProtocolError)
 {
   TLSHarness h;
   ASSERT_TRUE(h.Init(true));
-  h.server_.tls_verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  h.server_.tls.verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
   ASSERT_TRUE(h.Reconnect(false));
 
   static const char notls[] = "SSH-2.0-not-a-tls-server\r\n";
@@ -1112,10 +1112,10 @@ TEST_F(LibraryTest, CryptoTLSSessionResumption)
   ASSERT_TRUE(h.Init(true));
   ASSERT_TRUE(h.PrimeSession());
 
-  ASSERT_EQ(ARES_TLS_VERIFY_STRICT, h.server_.tls_verify);
-  h.server_.tls_verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  ASSERT_EQ(ARES_TLS_VERIFY_STRICT, h.server_.tls.verify);
+  h.server_.tls.verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
   EXPECT_EQ(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
-  h.server_.tls_verify = ARES_TLS_VERIFY_STRICT;
+  h.server_.tls.verify = ARES_TLS_VERIFY_STRICT;
 
   /* A second connection to the same server consumes the cached session
    * (single-use, per TLSv1.3 guidance) and resumes */

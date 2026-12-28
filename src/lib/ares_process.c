@@ -1846,7 +1846,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   }
 
   /* DNS-over-TLS servers only speak TLS over TCP */
-  if (server->use_tls) {
+  if (server->tls.use_tls) {
     query->using_tcp = ARES_TRUE;
   }
 

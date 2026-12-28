@@ -734,10 +734,7 @@ typedef struct {
   char              ll_iface[64];
   unsigned int      ll_scope;
 
-  /* DNS-over-TLS settings, see the ares_server_t equivalents */
-  ares_bool_t       use_tls;
-  ares_tls_verify_t tls_verify;
-  char              tls_hostname[256];
+  ares_tls_config_t tls; /* DNS-over-TLS settings */
 } ares_sconfig_t;
 
 /*! Append a copy of a server configuration entry to a list.  Entries that

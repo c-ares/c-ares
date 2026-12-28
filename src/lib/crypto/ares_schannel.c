@@ -76,8 +76,7 @@ struct ares_tls {
   ares_tls_state_t          state;
   ares_tls_stateflag_t      flags;
   ares_conn_err_t           last_io_error;
-  ares_tls_verify_t         verify;      /* Resolved verification mode */
-  char                     *target_name; /* SNI / verification name, or NULL */
+  ares_tls_verify_t         verify; /* Resolved verification mode */
 
   SecPkgContext_StreamSizes sizes;
 
@@ -280,6 +279,16 @@ static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
   }
   memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
   tls->enc_in_len = extra;
+}
+
+/* The SNI / verification name for InitializeSecurityContextA(), or NULL.
+ * Borrowed from the server, which outlives its connections; the name is
+ * part of the server's identity, so it never changes under a live
+ * connection. */
+static SEC_CHAR *schan_target_name(const ares_tls_t *tls)
+{
+  /* Cast off const: the API takes a non-const name it does not modify */
+  return (SEC_CHAR *)((size_t)ares_tls_auth_name(&tls->conn->server->tls));
 }
 
 static ares_conn_err_t schan_map_error(ares_tls_t *tls, SECURITY_STATUS ss)
@@ -575,10 +584,11 @@ done:
 static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
 {
   SECURITY_STATUS  ss;
-  PCCERT_CONTEXT   cert   = NULL;
-  HCERTCHAINENGINE engine = NULL;
-  LPWSTR           wname  = NULL;
-  ares_conn_err_t  rv     = ARES_CONN_ERR_SECURITY;
+  PCCERT_CONTEXT   cert      = NULL;
+  HCERTCHAINENGINE engine    = NULL;
+  LPWSTR           wname     = NULL;
+  ares_conn_err_t  rv        = ARES_CONN_ERR_SECURITY;
+  const char      *auth_name = ares_tls_auth_name(&tls->conn->server->tls);
 
   ss =
     QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
@@ -586,13 +596,13 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
     return ARES_CONN_ERR_SECURITY;
   }
 
-  if (tls->target_name != NULL) {
+  if (auth_name != NULL) {
     /* CP_UTF8, not the locale-dependent CP_ACP (the name is LDH anyway) */
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, tls->target_name, -1, NULL, 0);
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, auth_name, -1, NULL, 0);
     if (wlen > 0) {
       wname = ares_malloc_zero_array((size_t)wlen, sizeof(WCHAR));
       if (wname != NULL) {
-        MultiByteToWideChar(CP_UTF8, 0, tls->target_name, -1, wname, wlen);
+        MultiByteToWideChar(CP_UTF8, 0, auth_name, -1, wname, wlen);
       }
     }
     if (wname == NULL) {
@@ -687,8 +697,8 @@ static void schan_send_alert(ares_tls_t *tls, DWORD alert_number)
 
   /* One ISC call turns the queued alert into an outbound handshake token. */
   InitializeSecurityContextA(&tls->ctx->cred, &tls->ctxt,
-                             (SEC_CHAR *)tls->target_name, ARES_SCHAN_ISC_FLAGS,
-                             0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
+                             schan_target_name(tls), ARES_SCHAN_ISC_FLAGS, 0, 0,
+                             NULL, 0, NULL, &outdesc, &ret_flags, NULL);
 
   (void)schan_queue_output(tls, &outbuf[0]);
   if (outbuf[1].BufferType == SECBUFFER_ALERT) {
@@ -841,8 +851,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     outdesc.pBuffers     = outbuf;
 
     ss = InitializeSecurityContextA(
-      &tls->ctx->cred, initial ? NULL : &tls->ctxt,
-      (SEC_CHAR *)tls->target_name,
+      &tls->ctx->cred, initial ? NULL : &tls->ctxt, schan_target_name(tls),
       ARES_SCHAN_ISC_FLAGS |
         (tls->use_supplied_creds ? ISC_REQ_USE_SUPPLIED_CREDS : 0),
       0, 0, initial ? NULL : &indesc, 0, initial ? &tls->ctxt : NULL, &outdesc,
@@ -946,14 +955,6 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   state->ctx   = crypto_ctx;
   state->state = ARES_TLS_STATE_INIT;
 
-  if (ares_strlen(conn->server->tls_hostname) > 0) {
-    state->target_name = ares_strdup(conn->server->tls_hostname);
-    if (state->target_name == NULL) {
-      ares_free(state);
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-  }
-
   state->verify = ares_tls_effective_verify(conn);
 
   *tls = state;
@@ -968,7 +969,6 @@ void ares_tlsimp_destroy(ares_tls_t *tls)
   if (tls->have_ctxt) {
     DeleteSecurityContext(&tls->ctxt);
   }
-  ares_free(tls->target_name);
   ares_free(tls->enc_in);
   ares_free(tls->enc_out);
   ares_free(tls->dec_in);
@@ -1289,8 +1289,8 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
   outdesc.pBuffers     = outbuf;
 
   (void)InitializeSecurityContextA(
-    &tls->ctx->cred, &tls->ctxt, (SEC_CHAR *)tls->target_name,
-    ARES_SCHAN_ISC_FLAGS, 0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
+    &tls->ctx->cred, &tls->ctxt, schan_target_name(tls), ARES_SCHAN_ISC_FLAGS,
+    0, 0, NULL, 0, NULL, &outdesc, &ret_flags, NULL);
 
   if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL &&
       schan_queue_output(tls, &outbuf[0])) {

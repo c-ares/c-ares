@@ -40,6 +40,29 @@ ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
   return verify;
 }
 
+const char *ares_tls_auth_name(const ares_tls_config_t *cfg)
+{
+  return cfg->hostname[0] != 0 ? cfg->hostname : NULL;
+}
+
+ares_bool_t ares_tls_config_match(const ares_tls_config_t *a,
+                                  const ares_tls_config_t *b)
+{
+  if (a->use_tls != b->use_tls) {
+    return ARES_FALSE;
+  }
+  if (!a->use_tls) {
+    return ARES_TRUE;
+  }
+  if (ares_tls_verify_resolve_default(a->verify,
+                                      ares_tls_auth_name(a) != NULL) !=
+      ares_tls_verify_resolve_default(b->verify,
+                                      ares_tls_auth_name(b) != NULL)) {
+    return ARES_FALSE;
+  }
+  return ares_strcaseeq(a->hostname, b->hostname);
+}
+
 ares_status_t ares_conn_tls_create(ares_conn_t *conn)
 {
   conn->flags |= ARES_CONN_FLAG_TLS;

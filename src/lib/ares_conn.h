@@ -178,12 +178,7 @@ struct ares_server {
   char                  ll_iface[64];    /* IPv6 Link Local Interface */
   unsigned int          ll_scope;        /* IPv6 Link Local Scope */
 
-  /* DNS-over-TLS (RFC 7858) configuration */
-  ares_bool_t           use_tls;           /* Server speaks TLS (over TCP) */
-  ares_tls_verify_t     tls_verify;        /* Certificate verification mode */
-  char                  tls_hostname[256]; /* Authentication name for SNI and
-                                            * certificate verification; blank
-                                            * for none */
+  ares_tls_config_t     tls; /* DNS-over-TLS (RFC 7858) configuration */
 
   size_t                consec_failures; /* Consecutive query failure count
                                           * can be hard errors or timeouts
