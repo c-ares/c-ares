@@ -87,17 +87,15 @@ struct ares_tls {
                                       * requested a client cert we don't have */
 
   /* Inbound ciphertext read from the socket, not yet consumed by Schannel.
-   * Valid bytes are [0, enc_in_len). */
+   * Valid bytes are [0, enc_in_len).  Not an ares_buf_t: DecryptMessage()
+   * decrypts in place and returns pointers into the buffer, which needs
+   * mutable access ares_buf does not expose. */
   unsigned char *enc_in;
   size_t         enc_in_len;
   size_t         enc_in_alloc;
 
-  /* Outbound ciphertext to write to the socket.  Valid bytes are
-   * [enc_out_off, enc_out_len); enc_out_off tracks partial socket writes. */
-  unsigned char *enc_out;
-  size_t         enc_out_len;
-  size_t         enc_out_off;
-  size_t         enc_out_alloc;
+  /* Outbound ciphertext not yet written to the socket */
+  ares_buf_t    *enc_out;
 
   /* Leading bytes of the current write buffer already encrypted into enc_out
    * but not yet reported written to the caller (a flush returned WOULDBLOCK).
@@ -112,66 +110,20 @@ struct ares_tls {
    * written. */
   ares_bool_t    close_notify_queued;
 
-  /* Decrypted plaintext ready to hand to the caller.  Valid bytes are
-   * [dec_in_off, dec_in_len). */
-  unsigned char *dec_in;
-  size_t         dec_in_len;
-  size_t         dec_in_off;
-  size_t         dec_in_alloc;
+  /* Decrypted plaintext ready to hand to the caller */
+  ares_buf_t    *dec_in;
 };
-
-/* ------------------------------------------------------------------------- *
- * Byte-buffer helpers
- *
- * Not ares_buf_t: DecryptMessage() decrypts in place and returns pointers into
- * the buffer, which needs mutable access ares_buf does not expose.
- * ------------------------------------------------------------------------- */
-
-static ares_bool_t schan_buf_append(unsigned char **buf, size_t *len,
-                                    size_t *alloc, const unsigned char *data,
-                                    size_t datalen)
-{
-  size_t need;
-
-  if (datalen == 0) {
-    return ARES_TRUE;
-  }
-  if (datalen > (size_t)-1 - *len) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-  need = *len + datalen;
-  if (need > *alloc) {
-    size_t         newalloc = (*alloc == 0) ? 4096 : *alloc;
-    unsigned char *newbuf;
-    while (newalloc < need) {
-      if (newalloc > ((size_t)-1) / 2) {
-        newalloc = need; /* can't double without overflow; use exact size */
-        break;
-      }
-      newalloc *= 2;
-    }
-    newbuf = ares_realloc(*buf, newalloc);
-    if (newbuf == NULL) {
-      return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-    *buf   = newbuf;
-    *alloc = newalloc;
-  }
-  memcpy(*buf + *len, data, datalen);
-  *len += datalen;
-  return ARES_TRUE;
-}
 
 /* Write as much pending outbound ciphertext to the socket as possible.
  * Returns SUCCESS when fully drained, WOULDBLOCK, or a transport error, which
  * moves the session to ARES_TLS_STATE_ERROR. */
 static ares_conn_err_t schan_flush(ares_tls_t *tls)
 {
-  while (tls->enc_out_off < tls->enc_out_len) {
-    size_t          wrote = 0;
-    ares_conn_err_t err =
-      ares_conn_write_raw(tls->conn, tls->enc_out + tls->enc_out_off,
-                          tls->enc_out_len - tls->enc_out_off, &wrote);
+  while (ares_buf_len(tls->enc_out) > 0) {
+    size_t               len   = 0;
+    size_t               wrote = 0;
+    const unsigned char *data  = ares_buf_peek(tls->enc_out, &len);
+    ares_conn_err_t err = ares_conn_write_raw(tls->conn, data, len, &wrote);
     if (err != ARES_CONN_ERR_SUCCESS) {
       /* WOULDBLOCK is normal flow control, not a failure to remember */
       if (err != ARES_CONN_ERR_WOULDBLOCK) {
@@ -186,10 +138,9 @@ static ares_conn_err_t schan_flush(ares_tls_t *tls)
       /* An application send function may report 0 bytes written */
       return ARES_CONN_ERR_WOULDBLOCK;
     }
-    tls->enc_out_off += wrote;
+    /* Never more than was offered */
+    (void)ares_buf_consume(tls->enc_out, wrote);
   }
-  tls->enc_out_len = 0;
-  tls->enc_out_off = 0;
   return ARES_CONN_ERR_SUCCESS;
 }
 
@@ -198,9 +149,23 @@ static ares_conn_err_t schan_flush(ares_tls_t *tls)
  * state), or a transport error, which moves the session to the error state. */
 static ares_conn_err_t schan_fill(ares_tls_t *tls)
 {
-  unsigned char   tmp[ARES_SCHAN_READ_CHUNK];
   size_t          got = 0;
-  ares_conn_err_t err = ares_conn_read_raw(tls->conn, tmp, sizeof(tmp), &got);
+  ares_conn_err_t err;
+
+  /* Read straight into enc_in, with room for a whole chunk.  enc_in only
+   * holds an incomplete record (at most ~16k) plus one chunk. */
+  if (tls->enc_in_alloc - tls->enc_in_len < ARES_SCHAN_READ_CHUNK) {
+    size_t         newalloc = tls->enc_in_len + ARES_SCHAN_READ_CHUNK;
+    unsigned char *newbuf   = ares_realloc(tls->enc_in, newalloc);
+    if (newbuf == NULL) {
+      return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    tls->enc_in       = newbuf;
+    tls->enc_in_alloc = newalloc;
+  }
+
+  err = ares_conn_read_raw(tls->conn, tls->enc_in + tls->enc_in_len,
+                           tls->enc_in_alloc - tls->enc_in_len, &got);
   if (err != ARES_CONN_ERR_SUCCESS) {
     if (err != ARES_CONN_ERR_WOULDBLOCK) {
       tls->last_io_error = err;
@@ -213,10 +178,7 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
   if (got == 0) {
     return ARES_CONN_ERR_WOULDBLOCK;
   }
-  if (!schan_buf_append(&tls->enc_in, &tls->enc_in_len, &tls->enc_in_alloc, tmp,
-                        got)) {
-    return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
+  tls->enc_in_len += got;
   return ARES_CONN_ERR_SUCCESS;
 }
 
@@ -261,8 +223,10 @@ static ares_bool_t schan_queue_output(ares_tls_t *tls, const SecBuffer *sb)
   if (sb->cbBuffer == 0 || sb->pvBuffer == NULL) {
     return ARES_TRUE;
   }
-  ok = schan_buf_append(&tls->enc_out, &tls->enc_out_len, &tls->enc_out_alloc,
-                        sb->pvBuffer, sb->cbBuffer);
+  ok = (ares_buf_append(tls->enc_out, sb->pvBuffer, (size_t)sb->cbBuffer) ==
+        ARES_SUCCESS)
+         ? ARES_TRUE
+         : ARES_FALSE;
   FreeContextBuffer(sb->pvBuffer);
   return ok;
 }
@@ -951,9 +915,15 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  state->conn  = conn;
-  state->ctx   = crypto_ctx;
-  state->state = ARES_TLS_STATE_INIT;
+  state->conn    = conn;
+  state->ctx     = crypto_ctx;
+  state->state   = ARES_TLS_STATE_INIT;
+  state->enc_out = ares_buf_create();
+  state->dec_in  = ares_buf_create();
+  if (state->enc_out == NULL || state->dec_in == NULL) {
+    ares_tlsimp_destroy(state); /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM;         /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
   state->verify = ares_tls_effective_verify(conn);
 
@@ -970,8 +940,8 @@ void ares_tlsimp_destroy(ares_tls_t *tls)
     DeleteSecurityContext(&tls->ctxt);
   }
   ares_free(tls->enc_in);
-  ares_free(tls->enc_out);
-  ares_free(tls->dec_in);
+  ares_buf_destroy(tls->enc_out);
+  ares_buf_destroy(tls->dec_in);
   ares_free(tls);
 }
 
@@ -1005,7 +975,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
   }
 
   /* Serve buffered plaintext first */
-  if (tls->dec_in_off >= tls->dec_in_len) {
+  if (ares_buf_len(tls->dec_in) == 0) {
     /* Need to decrypt more */
     for (;;) {
       SecBuffer       bufs[4];
@@ -1095,15 +1065,10 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
 
       /* Copy plaintext out before we disturb enc_in (SECBUFFER_DATA and
        * SECBUFFER_EXTRA both point inside enc_in). */
-      if (pdata != NULL && pdata->cbBuffer > 0) {
-        tls->dec_in_off = 0;
-        tls->dec_in_len = 0;
-        if (!schan_buf_append(&tls->dec_in, &tls->dec_in_len,
-                              &tls->dec_in_alloc,
-                              (const unsigned char *)pdata->pvBuffer,
-                              (size_t)pdata->cbBuffer)) {
-          return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-        }
+      if (pdata != NULL && pdata->cbBuffer > 0 &&
+          ares_buf_append(tls->dec_in, pdata->pvBuffer,
+                          (size_t)pdata->cbBuffer) != ARES_SUCCESS) {
+        return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       }
 
       if (pextra != NULL && pextra->cbBuffer > 0) {
@@ -1114,23 +1079,19 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
         tls->enc_in_len = 0;
       }
 
-      if (tls->dec_in_len > tls->dec_in_off) {
+      if (ares_buf_len(tls->dec_in) > 0) {
         break; /* have plaintext to return */
       }
       /* Zero-length app record (e.g. a lone ticket already consumed); loop */
     }
   }
 
-  want = tls->dec_in_len - tls->dec_in_off;
+  want = ares_buf_len(tls->dec_in);
   if (want > *buf_len) {
     want = *buf_len;
   }
-  memcpy(buf, tls->dec_in + tls->dec_in_off, want);
-  tls->dec_in_off += want;
-  if (tls->dec_in_off >= tls->dec_in_len) {
-    tls->dec_in_off = 0;
-    tls->dec_in_len = 0;
-  }
+  /* Can't fail: want is at most what is buffered */
+  (void)ares_buf_fetch_bytes(tls->dec_in, buf, want);
   *buf_len = want;
   return ARES_CONN_ERR_SUCCESS;
 }
@@ -1164,31 +1125,32 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 
   while (consumed < *buf_len) {
     size_t          chunk = *buf_len - consumed;
-    size_t          total;
-    unsigned char  *scratch;
+    size_t          avail;
+    unsigned char  *rec;
     SecBuffer       bufs[4];
     SecBufferDesc   desc;
     SECURITY_STATUS ss;
-    ares_bool_t     ok;
 
     if (chunk > tls->sizes.cbMaximumMessage) {
       chunk = tls->sizes.cbMaximumMessage;
     }
 
-    scratch = ares_malloc(tls->sizes.cbHeader + chunk + tls->sizes.cbTrailer);
-    if (scratch == NULL) {
+    /* Encrypt the record in place in enc_out's free space */
+    avail = (size_t)tls->sizes.cbHeader + chunk + (size_t)tls->sizes.cbTrailer;
+    rec   = ares_buf_append_start(tls->enc_out, &avail);
+    if (rec == NULL) {
       return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    memcpy(scratch + tls->sizes.cbHeader, buf + consumed, chunk);
+    memcpy(rec + tls->sizes.cbHeader, buf + consumed, chunk);
 
     bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
-    bufs[0].pvBuffer   = scratch;
+    bufs[0].pvBuffer   = rec;
     bufs[0].cbBuffer   = tls->sizes.cbHeader;
     bufs[1].BufferType = SECBUFFER_DATA;
-    bufs[1].pvBuffer   = scratch + tls->sizes.cbHeader;
+    bufs[1].pvBuffer   = rec + tls->sizes.cbHeader;
     bufs[1].cbBuffer   = (unsigned long)chunk;
     bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
-    bufs[2].pvBuffer   = scratch + tls->sizes.cbHeader + chunk;
+    bufs[2].pvBuffer   = rec + tls->sizes.cbHeader + chunk;
     bufs[2].cbBuffer   = tls->sizes.cbTrailer;
     bufs[3].BufferType = SECBUFFER_EMPTY;
     bufs[3].pvBuffer   = NULL;
@@ -1199,20 +1161,16 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 
     ss = EncryptMessage(&tls->ctxt, 0, &desc, 0);
     if (ss != SEC_E_OK) {
-      ares_free(scratch);
+      ares_buf_append_finish(tls->enc_out, 0);
       tls->state = ARES_TLS_STATE_ERROR;
       return schan_map_error(tls, ss);
     }
 
-    /* Header, data and trailer are contiguous in scratch */
-    total = (size_t)bufs[0].cbBuffer + (size_t)bufs[1].cbBuffer +
-            (size_t)bufs[2].cbBuffer;
-    ok = schan_buf_append(&tls->enc_out, &tls->enc_out_len, &tls->enc_out_alloc,
-                          scratch, total);
-    ares_free(scratch);
-    if (!ok) {
-      return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
+    /* Header, data and trailer are contiguous; the trailer may have come out
+     * shorter than reserved */
+    ares_buf_append_finish(tls->enc_out, (size_t)bufs[0].cbBuffer +
+                                           (size_t)bufs[1].cbBuffer +
+                                           (size_t)bufs[2].cbBuffer);
 
     /* This chunk's plaintext is now encrypted into enc_out.  Record it so a
      * WOULDBLOCK retry skips it instead of re-encrypting (which would put a
@@ -1258,7 +1216,7 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
    * completed before an alert can follow it, as the peer would otherwise
    * parse the alert as the rest of that record (RFC 8446 section 5.1), and
    * the close_notify is generated below. */
-  if (tls->enc_out_len > tls->enc_out_off) {
+  if (ares_buf_len(tls->enc_out) > 0) {
     ferr = schan_hs_flush(tls);
     if (ferr != ARES_CONN_ERR_SUCCESS) {
       return ferr;
@@ -1314,7 +1272,7 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
 
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)
 {
-  return (tls->dec_in_len > tls->dec_in_off || tls->enc_in_len > 0 ||
+  return (ares_buf_len(tls->dec_in) > 0 || tls->enc_in_len > 0 ||
           tls->in_post_handshake)
            ? ARES_TRUE
            : ARES_FALSE;
