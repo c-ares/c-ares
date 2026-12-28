@@ -367,9 +367,9 @@ public:
     tls_hs_mode_ = mode;
   }
 
-  // Corrupt (flip a byte of) the next application-data TLS record sent to the
-  // client, to test that a tampered record fails the connection cleanly rather
-  // than hanging or being misclassified as a transient error.
+  // Corrupt (flip a byte of) every application-data TLS record sent to the
+  // client from now on, to test that a tampered record fails the connection
+  // cleanly rather than hanging or being misclassified as a transient error.
   void SetTLSCorruptAppData()
   {
     tls_corrupt_app_ = true;
@@ -414,6 +414,12 @@ public:
   {
     return tls_resumed_handshakes_;
   }
+
+  // Count of requests that arrived entirely within TLS 1.3 early data.
+  size_t TLSEarlyDataQueries() const
+  {
+    return tls_early_queries_;
+  }
 #endif
 
 private:
@@ -427,9 +433,9 @@ private:
                           ares_socklen_t addrlen, int qid,
                           std::vector<byte> reply);
   // Append received TCP bytes to tcp_data_ and dispatch any complete
-  // length-prefixed frames.
-  void ProcessTCPFrames(ares_socket_t fd, struct sockaddr_storage *addr,
-                        ares_socklen_t addrlen, const byte *data, size_t len);
+  // length-prefixed frames.  Returns the number of frames dispatched.
+  size_t ProcessTCPFrames(ares_socket_t fd, struct sockaddr_storage *addr,
+                          ares_socklen_t addrlen, const byte *data, size_t len);
   // Close and forget a TCP (or TLS) connection fd.
   void CloseConn(ares_socket_t fd);
 #ifdef CARES_USE_CRYPTO
@@ -459,8 +465,34 @@ private:
   TlsHandshakeMode tls_hs_mode_            = kTlsHsNormal;
   int              tls_full_handshakes_    = 0;
   int              tls_resumed_handshakes_ = 0;
+  size_t           tls_early_queries_      = 0;
   bool             tls_corrupt_app_        = false;
 #endif
+};
+
+// Optional DNS-over-TLS setup for MockChannelOptsTest.  With a server
+// context, the mock servers terminate TLS with it (a mock DoT server) and the
+// channel is configured with dns+tls:// servers instead of plain ones.
+struct MockTLSConfig {
+  MockTLSConfig()
+  {
+  }
+#ifdef CARES_USE_CRYPTO
+  MockTLSConfig(std::shared_ptr<TlsServerCtx> c, bool t, const char *v,
+                const char *h)
+    : ctx(c), trust(t), verify(v), hostname(h)
+  {
+  }
+
+  // Server-side TLS; nullptr for plain DNS
+  std::shared_ptr<TlsServerCtx> ctx;
+#endif
+  // Inject the server's CA into the client trust store
+  bool        trust = true;
+  // URI verify= mode
+  const char *verify = "strict";
+  // URI hostname= (SNI / authentication name), none if nullptr
+  const char *hostname = nullptr;
 };
 
 // Test fixture that uses a mock DNS server.
@@ -468,7 +500,7 @@ class MockChannelOptsTest : public LibraryTest {
 public:
   MockChannelOptsTest(int count, int family, bool force_tcp,
                       bool honor_sysconfig, struct ares_options *givenopts,
-                      int optmask);
+                      int optmask, const MockTLSConfig &tls = MockTLSConfig());
   ~MockChannelOptsTest();
 
   // Process all pending work on ares-owned and mock-server-owned file
@@ -491,6 +523,14 @@ protected:
   // Convenience reference to first server.
   NiceMockServer        &server_;
   ares_channel_t        *channel_;
+#ifdef CARES_USE_CRYPTO
+  // Server-side TLS of the mock servers, if they are DoT servers
+  std::shared_ptr<TlsServerCtx> tls_ctx_;
+#endif
+
+private:
+  // Point the channel at the mock servers as dns+tls:// servers
+  void ConfigureDoTServers(int family, const MockTLSConfig &tls);
 };
 
 class MockChannelTest
@@ -526,10 +566,11 @@ class MockEventThreadOptsTest : public MockChannelOptsTest {
 public:
   MockEventThreadOptsTest(int count, ares_evsys_t evsys, int family,
                           bool force_tcp, struct ares_options *givenopts,
-                          int optmask)
+                          int                  optmask,
+                          const MockTLSConfig &tls = MockTLSConfig())
     : MockChannelOptsTest(count, family, force_tcp, false,
                           FillOptionsET(&evopts_, givenopts, evsys),
-                          optmask | ARES_OPT_EVENT_THREAD)
+                          optmask | ARES_OPT_EVENT_THREAD, tls)
   {
   }
 

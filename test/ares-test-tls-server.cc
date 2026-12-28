@@ -127,6 +127,18 @@ X509 *MkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer, long serial,
   return x;
 }
 
+/* Accept TLS 1.3 early data of up to max_early bytes (0: refuse it) */
+void ConfigureEarlyData(SSL_CTX *ctx, unsigned int max_early)
+{
+  SSL_CTX_set_max_early_data(ctx, max_early);
+  if (max_early > 0) {
+    /* Deterministic 0-RTT acceptance: the client treats sessions as
+     * single-use so nothing is replayed here, and the server's anti-replay
+     * would otherwise reject the first attempt */
+    SSL_CTX_set_options(ctx, SSL_OP_NO_ANTI_REPLAY);
+  }
+}
+
 class OpenSSLServerConn : public TlsServerConn {
 public:
   explicit OpenSSLServerConn(SSL_CTX *ctx)
@@ -137,6 +149,8 @@ public:
     if (ssl_ == NULL || rbio_ == NULL || wbio_ == NULL) {
       return;
     }
+    /* Read the early data phase when the context accepts early data */
+    early_ = SSL_get_max_early_data(ssl_) > 0;
     /* An empty memory BIO must report "retry" rather than EOF, otherwise
      * SSL would treat an exhausted inbound buffer as a closed connection. */
     BIO_set_mem_eof_return(rbio_, -1);
@@ -179,6 +193,28 @@ public:
     int err;
     *fatal = false;
     if (ssl_ == NULL) {
+      *fatal = true;
+      return false;
+    }
+    /* SSL_read_early_data() drives the handshake until the early data phase
+     * ends, which may be before the handshake completes */
+    while (early_) {
+      unsigned char buf[4096];
+      size_t        n = 0;
+
+      rv = SSL_read_early_data(ssl_, buf, sizeof(buf), &n);
+      if (rv == SSL_READ_EARLY_DATA_SUCCESS) {
+        early_data_.insert(early_data_.end(), buf, buf + n);
+        continue;
+      }
+      if (rv == SSL_READ_EARLY_DATA_FINISH) {
+        early_ = false;
+        break;
+      }
+      err = SSL_get_error(ssl_, rv);
+      if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        return false;
+      }
       *fatal = true;
       return false;
     }
@@ -249,11 +285,20 @@ public:
     return SSL_session_reused(ssl_) == 1;
   }
 
+  std::vector<unsigned char> TakeEarlyData() override
+  {
+    std::vector<unsigned char> out;
+    out.swap(early_data_);
+    return out;
+  }
+
 private:
-  SSL *ssl_         = nullptr;
-  BIO *rbio_        = nullptr;
-  BIO *wbio_        = nullptr;
-  bool established_ = false;
+  SSL                       *ssl_         = nullptr;
+  BIO                       *rbio_        = nullptr;
+  BIO                       *wbio_        = nullptr;
+  bool                       established_ = false;
+  bool                       early_       = false;
+  std::vector<unsigned char> early_data_;
 };
 
 class OpenSSLServerCtx : public TlsServerCtx {
@@ -268,14 +313,18 @@ public:
     if (!pki_.Init(kind)) {
       return false;
     }
-    ctx_ = SSL_CTX_new(TLS_server_method());
-    if (ctx_ == nullptr || SSL_CTX_use_certificate(ctx_, pki_.srv_cert) != 1 ||
-        SSL_CTX_use_PrivateKey(ctx_, pki_.srv_key) != 1) {
+    ctx_ = pki_.NewServerCtx();
+    if (ctx_ == nullptr) {
       return false;
     }
-    SSL_CTX_set_min_proto_version(ctx_, TLS1_2_VERSION);
     ca_pem_ = pki_.CaPEM();
     return !ca_pem_.empty();
+  }
+
+  bool SetEarlyData(unsigned int max_early) override
+  {
+    ConfigureEarlyData(ctx_, max_early);
+    return true;
   }
 
   std::unique_ptr<TlsServerConn> NewConn() override
@@ -331,6 +380,22 @@ std::string TlsTestPki::CaPEM() const
   }
   BIO_free(bio);
   return pem;
+}
+
+SSL_CTX *TlsTestPki::NewServerCtx(unsigned int max_early) const
+{
+  SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+  if (ctx == nullptr) {
+    return nullptr;
+  }
+  if (SSL_CTX_use_certificate(ctx, srv_cert) != 1 ||
+      SSL_CTX_use_PrivateKey(ctx, srv_key) != 1) {
+    SSL_CTX_free(ctx);
+    return nullptr;
+  }
+  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  ConfigureEarlyData(ctx, max_early);
+  return ctx;
 }
 
 std::unique_ptr<TlsServerCtx> TlsServerCtx::Create(TlsCertKind kind)

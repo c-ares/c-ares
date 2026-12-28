@@ -744,6 +744,17 @@ void MockServer::ProcessFD(ares_socket_t fd) {
         } else {
           tls_full_handshakes_++;
         }
+
+        /* Early data first, counting the requests it held completely */
+        std::vector<unsigned char> early = conn->TakeEarlyData();
+        if (!early.empty()) {
+          tls_early_queries_ +=
+            ProcessTCPFrames(fd, &addr, addrlen, early.data(), early.size());
+          /* A reply may have closed the connection */
+          if (tls_conns_.find(fd) == tls_conns_.end()) {
+            return;
+          }
+        }
       }
 
       /* Established: decrypt any application data (a query may already be
@@ -773,11 +784,13 @@ void MockServer::ProcessFD(ares_socket_t fd) {
 
 }
 
-void MockServer::ProcessTCPFrames(ares_socket_t            fd,
-                                  struct sockaddr_storage *addr,
-                                  ares_socklen_t addrlen, const byte *data,
-                                  size_t len)
+size_t MockServer::ProcessTCPFrames(ares_socket_t            fd,
+                                    struct sockaddr_storage *addr,
+                                    ares_socklen_t addrlen, const byte *data,
+                                    size_t len)
 {
+  size_t frames = 0;
+
   tcp_data_ = (unsigned char *)realloc(tcp_data_, tcp_data_len_ + len);
   memcpy(tcp_data_ + tcp_data_len_, data, len);
   tcp_data_len_ += len;
@@ -791,6 +804,7 @@ void MockServer::ProcessTCPFrames(ares_socket_t            fd,
     }
 
     ProcessPacket(fd, addr, addrlen, tcp_data_ + 2, (int)tcplen);
+    frames++;
 
     /* strip off processed data if connection not terminated */
     if (tcp_data_ != NULL) {
@@ -798,6 +812,7 @@ void MockServer::ProcessTCPFrames(ares_socket_t            fd,
       tcp_data_len_ -= 2 + tcplen;
     }
   }
+  return frames;
 }
 
 void MockServer::CloseConn(ares_socket_t fd)
@@ -981,14 +996,13 @@ MockChannelOptsTest::NiceMockServers MockChannelOptsTest::BuildServers(int count
   return servers;
 }
 
-MockChannelOptsTest::MockChannelOptsTest(int count,
-                                         int family,
-                                         bool force_tcp,
-                                         bool honor_sysconfig,
-                                         struct ares_options* givenopts,
-                                         int optmask)
+MockChannelOptsTest::MockChannelOptsTest(int count, int family, bool force_tcp,
+                                         bool                 honor_sysconfig,
+                                         struct ares_options *givenopts,
+                                         int optmask, const MockTLSConfig &tls)
   : servers_(BuildServers(count, family, mock_port)),
-    server_(*servers_[0].get()), channel_(nullptr) {
+    server_(*servers_[0].get()), channel_(nullptr)
+{
   // Set up channel options.
   const char *domains[3] = {"first.com", "second.org", "third.gov"};
   struct ares_options opts;
@@ -1048,6 +1062,13 @@ MockChannelOptsTest::MockChannelOptsTest(int count,
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel_, &opts, optmask));
   EXPECT_NE(nullptr, channel_);
 
+#ifdef CARES_USE_CRYPTO
+  if (tls.ctx != nullptr) {
+    ConfigureDoTServers(family, tls);
+    return;
+  }
+#endif
+
   // Set up servers after construction so we can set individual ports
   struct ares_addr_port_node* prev = nullptr;
   struct ares_addr_port_node* first = nullptr;
@@ -1082,6 +1103,41 @@ MockChannelOptsTest::MockChannelOptsTest(int count,
     std::cerr << GetNameServers(channel_);
     std::cerr << std::endl;
   }
+}
+
+void MockChannelOptsTest::ConfigureDoTServers(int                  family,
+                                              const MockTLSConfig &tls)
+{
+#if defined(CARES_USE_CRYPTO) && !defined(CARES_SYMBOL_HIDING)
+  std::stringstream csv;
+
+  tls_ctx_ = tls.ctx;
+  for (const auto &server : servers_) {
+    /* Must be set before the client connects */
+    server->SetTLSCtx(tls_ctx_);
+    if (csv.tellp() > 0) {
+      csv << ",";
+    }
+    csv << "dns+tls://" << (family == AF_INET ? "127.0.0.1" : "[::1]") << ":"
+        << server->tcpport() << "?verify=" << tls.verify;
+    if (tls.hostname != nullptr) {
+      csv << "&hostname=" << tls.hostname;
+    }
+  }
+
+  if (tls.trust) {
+    std::string ca = tls_ctx_->CaPEM();
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_tls_set_cadata(channel_->crypto_ctx,
+                                  (const unsigned char *)ca.data(), ca.size()));
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.str().c_str()));
+#else
+  /* Trusting the mock server's CA needs the library's internals */
+  (void)family;
+  (void)tls;
+  ADD_FAILURE() << "mock DoT servers need a build without symbol hiding";
+#endif
 }
 
 MockChannelOptsTest::~MockChannelOptsTest() {

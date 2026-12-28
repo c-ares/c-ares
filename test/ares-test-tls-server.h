@@ -37,6 +37,7 @@
 #  ifdef CARES_CRYPTO_OPENSSL
 #    include <openssl/evp.h>
 #    include <openssl/x509.h>
+#    include <openssl/ssl.h>
 #  endif
 
 namespace ares {
@@ -95,6 +96,13 @@ public:
   /* Whether this connection's handshake resumed a prior TLS session (rather
    * than performing a full handshake).  Only meaningful once established. */
   virtual bool WasResumed() = 0;
+
+  /* Remove and return the TLS 1.3 early data (0-RTT) plaintext the handshake
+   * accepted.  Backends without server-side early data never have any. */
+  virtual std::vector<unsigned char> TakeEarlyData()
+  {
+    return std::vector<unsigned char>();
+  }
 };
 
 class TlsServerCtx {
@@ -110,6 +118,17 @@ public:
    * injecting into the client's trust store via ares_tls_set_cadata() so
    * strict verification succeeds. */
   virtual std::string CaPEM() const = 0;
+
+  /* Accept TLS 1.3 early data (0-RTT) of up to max_early bytes on
+   * connections created from now on, advertised in the session tickets they
+   * issue; 0 makes later connections reject it (a session resumes, but its
+   * early data is refused).  Returns false if the backend has no server-side
+   * early data. */
+  virtual bool SetEarlyData(unsigned int max_early)
+  {
+    (void)max_early;
+    return false;
+  }
 
   /* Create a context backed by the compiled-in crypto backend, presenting a
    * certificate of the given kind.  Returns nullptr on failure, or if the
@@ -132,6 +151,11 @@ public:
 
   /* The CA certificate in PEM form, for ares_tls_set_cadata() */
   std::string CaPEM() const;
+
+  /* A TLS (1.2 or later) server context presenting the server certificate,
+   * accepting TLS 1.3 early data of up to max_early bytes (none if 0).
+   * Returns nullptr on failure; free with SSL_CTX_free(). */
+  SSL_CTX *NewServerCtx(unsigned int max_early = 0) const;
 
   EVP_PKEY *ca_key   = nullptr;
   X509     *ca_cert  = nullptr;

@@ -53,8 +53,6 @@ extern "C" {
 #  include <netinet/in.h>
 #  include <fcntl.h>
 #  include <unistd.h>
-#  include <thread>
-#  include <atomic>
 #  include <vector>
 #endif
 
@@ -100,7 +98,7 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_free_string(csv3);
 
   /* Bad verify mode is rejected */
-  EXPECT_NE(ARES_SUCCESS,
+  EXPECT_EQ(ARES_EBADSTR,
             ares_set_servers_csv(channel, "dns+tls://1.2.3.4?verify=bogus"));
 
   /* Fail closed on configurations that could never verify the intended
@@ -297,6 +295,78 @@ TEST_F(LibraryTest, TLSServerLegacyGettersOmitTLS)
 
   ares_destroy(channel);
 }
+
+/* A dns+tls:// server with no explicit port must default to 853 (RFC 7858) and
+ * never inherit the channel-wide ARES_OPT_TCP_PORT/ARES_OPT_UDP_PORT plaintext
+ * ports.  Inheriting only one would also desync udp/tcp so ares_get_servers_csv
+ * emits a ?tcpport= that re-parse rejects (broken round-trip). */
+TEST_F(LibraryTest, DoTPortDefaults853IgnoringChannelPortOpts)
+{
+  ares_channel_t     *channel = nullptr;
+  struct ares_options opts;
+  int                 optmask = 0;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.tcp_port  = 5353; /* deliberately non-853 */
+  optmask       |= ARES_OPT_TCP_PORT;
+  opts.udp_port  = 5354;
+  optmask       |= ARES_OPT_UDP_PORT;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+
+  ASSERT_EQ(
+    ARES_SUCCESS,
+    ares_set_servers_csv(
+      channel, "dns+tls://1.1.1.1?hostname=one.one.one.one&verify=strict"));
+
+  char *csv = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv);
+  std::string s(csv);
+  ares_free_string(csv);
+
+  EXPECT_EQ(std::string::npos, s.find("5353"));
+  EXPECT_EQ(std::string::npos, s.find("5354"));
+  EXPECT_EQ(std::string::npos, s.find("tcpport"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, s.c_str()));
+
+  ares_destroy(channel);
+}
+
+/* Opt-in live tests against real public DoT resolvers.  DISABLED_ so they
+ * never run (or flake) in CI -- they need outbound TCP/853 and the system
+ * trust store.  Run explicitly, e.g.:
+ *   arestest --gtest_also_run_disabled_tests --gtest_filter='*LiveDoT*'
+ */
+static void LiveDoTQuery(const char *csv)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv));
+
+  HostResult result;
+  ares_gethostbyname(channel, "example.com", AF_INET, HostCallback, &result);
+  ProcessWork(channel, NoExtraFDs, nullptr);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_) << "server: " << csv;
+  EXPECT_FALSE(result.host_.addrs_.empty());
+
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, DISABLED_LiveDoTCloudflareStrict)
+{
+  LiveDoTQuery("dns+tls://1.1.1.1?hostname=one.one.one.one&verify=strict");
+}
+
+TEST_F(LibraryTest, DISABLED_LiveDoTGoogleStrict)
+{
+  LiveDoTQuery("dns+tls://8.8.8.8?hostname=dns.google&verify=strict");
+}
+
+TEST_F(LibraryTest, DISABLED_LiveDoTQuad9Strict)
+{
+  LiveDoTQuery("dns+tls://9.9.9.9?hostname=dns.quad9.net&verify=strict");
+}
+
 #endif
 
 #if defined(CARES_USE_CRYPTO) && !defined(CARES_SYMBOL_HIDING)
@@ -462,33 +532,11 @@ public:
     conn_.tls = tls_;
 
     /* Plain OpenSSL server on the other end of the pair */
-    sctx_ = MakeServerCtx(max_early);
+    sctx_ = pki_.NewServerCtx(max_early);
     if (sctx_ == NULL) {
       return false;
     }
     return AttachServerSsl();
-  }
-
-  SSL_CTX *MakeServerCtx(unsigned int max_early)
-  {
-    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    if (ctx == NULL) {
-      return NULL;
-    }
-    if (SSL_CTX_use_certificate(ctx, pki_.srv_cert) != 1 ||
-        SSL_CTX_use_PrivateKey(ctx, pki_.srv_key) != 1) {
-      SSL_CTX_free(ctx);
-      return NULL;
-    }
-    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    if (max_early > 0) {
-      SSL_CTX_set_max_early_data(ctx, max_early);
-      /* Deterministic 0-RTT acceptance: the client treats sessions as
-       * single-use so replay isn't possible from this harness, and the
-       * server's anti-replay would otherwise reject the first attempt */
-      SSL_CTX_set_options(ctx, SSL_OP_NO_ANTI_REPLAY);
-    }
-    return ctx;
   }
 
   bool AttachServerSsl(void)
@@ -533,7 +581,7 @@ public:
 
     if (fresh_server_ctx) {
       SSL_CTX_free(sctx_);
-      sctx_ = MakeServerCtx(max_early);
+      sctx_ = pki_.NewServerCtx(max_early);
       if (sctx_ == NULL) {
         return false;
       }
@@ -1428,418 +1476,6 @@ TEST_F(LibraryTest, CryptoTLSReadPending)
   EXPECT_EQ(ARES_FALSE, ares_tlsimp_get_read_pending(h.tls_));
   rlen = sizeof(rbuf);
   EXPECT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_read(h.tls_, rbuf, &rlen));
-}
-
-/* Minimal threaded DoT server: accepts TLS connections on a loopback
- * listener and answers each TCP-framed A query with 1.2.3.4, echoing the
- * request id and question. */
-class DoTTestServer {
-public:
-  DoTTestServer() = default;
-
-  ~DoTTestServer()
-  {
-    Stop();
-    if (sctx_ != NULL) {
-      SSL_CTX_free(sctx_);
-    }
-  }
-
-  bool Start(X509 *cert, EVP_PKEY *key, unsigned int max_early = 0,
-             bool reject_early = false)
-  {
-    struct sockaddr_in sin;
-    socklen_t          slen = sizeof(sin);
-
-    want_early_   = (max_early > 0);
-    reject_early_ = reject_early;
-
-    sctx_ = SSL_CTX_new(TLS_server_method());
-    if (sctx_ == NULL) {
-      return false;
-    }
-    if (SSL_CTX_use_certificate(sctx_, cert) != 1 ||
-        SSL_CTX_use_PrivateKey(sctx_, key) != 1) {
-      return false;
-    }
-    SSL_CTX_set_min_proto_version(sctx_, TLS1_2_VERSION);
-    if (want_early_) {
-      SSL_CTX_set_max_early_data(sctx_, max_early);
-      /* Deterministic 0-RTT acceptance for the test (single-use client
-       * sessions mean no real replay here) */
-      SSL_CTX_set_options(sctx_, SSL_OP_NO_ANTI_REPLAY);
-    }
-
-    lfd_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd_ < 0) {
-      return false;
-    }
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family      = AF_INET;
-    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(lfd_, (struct sockaddr *)&sin, sizeof(sin)) != 0 ||
-        listen(lfd_, 2) != 0 ||
-        getsockname(lfd_, (struct sockaddr *)&sin, &slen) != 0) {
-      return false;
-    }
-    port_ = ntohs(sin.sin_port);
-
-    thr_ = std::thread(&DoTTestServer::Run, this);
-    return true;
-  }
-
-  void Stop()
-  {
-    if (lfd_ != -1) {
-      shutdown(lfd_, SHUT_RDWR);
-      close(lfd_);
-      lfd_ = -1;
-    }
-    if (thr_.joinable()) {
-      thr_.join();
-    }
-  }
-
-  unsigned short   port_ = 0;
-  std::atomic<int> queries_{ 0 };
-  std::atomic<int> accepts_{ 0 };
-  std::atomic<int> early_queries_{ 0 };
-
-private:
-  bool WriteFull(SSL *ssl, const unsigned char *buf, size_t len)
-  {
-    size_t off = 0;
-    while (off < len) {
-      size_t wb = 0;
-      if (SSL_write_ex(ssl, buf + off, len - off, &wb) != 1) {
-        return false;
-      }
-      off += wb;
-    }
-    return true;
-  }
-
-  bool AnswerQuery(SSL *ssl, const unsigned char *q, size_t qlen)
-  {
-    ares_dns_record_t  *req  = NULL;
-    ares_dns_record_t  *resp = NULL;
-    const char         *name = NULL;
-    ares_dns_rec_type_t qtype;
-    ares_dns_class_t    qclass;
-    ares_dns_rr_t      *rr   = NULL;
-    unsigned char      *abuf = NULL;
-    size_t              alen = 0;
-    unsigned char       frame[2];
-    bool                ok = false;
-    struct ares_addr    addr;
-
-    if (ares_dns_parse(q, qlen, 0, &req) != ARES_SUCCESS) {
-      return false;
-    }
-    if (ares_dns_record_query_get(req, 0, &name, &qtype, &qclass) !=
-          ARES_SUCCESS ||
-        ares_dns_record_create(&resp, ares_dns_record_get_id(req),
-                               ARES_FLAG_QR | ARES_FLAG_RA, ARES_OPCODE_QUERY,
-                               ARES_RCODE_NOERROR) != ARES_SUCCESS) {
-      goto done;
-    }
-    if (ares_dns_record_query_add(resp, name, qtype, qclass) != ARES_SUCCESS) {
-      goto done;
-    }
-
-    memset(&addr, 0, sizeof(addr));
-    addr.family            = AF_INET;
-    addr.addr.addr4.s_addr = htonl(0x01020304); /* 1.2.3.4 */
-    if (ares_dns_record_rr_add(&rr, resp, ARES_SECTION_ANSWER, name,
-                               ARES_REC_TYPE_A, ARES_CLASS_IN,
-                               60) != ARES_SUCCESS ||
-        ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr.addr.addr4) !=
-          ARES_SUCCESS) {
-      goto done;
-    }
-
-    if (ares_dns_write(resp, &abuf, &alen) != ARES_SUCCESS) {
-      goto done;
-    }
-
-    /* Count before writing: once the answer is on the wire the client can
-     * complete the query and read the counter before this thread runs again,
-     * so counting afterwards races the test's assertions. */
-    queries_++;
-    frame[0] = (unsigned char)((alen >> 8) & 0xFF);
-    frame[1] = (unsigned char)(alen & 0xFF);
-    ok       = WriteFull(ssl, frame, 2) && WriteFull(ssl, abuf, alen);
-
-done:
-    ares_free_string(abuf);
-    ares_dns_record_destroy(resp);
-    ares_dns_record_destroy(req);
-    return ok;
-  }
-
-  /* Handle one connection.  Reads the request stream (early data first when
-   * enabled, then post-handshake), extracts complete TCP-framed queries,
-   * answers each, and counts how many arrived entirely within the early-data
-   * region. */
-  void HandleConn(int cfd)
-  {
-    SSL *ssl = SSL_new(sctx_);
-    if (ssl == NULL || SSL_set_fd(ssl, cfd) != 1) {
-      if (ssl != NULL) {
-        SSL_free(ssl);
-      }
-      close(cfd);
-      return;
-    }
-
-    std::vector<unsigned char> buf;
-    size_t                     early_len = 0;
-
-    /* Reject 0-RTT on the resuming (second and later) connection: the session
-     * still resumes, but max_early_data == 0 refuses the early data so the
-     * client must re-send the query in the normal stream.  Exercises the
-     * ares_conn.c early-data reject reconciliation end-to-end. */
-    if (reject_early_ && want_early_ && accepts_.load() >= 2) {
-      SSL_set_max_early_data(ssl, 0);
-    }
-
-    if (want_early_) {
-      for (;;) {
-        unsigned char eb[512];
-        size_t        n  = 0;
-        int           rv = SSL_read_early_data(ssl, eb, sizeof(eb), &n);
-        if (rv == SSL_READ_EARLY_DATA_SUCCESS) {
-          buf.insert(buf.end(), eb, eb + n);
-          early_len += n;
-        } else if (rv == SSL_READ_EARLY_DATA_FINISH) {
-          break; /* handshake complete */
-        } else {
-          SSL_free(ssl);
-          close(cfd);
-          return;
-        }
-      }
-    } else if (SSL_accept(ssl) != 1) {
-      SSL_free(ssl);
-      close(cfd);
-      return;
-    }
-
-    /* Handshake complete: extract and answer framed messages, reading more
-     * as needed */
-    size_t consumed = 0;
-    bool   ok       = true;
-    for (;;) {
-      while (buf.size() - consumed >= 2) {
-        unsigned short mlen =
-          (unsigned short)((buf[consumed] << 8) | buf[consumed + 1]);
-        if (buf.size() - consumed < (size_t)(2 + mlen)) {
-          break;
-        }
-        /* Counted before answering for the same reason as queries_ */
-        if ((consumed + 2 + (size_t)mlen) <= early_len) {
-          early_queries_++;
-        }
-        if (!AnswerQuery(ssl, buf.data() + consumed + 2, mlen)) {
-          ok = false;
-          break;
-        }
-        consumed += 2 + (size_t)mlen;
-      }
-      if (!ok) {
-        break;
-      }
-
-      unsigned char rb[4096];
-      size_t        n = 0;
-      if (SSL_read_ex(ssl, rb, sizeof(rb), &n) != 1) {
-        break;
-      }
-      buf.insert(buf.end(), rb, rb + n);
-    }
-
-    SSL_shutdown(ssl);
-    SSL_free(ssl);
-    close(cfd);
-  }
-
-  void Run()
-  {
-    for (;;) {
-      int cfd = accept(lfd_, NULL, NULL);
-      if (cfd < 0) {
-        break;
-      }
-      accepts_++;
-      HandleConn(cfd);
-    }
-  }
-
-  bool        want_early_   = false;
-  bool        reject_early_ = false;
-  SSL_CTX    *sctx_         = nullptr;
-  int         lfd_          = -1;
-  std::thread thr_;
-};
-
-/* A real channel configured via dns+tls:// against DoTTestServer, trusting
- * the test CA, with strict verification of kMockDoTHostname */
-class CryptoDoTTest : public LibraryTest {
-public:
-  ~CryptoDoTTest() override
-  {
-    if (channel_ != nullptr) {
-      ares_destroy(channel_);
-    }
-    srv_.Stop();
-  }
-
-  void Start(unsigned int max_early, bool reject_early = false,
-             int flags = ARES_FLAG_EDNS)
-  {
-    struct ares_options opts;
-    char                csv[128];
-
-    ASSERT_TRUE(pki_.Init());
-    ASSERT_TRUE(
-      srv_.Start(pki_.srv_cert, pki_.srv_key, max_early, reject_early));
-
-    memset(&opts, 0, sizeof(opts));
-    opts.flags = flags;
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_init_options(&channel_, &opts, ARES_OPT_FLAGS));
-
-    std::string pem = pki_.CaPEM();
-    ASSERT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
-                              channel_->crypto_ctx,
-                              (const unsigned char *)pem.data(), pem.size()));
-
-    snprintf(csv, sizeof(csv),
-             "dns+tls://127.0.0.1:%u?hostname=%s&verify=strict",
-             (unsigned int)srv_.port_, kMockDoTHostname);
-    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv));
-  }
-
-  void Query(const char *name)
-  {
-    HostResult result;
-    ares_gethostbyname(channel_, name, AF_INET, HostCallback, &result);
-    ProcessWork(channel_, NoExtraFDs, nullptr);
-    EXPECT_TRUE(result.done_);
-    EXPECT_EQ(ARES_SUCCESS, result.status_);
-    ASSERT_EQ((size_t)1, result.host_.addrs_.size());
-    EXPECT_EQ("1.2.3.4", result.host_.addrs_[0]);
-  }
-
-  /* A caller-built NOTIFY (non-QUERY opcode, but with a question section so
-   * the server answers it) */
-  void SendNotify(SearchResult *result)
-  {
-    ares_dns_record_t *notify = nullptr;
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_dns_record_create(&notify, 0x1234, 0, ARES_OPCODE_NOTIFY,
-                                     ARES_RCODE_NOERROR));
-    ASSERT_EQ(ARES_SUCCESS,
-              ares_dns_record_query_add(notify, "notify.test", ARES_REC_TYPE_A,
-                                        ARES_CLASS_IN));
-    ares_send_dnsrec(channel_, notify, SearchCallbackDnsRec, result, nullptr);
-    ares_dns_record_destroy(notify);
-  }
-
-protected:
-  TlsTestPki      pki_;
-  DoTTestServer   srv_;
-  ares_channel_t *channel_ = nullptr;
-};
-
-/* Sequential queries reuse the idle connection (STAYOPEN keeps it open) */
-TEST_F(CryptoDoTTest, Query)
-{
-  Start(0, false, ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN);
-  Query("first.test");
-  Query("again.test");
-  EXPECT_EQ(2, srv_.queries_.load());
-  EXPECT_EQ(1, srv_.accepts_.load());
-}
-
-/* TLSv1.3 Early Data (0-RTT): the first query establishes and caches a
- * session; once that connection goes idle and closes, the next query opens a
- * fresh connection that resumes the session and sends the query in the 0-RTT
- * flight. */
-TEST_F(CryptoDoTTest, EarlyData)
-{
-  Start(16384);
-  Query("first.test");
-  EXPECT_EQ(0, srv_.early_queries_.load());
-  Query("second.test");
-
-  /* Two connections, the second carrying the query as early data, and no
-   * query lost or duplicated */
-  EXPECT_EQ(2, srv_.accepts_.load());
-  EXPECT_EQ(1, srv_.early_queries_.load());
-  EXPECT_EQ(2, srv_.queries_.load());
-}
-
-/* The server refuses 0-RTT on the resuming connection: the client must re-send
- * the query in the normal stream, neither dropping nor duplicating it */
-TEST_F(CryptoDoTTest, EarlyDataReject)
-{
-  Start(16384, true);
-  Query("first.test");
-  Query("second.test");
-  EXPECT_EQ(2, srv_.accepts_.load());
-  EXPECT_EQ(0, srv_.early_queries_.load());
-  EXPECT_EQ(2, srv_.queries_.load());
-}
-
-/* Only a standard QUERY is replay-safe as 0-RTT early data: a NOTIFY on the
- * resuming connection is held back to the normal post-handshake flight */
-TEST_F(CryptoDoTTest, EarlyDataQueryOpcodeOnly)
-{
-  Start(16384);
-  Query("first.test");
-
-  SearchResult result;
-  SendNotify(&result);
-  ProcessWork(channel_, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result.done_);
-
-  /* accepts_ == 2 shows the resumption happened */
-  EXPECT_EQ(2, srv_.accepts_.load());
-  EXPECT_EQ(0, srv_.early_queries_.load());
-}
-
-static void EarlyDataNoopPendingWrite(void *data)
-{
-  (void)data;
-}
-
-/* Several requests queued before the first flush of a resuming connection go
- * out together.  Only the leading run of QUERY messages may ride 0-RTT: a
- * NOTIFY queued behind a QUERY must be held back to the post-handshake flight
- * even though the QUERY in front of it is sent as early data. */
-TEST_F(CryptoDoTTest, EarlyDataBatchedQueryNotify)
-{
-  Start(16384);
-  Query("first.test");
-
-  /* Queue a QUERY and then a NOTIFY before anything is written */
-  ares_set_pending_write_cb(channel_, EarlyDataNoopPendingWrite, nullptr);
-
-  HostResult result2;
-  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
-  SearchResult result3;
-  SendNotify(&result3);
-
-  ares_process_pending_write(channel_);
-  ProcessWork(channel_, NoExtraFDs, nullptr);
-  EXPECT_TRUE(result2.done_);
-  EXPECT_EQ(ARES_SUCCESS, result2.status_);
-  EXPECT_TRUE(result3.done_);
-
-  EXPECT_EQ(2, srv_.accepts_.load());
-  EXPECT_EQ(1, srv_.early_queries_.load());
-  EXPECT_EQ(3, srv_.queries_.load());
 }
 
 /* Trust anchor search used where there is no native trust store (Linux, the
