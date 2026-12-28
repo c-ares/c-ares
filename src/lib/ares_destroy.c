@@ -42,13 +42,16 @@ void ares_destroy(ares_channel_t *channel)
   /* Destroying a channel from within one of its own callbacks is not
    * supported, see ares_destroy(3).  Every application callback runs inside a
    * deferred-callback region, which is entered and left with the channel lock
-   * held, so a non-zero depth seen under the lock means this thread is inside
-   * a library call on this channel: the library frames above us still use the
-   * channel, its queries and its connections, and with ARES_OPT_EVENT_THREAD
-   * we may be on the event thread, which the teardown below would have to
-   * join.  Ignore the call and leave the channel intact.  A call from another
-   * thread blocks on the lock until that region has unwound, sees zero, and
-   * proceeds as usual. */
+   * held.  The socket functions set with ares_set_socket_functions() are not
+   * callbacks in this sense and are not covered: they may run outside any
+   * region (see ares_deferred_cb_enter()), so a call from one of them is not
+   * guaranteed to be caught here.  A non-zero depth seen under the lock means
+   * this thread is inside a library call on this channel: the library frames
+   * above us still use the channel, its queries and its connections, and with
+   * ARES_OPT_EVENT_THREAD we may be on the event thread, which the teardown
+   * below would have to join.  Ignore the call and leave the channel intact.  A
+   * call from another thread blocks on the lock until that region has unwound,
+   * sees zero, and proceeds as usual. */
   if (channel->deferred_cb_depth > 0) {
     ares_channel_unlock(channel);
     return;

@@ -34,7 +34,7 @@ with \fIARES_EDESTRUCTION\fP by \fBares_destroy(3)\fP itself), the socket
 state callback (\fBARES_OPT_SOCK_STATE_CB\fP), the server state callback
 (\fBares_set_server_state_callback(3)\fP), the pending write callback
 (\fBares_set_pending_write_cb(3)\fP), the query enqueue callback
-(\fBares_set_query_enqueue_cb(3)\fP), the socket creation and configuration
+(\fBares_set_query_enqueue_cb(3)\fP), or the socket creation and configuration
 callbacks (\fBares_set_socket_callback(3)\fP,
 \fBares_set_socket_configure_callback(3)\fP).
 The library is still using the channel
@@ -48,7 +48,8 @@ affected.
 
 The socket functions set with \fBares_set_socket_functions(3)\fP or
 \fBares_set_socket_functions_ex(3)\fP must not call \fBares_destroy(3)\fP on
-their channel at all: such a call is not supported and is not ignored.
+their channel at all: such a call is not supported, and unlike a call from the
+callbacks above it is not guaranteed to be detected and ignored.
 
 There is no ability to make this function thread-safe.  Except after a call
 that was ignored as described above, no additional calls using this channel

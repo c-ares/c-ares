@@ -353,8 +353,8 @@ function on the same channel; for example they must not enqueue or cancel
 queries, process socket events, change the server configuration, or destroy
 the channel.  Doing so is not supported.  Unlike a call from the callbacks
 listed in \fBares_destroy(3)\fP, a call to \fBares_destroy(3)\fP from one of
-these functions is not ignored; destroy the channel only after the function
-has returned.  Work of that
+these functions is not guaranteed to be detected and ignored; destroy the
+channel only after the function has returned.  Work of that
 kind belongs in a query callback, the server state callback set by
 \fIares_set_server_state_callback(3)\fP, or the socket state callback
 (\fBARES_OPT_SOCK_STATE_CB\fP) described in \fIares_init_options(3)\fP.
