@@ -170,58 +170,39 @@ done:
 #    endif
 }
 
-/*! Split a ':' separated path list.  \return array of strings, or NULL if the
- *  list is empty or on allocation failure */
-static ares_array_t *ares_ossl_split_paths(const char *paths)
-{
-  ares_buf_t   *buf;
-  ares_array_t *arr = NULL;
-
-  if (ares_strlen(paths) == 0) {
-    return NULL;
-  }
-
-  buf = ares_buf_create_const((const unsigned char *)paths, ares_strlen(paths));
-  if (buf == NULL) {
-    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-  /* LCOV_EXCL_START: OutOfMemory */
-  if (ares_buf_split_str_array(buf, (const unsigned char *)":", 1,
-                               ARES_BUF_SPLIT_TRIM, 0, &arr) != ARES_SUCCESS) {
-    arr = NULL;
-  }
-  /* LCOV_EXCL_STOP */
-  ares_buf_destroy(buf);
-  return arr;
-}
-
 /*! Load trust anchors from the first bundle file in \p files that yields
  *  certificates, else from the first directory in \p dirs that does.  Both
  *  are ':' separated lists.  \return ARES_SUCCESS if anything was loaded,
- *  else ARES_ENOTFOUND */
+ *  ARES_ENOTFOUND if nothing was, or ARES_ENOMEM */
 static ares_status_t ares_ossl_load_ca_paths(X509_STORE   *store,
                                              OSSL_LIB_CTX *libctx,
                                              const char   *files,
                                              const char   *dirs)
 {
-  ares_array_t *arr;
+  ares_array_t *arr = NULL;
   size_t        i;
   ares_bool_t   loaded = ARES_FALSE;
+  ares_status_t status;
 
   /* Bundle files first: an empty, unhashed or differently-hashed directory
    * earlier in the search must never shadow a usable bundle */
-  arr = ares_ossl_split_paths(files);
+  status = ares_array_strsplit(files, ":", &arr);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
   for (i = 0; !loaded && i < ares_array_len(arr); i++) {
-    const char * const *path = ares_array_at_const(arr, i);
-    loaded                   = ares_ossl_load_cafile(store, libctx, *path);
+    loaded = ares_ossl_load_cafile(store, libctx, ares_array_at_str(arr, i));
   }
   ares_array_destroy(arr);
+  arr = NULL;
 
   /* A directory only counts once it actually yielded certificates */
-  arr = ares_ossl_split_paths(dirs);
+  status = ares_array_strsplit(dirs, ":", &arr);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
   for (i = 0; !loaded && i < ares_array_len(arr); i++) {
-    const char * const *path = ares_array_at_const(arr, i);
-    if (ares_ossl_load_cadir(store, libctx, *path) > 0) {
+    if (ares_ossl_load_cadir(store, libctx, ares_array_at_str(arr, i)) > 0) {
       loaded = ARES_TRUE;
     }
   }
