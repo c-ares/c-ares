@@ -308,7 +308,8 @@ TEST_P(MockTCPChannelTestAI, YXDomainResponse) {
 TEST_P(MockTCPChannelTestAI, NotAuthResponse) {
   DNSPacket rsp;
   rsp.set_response().set_aa()
-    .add_question(new DNSQuestion("www.google.com", T_A));
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}));
   rsp.set_rcode(NOTAUTH);
   ON_CALL(server_, OnRequest("www.google.com", T_A))
     .WillByDefault(SetReply(&server_, &rsp));
