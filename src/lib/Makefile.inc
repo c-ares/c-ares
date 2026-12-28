@@ -109,6 +109,7 @@ HHEADERS = ares_android.h			\
   ares_private.h			\
   ares_setup.h				\
   ares_socket.h				\
+  crypto/ares_conn_tls.h		\
   crypto/ares_crypto.h			\
   dsa/ares_htable.h			\
   dsa/ares_slist.h			\

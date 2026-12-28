@@ -25,7 +25,6 @@
  */
 
 #include "ares_private.h"
-#include "ares_crypto.h"
 
 struct ares_crypto_ctx {
   /*! Implementation-specific ctx for system initialization */
@@ -70,6 +69,11 @@ void ares_crypto_ctx_destroy(ares_crypto_ctx_t *ctx)
   ares_htable_strvp_destroy(ctx->sess_fwd);
   ares_cryptoimp_ctx_destroy(ctx->imp_ctx);
   ares_free(ctx);
+}
+
+ares_bool_t ares_crypto_ctx_in_use(const ares_crypto_ctx_t *ctx)
+{
+  return ctx->imp_ctx != NULL ? ARES_TRUE : ARES_FALSE;
 }
 
 void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)

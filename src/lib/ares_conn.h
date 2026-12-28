@@ -27,50 +27,13 @@
 #define __ARES_CONN_H
 
 #include "ares_socket.h"
+#include "crypto/ares_crypto.h"
 
 struct ares_conn;
 typedef struct ares_conn ares_conn_t;
 
-#include "crypto/ares_crypto.h"
-
 struct ares_server;
 typedef struct ares_server ares_server_t;
-
-/*! TLS certificate verification behavior for a DoT server */
-typedef enum {
-  /*! Strict when an authentication name is configured, opportunistic
-   *  otherwise (RFC 8310) */
-  ARES_TLS_VERIFY_DEFAULT = 0,
-  /*! Verify the certificate chain and the authentication name (which
-   *  configuration requires for strict); fail the connection otherwise */
-  ARES_TLS_VERIFY_STRICT = 1,
-  /*! Encrypt but perform no certificate verification */
-  ARES_TLS_VERIFY_OPPORTUNISTIC = 2
-} ares_tls_verify_t;
-
-/*! Return the configured verification mode, with ARES_TLS_VERIFY_DEFAULT
- *  replaced by the mode it stands for: strict when an authentication name is
- *  configured, opportunistic otherwise (RFC 8310 section 5).  Used for server
- *  identity and by ares_tls_effective_verify(), so the session cache and
- *  enforcement agree.
- *
- *  \param[in] verify        Configured verification mode
- *  \param[in] have_hostname Whether an authentication name is configured
- *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
- */
-ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
-                                                  ares_bool_t have_hostname);
-
-#ifdef CARES_USE_CRYPTO
-/*! Return a connection's effective verification mode: its server's
- *  configured mode passed through ares_tls_verify_resolve_default().  Only
- *  built with crypto support.
- *
- *  \param[in] conn  Connection to a dns+tls:// server
- *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
- */
-ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn);
-#endif
 
 typedef enum {
   /*! No flags */
@@ -299,68 +262,6 @@ ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
 ares_conn_err_t ares_conn_write_raw(ares_conn_t *conn, const void *data,
                                     size_t len, size_t *written);
 
-/*! Read from a TLS connection: drive the handshake as needed, then read
- *  decrypted application data.  Called by ares_conn_read() for connections
- *  with ARES_CONN_FLAG_TLS set.
- *
- *  \param[in]  conn       TLS connection to read from
- *  \param[out] data       Buffer to fill
- *  \param[in]  len        Size of \p data
- *  \param[out] read_bytes Number of bytes read
- *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
- *          (ARES_CONN_ERR_WOULDBLOCK if nothing is ready, including while the
- *          handshake is in progress)
- */
-ares_conn_err_t ares_conn_tls_read(ares_conn_t *conn, void *data, size_t len,
-                                   size_t *read_bytes);
-
-/*! Write to a TLS connection: send what may go as TLS 1.3 early data, drive
- *  the handshake as needed, then write the rest.  Called by ares_conn_write()
- *  for connections with ARES_CONN_FLAG_TLS set.
- *
- *  \param[in]  conn     TLS connection to write to
- *  \param[in]  buf      Buffer holding the data at its current position,
- *                       which is not changed.  Non-const: choosing what may
- *                       be sent as early data uses the buffer tag
- *  \param[in]  len      Number of bytes at the current position to write
- *  \param[out] written  Number of bytes written, including early data the
- *                       server accepted
- *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
- */
-ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
-                                    size_t len, size_t *written);
-
-/*! Whether a TLS connection needs a write event after a flush.  Decided from
- *  the TLS layer's state rather than from queued data alone, which would
- *  busy-spin a level-triggered event loop while TLS waits to read.
- *
- *  \param[in] conn TLS connection that was flushed
- *  \return ARES_TRUE if the write event should be armed, ARES_FALSE otherwise
- */
-ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn);
-
-/*! Whether the TLS backend holds buffered decrypted data or complete records
- *  that won't refire a socket read event; the read loop must keep reading
- *  while this is true.
- *
- *  \param[in] conn Connection to check
- *  \return ARES_TRUE if data is pending, ARES_FALSE otherwise (always for a
- *          non-TLS connection)
- */
-ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn);
-
-/*! Translate the socket events reported for a connection into the logical
- *  events the connection layer should process.  While an operation is
- *  blocked inside the TLS layer its want-flags redirect events (e.g. a
- *  logical write that needs a readable socket during a handshake).
- *
- *  \param[in] conn    Connection the events were reported for
- *  \param[in] events  Bitmask of ares_fd_eventflag_t reported for the socket
- *  \return Bitmask of ares_fd_eventflag_t to process; the input unchanged for
- *          a non-TLS connection, possibly ARES_FD_EVENT_NONE for a TLS one
- */
-unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
-                                           unsigned int       events);
 ares_conn_t *ares_conn_from_fd(const ares_channel_t *channel, ares_socket_t fd);
 
 /*! Queue the "stop watching this descriptor" notification for a connection

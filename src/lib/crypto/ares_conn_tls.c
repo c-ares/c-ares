@@ -26,8 +26,39 @@
 
 /* The connection layer's TLS handling: ares_conn.c hands TLS connections to
  * these.  Built with or without crypto support; without it the ares_tlsimp_*()
- * stubs are used, though no TLS connection can then be created. */
+ * stubs are used, though no TLS connection can then be created.  See
+ * ares_conn_tls.h for who checks ARES_CONN_FLAG_TLS. */
 #include "ares_private.h"
+
+ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
+                                                  ares_bool_t have_hostname)
+{
+  if (verify == ARES_TLS_VERIFY_DEFAULT) {
+    return have_hostname ? ARES_TLS_VERIFY_STRICT
+                         : ARES_TLS_VERIFY_OPPORTUNISTIC;
+  }
+  return verify;
+}
+
+ares_status_t ares_conn_tls_create(ares_conn_t *conn)
+{
+  conn->flags |= ARES_CONN_FLAG_TLS;
+  return ares_tls_create(&conn->tls, conn->server->channel->crypto_ctx, conn);
+}
+
+void ares_conn_tls_close(ares_conn_t *conn)
+{
+  /* The backends only shut down an established session */
+  if (ares_tlsimp_get_state(conn->tls) == ARES_TLS_STATE_ESTABLISHED) {
+    (void)ares_tlsimp_shutdown(conn->tls);
+  }
+}
+
+void ares_conn_tls_destroy(ares_conn_t *conn)
+{
+  ares_tlsimp_destroy(conn->tls);
+  conn->tls = NULL;
+}
 
 /*! Drive the TLS handshake as needed; ARES_CONN_ERR_SUCCESS means the
  *  session is established and application I/O may proceed */
@@ -53,9 +84,6 @@ ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn)
 {
   /* A TLS connection always has its session: ares_open_connection() fails
    * if it can't be created */
-  if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
-    return ARES_FALSE;
-  }
   return ares_tlsimp_get_read_pending(conn->tls);
 }
 
@@ -232,15 +260,20 @@ ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
   return ARES_FALSE;
 }
 
-unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
-                                           unsigned int       events)
+ares_status_t ares_conn_tls_flush_after_read(ares_conn_t *conn)
+{
+  if (ares_buf_len(conn->out_buf) == 0) {
+    return ARES_SUCCESS;
+  }
+  return ares_conn_flush(conn);
+}
+
+/* Remap the events of a TLS connection's socket through its want-flags */
+static unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
+                                                  unsigned int       events)
 {
   ares_tls_stateflag_t sf;
   unsigned int         out = ARES_FD_EVENT_NONE;
-
-  if (conn == NULL || !(conn->flags & ARES_CONN_FLAG_TLS)) {
-    return events;
-  }
 
   /* Want-flags redirect events while an operation is blocked inside TLS (e.g.
    * a write needing a readable socket during a handshake).  An empty
@@ -273,4 +306,25 @@ unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
   }
 
   return out;
+}
+
+unsigned int ares_conn_tls_interpret_fd_event(const ares_channel_t   *channel,
+                                              const ares_fd_events_t *event)
+{
+  const ares_conn_t *conn;
+
+  /* No descriptor lookup per event for a channel that never had a TLS
+   * session */
+  if (event->events == ARES_FD_EVENT_NONE ||
+      !ares_crypto_ctx_in_use(channel->crypto_ctx)) {
+    return event->events;
+  }
+
+  /* Events pass through as-is for a socket that isn't a TLS connection
+   * (including an unknown one or ARES_SOCKET_BAD) */
+  conn = ares_conn_from_fd(channel, event->fd);
+  if (conn == NULL || !(conn->flags & ARES_CONN_FLAG_TLS)) {
+    return event->events;
+  }
+  return ares_conn_tls_interpret_event(conn, event->events);
 }

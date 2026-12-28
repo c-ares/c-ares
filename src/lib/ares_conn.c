@@ -649,8 +649,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
 
   /* is_tcp is always set for a TLS server: ares_send_query_int() forces TCP */
   if (server->use_tls) {
-    conn->flags |= ARES_CONN_FLAG_TLS;
-    status       = ares_tls_create(&conn->tls, channel->crypto_ctx, conn);
+    status = ares_conn_tls_create(conn);
     if (status != ARES_SUCCESS) {
       goto done;
     }
@@ -789,7 +788,7 @@ done:
   if (status != ARES_SUCCESS) {
     ares_llist_node_claim(node);
     ares_llist_destroy(conn->queries_to_conn);
-    ares_tlsimp_destroy(conn->tls);
+    ares_conn_tls_destroy(conn);
     ares_socket_close(channel, conn->fd);
     ares_buf_destroy(conn->out_buf);
     ares_buf_destroy(conn->in_buf);

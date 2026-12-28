@@ -963,34 +963,34 @@ TEST_F(LibraryTest, CryptoTLSInterpretEvents)
   ev.fd     = h.conn_.fd;
   ev.events = ARES_FD_EVENT_READ;
   EXPECT_EQ((unsigned int)(ARES_FD_EVENT_READ | ARES_FD_EVENT_WRITE),
-            ares_process_interpret_event(h.channel_, &ev));
+            ares_conn_tls_interpret_fd_event(h.channel_, &ev));
 
   /* A writable fd while the handshake wants read maps to no events */
   ev.events = ARES_FD_EVENT_WRITE;
   EXPECT_EQ((unsigned int)ARES_FD_EVENT_NONE,
-            ares_process_interpret_event(h.channel_, &ev));
+            ares_conn_tls_interpret_fd_event(h.channel_, &ev));
 
   /* No events and a bad fd pass through untouched */
   ev.events = ARES_FD_EVENT_NONE;
   EXPECT_EQ((unsigned int)ARES_FD_EVENT_NONE,
-            ares_process_interpret_event(h.channel_, &ev));
+            ares_conn_tls_interpret_fd_event(h.channel_, &ev));
   ev.fd     = ARES_SOCKET_BAD;
   ev.events = ARES_FD_EVENT_WRITE;
   EXPECT_EQ((unsigned int)ARES_FD_EVENT_WRITE,
-            ares_process_interpret_event(h.channel_, &ev));
+            ares_conn_tls_interpret_fd_event(h.channel_, &ev));
 
   /* Unknown fd: no TLS connection involved, events apply as-is */
   ev.fd     = h.sv_[1];
   ev.events = ARES_FD_EVENT_WRITE;
   EXPECT_EQ((unsigned int)ARES_FD_EVENT_WRITE,
-            ares_process_interpret_event(h.channel_, &ev));
+            ares_conn_tls_interpret_fd_event(h.channel_, &ev));
 
   /* Non-TLS conn: same as-is contract */
   h.conn_.flags = ARES_CONN_FLAG_TCP;
   ev.fd         = h.conn_.fd;
   ev.events     = ARES_FD_EVENT_WRITE;
   EXPECT_EQ((unsigned int)ARES_FD_EVENT_WRITE,
-            ares_process_interpret_event(h.channel_, &ev));
+            ares_conn_tls_interpret_fd_event(h.channel_, &ev));
   h.conn_.flags = (ares_conn_flags_t)(ARES_CONN_FLAG_TCP | ARES_CONN_FLAG_TLS);
 
   /* Deregister before the channel is destroyed (ares_destroy() asserts the

@@ -770,16 +770,6 @@ static unsigned short ares_sconfig_get_port(const ares_channel_t *channel,
   return port;
 }
 
-ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
-                                                  ares_bool_t have_hostname)
-{
-  if (verify == ARES_TLS_VERIFY_DEFAULT) {
-    return have_hostname ? ARES_TLS_VERIFY_STRICT
-                         : ARES_TLS_VERIFY_OPPORTUNISTIC;
-  }
-  return verify;
-}
-
 /* TLS settings are part of a server's identity: the same ip:port with a
  * different authentication name or (effective) verification mode is a
  * different server. */

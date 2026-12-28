@@ -270,23 +270,6 @@ ares_bool_t ares_timedout(const ares_timeval_t *now,
            : ARES_FALSE;
 }
 
-unsigned int ares_process_interpret_event(const ares_channel_t   *channel,
-                                          const ares_fd_events_t *event)
-{
-#ifdef CARES_USE_CRYPTO
-  if (event->events == ARES_FD_EVENT_NONE) {
-    return ARES_FD_EVENT_NONE;
-  }
-  /* Events pass through as-is for a socket that isn't a TLS connection
-   * (including an unknown one or ARES_SOCKET_BAD) */
-  return ares_conn_tls_interpret_event(ares_conn_from_fd(channel, event->fd),
-                                       event->events);
-#else
-  (void)channel;
-  return event->events;
-#endif
-}
-
 ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
                                       const ares_fd_events_t *events,
                                       size_t nevents, unsigned int flags)
@@ -311,7 +294,8 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
     const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
 
     if (event->fd == ARES_SOCKET_BAD ||
-        !(ares_process_interpret_event(channel, event) & ARES_FD_EVENT_WRITE)) {
+        !(ares_conn_tls_interpret_fd_event(channel, event) &
+          ARES_FD_EVENT_WRITE)) {
       continue;
     }
     status = process_write(channel, event->fd);
@@ -327,7 +311,8 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
     const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
 
     if (event->fd == ARES_SOCKET_BAD ||
-        !(ares_process_interpret_event(channel, event) & ARES_FD_EVENT_READ)) {
+        !(ares_conn_tls_interpret_fd_event(channel, event) &
+          ARES_FD_EVENT_READ)) {
       continue;
     }
     status = process_read(channel, event->fd, &now);
@@ -639,7 +624,8 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     read_again = ARES_FALSE;
     if (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
         (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len ||
-         ares_conn_tls_read_pending(conn))) {
+         (conn->flags & ARES_CONN_FLAG_TLS &&
+          ares_conn_tls_read_pending(conn)))) {
       read_again = ARES_TRUE;
     }
 
@@ -1044,18 +1030,12 @@ static ares_status_t process_read(ares_channel_t       *channel,
     return ARES_SUCCESS;
   }
 
-  /* A read event can complete the TLS handshake, and nothing else would send
-   * a query queued behind it: the write event is not armed while the
-   * handshake waits to read (that would busy-spin).  A failed flush tears the
-   * connection down below, after read_answers(). */
-  if (!conn_error && (conn->flags & ARES_CONN_FLAG_TLS) &&
-      ares_buf_len(conn->out_buf) > 0) {
-    if (ares_conn_flush(conn) != ARES_SUCCESS) {
+  /* A failed flush tears the connection down below, after read_answers().
+   * Like the receive function above, the flush may tear it down itself. */
+  if (!conn_error && (conn->flags & ARES_CONN_FLAG_TLS)) {
+    if (ares_conn_tls_flush_after_read(conn) != ARES_SUCCESS) {
       conn_error = ARES_TRUE;
     }
-
-    /* The flush runs the send function, which may have torn the connection
-     * down just like the receive function above. */
     if (conn->flags & ARES_CONN_FLAG_DEAD) {
       return ARES_SUCCESS;
     }

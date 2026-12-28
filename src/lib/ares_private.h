@@ -61,7 +61,7 @@
 #include "util/ares_threads.h"
 #include "ares_socket.h"
 #include "ares_conn.h"
-#include "crypto/ares_crypto.h"
+#include "crypto/ares_conn_tls.h"
 #include "ares_str.h"
 #include "ares_punycode.h"
 #include "util/ares_uri.h"
@@ -816,18 +816,6 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
  *  \return ARES_TRUE if the request must be refused silently.
  */
 ares_bool_t ares_channel_refuses_silently(const ares_channel_t *channel);
-
-/*! Remap the events reported for a socket through the TLS want-state of the
- *  connection using it (see ares_conn_tls_interpret_event()), as of now.  A
- *  socket that is not a TLS connection -- or any socket in a build without
- *  crypto support -- gets its events back unchanged.
- *
- *  \param[in] channel  Initialized ares channel, lock held
- *  \param[in] event    Events reported for one file descriptor
- *  \return the ARES_FD_EVENT_* flags to process for the descriptor
- */
-unsigned int ares_process_interpret_event(const ares_channel_t   *channel,
-                                          const ares_fd_events_t *event);
 
 /*! Same as ares_process_fds() except does not take a channel lock.  Use this
  *  if a channel lock is already held.

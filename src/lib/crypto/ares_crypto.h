@@ -55,6 +55,22 @@ typedef enum {
   ARES_TLS_SF_WRITE = (ARES_TLS_SF_WRITE_WANTREAD | ARES_TLS_SF_WRITE_WANTWRITE)
 } ares_tls_stateflag_t;
 
+/* ares_conn.h includes this header before it declares the connection type,
+ * so connections are referred to by their struct tag here */
+struct ares_conn;
+
+/*! TLS certificate verification behavior for a DoT server */
+typedef enum {
+  /*! Strict when an authentication name is configured, opportunistic
+   *  otherwise (RFC 8310) */
+  ARES_TLS_VERIFY_DEFAULT = 0,
+  /*! Verify the certificate chain and the authentication name (which
+   *  configuration requires for strict); fail the connection otherwise */
+  ARES_TLS_VERIFY_STRICT = 1,
+  /*! Encrypt but perform no certificate verification */
+  ARES_TLS_VERIFY_OPPORTUNISTIC = 2
+} ares_tls_verify_t;
+
 struct ares_crypto_ctx;
 typedef struct ares_crypto_ctx ares_crypto_ctx_t;
 
@@ -84,6 +100,15 @@ void ares_crypto_ctx_destroy(ares_crypto_ctx_t *ctx);
  */
 void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx);
 
+/*! Whether a TLS session was ever created from this context.  The backend is
+ *  only initialized on first TLS use and then kept, so ARES_FALSE means no
+ *  TLS connection can exist (always the case without crypto support).
+ *
+ *  \param[in] ctx Channel crypto context
+ *  \return ARES_TRUE if the backend was initialized, ARES_FALSE otherwise
+ */
+ares_bool_t ares_crypto_ctx_in_use(const ares_crypto_ctx_t *ctx);
+
 struct ares_tls;
 typedef struct ares_tls ares_tls_t;
 
@@ -98,9 +123,18 @@ typedef struct ares_tls ares_tls_t;
  *          support, otherwise an ares_status_t error
  */
 ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
-                              ares_conn_t *conn);
+                              struct ares_conn *conn);
 
 #ifdef CARES_USE_CRYPTO
+
+/*! Return a connection's effective verification mode: its server's
+ *  configured mode passed through ares_tls_verify_resolve_default().  Only
+ *  built with crypto support.
+ *
+ *  \param[in] conn  Connection to a dns+tls:// server
+ *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
+ */
+ares_tls_verify_t ares_tls_effective_verify(const struct ares_conn *conn);
 
 /*! Add trusted CA certificate(s) in PEM form.  They supplement the system
  *  roots on every backend -- a server certificate is accepted if it chains to
@@ -129,7 +163,7 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
  *  \return ARES_SUCCESS or ARES_ENOMEM
  */
 ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
-                                      ares_conn_t *conn, void *sess);
+                                      struct ares_conn *conn, void *sess);
 
 /*! Remove a cached session, releasing the cache's reference on it.
  *
@@ -146,7 +180,8 @@ ares_status_t ares_tls_session_remove(ares_crypto_ctx_t *crypto_ctx,
  *  \param[in] conn       Connection about to be established
  *  \return the session (still owned by the cache), or NULL if none
  */
-void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn);
+void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx,
+                           struct ares_conn  *conn);
 #endif /* CARES_USE_CRYPTO */
 
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
@@ -247,7 +282,7 @@ ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
  */
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
-                                 ares_conn_t          *conn);
+                                 struct ares_conn     *conn);
 
 /*! Current TLS state of the session.
  *
