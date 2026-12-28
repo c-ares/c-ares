@@ -116,7 +116,7 @@ static ares_bool_t ares_pton_put(unsigned char *dst, size_t size, size_t *cnt,
 
   while (len > 0) {
     len--;
-    dst[*cnt] = (unsigned char)((val >> (len * 8)) & 0xFF);
+    ARES_UNSAFE_BUFFERS(dst[*cnt]) = (unsigned char)((val >> (len * 8)) & 0xFF);
     (*cnt)++;
   }
   return ARES_TRUE;
@@ -355,8 +355,8 @@ static ares_status_t ares_pton_ipv6_buf(ares_buf_t *buf, unsigned char *addr,
       size_t bits;
 
       ares_buf_tag_rollback(buf);
-      if (ares_pton_ipv4_buf(buf, &cur[cnt], NS_INADDRSZ, cidr, &bits) !=
-          ARES_SUCCESS) {
+      if (ares_pton_ipv4_buf(buf, ARES_UNSAFE_BUFFERS(&cur[cnt]), NS_INADDRSZ,
+                             cidr, &bits) != ARES_SUCCESS) {
         return ARES_EBADSTR;
       }
       cnt      += NS_INADDRSZ;
@@ -380,7 +380,7 @@ static ares_status_t ares_pton_ipv6_buf(ares_buf_t *buf, unsigned char *addr,
     return ARES_EBADSTR;
   }
 
-  memcpy(&addr[NS_IN6ADDRSZ - cnt], tail, cnt);
+  memcpy(ARES_UNSAFE_BUFFERS(&addr[NS_IN6ADDRSZ - cnt]), tail, cnt);
   return ARES_SUCCESS;
 }
 

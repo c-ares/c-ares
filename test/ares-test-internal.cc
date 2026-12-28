@@ -4197,6 +4197,7 @@ TEST_F(LibraryTest, InetNetPtoNTable)
     { AF_INET,  "1.2.3.4",                                            4,  32,  "01020304"                         },
     { AF_INET,  "1.2.3.4",                                            2,  -1,  ""                                 },
     { AF_INET,  "1.2.3.4.5",                                          4,  -1,  ""                                 },
+    { AF_INET,  "1.2.3.4.5",                                          5,  40,  "0102030405"                       },
     { AF_INET,  "255.255.255.255",                                    4,  32,  "ffffffff"                         },
     { AF_INET,  "255.255.255.255",                                    2,  -1,  ""                                 },
     { AF_INET,  "256.1.1.1",                                          4,  -1,  ""                                 },
@@ -4261,6 +4262,7 @@ TEST_F(LibraryTest, InetNetPtoNTable)
     { AF_INET,  "0X01020304",                                         4,  32,  "01020304"                         },
     { AF_INET,  "0X01020304",                                         2,  -1,  ""                                 },
     { AF_INET,  "0x0102030405",                                       4,  -1,  ""                                 },
+    { AF_INET,  "0x0102030405",                                       5,  40,  "0102030405"                       },
     { AF_INET,  "0xAbCdEf01",                                         4,  32,  "abcdef01"                         },
     { AF_INET,  "0xAbCdEf01",                                         2,  -1,  ""                                 },
     { AF_INET,  "0xfg",                                               4,  -1,  ""                                 },
@@ -4415,6 +4417,15 @@ TEST_F(LibraryTest, InetNetPtoNErrno)
   EXPECT_EQ(ENOENT, errno);
 #  endif
 
+  // A valid address, but too long for a network
+  std::string toolong = "::1.2.3." + std::string(64, '0') + "4";
+  EXPECT_EQ(1, ares_inet_pton(AF_INET6, toolong.c_str(), dst));
+  errno = 0;
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, toolong.c_str(), dst, 16));
+#  ifndef _WIN32
+  EXPECT_EQ(EMSGSIZE, errno);
+#  endif
+
   for (const char *src : { "2001:db8::/32", "::ffff:1.2.3.4/32" }) {
     SetAllocFail(1);
     errno = 0;
@@ -4473,15 +4484,18 @@ TEST_F(LibraryTest, PtonCallerAllocFailLookup)
             ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
   memset(&hints, 0, sizeof(hints));
   hints.ai_family = AF_UNSPEC;
-  hints.ai_flags  = ARES_AI_NOSORT | ARES_AI_NUMERICSERV;
 
-  for (const char *name : { "1.2.3.4", "2001:db8::1" }) {
-    PtonCallerAllocFail(name, [&]() {
-      AddrInfoResult result;
-      ares_getaddrinfo(channel, name, "80", &hints, AddrInfoCallback, &result);
-      ares_cancel(channel);  // Should it have gone on to a DNS query
-      return (ares_status_t)result.status_;
-    });
+  for (int flags : { 0, ARES_AI_NUMERICHOST }) {
+    hints.ai_flags = flags | ARES_AI_NOSORT | ARES_AI_NUMERICSERV;
+    for (const char *name : { "1.2.3.4", "2001:db8::1" }) {
+      PtonCallerAllocFail(name, [&]() {
+        AddrInfoResult result;
+        ares_getaddrinfo(channel, name, "80", &hints, AddrInfoCallback,
+                         &result);
+        ares_cancel(channel);  // Should it have gone on to a DNS query
+        return (ares_status_t)result.status_;
+      });
+    }
   }
 
   PtonCallerAllocFail("hosts file", [&]() {
