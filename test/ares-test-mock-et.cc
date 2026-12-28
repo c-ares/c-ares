@@ -2053,6 +2053,88 @@ TEST_F(LibraryTest, EventThreadStaleEventAfterFdReuse)
     ares_destroy(data.channel);
   }
 }
+
+// The UDP socket is connected to itself, so each query comes straight back to
+// us, as happens when the kernel picks the server's port as the source port.
+// arecvfrom() reports the server as the sender so the source check passes.
+// The echo is a query (QR clear, RFC 1035 section 4.1.1), so it must be
+// ignored, not taken as an empty answer.
+struct SelfEchoData {
+  struct sockaddr_storage server;
+  ares_socklen_t          server_len;
+};
+
+static int SelfEchoConnect(ares_socket_t sock, const struct sockaddr *addr,
+                           ares_socklen_t len, unsigned int, void *data)
+{
+  SelfEchoData      *d = static_cast<SelfEchoData *>(data);
+  struct sockaddr_in self;
+  socklen_t          self_len = sizeof(self);
+
+  memcpy(&d->server, addr, len);
+  d->server_len = len;
+  memset(&self, 0, sizeof(self));
+  self.sin_family      = AF_INET;
+  self.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(sock, (struct sockaddr *)&self, sizeof(self)) != 0 ||
+      getsockname(sock, (struct sockaddr *)&self, &self_len) != 0) {
+    return -1;
+  }
+  return connect(sock, (struct sockaddr *)&self, self_len);
+}
+
+static ares_ssize_t SelfEchoRecvfrom(ares_socket_t s, void *b, size_t n, int f,
+                                     struct sockaddr *a, ares_socklen_t *l,
+                                     void *data)
+{
+  SelfEchoData *d  = static_cast<SelfEchoData *>(data);
+  ssize_t       rv = recvfrom(s, b, n, f, NULL, NULL);
+
+  if (rv >= 0 && a != NULL && l != NULL && *l >= d->server_len) {
+    memcpy(a, &d->server, d->server_len);
+    *l = d->server_len;
+  }
+  return (ares_ssize_t)rv;
+}
+
+TEST_F(LibraryTest, EventThreadSelfEchoedQueryIgnored)
+{
+  struct ares_socket_functions_ex funcs;
+  struct ares_options             opts;
+  ares_channel_t                 *channel = NULL;
+  SelfEchoData                    data{};
+  QueryResult                     result;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version     = 1;
+  funcs.flags       = ARES_SOCKFUNC_FLAG_NONBLOCKING;
+  funcs.asocket     = StaleFdSocket;
+  funcs.aconnect    = SelfEchoConnect;
+  funcs.aclose      = [](ares_socket_t s, void *) { return close(s); };
+  funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                         ares_socklen_t, void *) { return -1; };
+  funcs.arecvfrom   = SelfEchoRecvfrom;
+  funcs.asendto     = [](ares_socket_t s, const void *b, size_t n, int f,
+                         const struct sockaddr *, ares_socklen_t,
+                         void *) { return (ares_ssize_t)send(s, b, n, f); };
+
+  memset(&opts, 0, sizeof(opts));
+  opts.tries   = 1;
+  opts.timeout = 100;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_EVENT_THREAD | ARES_OPT_TRIES |
+                                ARES_OPT_TIMEOUTMS));
+  ares_set_socket_functions_ex(channel, &funcs, &data);
+  ares_set_servers_ports_csv(channel, "127.0.0.1:53");
+  ares_query_dnsrec(channel, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, NULL);
+  ares_queue_wait_empty(channel, -1);
+
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+  ares_destroy(channel);
+}
 #  endif
 
 static const char *evsys_tostr(ares_evsys_t evsys)
