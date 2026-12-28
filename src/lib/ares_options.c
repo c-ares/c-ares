@@ -436,7 +436,7 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
 
   /* Caller-supplied domains are copied as-is, including duplicates. */
   if (optmask & ARES_OPT_DOMAINS &&
-      (options->domains == NULL || options->ndomains <= 0)) {
+      (options->domains == NULL && options->ndomains > 0)) {
     optmask &= ~(ARES_OPT_DOMAINS);
   }
   if (optmask & ARES_OPT_DOMAINS && options->ndomains > 0) {
@@ -472,7 +472,7 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
 
   /* copy sortlist */
   if (optmask & ARES_OPT_SORTLIST &&
-      (options->sortlist == NULL || options->nsort <= 0)) {
+      (options->sortlist == NULL && options->nsort > 0)) {
     optmask &= ~(ARES_OPT_SORTLIST);
   }
   if (optmask & ARES_OPT_SORTLIST && options->nsort > 0) {
