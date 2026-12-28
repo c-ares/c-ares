@@ -116,6 +116,10 @@ responses are ignored at the
 .BR ares_send (3)
 level.)
 .TP 19
+.B ARES_EBADRESP
+The server returned a response with an error code that has no more
+specific status mapping, or the response was malformed.
+.TP 19
 .B ARES_TIMEOUT
 No name servers responded to a query within the timeout period.
 .TP 19
