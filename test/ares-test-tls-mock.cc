@@ -573,7 +573,7 @@ public:
     struct ares_options opts;
     int                 optmask = 0;
     int                 family  = std::get<1>(GetParam());
-    const char         *ip     = (family == AF_INET) ? "127.0.0.1" : "[::1]";
+    const char         *ip      = (family == AF_INET) ? "127.0.0.1" : "[::1]";
 
     memset(&opts, 0, sizeof(opts));
     opts.evsys           = std::get<0>(GetParam());
