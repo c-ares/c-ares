@@ -915,6 +915,26 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
 ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
                                    ares_bool_t allow_bare, ares_bool_t *match);
 
+/*! Validate that a name is a hostname in the LDH (letters, digits, hyphen)
+ *  syntax of RFC 952 as updated by RFC 1123 section 2.1: one or more labels
+ *  separated by '.', each 1 to 63 ASCII letters, digits or hyphens, neither
+ *  beginning nor ending with a hyphen, at most 253 characters in total.  The
+ *  name is checked with the same conversion ares_dns_name_write() uses, with
+ *  stricter rules: characters outside that set, such as '_', '*' or '/', and
+ *  escape sequences are rejected.  A trailing '.' (an empty root label) is
+ *  rejected too; a caller that accepts a fully-qualified name strips one
+ *  trailing '.' first.  Case is not significant and is not checked.
+ *
+ *  \param[in]  name        Name to check.
+ *  \param[out] num_labels  Optional.  Set to the number of labels when the
+ *                          name is valid, 0 otherwise.
+ *  \return ARES_SUCCESS if the name is a valid LDH hostname, ARES_EBADNAME if
+ *          it is not (including NULL, "" and "."), or ARES_ENOMEM on
+ *          allocation failure.
+ */
+ares_status_t ares_dns_name_validate_ldh_hostname(const char *name,
+                                                  size_t     *num_labels);
+
 /*! Check if the queue is empty, if so, wake any waiters.  This is only
  *  effective if built with threading support.
  *

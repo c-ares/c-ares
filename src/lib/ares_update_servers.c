@@ -336,8 +336,6 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       struct ares_addr ip;
       size_t           len        = ares_strlen(hostname);
       size_t           num_labels = 0;
-      ares_buf_t      *hbuf;
-      ares_bool_t      valid;
 
       ip.family = AF_UNSPEC;
       if (len == 0 || len >= sizeof(sconfig->tls_hostname)) {
@@ -350,23 +348,18 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       /* Use a fully-qualified name without its trailing dot, as SNI (RFC 6066
        * section 3) and certificate dNSName entries carry none.  Only one dot
        * is stripped; another is an empty label, rejected below. */
-      if (ares_str_casestrip_suffix(sconfig->tls_hostname, ".")) {
-        len = ares_strlen(sconfig->tls_hostname);
-      }
+      ares_str_casestrip_suffix(sconfig->tls_hostname, ".");
 
       /* The authentication domain name (RFC 7858, RFC 8310 section 8) must be
        * an LDH hostname (RFC 1123 section 2.1, RFC 952) of at least two
        * labels, as OpenSSL 4's SSL_set1_dnsname() requires, so every backend
        * behaves the same.  The case is kept: verification ignores it. */
-      hbuf = ares_buf_create_const((const unsigned char *)sconfig->tls_hostname,
-                                   len);
-      if (hbuf == NULL && len != 0) {
-        status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-        goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+      status =
+        ares_dns_name_validate_ldh_hostname(sconfig->tls_hostname, &num_labels);
+      if (status == ARES_ENOMEM) {
+        goto done; /* LCOV_EXCL_LINE: OutOfMemory */
       }
-      valid = ares_buf_is_ldh_hostname(hbuf, &num_labels);
-      ares_buf_destroy(hbuf);
-      if (!valid || num_labels < 2) {
+      if (status != ARES_SUCCESS || num_labels < 2) {
         status = ARES_EBADSTR;
         goto done;
       }
