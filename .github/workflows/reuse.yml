@@ -19,9 +19,14 @@ permissions: {}
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     name: REUSE compliance
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    # fsfe/reuse-action is a Docker container action, which ubuntu-slim (an
+    # unprivileged container) cannot run.  Run the same tool directly: the
+    # action ran "reuse lint" from the fsfe/reuse:6 image, which uses libmagic
+    # for encoding detection (installed on ubuntu-slim by the "file" package).
     - name: REUSE Compliance Check
-      uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
+      run: pipx run --spec reuse==6.3.0 reuse lint
