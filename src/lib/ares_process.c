@@ -1160,6 +1160,27 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
   return ARES_FALSE;
 }
 
+/* A message is a response to a query only if QR is set (RFC 1035
+ * section 4.1.1) and its opcode matches the query's.  Anything else --
+ * a query message, or a response to a different kind of request such
+ * as an UPDATE or NOTIFY -- must not be acted on as this query's
+ * answer, however well its id and question match.  Comparing against
+ * the query's opcode keeps genuine UPDATE and NOTIFY replies working. */
+static ares_bool_t is_response_to(const ares_query_t      *query,
+                                  const ares_dns_record_t *rsp)
+{
+  if (!(ares_dns_record_get_flags(rsp) & ARES_FLAG_QR)) {
+    return ARES_FALSE;
+  }
+
+  if (ares_dns_record_get_opcode(rsp) !=
+      ares_dns_record_get_opcode(query->query)) {
+    return ARES_FALSE;
+  }
+
+  return ARES_TRUE;
+}
+
 /* A UDP datagram that ares_dns_parse() rejected.  RFC 5452 section 9.1: a
  * response has to match the query id and question before it is acted on.  If
  * it is a response (RFC 1035 section 4.1.1: QR set) whose header and question
@@ -1188,15 +1209,12 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
     return ARES_SUCCESS;
   }
 
-  if (!(ares_dns_record_get_flags(qrec) & ARES_FLAG_QR)) {
-    status = ARES_SUCCESS;
-    goto done;
-  }
   /* read_answers() has already matched the query id and the connection, so the
    * first two checks are only a guard */
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(qrec));
-  if (query == NULL || query->conn != conn || !same_questions(query, qrec) ||
+  if (query == NULL || query->conn != conn ||
+      !is_response_to(query, qrec) || !same_questions(query, qrec) ||
       ares_cookie_expected(query, conn)) {
     status = ARES_SUCCESS;
     goto done;
@@ -1297,6 +1315,14 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    * (query->conn == NULL) never matches.  This also drops a late answer from
    * a server tried before a retry. */
   if (query->conn != conn) {
+    status = ARES_SUCCESS;
+    goto cleanup;
+  }
+
+  /* Drop a message that is not a response to this query (QR clear, or a
+   * different opcode) like an unknown query id, before the cookie check
+   * or anything else acts on it. */
+  if (!is_response_to(query, rdnsrec)) {
     status = ARES_SUCCESS;
     goto cleanup;
   }
