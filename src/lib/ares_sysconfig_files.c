@@ -304,7 +304,8 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
   }
 
   ares_array_destroy(sysconfig->domains);
-  sysconfig->domains = domains;
+  sysconfig->domains     = domains;
+  sysconfig->domains_set = ARES_TRUE;
 
   return ARES_SUCCESS;
 }

@@ -37,8 +37,6 @@ static int ares_parse_txt_reply_int(const unsigned char *abuf, size_t alen,
   ares_dns_record_t   *dnsrec = NULL;
   size_t               i;
 
-  *txt_out = NULL;
-
   status = ares_dns_parse(abuf, alen, 0, &dnsrec);
   if (status != ARES_SUCCESS) {
     goto done;
@@ -98,14 +96,14 @@ static int ares_parse_txt_reply_int(const unsigned char *abuf, size_t alen,
 
       ptr = ares_dns_rr_get_abin(rr, ARES_RR_TXT_DATA, j, &ptr_len);
 
-      txt_curr->txt = ares_malloc(ptr_len + 1);
+      /* Zeroed so the copy below ends in a NUL terminator */
+      txt_curr->txt = ares_malloc_zero(ptr_len + 1);
       if (txt_curr->txt == NULL) {
         status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
         goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
       }
       memcpy(txt_curr->txt, ptr, ptr_len);
-      txt_curr->txt[ptr_len] = 0;
-      txt_curr->length       = ptr_len;
+      txt_curr->length = ptr_len;
     }
   }
 
@@ -126,6 +124,8 @@ done:
 int ares_parse_txt_reply(const unsigned char *abuf, int alen,
                          struct ares_txt_reply **txt_out)
 {
+  *txt_out = NULL;
+
   if (alen < 0) {
     return ARES_EBADRESP;
   }
@@ -136,6 +136,8 @@ int ares_parse_txt_reply(const unsigned char *abuf, int alen,
 int ares_parse_txt_reply_ext(const unsigned char *abuf, int alen,
                              struct ares_txt_ext **txt_out)
 {
+  *txt_out = NULL;
+
   if (alen < 0) {
     return ARES_EBADRESP;
   }

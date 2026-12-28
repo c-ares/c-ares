@@ -54,6 +54,11 @@ extern "C" {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#  include <sys/utime.h>
+#else
+#  include <utime.h>
+#endif
 
 #include <functional>
 #include <sstream>
@@ -1001,9 +1006,38 @@ void MockChannelOptsTest::Process(unsigned int cancel_ms) {
   ProcessAltChannel(channel_, cancel_ms);
 }
 
-void MockEventThreadOptsTest::Process(unsigned int cancel_ms) {
+void MockEventThreadOptsTest::ProcessMockFDs(struct timeval *tv)
+{
   std::set<ares_socket_t> fds;
+  int                     nfds = 0;
+  fd_set                  readers;
 
+  /* c-ares is using its own event thread, so we only need to monitor the
+   * extrafds passed in */
+  FD_ZERO(&readers);
+  fds = MockEventThreadOptsTest::fds();
+  for (ares_socket_t fd : fds) {
+    FD_SET(fd, &readers);
+    if (fd >= (ares_socket_t)nfds) {
+      nfds = (int)fd + 1;
+    }
+  }
+
+  if (select(nfds, &readers, nullptr, nullptr, tv) < 0) {
+    fprintf(stderr, "select() failed, errno %d\n", errno);
+    return;
+  }
+
+  // Let the provided callback process any activity on the extra FD.
+  for (ares_socket_t fd : fds) {
+    if (FD_ISSET(fd, &readers)) {
+      ProcessFD(fd);
+    }
+  }
+}
+
+void MockEventThreadOptsTest::Process(unsigned int cancel_ms)
+{
   auto tv_begin = std::chrono::high_resolution_clock::now();
   auto tv_cancel = tv_begin;
 
@@ -1015,21 +1049,7 @@ void MockEventThreadOptsTest::Process(unsigned int cancel_ms) {
   while (ares_queue_active_queries(channel_)) {
     //if (verbose) std::cerr << "pending queries: " << ares_queue_active_queries(channel_) << std::endl;
 
-    int nfds = 0;
-    fd_set readers;
-
     struct timeval  tv;
-
-    /* c-ares is using its own event thread, so we only need to monitor the
-     * extrafds passed in */
-    FD_ZERO(&readers);
-    fds = MockEventThreadOptsTest::fds();
-    for (ares_socket_t fd : fds) {
-      FD_SET(fd, &readers);
-      if (fd >= (ares_socket_t)nfds) {
-        nfds = (int)fd + 1;
-      }
-    }
 
     /* We just always wait 20ms then recheck if we're done. Not doing any
      * complex signaling. */
@@ -1050,20 +1070,35 @@ void MockEventThreadOptsTest::Process(unsigned int cancel_ms) {
       }
     }
 
-    if (select(nfds, &readers, nullptr, nullptr, &tv) < 0) {
-      fprintf(stderr, "select() failed, errno %d\n", errno);
-      return;
-    }
-
-    // Let the provided callback process any activity on the extra FD.
-    for (ares_socket_t fd : fds) {
-      if (FD_ISSET(fd, &readers)) {
-        ProcessFD(fd);
-      }
-    }
+    ProcessMockFDs(&tv);
   }
 
-  //if (verbose) std::cerr << "pending queries at process end: " << ares_queue_active_queries(channel_) << std::endl;
+  // if (verbose) std::cerr << "pending queries at process end: " <<
+  // ares_queue_active_queries(channel_) << std::endl;
+}
+
+void MockEventThreadOptsTest::ProcessCancelWhen(
+  const std::function<bool()> &cancel_cond)
+{
+  bool cancelled = false;
+
+  while (ares_queue_active_queries(channel_)) {
+    struct timeval tv;
+
+    if (!cancelled && cancel_cond()) {
+      if (verbose) {
+        std::cerr << "Issuing ares_cancel()" << std::endl;
+      }
+      ares_cancel(channel_);
+      cancelled = true;
+      continue;
+    }
+
+    /* Poll the condition at least every millisecond. */
+    tv.tv_sec  = 0;
+    tv.tv_usec = cancelled ? 20000 : 1000;
+    ProcessMockFDs(&tv);
+  }
 }
 
 std::ostream& operator<<(std::ostream& os, const HostResult& result) {
@@ -1365,6 +1400,21 @@ TransientFile::TransientFile(const std::string& filename,
 
 TransientFile::~TransientFile() {
   unlink(filename_.c_str());
+}
+
+int SetFileMtime(const char *filename, time_t mtime)
+{
+#ifdef _WIN32
+  struct _utimbuf tb;
+  tb.actime  = mtime;
+  tb.modtime = mtime;
+  return _utime(filename, &tb);
+#else
+  struct utimbuf tb;
+  tb.actime  = mtime;
+  tb.modtime = mtime;
+  return utime(filename, &tb);
+#endif
 }
 
 std::string TempNam(const char *dir, const char *prefix) {

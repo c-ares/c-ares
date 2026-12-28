@@ -57,25 +57,8 @@ void ares_cancel(ares_channel_t *channel)
      * and their nodes destroyed. */
     while ((node = ares_llist_node_first(channel->queries_being_cancelled)) !=
            NULL) {
-      ares_query_t *query;
-
-      query = ares_llist_node_claim(node);
-
-      /* Must come first: node_claim() already destroyed this node, so
-       * ares_detach_query() would otherwise destroy it a second time. */
-      query->node_all_queries = NULL;
-
-      /* Detach from queries_by_qid, the connection and the timeout list
-       * before running user code.  Otherwise a reentrant teardown from
-       * within the callback -- ares_set_servers_csv(), or a new query
-       * hitting a connection error -- still finds this query, ends it a
-       * second time and frees it, and the ares_free_query() below then
-       * double-frees. */
-      ares_detach_query(query);
-
       /* NOTE: its possible this may enqueue new queries */
-      query->callback(query->arg, ARES_ECANCELLED, 0, NULL);
-      ares_free_query(query);
+      ares_finish_query(ares_llist_node_val(node), ARES_ECANCELLED, 0, NULL);
     }
   }
 

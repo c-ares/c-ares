@@ -175,16 +175,16 @@ static void search_callback(void *arg, ares_status_t status, size_t timeouts,
  * finds every label separator.  Returns the number of unescaped dots and, if
  * is_absolute is not NULL, sets it to whether the name ends in an unescaped
  * '.' (the root). */
-static size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
+size_t ares_name_dot_cnt(const char *name, ares_bool_t *is_absolute)
 {
   const char *p;
   size_t      ndots    = 0;
   ares_bool_t absolute = ARES_FALSE;
 
-  for (p = name; p != NULL && *p != 0; p++) {
+  for (p = name; p != NULL && *p != 0; ARES_UNSAFE_BUFFERS(p++)) {
     absolute = ARES_FALSE;
     if (*p == '\\') {
-      p++;
+      ARES_UNSAFE_BUFFERS(p++);
       if (*p == 0) {
         break;
       }
@@ -242,6 +242,7 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
   size_t        ndots    = 0;
   size_t        ndomains;
   size_t        i;
+  ares_bool_t   input_is_localhost = ARES_FALSE;
 
   *names = NULL;
 
@@ -343,6 +344,33 @@ ares_status_t ares_search_name_list(const ares_channel_t *channel,
   }
 
 done:
+  /* Never send a candidate that a search suffix or a HOSTALIASES entry
+   * turned into a special-use name:
+   *  - RFC 7686 section 2: .onion names must not be resolved through DNS.
+   *  - RFC 6761 section 6.3 item 3: name resolution APIs SHOULD NOT send
+   *    queries for localhost names to their configured caching DNS
+   *    server(s).  A name that is already a localhost name is left alone,
+   *    so ares_search("localhost") still sends it as given.
+   * Leave an empty list to the caller so ares_getaddrinfo() can still
+   * consult the hosts file. */
+  if (status == ARES_SUCCESS) {
+    status = ares_is_localhost(name, &input_is_localhost);
+  }
+  for (i = 0; status == ARES_SUCCESS && i < ares_array_len(list);) {
+    const char *candidate = ares_array_at_str(list, i);
+    ares_bool_t drop      = ARES_FALSE;
+
+    status = ares_is_onion_domain(candidate, &drop);
+    if (status == ARES_SUCCESS && !drop && !input_is_localhost) {
+      status = ares_is_localhost(candidate, &drop);
+    }
+    if (status == ARES_SUCCESS && drop) {
+      status = ares_array_remove_at(list, i);
+    } else {
+      i++;
+    }
+  }
+
   if (status == ARES_SUCCESS) {
     *names = list;
     list   = NULL;
@@ -416,6 +444,10 @@ static ares_status_t ares_search_int(ares_channel_t          *channel,
 
   status = ares_search_name_list(channel, name, &squery->names);
   if (status != ARES_SUCCESS) {
+    goto fail;
+  }
+  if (ares_array_len(squery->names) == 0) {
+    status = ARES_ENOTFOUND;
     goto fail;
   }
 

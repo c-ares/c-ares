@@ -173,7 +173,7 @@ TEST_P(DefaultChannelModeTest, LiveGetLocalhostByNameV4) {
   ares_gethostbyname(channel_, "localhost", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  if (result.status_ != ARES_ECONNREFUSED) {
+  if (result.status_ != ARES_ENOTFOUND) {
     EXPECT_EQ(ARES_SUCCESS, result.status_);
     EXPECT_EQ(1, (int)result.host_.addrs_.size());
     EXPECT_EQ(AF_INET, result.host_.addrtype_);
@@ -186,7 +186,7 @@ TEST_P(DefaultChannelModeTest, LiveGetLocalhostByNameV6) {
   ares_gethostbyname(channel_, "localhost", AF_INET6, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  if (result.status_ != ARES_ECONNREFUSED) {
+  if (result.status_ != ARES_ENOTFOUND) {
     EXPECT_EQ(ARES_SUCCESS, result.status_);
     EXPECT_EQ(1, (int)result.host_.addrs_.size());
     EXPECT_EQ(AF_INET6, result.host_.addrtype_);
@@ -201,7 +201,7 @@ TEST_P(DefaultChannelModeTest, LiveGetNonExistLocalhostByNameV4) {
   ares_gethostbyname(channel_, "idonotexist.localhost", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  if (result.status_ != ARES_ECONNREFUSED) {
+  if (result.status_ != ARES_ENOTFOUND) {
     EXPECT_EQ(ARES_SUCCESS, result.status_);
     EXPECT_EQ(1, (int)result.host_.addrs_.size());
     EXPECT_EQ(AF_INET, result.host_.addrtype_);
@@ -214,7 +214,7 @@ TEST_P(DefaultChannelModeTest, LiveGetNonExistLocalhostByNameV6) {
   ares_gethostbyname(channel_, "idonotexist.localhost", AF_INET6, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  if (result.status_ != ARES_ECONNREFUSED) {
+  if (result.status_ != ARES_ENOTFOUND) {
     EXPECT_EQ(ARES_SUCCESS, result.status_);
     EXPECT_EQ(1, (int)result.host_.addrs_.size());
     EXPECT_EQ(AF_INET6, result.host_.addrtype_);

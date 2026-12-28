@@ -152,9 +152,10 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
 
   /* When calling ares_buf_finish_str() we end up adding a null terminator,
    * so we want to ensure the size is always sufficient for this as we don't
-   * want an ARES_ENOMEM at that point.
+   * want an ARES_ENOMEM at that point.  needed_size == SIZE_MAX is rejected
+   * because the increment below would wrap it to zero, which always fits.
    */
-  if (buf->data_len >= SIZE_MAX - 1) {
+  if (needed_size == SIZE_MAX || buf->data_len >= SIZE_MAX - 1) {
     return ARES_ENOMEM;
   }
 
@@ -1975,6 +1976,14 @@ ares_status_t ares_buf_load_file(const char *filename, ares_buf_t *buf)
   if (ftell_len < 0) {
     status = ARES_EFILE; /* LCOV_EXCL_LINE: DefensiveCoding */
     goto done;           /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* fopen() can succeed on a directory, and on Linux ext4 fseek(SEEK_END)/
+   * ftell() then report LONG_MAX.  Reject that as a file error rather than
+   * attempting to allocate LONG_MAX bytes and returning ARES_ENOMEM. */
+  if (ftell_len == LONG_MAX) {
+    status = ARES_EFILE;
+    goto done;
   }
   len = (size_t)ftell_len;
 

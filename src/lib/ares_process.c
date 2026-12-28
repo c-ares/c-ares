@@ -106,6 +106,10 @@ static void invoke_server_state_cb(const ares_server_t *server,
   char                   *server_string;
   ares_server_state_msg_t msg;
 
+  /* Queued below and delivered by the outermost ares_deferred_cb_leave(), as
+   * in ares_conn_sock_state_cb_update(). */
+  assert(channel->deferred_cb_depth > 0);
+
   if (channel->server_state_cb == NULL) {
     return;
   }
@@ -284,11 +288,13 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
 
   /* Process write events */
   for (i = 0; i < nevents; i++) {
-    if (events[i].fd == ARES_SOCKET_BAD ||
-        !(events[i].events & ARES_FD_EVENT_WRITE)) {
+    const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
+
+    if (event->fd == ARES_SOCKET_BAD ||
+        !(event->events & ARES_FD_EVENT_WRITE)) {
       continue;
     }
-    status = process_write(channel, events[i].fd);
+    status = process_write(channel, event->fd);
     /* We only care about ENOMEM, anything else is handled via connection
      * retries, etc */
     if (status == ARES_ENOMEM) {
@@ -298,11 +304,12 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
 
   /* Process read events */
   for (i = 0; i < nevents; i++) {
-    if (events[i].fd == ARES_SOCKET_BAD ||
-        !(events[i].events & ARES_FD_EVENT_READ)) {
+    const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
+
+    if (event->fd == ARES_SOCKET_BAD || !(event->events & ARES_FD_EVENT_READ)) {
       continue;
     }
-    status = process_read(channel, events[i].fd, &now);
+    status = process_read(channel, event->fd, &now);
     if (status == ARES_ENOMEM) {
       goto done;
     }
@@ -352,7 +359,8 @@ void ares_process_fd(ares_channel_t *channel, ares_socket_t read_fd,
 
   memset(events, 0, sizeof(events));
 
-  /* Only constant indexes into events[], so the compiler can check them */
+  /* Only constant indexes into events[], so the compiler can check them.
+   * clang 18 still warns about events[1], clang 19 and later don't. */
   if (read_fd != ARES_SOCKET_BAD) {
     events[0].fd     = read_fd;
     events[0].events = ARES_FD_EVENT_READ;
@@ -367,9 +375,9 @@ void ares_process_fd(ares_channel_t *channel, ares_socket_t read_fd,
       events[0].events = ARES_FD_EVENT_WRITE;
       nevents          = 1;
     } else {
-      events[1].fd     = write_fd;
-      events[1].events = ARES_FD_EVENT_WRITE;
-      nevents          = 2;
+      ARES_UNSAFE_BUFFERS(events[1].fd)     = write_fd;
+      ARES_UNSAFE_BUFFERS(events[1].events) = ARES_FD_EVENT_WRITE;
+      nevents                               = 2;
     }
   }
 
@@ -414,10 +422,10 @@ static ares_fd_events_t *channel_fd_events(const ares_channel_t *channel,
         continue;
       }
 #endif
-      if (read_fds && FD_ISSET(conn->fd, read_fds)) {
+      if (read_fds && ARES_UNSAFE_BUFFERS(FD_ISSET(conn->fd, read_fds))) {
         flags |= ARES_FD_EVENT_READ;
       }
-      if (write_fds && FD_ISSET(conn->fd, write_fds)) {
+      if (write_fds && ARES_UNSAFE_BUFFERS(FD_ISSET(conn->fd, write_fds))) {
         flags |= ARES_FD_EVENT_WRITE;
       }
       if (flags == 0) {
@@ -753,9 +761,10 @@ ares_bool_t ares_server_in_channel(const ares_channel_t *channel,
  *   1. Retries are re-dispatched by appending to this same list and looping,
  *      rather than recursing ares_requeue_query() -> ares_send_query() until
  *      the stack is exhausted (issue #1043).
- *   2. A query is fully detached from all lookup lists before its callback is
- *      invoked, so a reentrant ares_cancel() from within that callback cannot
- *      find and free the same query, which would otherwise double-free it
+ *   2. A query is ended by ares_finish_query(), which fully detaches it from
+ *      all lookup lists before its callback is invoked, so a reentrant
+ *      ares_cancel() from within that callback cannot find and free the same
+ *      query, which would otherwise double-free it
  *      (CVE-2026-33630 / GHSA-6wfj-rwm7-3542).
  *
  * On return the list has been fully processed, an empty-queue notification has
@@ -821,14 +830,7 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
       }
     } else { /* REQUEUE_ENDQUERY */
       if (query != NULL) {
-        /* Detach the query from all lookup lists BEFORE invoking the callback.
-         * Otherwise a reentrant ares_cancel() from within the callback would
-         * find this query still linked in all_queries/queries_by_qid, free it,
-         * and the ares_free_query() below would then double-free it. */
-        ares_detach_query(query);
-        query->callback(query->arg, entry.status, query->timeouts,
-                        entry.dnsrec);
-        ares_free_query(query);
+        ares_finish_query(query, entry.status, query->timeouts, entry.dnsrec);
       }
       ares_dns_record_destroy(entry.dnsrec);
     }
@@ -842,6 +844,73 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
   *requeue = NULL;
 
   return status;
+}
+
+/* Whether another UDP connection of this server may be retired for surplus
+ * datagrams.  Retired connections stay open until their queries finish, so
+ * without a limit someone who sprays forged datagrams could make us hold one
+ * socket per query in flight. */
+static ares_bool_t ares_udp_can_retire(const ares_server_t *server)
+{
+  ares_llist_node_t *node;
+  size_t             retired = 0;
+
+  for (node = ares_llist_node_first(server->connections); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_conn_t *conn = ares_llist_node_val(node);
+
+    if (conn->flags & ARES_CONN_FLAG_TCP ||
+        !(conn->flags & ARES_CONN_FLAG_NONEW)) {
+      continue;
+    }
+
+    retired++;
+    if (retired >= ARES_MAX_RETIRED_UDP_CONNS) {
+      return ARES_FALSE;
+    }
+  }
+
+  return ARES_TRUE;
+}
+
+/* A server sends one answer per query, so more datagrams than queries means
+ * some are forged, or duplicated by the network.  Retire the connection so
+ * new queries use another source port; queries waiting on it are not
+ * disturbed (RFC 5452 section 9.3 would even allow re-issuing them via TCP).
+ * Late answers to cancelled queries can't trigger this, as those queries were
+ * counted when sent.  Empty datagrams are never an honest answer, so count
+ * them too.  If too many retired connections are still draining, keep using
+ * this one. */
+static void udp_count_datagram(ares_conn_t *conn)
+{
+  conn->total_udp_received++;
+  if (conn->total_udp_received > conn->total_queries &&
+      ares_udp_can_retire(conn->server)) {
+    conn->flags |= ARES_CONN_FLAG_NONEW;
+  }
+}
+
+/* Check whether the next message in the connection's buffer, a UDP datagram of
+ * msg_len bytes, carries the query id of a query in flight on this connection.
+ * Leaves the read position as it was, but replaces any tag the caller set. */
+static ares_bool_t udp_query_id_matches(ares_conn_t *conn, size_t msg_len)
+{
+  const ares_channel_t *channel = conn->server->channel;
+  const ares_query_t   *query;
+  unsigned short        id = 0;
+
+  /* Too short to hold an id, and what follows is the next datagram */
+  if (msg_len < sizeof(id)) {
+    return ARES_FALSE;
+  }
+
+  ares_buf_tag(conn->in_buf);
+  /* Can't fail, the whole message is buffered */
+  ares_buf_fetch_be16(conn->in_buf, &id);
+  ares_buf_tag_rollback(conn->in_buf);
+
+  query = ares_htable_szvp_get_direct(channel->queries_by_qid, id);
+  return query != NULL && query->conn == conn ? ARES_TRUE : ARES_FALSE;
 }
 
 static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
@@ -879,6 +948,19 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
        * as above, this is not an error. */
       status = ARES_SUCCESS;
       break;
+    }
+
+    /* Drop a UDP datagram unparsed unless it has the id of a query it could
+     * answer (RFC 5452 section 9.1); process_answer() still makes all of its
+     * own checks.  Over TCP, a message that does not parse means the server is
+     * failing. */
+    if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+      udp_count_datagram(conn);
+      if (!udp_query_id_matches(conn, dns_len)) {
+        ares_buf_consume(conn->in_buf, dns_len);
+        ares_buf_tag_clear(conn->in_buf);
+        continue;
+      }
     }
 
     /* The whole response is buffered.  Move the tag past the 2 byte length
@@ -1110,6 +1192,8 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
     status = ARES_SUCCESS;
     goto done;
   }
+  /* read_answers() has already matched the query id and the connection, so the
+   * first two checks are only a guard */
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(qrec));
   if (query == NULL || query->conn != conn || !same_questions(query, qrec) ||
@@ -1141,33 +1225,6 @@ done:
   return status;
 }
 
-/* Whether another UDP connection of this server may be retired for surplus
- * datagrams.  Retired connections stay open until their queries finish, so
- * without a limit someone who sprays forged datagrams could make us hold one
- * socket per query in flight. */
-static ares_bool_t ares_udp_can_retire(const ares_server_t *server)
-{
-  ares_llist_node_t *node;
-  size_t             retired = 0;
-
-  for (node = ares_llist_node_first(server->connections); node != NULL;
-       node = ares_llist_node_next(node)) {
-    const ares_conn_t *conn = ares_llist_node_val(node);
-
-    if (conn->flags & ARES_CONN_FLAG_TCP ||
-        !(conn->flags & ARES_CONN_FLAG_NONEW)) {
-      continue;
-    }
-
-    retired++;
-    if (retired >= ARES_MAX_RETIRED_UDP_CONNS) {
-      return ARES_FALSE;
-    }
-  }
-
-  return ARES_TRUE;
-}
-
 /* Handle an answer from a server. This must NEVER cleanup the
  * server connection! Return something other than ARES_SUCCESS to cause
  * the connection to be terminated after this call. */
@@ -1185,23 +1242,8 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_status_t      status;
   ares_bool_t        is_cached = ARES_FALSE;
 
-  /* A server sends one answer per query, so more datagrams than queries means
-   * some are forged, or duplicated by the network.  Retire the connection so
-   * new queries use another source port; queries waiting on it are not
-   * disturbed (RFC 5452 section 9.3 would even allow re-issuing them via TCP).
-   * Late answers to cancelled queries can't trigger this, as those queries were
-   * counted when sent.  Empty datagrams are never an honest answer, so count
-   * them too, before they are dropped below.  If too many retired connections
-   * are still draining, keep using this one. */
-  if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
-    conn->total_udp_received++;
-    if (conn->total_udp_received > conn->total_queries &&
-        ares_udp_can_retire(server)) {
-      conn->flags |= ARES_CONN_FLAG_NONEW;
-    }
-  }
-
-  /* UDP can have 0-byte messages, drop them to the ground */
+  /* A TCP frame can have a length of 0, drop it to the ground.  An empty UDP
+   * datagram was already dropped by the caller. */
   if (alen == 0) {
     return ARES_SUCCESS;
   }
@@ -2000,7 +2042,9 @@ done:
   return rv;
 }
 
-void ares_detach_query(ares_query_t *query)
+/*! Unlink a query from every list and table that tracks it.  Safe to call more
+ *  than once on the same query. */
+static void ares_detach_query(ares_query_t *query)
 {
   /* Remove the query from all the lists in which it is linked */
   ares_query_remove_from_conn(query);
@@ -2028,19 +2072,10 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
     return;
   }
 
-  /* Detach from all lookup lists before the callback, otherwise a reentrant
-   * ares_cancel() from within it would find this query still linked, free it,
-   * and the ares_free_query() below would double-free.  Mirrors
-   * ares_flush_requeue() for every synchronous path that reaches here with a
-   * NULL requeue: connection teardown via handle_conn_error(), and server
-   * removal via ares_servers_update() and ares_destroy_servers_state(), both
-   * of which reach ares_close_sockets().
-   * ares_detach_query() may safely run twice on the same query. */
-  ares_detach_query(query);
-
-  /* Invoke the callback. */
-  query->callback(query->arg, status, query->timeouts, dnsrec);
-  ares_free_query(query);
+  /* Synchronous paths reach here with a NULL requeue: connection teardown via
+   * handle_conn_error(), and server removal via ares_servers_update() and
+   * ares_destroy_servers_state(), both of which reach ares_close_sockets(). */
+  ares_finish_query(query, status, query->timeouts, dnsrec);
 
   /* Check and notify if no other queries are enqueued on the channel.  This
    * must come after the callback and freeing the query for 2 reasons.
@@ -2049,6 +2084,20 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
    *     point it is no longer tracked.
    */
   ares_queue_notify_empty(channel);
+}
+
+void ares_finish_query(ares_query_t *query, ares_status_t status,
+                       size_t timeouts, const ares_dns_record_t *dnsrec)
+{
+  /* Detach from all lookup lists before the callback.  Otherwise a reentrant
+   * teardown from within it -- ares_cancel(), ares_set_servers_csv(), or a new
+   * query hitting a connection error -- would find this query still linked and
+   * end it a second time.  Claiming one list node is not enough: a query is
+   * also in queries_by_qid, on conn->queries_to_conn and in
+   * queries_by_timeout. */
+  ares_detach_query(query);
+  query->callback(query->arg, status, timeouts, dnsrec);
+  ares_free_query(query);
 }
 
 void ares_free_query(ares_query_t *query)

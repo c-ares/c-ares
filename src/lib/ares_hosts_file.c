@@ -179,11 +179,15 @@ ares_status_t ares_addr_pton(const char *ipaddr, struct ares_addr *addr)
 const void *ares_dns_pton(const char *ipaddr, struct ares_addr *addr,
                           size_t *out_len)
 {
-  if (ipaddr == NULL || addr == NULL || out_len == NULL) {
+  if (out_len == NULL) {
     return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   *out_len = 0;
+
+  if (ipaddr == NULL || addr == NULL) {
+    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
   if (ares_addr_pton(ipaddr, addr) != ARES_SUCCESS) {
     return NULL;
@@ -612,10 +616,11 @@ static ares_status_t ares_parse_hosts_hostnames(ares_buf_t         *buf,
 
   /* Parse hostnames and aliases */
   while (ares_buf_len(buf)) {
-    char          hostname[256];
-    char         *temp;
-    ares_status_t status;
-    unsigned char comment = '#';
+    static const unsigned char name_end[] = " \t\v\f\r\n#";
+    char                       hostname[256];
+    char                      *temp;
+    ares_status_t              status;
+    unsigned char              comment = '#';
 
     ares_buf_consume_whitespace(buf, ARES_FALSE);
 
@@ -630,8 +635,10 @@ static ares_status_t ares_parse_hosts_hostnames(ares_buf_t         *buf,
 
     ares_buf_tag(buf);
 
-    /* Must be at end of line */
-    if (ares_buf_consume_nonwhitespace(buf) == 0) {
+    /* A name ends at whitespace, or at a '#' which starts a comment even
+     * when attached to the name.  Nothing consumed means end of line. */
+    if (ares_buf_consume_until_charset(buf, name_end, sizeof(name_end) - 1,
+                                       ARES_FALSE) == 0) {
       break;
     }
 
@@ -896,8 +903,10 @@ static ares_bool_t ares_hosts_expired(const char              *filename,
     return ARES_TRUE;
   }
 
-  /* If filenames are different, its expired */
-  if (!ares_strcaseeq(hf->filename, filename)) {
+  /* If the pathname differs in any way, including case, treat the cache as
+   * expired.  A spurious reparse on a case-insensitive filesystem is
+   * harmless; reusing another file's entries is not. */
+  if (!ares_streq(hf->filename, filename)) {
     return ARES_TRUE;
   }
 

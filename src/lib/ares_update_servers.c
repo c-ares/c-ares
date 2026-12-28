@@ -1236,7 +1236,11 @@ int ares_get_servers(const ares_channel_t   *channel,
   ares_status_t          status = ARES_SUCCESS;
   ares_slist_node_t     *node;
 
-  if (channel == NULL) {
+  if (servers != NULL) {
+    *servers = NULL;
+  }
+
+  if (channel == NULL || servers == NULL) {
     return ARES_ENODATA;
   }
 
@@ -1291,7 +1295,11 @@ int ares_get_servers_ports(const ares_channel_t        *channel,
   ares_status_t               status = ARES_SUCCESS;
   ares_slist_node_t          *node;
 
-  if (channel == NULL) {
+  if (servers != NULL) {
+    *servers = NULL;
+  }
+
+  if (channel == NULL || servers == NULL) {
     return ARES_ENODATA;
   }
 

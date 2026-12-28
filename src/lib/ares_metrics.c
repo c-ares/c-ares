@@ -170,6 +170,14 @@ void ares_metrics_record(const ares_query_t *query, ares_server_t *server,
   }
 
   ares_timeval_diff(&tvdiff, &query->ts, &now);
+
+  /* This only happens when ares_tvnow() has no monotonic clock and the clock
+   * was set back while waiting for the answer.  The real latency is unknown, so
+   * there is nothing to record. */
+  if (tvdiff.sec < 0) {
+    return;
+  }
+
   query_ms = (unsigned int)((tvdiff.sec * 1000) + (tvdiff.usec / 1000));
   if (query_ms == 0) {
     query_ms = 1;

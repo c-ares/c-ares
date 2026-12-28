@@ -176,9 +176,11 @@ TEST_F(LibraryTest, ParseMalformedAReply) {
   EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), 42,
                                               &host, info, &count));
 
-  // Negative length
+  // Negative length: the count output is cleared too.
+  count = 2;
   EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), -1,
                                               &host, info, &count));
+  EXPECT_EQ(0, count);
 }
 
 TEST_F(LibraryTest, ParseAReplyTtlClamp) {
@@ -460,6 +462,12 @@ TEST_F(LibraryTest, ParseAReplyErrors) {
     EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), (int)len,
                                                 nullptr, info, &count));
   }
+
+  // A malformed reply must clear a stale host pointer on failure.
+  host = reinterpret_cast<struct hostent *>(0x1);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_a_reply(data.data(), 1, &host, info, &count));
+  EXPECT_EQ(nullptr, host);
 }
 
 TEST_F(LibraryTest, ParseAReplyNegativeTtlCount) {

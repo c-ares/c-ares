@@ -124,6 +124,10 @@ ares_status_t ares_query_dnsrec(ares_channel_t *channel, const char *name,
 {
   ares_status_t status;
 
+  if (qid != NULL) {
+    *qid = 0;
+  }
+
   if (channel == NULL) {
     return ARES_EFORMERR;
   }

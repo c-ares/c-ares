@@ -168,6 +168,75 @@ TEST_P(NoDNS0x20MockTest, Basic) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+/* Saturate query IDs without filling the mock server's UDP receive queue. */
+static ares_ssize_t QueryIdExhaustionSendv(ares_socket_t       sock,
+                                           const struct iovec *vec, int len,
+                                           void *data)
+{
+  if (data != nullptr && *static_cast<bool *>(data)) {
+    *static_cast<bool *>(data) = false;
+    LibraryTest::SetFailSend();
+    return LibraryTest::ares_sendv_fail(sock, vec, len, nullptr);
+  }
+  return static_cast<ares_ssize_t>(vec[0].iov_len);
+}
+
+TEST_P(MockUDPChannelTest, QueryIdExhaustion)
+{
+  const size_t             max_queries = 65536;
+  std::vector<QueryResult> pending(max_queries);
+  ares_socket_functions    sock_funcs = {};
+  sock_funcs.asendv                   = QueryIdExhaustionSendv;
+  ares_set_socket_functions(channel_, &sock_funcs, nullptr);
+
+  EXPECT_CALL(server_, OnRequest("pending.example", T_A)).Times(0);
+
+  /* Leave the event loop idle so all queries remain outstanding. */
+  for (size_t i = 0; i < max_queries; i++) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "pending.example", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &pending[i],
+                                nullptr));
+  }
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  QueryResult exhausted;
+  EXPECT_EQ(ARES_ENOMEM, ares_query_dnsrec(channel_, "pending.example",
+                                           ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                           QueryCallback, &exhausted, nullptr));
+  EXPECT_TRUE(exhausted.done_);
+  EXPECT_EQ(ARES_ENOMEM, exhausted.status_);
+  EXPECT_EQ(0, exhausted.timeouts_);
+  EXPECT_EQ(nullptr, exhausted.dnsrec_.dnsrec_);
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  ares_cancel(channel_);
+  ares_set_socket_functions(channel_, nullptr, nullptr);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
+  for (size_t i = 0; i < max_queries; i++) {
+    EXPECT_TRUE(pending[i].done_);
+    EXPECT_EQ(ARES_ECANCELLED, pending[i].status_);
+  }
+
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("recovered.example", T_A))
+    .add_answer(new DNSARR("recovered.example", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("recovered.example", T_A))
+    .Times(testing::AtLeast(1))
+    .WillRepeatedly(SetReply(&server_, &reply));
+
+  QueryResult recovered;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "recovered.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &recovered,
+                              nullptr));
+  Process();
+  EXPECT_TRUE(recovered.done_);
+  EXPECT_EQ(ARES_SUCCESS, recovered.status_);
+}
+
 // Define a server state callback for testing. The custom userdata should be
 // the expected server string that the callback is invoked with.
 static int server_state_cb_success_count = 0;
@@ -1192,6 +1261,75 @@ TEST_P(CacheQueriesTest, ReentrantFlushInCallbackNoUseAfterFree) {
   EXPECT_EQ((size_t)1, data.ancount);
 }
 
+/* With every query ID held by an outstanding query, a cache hit is still
+ * answered; only a request that needs the network fails with ARES_ENOMEM. */
+TEST_P(CacheQueriesTest, QueryIdExhaustionCacheHit)
+{
+  const size_t             max_queries = 65536;
+  std::vector<QueryResult> pending(max_queries);
+  ares_socket_functions    sock_funcs = {};
+  unsigned short           qid        = 0;
+
+  DNSPacket                rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("cached.example", T_A))
+    .add_answer(new DNSARR("cached.example", 100, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("cached.example", T_A))
+    .WillOnce(SetReply(&server_, &rsp));
+  EXPECT_CALL(server_, OnRequest("pending.example", T_A)).Times(0);
+  EXPECT_CALL(server_, OnRequest("uncached.example", T_A)).Times(0);
+
+  /* Populate the cache. */
+  QueryResult first;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "cached.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &first, nullptr));
+  Process();
+  EXPECT_TRUE(first.done_);
+  EXPECT_EQ(ARES_SUCCESS, first.status_);
+
+  /* Leave the event loop idle so all queries remain outstanding. */
+  sock_funcs.asendv = QueryIdExhaustionSendv;
+  ares_set_socket_functions(channel_, &sock_funcs, nullptr);
+  for (size_t i = 0; i < max_queries; i++) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "pending.example", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &pending[i],
+                                nullptr));
+  }
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  QueryResult hit;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "cached.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &hit, &qid));
+  EXPECT_TRUE(hit.done_);
+  EXPECT_EQ(ARES_SUCCESS, hit.status_);
+  ASSERT_NE(nullptr, hit.dnsrec_.dnsrec_);
+  EXPECT_EQ(qid, ares_dns_record_get_id(hit.dnsrec_.dnsrec_));
+  EXPECT_EQ((size_t)1,
+            ares_dns_record_rr_cnt(hit.dnsrec_.dnsrec_, ARES_SECTION_ANSWER));
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  QueryResult miss;
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_query_dnsrec(channel_, "uncached.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &miss, nullptr));
+  EXPECT_TRUE(miss.done_);
+  EXPECT_EQ(ARES_ENOMEM, miss.status_);
+  EXPECT_EQ(nullptr, miss.dnsrec_.dnsrec_);
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  ares_cancel(channel_);
+  ares_set_socket_functions(channel_, nullptr, nullptr);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
+  for (size_t i = 0; i < max_queries; i++) {
+    EXPECT_TRUE(pending[i].done_);
+    EXPECT_EQ(ARES_ECANCELLED, pending[i].status_);
+  }
+}
+
 // The cache key covered the question and a couple of header flags but ignored
 // the request's OPT record entirely, so two requests differing only in their
 // EDNS options collided.  An answer obtained under one set of options is not
@@ -1437,6 +1575,45 @@ TEST_P(CacheQueriesTest, CachedAStopsAAAARetries)
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
+TEST_P(CacheQueriesTest, EscapedTrailingDotCacheKey)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("a\\.", T_A))
+    .add_answer(new DNSARR("a\\.", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("a\\.", T_A))
+    .Times(1)
+    .WillRepeatedly(SetReply(&server_, &rsp));
+
+  /* First lookup of single-label name "a." (presentation "a\.") populates the
+   * query cache. */
+  QueryResult r1;
+  ares_query_dnsrec(channel_, "a\\.", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &r1, nullptr);
+  Process();
+  EXPECT_TRUE(r1.done_);
+  EXPECT_EQ(ARES_SUCCESS, r1.status_);
+
+  /* Root-qualified spelling "a\.." encodes the same wire name (\x02a.\x00) and
+   * must be served from the cache without a second wire request. */
+  QueryResult r2;
+  ares_query_dnsrec(channel_, "a\\..", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &r2, nullptr);
+  Process();
+  EXPECT_TRUE(r2.done_);
+  EXPECT_EQ(ARES_SUCCESS, r2.status_);
+
+  /* Malformed name "a\" (trailing escape) must not collide with "a\."'s cache
+   * key and must fail with ARES_EBADNAME. */
+  QueryResult r3;
+  ares_query_dnsrec(channel_, "a\\", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &r3, nullptr);
+  Process();
+  EXPECT_TRUE(r3.done_);
+  EXPECT_EQ(ARES_EBADNAME, r3.status_);
 }
 
 TEST_P(CacheQueriesTest, CookieDoesNotSplitCacheEntries) {
@@ -2243,6 +2420,49 @@ TEST_P(MockUDPChannelTest, RetryWithoutEDNSNonCompliant) {
   std::stringstream ss;
   ss << result.host_;
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+}
+
+class MockOnionSearchTest
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<int> {
+ public:
+  MockOnionSearchTest()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_DOMAINS)
+  {
+  }
+
+  static struct ares_options* FillOptions(struct ares_options* opts)
+  {
+    static char  domain[]  = "onion";
+    static char* domains[] = { domain };
+    memset(opts, 0, sizeof(*opts));
+    opts->ndomains = 1;
+    opts->domains  = domains;
+    return opts;
+  }
+
+ private:
+  struct ares_options opts_;
+};
+
+// A search suffix must not turn a short name into a .onion name that is sent
+// to the DNS server (RFC 7686).
+TEST_P(MockOnionSearchTest, SearchSuffixOnionNotSent)
+{
+  DNSPacket bare_nx;
+  bare_nx.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("secret", T_A));
+  EXPECT_CALL(server_, OnRequest("secret", T_A))
+    .Times(1)
+    .WillOnce(SetReply(&server_, &bare_nx));
+  EXPECT_CALL(server_, OnRequest("secret.onion", T_A)).Times(0);
+
+  SearchResult result;
+  ares_search(channel_, "secret", C_IN, T_A, SearchCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
 }
 
 TEST_P(MockChannelTest, SearchDomains) {
@@ -3548,6 +3768,64 @@ TEST_P(MockChannelTest, GetNameInfoMockPTRAndFallback)
     EXPECT_EQ("2001:db8::1", result.node_);
 #endif
     EXPECT_EQ("53", result.service_);
+  }
+
+  /* PTR reply with NOERROR and answers but no usable PTR (CNAME only) falls
+   * back to the numeric address when no name is required. */
+  {
+    const char *ptr_name = "1.2.0.192.in-addr.arpa";
+    DNSPacket   reply;
+    reply.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(ptr_name, T_PTR))
+      .add_answer(new DNSCnameRR(ptr_name, 60, "other.example"));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("192.0.2.1", result.node_);
+    EXPECT_EQ("53", result.service_);
+  }
+
+  /* The same reply with ARES_NI_NAMEREQD reports the host as not found. */
+  {
+    const char *ptr_name = "1.2.0.192.in-addr.arpa";
+    DNSPacket   reply;
+    reply.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(ptr_name, T_PTR))
+      .add_answer(new DNSARR(ptr_name, 60, { 10, 11, 12, 13 }));
+    EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
+      .WillOnce(SetReply(&server_, &reply));
+
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port   = htons(53);
+    ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE |
+                       ARES_NI_NUMERICSERV | ARES_NI_NAMEREQD,
+                     NameInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+    EXPECT_EQ("", result.node_);
   }
 }
 
@@ -5293,6 +5571,11 @@ struct FakeSockData {
   bool               reuse_closed_fd;
   size_t             bad_fd_calls;
   size_t             sock_state_bad;
+  bool               swap_on_close;
+  bool               swap_done;
+  const void        *swap_funcs;
+  void              *swap_data;
+  int                swap_status;
   bool               done;
   int                status;
   FakeSockStream    *stream; /* set: stream mode, see above */
@@ -5563,10 +5846,15 @@ static void FakeSockStateCallback(void *data, ares_socket_t socket_fd,
                                   int readable, int writable)
 {
   FakeSockData *d = static_cast<FakeSockData *>(data);
-  (void)readable;
-  (void)writable;
   if (socket_fd == ARES_SOCKET_BAD) {
     d->sock_state_bad++;
+  }
+  if (!readable && !writable && d->swap_on_close && !d->swap_done) {
+    d->swap_done = true;
+    d->swap_status = ares_set_socket_functions_ex(
+      d->channel,
+      static_cast<const struct ares_socket_functions_ex *>(d->swap_funcs),
+      d->swap_data);
   }
 }
 
@@ -5711,6 +5999,42 @@ TEST_F(LibraryTest, SocketFunctionsRefusedWithIdleConnection)
   ares_destroy(chan);
 
   EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
+}
+
+TEST_F(LibraryTest, SocketFunctionsRefusedUntilDeferredClose)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  FakeSockData                    b;
+  struct ares_socket_functions_ex funcs;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  FakeSockInit(&chan, &a, 0, 0);
+  b.channel = chan;
+  b.next_fd = 200;
+  FakeSockMakeFuncs(&funcs, 0);
+  a.swap_on_close = true;
+  a.swap_funcs    = &funcs;
+  a.swap_data     = &b;
+
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &a, NULL);
+  EXPECT_FALSE(a.done);
+
+  // Cancelling closes the idle connection.  Its close notification runs while
+  // the descriptor is still open, so a swap requested from it must be refused
+  // and the old implementation must close its own descriptor.
+  ares_cancel(chan);
+  EXPECT_TRUE(a.done);
+  EXPECT_EQ(ARES_ECANCELLED, a.status);
+  EXPECT_TRUE(a.swap_done);
+  EXPECT_EQ(ARES_EFORMERR, a.swap_status);
+  EXPECT_GT(a.close_calls, (size_t)0);
+  EXPECT_EQ((size_t)0, b.close_calls);
+
+  ares_destroy(chan);
   EXPECT_EQ((size_t)0, b.close_calls);
 }
 
@@ -6006,6 +6330,54 @@ TEST_F(LibraryTest, ReconfigureInRecvDropsBufferedAnswer) {
   ares_cancel(chan);
   EXPECT_TRUE(data.done);
   EXPECT_EQ(ARES_ECANCELLED, data.status);
+  ares_destroy(chan);
+}
+
+// A UDP datagram that does not carry the id of a query in flight on the
+// connection it arrived on is dropped without being parsed, however expensive
+// its records would be.  The query is still answered by a later reply.
+TEST_F(LibraryTest, UDPReplyWithUnknownQueryIdNotParsed)
+{
+  ares_channel_t   *chan = nullptr;
+  FakeSockData      data;
+  unsigned short    qid = 0;
+  const std::string txt(201, 'x');
+  DNSPacket         reply;
+  std::vector<byte> bytes;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  ares_query_dnsrec(chan, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_TXT,
+                    FakeSockQueryCallback, &data, &qid);
+
+  reply.set_response()
+    .set_aa()
+    .set_qid(qid ^ 1)
+    .add_question(new DNSQuestion("www.example.com", T_TXT))
+    .add_answer(new DNSTxtRR("www.example.com", 100, { txt }));
+  bytes = reply.data();
+  ASSERT_LE(bytes.size(), sizeof(data.query));
+  memcpy(data.query, bytes.data(), bytes.size());
+  data.query_len   = bytes.size();
+  data.recv_answer = true;
+
+  /* Parsing the TXT record would copy its string and add a NUL terminator */
+  SetAllocSizeFail(txt.size() + 1);
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_FALSE(data.recv_answer);
+  EXPECT_TRUE(AllocSizeFailPending(txt.size() + 1));
+  EXPECT_FALSE(data.done);
+  ClearFails();
+
+  /* The same message with the right id is accepted, on the same connection */
+  reply.set_qid(qid);
+  bytes = reply.data();
+  memcpy(data.query, bytes.data(), bytes.size());
+  data.recv_answer = true;
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_SUCCESS, data.status);
+
   ares_destroy(chan);
 }
 
@@ -7622,7 +7994,7 @@ TEST_P(MockUDPChannelTest, DNSCookieSpoof) {
   DNSPacket reply_spoof;
   reply_spoof.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
-    .add_answer(new DNSARR("www.google.com", 0x0100, {0x01, 0x02, 0x03, 0x04}))
+    .add_answer(new DNSARR("www.google.com", 0x0100, {0x05, 0x06, 0x07, 0x08}))
     .add_additional(new DNSOptRR(0, 0, 0, 1280, client_cookie, server_cookie, false));
   DNSPacket reply;
   reply.set_response().set_aa()
@@ -7632,16 +8004,26 @@ TEST_P(MockUDPChannelTest, DNSCookieSpoof) {
 
   EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
     .WillOnce(SetReply(&server_, &reply_spoof))
+    .WillOnce(SetReply(&server_, &reply))
+    .WillOnce(SetReply(&server_, &reply_spoof))
     .WillOnce(SetReply(&server_, &reply));
 
   /* This test will return a reply that doesn't have the same client cookie as
-   * was sent, this should result in a drop of the packet alltogether, then
-   * the library will retry and a proper result will be sent. */
-  QueryResult result;
-  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback, &result, NULL);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(1, result.timeouts_);
+   * was sent, as a forwarder does that caches replies with their cookie.  The
+   * reply must be dropped and the query immediately retried over TCP.  The
+   * second query does the same, and starts over UDP again. */
+  for (size_t i = 0; i < 2; i++) {
+    HostResult result;
+    ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(0, result.timeouts_);
+    EXPECT_TRUE(server_.LastRequestTCP());
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  }
 }
 
 TEST_P(MockUDPChannelTest, DNSCookieTCPUpgrade) {
@@ -8039,39 +8421,77 @@ TEST_P(ServerFailoverOptsMultiMockTest, ServerFailoverOpts) {
     .WillOnce(SetReply(servers_[2].get(), &okrsp));
   EXPECT_CALL(*servers_[3], OnRequest("www.example.com", T_A))
     .WillOnce(SetReply(servers_[3].get(), &okrsp));
+  // #1's retry delay starts when its failure is processed, somewhere between
+  // these two points.  The monotonic clock matches the one c-ares uses.
+  auto s1_fail_earliest = std::chrono::steady_clock::now();
   CheckExample();
+  auto s1_fail_latest = std::chrono::steady_clock::now();
 
-  // We need to make sure that if there is a failed server that is higher priority
-  // but not yet expired that it will probe the next failed server instead.
-  // In this case #2 is the server that the query will go to and succeed, and
-  // then a probe will be sent for #0 (since #1 is not expired) and succeed.  We
-  // will sleep for 1/4 the retry duration before spawning the queries so we can
-  // then sleep for the rest for the follow-up test.  This will leave the servers
-  // in this state:
-  //   #0 (failures: 0), #2 (failures: 0), #3 (failures: 0), #1 (failures: 1 not expired)
+  // We need to make sure that if there is a failed server that is higher
+  // priority but not yet expired that it will probe the next failed server
+  // instead. In this case #2 is the server that the query will go to and
+  // succeed, and then a probe will be sent for #0 (since #1 is not expired) and
+  // succeed. This will leave the servers in this state:
+  //   #0 (failures: 0), #2 (failures: 0), #3 (failures: 0),
+  //   #1 (failures: 1 not expired)
+  //
+  // The probe target is chosen while ares_gethostbyname() runs, so once it
+  // returns we know whether #1 was certainly still inside its retry delay
+  // (less 10% for clock differences, as the sleeps above add 10%).
+  // A runner stall (seen on macOS CI) can push us past that point; #1 may
+  // then legitimately be probed instead of #0, so accept a probe of either,
+  // and only in that case.
   tv_now = std::chrono::high_resolution_clock::now();
-
-  // We need to track retry delay time to know what is expired when.
-  auto elapse_start = tv_now;
-
-  delay_ms = (SERVER_FAILOVER_RETRY_DELAY/4);
-  if (verbose) std::cerr << std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - tv_begin).count() << "ms: sleep " << delay_ms << "ms" << std::endl;
-  ares_sleep_time(delay_ms);
-  tv_now = std::chrono::high_resolution_clock::now();
-
   if (verbose) std::cerr << std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - tv_begin).count() << "ms: Retry delay has not been hit yet. Server2 will be queried and succeed. Server 0 (not server 1 due to non-expired retry delay) will be probed and succeed." << std::endl;
+  HostResult result;
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &result);
+  auto   s1_failed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - s1_fail_earliest)
+                          .count();
+  size_t probed       = 0;  // Server that received the probe
+  int    probes       = 0;
   EXPECT_CALL(*servers_[2], OnRequest("www.example.com", T_A))
     .WillOnce(SetReply(servers_[2].get(), &okrsp));
-  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
-    .WillOnce(SetReply(servers_[0].get(), &okrsp));
-  CheckExample();
+  if (s1_failed_ms <
+      SERVER_FAILOVER_RETRY_DELAY - (SERVER_FAILOVER_RETRY_DELAY / 10)) {
+    EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+      .WillOnce(SetReply(servers_[0].get(), &okrsp));
+    probes = 1;
+  } else {
+    if (verbose) {
+      std::cerr << s1_failed_ms
+                << "ms since Server1 failed, its retry delay may have expired, "
+                   "accepting a probe of Server 0 or Server 1"
+                << std::endl;
+    }
+    for (size_t i = 0; i < 2; i++) {
+      EXPECT_CALL(*servers_[i], OnRequest("www.example.com", T_A))
+        .Times(::testing::AtMost(1))
+        .WillRepeatedly(DoAll(InvokeWithoutArgs([&probed, &probes, i]() {
+                                probed = i;
+                                probes++;
+                              }),
+                              SetReply(servers_[i].get(), &okrsp)));
+    }
+  }
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(1, probes);
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_EQ("{'www.example.com' aliases=[] addrs=[2.3.4.5]}", ss.str());
 
-  // Finally we sleep for the remainder of the retry delay, send another
-  // query, which should succeed on Server #0, and also probe Server #1 which
-  // will also succeed.
+  // Finally we sleep until the retry delay of Server #1 has certainly expired,
+  // send another query, which should succeed on Server #0, and also probe
+  // Server #1 which will also succeed.  (If Server #1 was the one probed
+  // above, the roles are swapped: the query goes to #1 and #0 is probed.)
   tv_now = std::chrono::high_resolution_clock::now();
 
-  unsigned int elapsed_time = (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - elapse_start).count();
+  unsigned int elapsed_time =
+    (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - s1_fail_latest)
+      .count();
   delay_ms = (SERVER_FAILOVER_RETRY_DELAY) + (SERVER_FAILOVER_RETRY_DELAY / 10);
   if (elapsed_time > delay_ms) {
     if (verbose) std::cerr << "elapsed duration " << elapsed_time << "ms greater than desired delay of " << delay_ms << "ms, not sleeping" << std::endl;
@@ -8082,10 +8502,10 @@ TEST_P(ServerFailoverOptsMultiMockTest, ServerFailoverOpts) {
   }
   tv_now = std::chrono::high_resolution_clock::now();
   if (verbose) std::cerr << std::chrono::duration_cast<std::chrono::milliseconds>(tv_now - tv_begin).count() << "ms: Retry delay has expired on Server1, Server 0 will be queried and succeed, Server 1 will be probed and succeed." << std::endl;
-  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
-    .WillOnce(SetReply(servers_[0].get(), &okrsp));
-  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
-    .WillOnce(SetReply(servers_[1].get(), &okrsp));
+  EXPECT_CALL(*servers_[probed], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[probed].get(), &okrsp));
+  EXPECT_CALL(*servers_[1 - probed], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1 - probed].get(), &okrsp));
   CheckExample();
 };
 
@@ -8158,6 +8578,7 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterProbeTimeout) {
 struct CancelProbeCallbackArg {
   ares_channel_t *channel;
   HostResult     *result;
+  bool            probe_received;
 };
 
 static void CancelProbeCallback(void *arg, int status, int timeouts,
@@ -8166,7 +8587,9 @@ static void CancelProbeCallback(void *arg, int status, int timeouts,
   CancelProbeCallbackArg *data = static_cast<CancelProbeCallbackArg *>(arg);
 
   HostCallback(data->result, status, timeouts, hostent);
-  if (status == ARES_SUCCESS) {
+  /* Only cancel once the probe is known to be outstanding on server #0,
+   * otherwise the mock server's request handler cancels when it sees it. */
+  if (status == ARES_SUCCESS && data->probe_received) {
     ares_cancel(data->channel);
   }
 }
@@ -8208,13 +8631,23 @@ TEST_P(ServerFailoverOptsMultiMockTest, ProbeAfterCancel)
                   (SERVER_FAILOVER_RETRY_DELAY / 10));
 
   // The request succeeds on #1 while an unanswered probe is sent to #0.
-  // Cancelling from the request callback leaves only that probe to cancel.
+  // Cancel once both the request has completed and #0 has received the probe,
+  // so only that probe is left to cancel.  Which happens first depends on the
+  // transport: a UDP probe (or a TCP one sent with TCP Fast Open) is written
+  // immediately, but without TFO the probe waits for its TCP connect to
+  // complete and #1 may answer the request before #0 sees the probe.
+  HostResult             cancel_result;
+  CancelProbeCallbackArg cancel_arg = { channel_, &cancel_result, false };
   EXPECT_CALL(*servers_[1], OnRequest("cancel-probe.example.com", T_A))
     .WillOnce(SetReply(servers_[1].get(), &cancelrsp));
   EXPECT_CALL(*servers_[0], OnRequest("cancel-probe.example.com", T_A))
-    .WillOnce(SetReplyData(servers_[0].get(), nothing));
-  HostResult             cancel_result;
-  CancelProbeCallbackArg cancel_arg = { channel_, &cancel_result };
+    .WillOnce(
+      DoAll(SetReplyData(servers_[0].get(), nothing), InvokeWithoutArgs([&]() {
+              cancel_arg.probe_received = true;
+              if (cancel_result.done_) {
+                ares_cancel(channel_);
+              }
+            })));
   ares_gethostbyname(channel_, "cancel-probe.example.com.", AF_INET,
                      CancelProbeCallback, &cancel_arg);
   Process();
@@ -8315,6 +8748,81 @@ class ServerRecoveryMultiMockTest
  private:
   struct ares_options opts_;
 };
+
+TEST_P(ServerRecoveryMultiMockTest, ProbeAfterQueryIdExhaustion)
+{
+  if (GetParam().second) {
+    GTEST_SKIP() << "Saturation relies on the UDP send override.";
+  }
+
+  const size_t             max_queries = 65536;
+  std::vector<QueryResult> pending(max_queries);
+  bool                     fail_send  = false;
+  ares_socket_functions    sock_funcs = {};
+  sock_funcs.asendv                   = QueryIdExhaustionSendv;
+  ares_set_socket_functions(channel_, &sock_funcs, &fail_send);
+
+  for (size_t i = 0; i < 2; i++) {
+    EXPECT_CALL(*servers_[i], OnRequest("pending.example", T_A)).Times(0);
+  }
+
+  /* Fill while all servers are healthy so no earlier probe can be pending. */
+  for (size_t i = 0; i < max_queries - 2; i++) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "pending.example", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &pending[i],
+                                nullptr));
+  }
+
+  /* Fail #0 and requeue onto #1 without running the event loop or timeouts.
+   * Retries do not probe, leaving one query ID free. */
+  fail_send = true;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "pending.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback,
+                              &pending[max_queries - 2], nullptr));
+  EXPECT_FALSE(fail_send);
+  EXPECT_EQ(max_queries - 1, ares_queue_active_queries(channel_));
+  ares_sleep_time(SERVER_FAILOVER_RETRY_DELAY +
+                  (SERVER_FAILOVER_RETRY_DELAY / 10));
+
+  /* The last ordinary query fits, but its probe of #0 must be rejected. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "pending.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &pending.back(),
+                              nullptr));
+  EXPECT_EQ(max_queries, ares_queue_active_queries(channel_));
+
+  ares_cancel(channel_);
+  ares_set_socket_functions(channel_, nullptr, nullptr);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
+  for (size_t i = 0; i < max_queries; i++) {
+    EXPECT_TRUE(pending[i].done_);
+    EXPECT_EQ(ARES_ECANCELLED, pending[i].status_);
+  }
+
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("recovered.example", T_A))
+    .add_answer(new DNSARR("recovered.example", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(*servers_[1], OnRequest("recovered.example", T_A))
+    .Times(testing::AtLeast(1))
+    .WillRepeatedly(SetReply(servers_[1].get(), &reply));
+  EXPECT_CALL(*servers_[0], OnRequest("recovered.example", T_A))
+    .Times(testing::AtLeast(1))
+    .WillRepeatedly(SetReply(servers_[0].get(), &reply));
+
+  QueryResult recovered;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "recovered.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &recovered,
+                              nullptr));
+  EXPECT_EQ(2, ares_queue_active_queries(channel_));
+  Process();
+  EXPECT_TRUE(recovered.done_);
+  EXPECT_EQ(ARES_SUCCESS, recovered.status_);
+}
 
 // Test that when every server has failures, a query sent to a failed server
 // still spawns a probe of another failed server.  Without this, a server
@@ -8566,6 +9074,9 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, ContainedMockChannelSysConfig, ::testi
 #endif
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPChannelTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockOnionSearchTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRetryDepthChannelTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 

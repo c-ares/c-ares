@@ -72,9 +72,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
   struct __res_state *res = 0;
   size_t              count4;
   size_t              count6;
-  int                 i;
+  size_t              i;
   __STATEEXTIPV6     *v6;
-  arse__llist_t      *sconfig = NULL;
   ares_status_t       status;
 
   if (0 == res) {
@@ -91,6 +90,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
   v6 = res->__res_extIPv6;
   if (res->nscount > 0) {
     count4 = (size_t)res->nscount;
+  } else {
+    count4 = 0;
   }
 
   if (v6 && v6->__stat_nscount > 0) {
@@ -107,8 +108,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
     addr.family            = AF_INET;
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr,
-                                 htons(addr_in->sin_port),
-                                 htons(addr_in->sin_port), NULL);
+                                 ntohs(addr_in->sin_port),
+                                 ntohs(addr_in->sin_port), NULL);
 
     if (status != ARES_SUCCESS) {
       return status;
@@ -124,8 +125,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
            sizeof(addr_in->sin6_addr));
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr,
-                                 htons(addr_in->sin_port),
-                                 htons(addr_in->sin_port), NULL);
+                                 ntohs(addr_in->sin6_port),
+                                 ntohs(addr_in->sin6_port), NULL);
 
     if (status != ARES_SUCCESS) {
       return status;
@@ -330,6 +331,39 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
 }
 #endif
 
+ares_status_t ares_sysconfig_append_confstr(ares_buf_t *buf, int name,
+                                            ares_confstr_func_t func)
+{
+  size_t         space = 1024;
+  size_t         len;
+  unsigned char *data;
+
+  data = ares_buf_append_start(buf, &space);
+  if (data == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  /* The length includes the NULL terminator, and it is the length of the whole
+   * string even when only part of it was written. */
+  len = func(name, (char *)data, space);
+  if (len > space) {
+    space = len;
+    data  = ares_buf_append_start(buf, &space);
+    if (data == NULL) {
+      return ARES_ENOMEM;
+    }
+    len = func(name, (char *)data, space);
+  }
+
+  /* If it grew again since the first call there is only part of it, which can't
+   * be used. */
+  if (len > 1 && len <= space) {
+    ares_buf_append_finish(buf, len - 1);
+  }
+
+  return ARES_SUCCESS;
+}
+
 #if defined(__QNX__)
 static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
                                              ares_sysconfig_t     *sysconfig)
@@ -342,11 +376,9 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
    *   3. if confstr(_CS_DOMAIN, ...) this is the domain name.  Use this as
    *      preference over anything else found.
    */
-  ares_buf_t    *buf                = NULL;
-  unsigned char *data               = NULL;
-  size_t         data_size          = 0;
-  ares_bool_t    process_resolvconf = ARES_TRUE;
-  ares_status_t  status             = ARES_SUCCESS;
+  ares_buf_t   *buf                = NULL;
+  ares_bool_t   process_resolvconf = ARES_TRUE;
+  ares_status_t status             = ARES_SUCCESS;
 
   /* Prefer confstr(_CS_RESOLVE, ...) */
   buf = ares_buf_create();
@@ -355,19 +387,12 @@ static ares_status_t ares_init_sysconfig_qnx(const ares_channel_t *channel,
     goto done;
   }
 
-  data_size = 1024;
-  data      = ares_buf_append_start(buf, &data_size);
-  if (data == NULL) {
-    status = ARES_ENOMEM;
+  status = ares_sysconfig_append_confstr(buf, _CS_RESOLVE, confstr);
+  if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  data_size = confstr(_CS_RESOLVE, (char *)data, data_size);
-  if (data_size > 1) {
-    /* confstr returns byte for NULL terminator, strip */
-    data_size--;
-
-    ares_buf_append_finish(buf, data_size);
+  if (ares_buf_len(buf) != 0) {
     /* Its odd, this uses _ instead of " " between keywords, otherwise the
      * format is the same as resolv.conf, replace. */
     ares_buf_replace(buf, (const unsigned char *)"_", 1,
@@ -614,7 +639,8 @@ ares_status_t ares_sysconfig_domains_idna(ares_sysconfig_t *sysconfig)
     }
   }
 
-  /* An empty list leaves the current channel configuration alone. */
+  /* An empty list clears the channel's search domains, or lets the
+   * hostname-derived default apply. */
   ares_array_destroy(domains);
   sysconfig->domains = NULL;
   if (ares_array_len(result) != 0) {
@@ -673,10 +699,33 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
     channel->nsort    = sysconfig->nsortlist;
   }
 
-  if (sysconfig->domains && !(channel->optmask & ARES_OPT_DOMAINS)) {
-    ares_array_t *old  = channel->domains;
-    channel->domains   = sysconfig->domains;
-    sysconfig->domains = old;
+  /* Replace the channel's search list with whatever system configuration
+   * produced, unless the application passed ARES_OPT_DOMAINS.  This also
+   * clears a list from an earlier configuration when the search directive
+   * was removed (sysconfig->domains is NULL and domains_set is not set). */
+  if (!(channel->optmask & ARES_OPT_DOMAINS)) {
+    if (sysconfig->domains_set || sysconfig->domains != NULL) {
+      ares_array_t *old  = channel->domains;
+      channel->domains   = sysconfig->domains;
+      sysconfig->domains = old;
+      /* A search directive was seen, even if it was empty (e.g.
+       * LOCALDOMAIN="").  Remember the list came from system configuration
+       * so reinit replaces it and init does not add the hostname fallback. */
+      channel->domains_from_sysconfig = ARES_TRUE;
+    } else {
+      /* No search directive at all: drop any list left from an earlier
+       * configuration rather than keeping stale suffixes. */
+      ares_array_destroy(channel->domains);
+      channel->domains                = NULL;
+      channel->domains_from_sysconfig = ARES_FALSE;
+    }
+
+    /* Re-derive the hostname fallback when no search list is present so an
+     * initial init and a reinit agree, including on empty overrides. */
+    status = ares_init_domains_by_default(channel);
+    if (status != ARES_SUCCESS) {
+      return status;
+    }
   }
 
   if (!(channel->optmask & ARES_OPT_NDOTS)) {

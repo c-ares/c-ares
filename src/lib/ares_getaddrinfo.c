@@ -287,7 +287,7 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     size_t      numdots = 0;
     ares_bool_t valid   = ARES_TRUE;
     const char *p;
-    for (p = name; *p; p++) {
+    for (p = name; *p; ARES_UNSAFE_BUFFERS(p++)) {
       if (*p == ':') {
         has_colon = ARES_TRUE;
         valid     = ARES_FALSE;
@@ -497,6 +497,8 @@ done:
 
 static void next_lookup(struct host_query *hquery, ares_status_t status)
 {
+  ares_status_t fstatus;
+
   switch (*hquery->remaining_lookups) {
     case 'b':
       /* RFC6761 section 6.3 #3 says "Name resolution APIs SHOULD NOT send
@@ -507,17 +509,19 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
         break;
       }
 
-      hquery->remaining_lookups++;
+      ARES_UNSAFE_BUFFERS(hquery->remaining_lookups++);
       next_lookup(hquery, status);
       break;
 
     case 'f':
-      /* Host file lookup */
-      if (file_lookup(hquery) == ARES_SUCCESS) {
-        end_hquery(hquery, ARES_SUCCESS);
+      /* Host file lookup.  Out of memory is not "not found", so it ends the
+       * query instead of moving on to the next lookup source. */
+      fstatus = file_lookup(hquery);
+      if (fstatus == ARES_SUCCESS || fstatus == ARES_ENOMEM) {
+        end_hquery(hquery, fstatus);
         break;
       }
-      hquery->remaining_lookups++;
+      ARES_UNSAFE_BUFFERS(hquery->remaining_lookups++);
       next_lookup(hquery, status);
       break;
     default:
@@ -775,6 +779,15 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;
   }
 
+  /* RFC 3493 section 6.1: with AI_NUMERICHOST a non-NULL name must be a
+   * numeric host address string, otherwise EAI_NONAME (ARES_ENOTFOUND), and
+   * no name resolution (hosts file or DNS) may be invoked. */
+  if (hints->ai_flags & ARES_AI_NUMERICHOST) {
+    ares_freeaddrinfo(ai);
+    callback(arg, ARES_ENOTFOUND, 0, NULL);
+    return;
+  }
+
   /* Allocate and fill in the host query structure. */
   hquery = ares_malloc_zero(sizeof(*hquery));
   if (!hquery) {
@@ -822,7 +835,7 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   hquery->remaining_lookups = hquery->lookups;
 
   /* Start performing lookups according to channel->lookups. */
-  next_lookup(hquery, ARES_ECONNREFUSED /* initial error code */);
+  next_lookup(hquery, ARES_ENOTFOUND /* initial error code */);
 }
 
 void ares_getaddrinfo(ares_channel_t *channel, const char *name,

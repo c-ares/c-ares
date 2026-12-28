@@ -58,8 +58,8 @@ int ares_parse_aaaa_reply(const unsigned char *abuf, int alen,
   size_t               req_naddrttls = 0;
   ares_dns_record_t   *dnsrec        = NULL;
 
-  if (alen < 0) {
-    return ARES_EBADRESP;
+  if (host != NULL) {
+    *host = NULL;
   }
 
   if (naddrttls) {
@@ -68,6 +68,10 @@ int ares_parse_aaaa_reply(const unsigned char *abuf, int alen,
       req_naddrttls = (size_t)*naddrttls;
     }
     *naddrttls = 0;
+  }
+
+  if (alen < 0) {
+    return ARES_EBADRESP;
   }
 
   memset(&ai, 0, sizeof(ai));
@@ -83,7 +87,6 @@ int ares_parse_aaaa_reply(const unsigned char *abuf, int alen,
   }
 
   if (host != NULL) {
-    *host  = NULL;
     status = ares_addrinfo2hostent(&ai, AF_INET6, host);
     if (status != ARES_SUCCESS && status != ARES_ENODATA) {
       goto fail; /* LCOV_EXCL_LINE: DefensiveCoding */

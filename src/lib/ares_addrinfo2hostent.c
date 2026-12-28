@@ -291,23 +291,28 @@ ares_status_t ares_addrinfo2addrttl(const struct ares_addrinfo *ai, int family,
     }
 
     if (family == AF_INET6) {
+      struct ares_addr6ttl *addrttl =
+        ARES_UNSAFE_BUFFERS(&addr6ttls[*naddrttls]);
+
       if (next->ai_ttl > cname_ttl) {
-        addr6ttls[*naddrttls].ttl = cname_ttl;
+        addrttl->ttl = cname_ttl;
       } else {
-        addr6ttls[*naddrttls].ttl = next->ai_ttl;
+        addrttl->ttl = next->ai_ttl;
       }
 
-      memcpy(&addr6ttls[*naddrttls].ip6addr,
+      memcpy(&addrttl->ip6addr,
              &(CARES_INADDR_CAST(const struct sockaddr_in6 *, next->ai_addr)
                  ->sin6_addr),
              sizeof(struct ares_in6_addr));
     } else {
+      struct ares_addrttl *addrttl = ARES_UNSAFE_BUFFERS(&addrttls[*naddrttls]);
+
       if (next->ai_ttl > cname_ttl) {
-        addrttls[*naddrttls].ttl = cname_ttl;
+        addrttl->ttl = cname_ttl;
       } else {
-        addrttls[*naddrttls].ttl = next->ai_ttl;
+        addrttl->ttl = next->ai_ttl;
       }
-      memcpy(&addrttls[*naddrttls].ipaddr,
+      memcpy(&addrttl->ipaddr,
              &(CARES_INADDR_CAST(const struct sockaddr_in *, next->ai_addr)
                  ->sin_addr),
              sizeof(struct in_addr));

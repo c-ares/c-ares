@@ -218,9 +218,24 @@ TEST_F(LibraryTest, ParseAaaaReplyErrors) {
                                                    nullptr, info, &count));
   }
 
+  // A malformed reply must clear a stale host pointer on failure.
+  host = reinterpret_cast<struct hostent *>(0x1);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_aaaa_reply(data.data(), 1, &host, info, &count));
+  EXPECT_EQ(nullptr, host);
+
   // Negative length
   EXPECT_EQ(ARES_EBADRESP, ares_parse_aaaa_reply(data.data(), -1,
                                                  &host, info, &count));
+}
+
+TEST_F(LibraryTest, ParseAaaaReplyNegativeLengthClearsCount) {
+  const unsigned char bad[4] = {0xff, 0xff, 0xff, 0xff};
+  struct hostent *host = nullptr;
+  struct ares_addr6ttl info[2];
+  int count = 2;
+  EXPECT_EQ(ARES_EBADRESP, ares_parse_aaaa_reply(bad, -1, &host, info, &count));
+  EXPECT_EQ(0, count);
 }
 
 TEST_F(LibraryTest, ParseAaaaReplyNegativeTtlCount) {
