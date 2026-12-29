@@ -196,6 +196,27 @@ parameter selects the verification mode (per [RFC8310](https://datatracker.ietf.
 Secure connections are established over TLS 1.2 or later, and session
 resumption is used to avoid a full handshake on reconnect.
 
+### No silent downgrade
+
+The servers of a channel are divided into three tiers:
+
+1. `dns+tls://` with verification (`strict`, or `default` with a `hostname`)
+2. `dns+tls://` without verification (`opportunistic`, or `default` without a
+   `hostname`)
+3. plaintext (`dns://`)
+
+Queries are only sent to the servers of the best tier in the list, whatever
+their order is.  Otherwise an attacker who blocks port 853 could make a query
+move on to a connection that they can intercept
+([RFC8310 section 5.1](https://datatracker.ietf.org/doc/html/rfc8310#section-5.1)).
+When none of these servers answers, a query fails with the status of the last
+attempt, such as `ARES_ECONNREFUSED` or `ARES_ETIMEOUT`.
+
+Applications that prefer an answer over privacy can set
+`ARES_FLAG_DNS_ALLOW_DOWNGRADE`.  Queries are then sent to a server of a lower
+tier while every server of the better ones is failing.  Failed servers are tried
+again as described in [Failed Server Isolation](#failed-server-isolation).
+
 ### Crypto backends
 
 The TLS implementation is provided by a pluggable crypto backend selected at
@@ -249,11 +270,6 @@ with everything queued behind it.
 - **No EDNS(0) padding yet** (RFC 7830 / RFC 8467).  The connection is
   encrypted, but query and response *sizes* remain observable to a passive
   on-path observer, which can leak information about the names being resolved.
-- **Strict Privacy requires an all-DoT server list.**  If a channel mixes
-  plaintext (`dns://`) and `dns+tls://?verify=strict` servers, a strict query
-  can currently fail over to a plaintext server.  For Strict Privacy
-  (RFC 8310), configure only `dns+tls://` servers.  A no-silent-downgrade
-  server tier is planned.
 - **`verify=opportunistic` cannot be combined with a `hostname`.**  The
   combination is rejected at configuration time (`ARES_EBADSTR`): an
   authentication name that is never checked provides no security, so the intent

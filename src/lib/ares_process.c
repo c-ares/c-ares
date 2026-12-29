@@ -1452,6 +1452,37 @@ static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
   ares_close_connection(conn, failure_status);
 }
 
+/*! Number of servers a query may be sent to.  These are always the first ones
+ *  in the sorted server list, see server_sort_cb().
+ *
+ *  Only the servers of the best tier configured are used, unless the
+ *  application set ARES_FLAG_DNS_ALLOW_DOWNGRADE.  Otherwise an attacker who
+ *  blocks the connections to them could read and answer a query that moves on
+ *  to a server that isn't authenticated or not even encrypted (RFC 8310
+ *  section 5.1). */
+static size_t ares_usable_servers(const ares_channel_t *channel)
+{
+  ares_slist_node_t   *node;
+  const ares_server_t *first = ares_slist_first_val(channel->servers);
+  size_t               cnt   = 0;
+
+  if (channel->flags & ARES_FLAG_DNS_ALLOW_DOWNGRADE) {
+    return ares_slist_len(channel->servers);
+  }
+
+  for (node = ares_slist_node_first(channel->servers); node != NULL;
+       node = ares_slist_node_next(node)) {
+    const ares_server_t *server = ares_slist_node_val(node);
+
+    if (ares_tls_tier(&server->tls) != ares_tls_tier(&first->tls)) {
+      break;
+    }
+    cnt++;
+  }
+
+  return cnt;
+}
+
 /* Requeue query will normally call ares_send_query() but in some circumstances
  * this needs to be delayed, so if requeue is not NULL, it will add the query
  * to the queue instead */
@@ -1462,7 +1493,7 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_array_t     **requeue)
 {
   ares_channel_t *channel   = query->channel;
-  size_t          max_tries = ares_slist_len(channel->servers) * channel->tries;
+  size_t          max_tries = ares_usable_servers(channel) * channel->tries;
   ares_server_t  *server    = NULL;
 
   if (query->conn != NULL) {
@@ -1497,25 +1528,24 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 }
 
 /*! Count the number of servers that share the same highest priority (lowest
- *  consecutive failures).  Since they are sorted in priority order, we just
- *  stop when the consecutive failure count changes. Used for random selection
- *  of good servers. */
+ *  consecutive failures and the same tier).  Since they are sorted in priority
+ *  order, we just stop when one of these changes. Used for random selection of
+ *  good servers. */
 static size_t count_highest_prio_servers(const ares_channel_t *channel)
 {
-  ares_slist_node_t *node;
-  size_t             cnt                  = 0;
-  size_t             last_consec_failures = SIZE_MAX;
+  ares_slist_node_t   *node;
+  const ares_server_t *first = ares_slist_first_val(channel->servers);
+  size_t               cnt   = 0;
 
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
-    if (last_consec_failures != SIZE_MAX &&
-        last_consec_failures < server->consec_failures) {
+    if (first->consec_failures != server->consec_failures ||
+        ares_tls_tier(&first->tls) != ares_tls_tier(&server->tls)) {
       break;
     }
 
-    last_consec_failures = server->consec_failures;
     cnt++;
   }
 
@@ -1577,7 +1607,9 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
                                      const ares_server_t *server,
                                      const ares_query_t  *query)
 {
-  const ares_server_t *last_server = ares_slist_last_val(channel->servers);
+  const ares_server_t *last_server = NULL;
+  size_t               usable      = ares_usable_servers(channel);
+  size_t               i;
   unsigned short       r;
   ares_timeval_t       now;
   ares_slist_node_t   *node;
@@ -1585,6 +1617,14 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
 
   if (ares_dns_record_get_opcode(query->query) != ARES_OPCODE_QUERY) {
     return;
+  }
+
+  /* A probe carries the question of the query, so it is limited to the servers
+   * the query itself may be sent to.  The last of them has the most
+   * failures. */
+  for (node = ares_slist_node_first(channel->servers), i = 0;
+       node != NULL && i < usable; node = ares_slist_node_next(node), i++) {
+    last_server = ares_slist_node_val(node);
   }
 
   /* If no servers have failures, or we're not configured with a server retry
@@ -1609,8 +1649,8 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
    * triggering query was just sent to since that query is already exercising
    * it. */
   ares_tvnow(&now);
-  for (node = ares_slist_node_first(channel->servers); node != NULL;
-       node = ares_slist_node_next(node)) {
+  for (node = ares_slist_node_first(channel->servers), i = 0;
+       node != NULL && i < usable; node = ares_slist_node_next(node), i++) {
     ares_server_t *node_val = ares_slist_node_val(node);
     if (node_val != NULL && node_val != server &&
         node_val->consec_failures > 0 && !node_val->probe_pending &&
@@ -1643,7 +1683,7 @@ static size_t ares_calc_query_timeout(const ares_query_t   *query,
   size_t                timeout  = ares_metrics_server_timeout(server, now);
   size_t                timeplus = timeout;
   size_t                rounds;
-  size_t                num_servers = ares_slist_len(channel->servers);
+  size_t                num_servers = ares_usable_servers(channel);
 
   if (num_servers == 0) {
     return 0; /* LCOV_EXCL_LINE: DefensiveCoding */

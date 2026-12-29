@@ -240,6 +240,8 @@ typedef enum {
 #define ARES_FLAG_NO_DFLT_SVR (1 << 9)
 #define ARES_FLAG_DNS0x20     (1 << 10)
 #define ARES_FLAG_NOENV       (1 << 11)
+/* Send queries to less protected servers while the better ones fail */
+#define ARES_FLAG_DNS_ALLOW_DOWNGRADE (1 << 12)
 
 /* Option mask values */
 #define ARES_OPT_FLAGS           (1 << 0)

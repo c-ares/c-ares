@@ -154,6 +154,13 @@ flag, these environment variables are always ignored when the system
 reports the process as privileged via \fIsecure_getenv(3)\fP or
 \fIissetugid(2)\fP: setuid and setgid programs, and on some systems also
 programs with file capabilities or that changed user or group IDs.
+.TP 23
+.B ARES_FLAG_DNS_ALLOW_DOWNGRADE
+Send queries to less protected servers while every better one is failing.  DNS
+over TLS servers with verification are the best ones, followed by DNS over TLS
+servers without verification and plaintext servers.  Without this flag only the
+best kind of server that is configured is used, and a query fails if none of
+these servers answers.
 .RE
 .TP 18
 .B ARES_OPT_TIMEOUT
