@@ -194,7 +194,10 @@ parameter selects the verification mode (per [RFC8310](https://datatracker.ietf.
   configured, `opportunistic` otherwise.
 
 Secure connections are established over TLS 1.2 or later, and session
-resumption is used to avoid a full handshake on reconnect.
+resumption is used to avoid a full handshake on reconnect.  With the OpenSSL
+backend, TLS 1.2 is only used with forward secrecy and authenticated
+encryption (ECDHE with AES-GCM or ChaCha20-Poly1305, as recommended by
+[RFC9325](https://datatracker.ietf.org/doc/html/rfc9325)).
 
 ### Crypto backends
 

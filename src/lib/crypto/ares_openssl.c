@@ -615,6 +615,20 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
   /* Level 2 (112-bit).  Level 3 disables session tickets, and so 0-RTT, and
    * rejects the RSA-2048 certificates common on public resolvers. */
   SSL_CTX_set_security_level((*ctx)->sslctx, 2);
+  /* TLS 1.2 only with forward secrecy and authenticated encryption (RFC 9325
+   * sections 4.1 and 4.2).  OpenSSL's default also offers RSA key transport,
+   * finite-field DHE and CBC suites.  TLS 1.3 suites are configured
+   * separately and all qualify. */
+  if (SSL_CTX_set_cipher_list((*ctx)->sslctx,
+                              "ECDHE-ECDSA-AES128-GCM-SHA256:"
+                              "ECDHE-RSA-AES128-GCM-SHA256:"
+                              "ECDHE-ECDSA-AES256-GCM-SHA384:"
+                              "ECDHE-RSA-AES256-GCM-SHA384:"
+                              "ECDHE-ECDSA-CHACHA20-POLY1305:"
+                              "ECDHE-RSA-CHACHA20-POLY1305") != 1) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
   SSL_CTX_set_mode((*ctx)->sslctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
                                      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                                      SSL_MODE_AUTO_RETRY);
