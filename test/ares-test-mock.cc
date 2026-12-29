@@ -5603,6 +5603,9 @@ struct FakeSockData {
   bool               reuse_closed_fd;
   size_t             bad_fd_calls;
   size_t             sock_state_bad;
+  ares_socket_t      watched_fds[8]; /* as told by the socket-state callback */
+  size_t             n_watched;
+  size_t             closed_watched; /* closed while still being watched */
   bool               swap_on_close;
   bool               swap_done;
   const void        *swap_funcs;
@@ -5679,6 +5682,11 @@ static int FakeSockClose(ares_socket_t sock, void *user_data)
 {
   FakeSockData *d = static_cast<FakeSockData *>(user_data);
   d->close_calls++;
+  for (size_t i = 0; i < d->n_watched; i++) {
+    if (d->watched_fds[i] == sock) {
+      d->closed_watched++;
+    }
+  }
   if (sock != ARES_SOCKET_BAD && d->n_closed < 8) {
     d->closed_fds[d->n_closed++] = sock;
   }
@@ -5881,6 +5889,15 @@ static void FakeSockStateCallback(void *data, ares_socket_t socket_fd,
   if (socket_fd == ARES_SOCKET_BAD) {
     d->sock_state_bad++;
   }
+  for (size_t i = 0; i < d->n_watched; i++) {
+    if (d->watched_fds[i] == socket_fd) {
+      d->watched_fds[i] = d->watched_fds[--d->n_watched];
+      break;
+    }
+  }
+  if ((readable || writable) && d->n_watched < 8) {
+    d->watched_fds[d->n_watched++] = socket_fd;
+  }
   if (!readable && !writable && d->swap_on_close && !d->swap_done) {
     d->swap_done = true;
     d->swap_status = ares_set_socket_functions_ex(
@@ -6068,6 +6085,111 @@ TEST_F(LibraryTest, SocketFunctionsRefusedUntilDeferredClose)
 
   ares_destroy(chan);
   EXPECT_EQ((size_t)0, b.close_calls);
+}
+
+// Every descriptor the application was told to watch has to be reported as
+// unwatched before it is closed, whichever allocation fails on the way.
+// Otherwise its event loop is left with a closed descriptor, whose number may
+// be given to the next socket.
+TEST_F(LibraryTest, SockStateCloseReportedOnAllocFail)
+{
+  for (int ii = 1; ii <= 10; ii++) {
+    for (int destroy = 0; destroy <= 1; destroy++) {
+      ares_channel_t *chan = nullptr;
+      FakeSockData    a;
+
+      SCOPED_TRACE(std::string(destroy ? "ares_destroy" : "ares_cancel") +
+                   ", failing allocation " + std::to_string(ii));
+      memset(&a, 0, sizeof(a));
+      FakeSockInit(&chan, &a, 0, 0);
+
+      ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                        FakeSockQueryCallback, &a, NULL);
+      EXPECT_FALSE(a.done);
+      EXPECT_EQ((size_t)1, a.n_watched);
+
+      SetAllocFail(ii);
+      if (destroy) {
+        ares_destroy(chan);
+        chan = nullptr;
+      } else {
+        ares_cancel(chan);
+      }
+      ClearFails();
+
+      EXPECT_EQ((size_t)1, a.close_calls);
+      EXPECT_EQ((size_t)0, a.closed_watched);
+      EXPECT_EQ((size_t)0, a.n_watched);
+      ares_destroy(chan);
+    }
+  }
+}
+
+static void FailAllAllocs()
+{
+  for (int ii = 1; ii <= 32; ii++) {
+    LibraryTest::SetAllocFail(ii);
+  }
+}
+
+static void FakeSockStateRequeryCallback(void *data, ares_socket_t socket_fd,
+                                         int readable, int writable)
+{
+  FakeSockData *d = static_cast<FakeSockData *>(data);
+  FakeSockStateCallback(data, socket_fd, readable, writable);
+  if (!readable && !writable && d->cb_calls++ == 0) {
+    // Enough sockets to leave no room in the queue for closing them.
+    LibraryTest::ClearFails();
+    for (int i = 0; i < 4; i++) {
+      ares_query_dnsrec(d->channel, "www.example.com", ARES_CLASS_IN,
+                        ARES_REC_TYPE_A, FakeSockQueryCallback, d, NULL);
+    }
+    FailAllAllocs();
+    ares_cancel(d->channel);
+  }
+}
+
+// Same with no memory at all while two connections close.  The callback for the
+// first one opens four more and closes them again.  The application must be
+// told of their opening and then of their closing, and nothing may be left for
+// the next library call to deliver.
+TEST_F(LibraryTest, SockStateCloseReportedWithoutMemory)
+{
+  ares_channel_t                 *chan = nullptr;
+  FakeSockData                    a;
+  struct ares_options             opts;
+  struct ares_socket_functions_ex funcs;
+  int optmask = ARES_OPT_UDP_MAX_QUERIES | ARES_OPT_SOCK_STATE_CB;
+
+  memset(&a, 0, sizeof(a));
+  memset(&opts, 0, sizeof(opts));
+  opts.udp_max_queries    = 1; /* a connection for each query */
+  opts.sock_state_cb      = FakeSockStateRequeryCallback;
+  opts.sock_state_cb_data = &a;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  a.channel = chan;
+  a.next_fd = 100;
+  FakeSockMakeFuncs(&funcs, 0);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &a));
+
+  for (int i = 0; i < 2; i++) {
+    ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      FakeSockQueryCallback, &a, NULL);
+  }
+  EXPECT_EQ((size_t)2, a.n_watched);
+
+  FailAllAllocs();
+  ares_cancel(chan);
+  ClearFails();
+
+  EXPECT_EQ((size_t)6, a.query_callbacks);
+  EXPECT_EQ((size_t)6, a.close_calls);
+  EXPECT_EQ((size_t)0, a.closed_watched);
+  EXPECT_EQ((size_t)0, a.n_watched);
+  ares_destroy(chan);
+  EXPECT_EQ((size_t)6, a.close_calls);
+  EXPECT_EQ((size_t)0, a.n_watched);
 }
 
 struct LegacySockCounts {
