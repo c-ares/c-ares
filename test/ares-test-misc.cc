@@ -217,6 +217,41 @@ TEST_F(DefaultChannelTest, TimeoutValue) {
   Process();
 }
 
+TEST_F(DefaultChannelTest, TimeoutAliasedMaxBuffer)
+{
+  struct timeval  tv;
+  struct timeval  tmax;
+  struct timeval  tinfo;
+  struct timeval *pt;
+  HostResult      result;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "127.0.0.1:65000"));
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &result);
+
+  /* Documented form: maxtv and tv may be the same buffer.  The caller's
+   * maximum is far below the query timeout, so it must be returned. */
+  tv.tv_sec  = 0;
+  tv.tv_usec = 10;
+  pt         = ares_timeout(channel_, &tv, &tv);
+  EXPECT_EQ(&tv, pt);
+  EXPECT_EQ(0, pt->tv_sec);
+  EXPECT_EQ(10, pt->tv_usec);
+
+  /* Separate buffers return the caller's maximum as well. */
+  tmax.tv_sec   = 0;
+  tmax.tv_usec  = 10;
+  tinfo.tv_sec  = 0;
+  tinfo.tv_usec = 0;
+  pt            = ares_timeout(channel_, &tmax, &tinfo);
+  EXPECT_EQ(&tmax, pt);
+  EXPECT_EQ(0, pt->tv_sec);
+  EXPECT_EQ(10, pt->tv_usec);
+
+  ares_cancel(channel_);
+  EXPECT_TRUE(result.done_);
+}
+
 TEST_F(LibraryTest, InetNtoP) {
   struct in_addr addr;
   addr.s_addr = htonl(0x01020304);
