@@ -300,6 +300,12 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ARES_UNSAFE_BUFFERS(ll_scope++);
+    /* Refuse a name that does not fit, as parse_nameserver() does.  A shortened
+     * copy could name some other interface. */
+    if (ares_strlen(ll_scope) >= sizeof(sconfig->ll_iface)) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
     ares_strcpy(sconfig->ll_iface, ll_scope, sizeof(sconfig->ll_iface));
   }
 
