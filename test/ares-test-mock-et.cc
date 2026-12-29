@@ -78,8 +78,48 @@ TEST_P(MockUDPEventThreadTest, GetHostByNameParallelLookups) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[2.3.4.5]}", ss3.str());
 }
 
+// BadLoopbackServerNoTimeouts expects the ICMP port unreachable error to fail
+// each try before the try times out.  With the fixture default of 250ms, a
+// runner stall (seen on macOS CI) between sending a try and processing the
+// error lets the timeout win.  The error normally arrives within a few ms, so
+// a longer timeout costs nothing while letting no realistic stall reach it.
+// 5000ms is the cap on the initial timeout without ARES_OPT_MAXTIMEOUTMS.
+// The platforms where the error is not reliably delivered accept timeouts and
+// keep the default so that they do not wait out the longer timeouts.
+class MockUDPLongTimeoutEventThreadTest
+  : public MockEventThreadOptsTest,
+    public ::testing::WithParamInterface<std::tuple<ares_evsys_t, int>> {
+public:
+  MockUDPLongTimeoutEventThreadTest()
+    : MockEventThreadOptsTest(1, std::get<0>(GetParam()),
+                              std::get<1>(GetParam()), false,
+                              FillOptions(&opts_), FillOptmask())
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->timeout = 5000;
+    return opts;
+  }
+
+  static int FillOptmask()
+  {
+#  if defined(__sun) || defined(_WIN32) || defined(__NetBSD__)
+    return 0;
+#  else
+    return ARES_OPT_TIMEOUTMS;
+#  endif
+  }
+
+private:
+  struct ares_options opts_;
+};
+
 // c-ares issue #819
-TEST_P(MockUDPEventThreadTest, BadLoopbackServerNoTimeouts) {
+TEST_P(MockUDPLongTimeoutEventThreadTest, BadLoopbackServerNoTimeouts)
+{
   ares_set_servers_csv(channel_, "127.0.0.1:12345");
 #define BADLOOPBACK_TESTCNT 5
   HostResult result[BADLOOPBACK_TESTCNT];
@@ -1848,6 +1888,10 @@ static std::string PrintEvsysFamily(const testing::TestParamInfo<std::tuple<ares
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families_modes), ares::test::PrintEvsysFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPLongTimeoutEventThreadTest,
+                         ::testing::ValuesIn(ares::test::evsys_families),
+                         ares::test::PrintEvsysFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadMaxQueriesTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
 
