@@ -222,26 +222,25 @@ void ares_str_rtrim(char *str)
 
 void ares_str_ltrim(char *str)
 {
-  size_t i;
-  size_t len;
+  const char *start = str;
+  size_t      len;
 
   if (str == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; str[i] != 0 && ares_isspace(str[i]); i++) {
-    /* Do nothing */
+  /* ares_isspace() is false for the terminator */
+  while (ares_isspace(*start)) {
+    start++;
   }
 
-  if (i == 0) {
+  if (start == str) {
     return;
   }
 
-  len = ares_strlen(str);
-  if (i != len) {
-    memmove(str, str + i, len - i);
-  }
-  str[len - i] = 0;
+  /* Move the terminator too */
+  len = ares_strlen(start);
+  memmove(str, start, len + 1);
 }
 
 void ares_str_trim(char *str)
