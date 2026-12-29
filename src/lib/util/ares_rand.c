@@ -86,16 +86,16 @@ static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
    * rc4_state (heap), &i (stack), and ares_tvnow()
    */
   data = ares_u32_from_ptr(rc4_state);
-  memcpy(key + len, &data, sizeof(data));
+  memcpy(ARES_UNSAFE_BUFFERS(key + len), &data, sizeof(data));
   len += sizeof(data);
 
   data = ares_u32_from_ptr(&i);
-  memcpy(key + len, &data, sizeof(data));
+  memcpy(ARES_UNSAFE_BUFFERS(key + len), &data, sizeof(data));
   len += sizeof(data);
 
   ares_tvnow(&tv);
   data = (unsigned int)((tv.sec ^ tv.usec) & 0xFFFFFFFF);
-  memcpy(key + len, &data, sizeof(data));
+  memcpy(ARES_UNSAFE_BUFFERS(key + len), &data, sizeof(data));
   len += sizeof(data);
 
   srand(ares_u32_from_ptr(rc4_state) ^ ares_u32_from_ptr(&i) ^
@@ -103,7 +103,8 @@ static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
 #endif
 
   for (i = len; i < key_len; i++) {
-    key[i] = (unsigned char)(rand() % 256); /* LCOV_EXCL_LINE */
+    ARES_UNSAFE_BUFFERS(key[i]) =
+      (unsigned char)(rand() % 256); /* LCOV_EXCL_LINE */
   }
   /* LCOV_EXCL_STOP */
 }
@@ -125,12 +126,15 @@ static void ares_rc4_init(ares_rand_rc4 *rc4_state)
   ares_rc4_generate_key(rc4_state, key, sizeof(key));
 
   for (i = 0; i < sizeof(rc4_state->S); i++) {
-    rc4_state->S[i] = i & 0xFF;
+    ARES_UNSAFE_BUFFERS(rc4_state->S[i]) = i & 0xFF;
   }
 
   for (i = 0, j = 0; i < 256; i++) {
-    j = (j + rc4_state->S[i] + key[i % sizeof(key)]) % 256;
-    ARES_SWAP_BYTE(&rc4_state->S[i], &rc4_state->S[j]);
+    j = (j + ARES_UNSAFE_BUFFERS(rc4_state->S[i]) +
+         ARES_UNSAFE_BUFFERS(key[i % sizeof(key)])) %
+        256;
+    ARES_SWAP_BYTE(ARES_UNSAFE_BUFFERS(&rc4_state->S[i]),
+                   ARES_UNSAFE_BUFFERS(&rc4_state->S[j]));
   }
 
   rc4_state->i = 0;
@@ -151,10 +155,10 @@ static void ares_rc4_prng(ares_rand_rc4 *rc4_state, unsigned char *buf,
 
   for (cnt = 0; cnt < len; cnt++) {
     i = (i + 1) % 256;
-    j = (j + S[i]) % 256;
+    j = (j + ARES_UNSAFE_BUFFERS(S[i])) % 256;
 
-    ARES_SWAP_BYTE(&S[i], &S[j]);
-    buf[cnt] = S[(S[i] + S[j]) % 256];
+    ARES_SWAP_BYTE(ARES_UNSAFE_BUFFERS(&S[i]), ARES_UNSAFE_BUFFERS(&S[j]));
+    ARES_UNSAFE_BUFFERS(buf[cnt] = S[(S[i] + S[j]) % 256]);
   }
 
   rc4_state->i = i;
@@ -311,7 +315,8 @@ static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
            * such as EPERM from a seccomp filter or ENOSYS, means getrandom() is
            * unusable here, so fall back to the next backend.
            */
-          ssize_t rv = getrandom(buf + bytes_read, n > 256 ? 256 : n, 0);
+          ssize_t rv = getrandom(ARES_UNSAFE_BUFFERS(buf + bytes_read),
+                                 n > 256 ? 256 : n, 0);
           if (rv <= 0) {
             if (rv < 0 && errno == EINTR) {
               continue; /* Retry on signal interruption */
@@ -336,8 +341,8 @@ static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
 
       case ARES_RAND_FILE:
         while (1) {
-          size_t rv = fread(buf + bytes_read, 1, len - bytes_read,
-                            state->state.rand_file);
+          size_t rv = fread(ARES_UNSAFE_BUFFERS(buf + bytes_read), 1,
+                            len - bytes_read, state->state.rand_file);
           if (rv == 0) {
             break; /* critical error, will reinit rand state */
           }
@@ -375,7 +380,7 @@ void ares_rand_bytes(ares_rand_state *state, unsigned char *buf, size_t len)
   /* Serve from cache */
   if (len <= state->cache_remaining) {
     size_t offset = sizeof(state->cache) - state->cache_remaining;
-    memcpy(buf, state->cache + offset, len);
+    memcpy(buf, ARES_UNSAFE_BUFFERS(state->cache + offset), len);
     state->cache_remaining -= len;
     return;
   }

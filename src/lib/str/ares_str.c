@@ -87,7 +87,7 @@ char *ares_strdup(const char *s1)
     memcpy(out, s1, len);
   }
 
-  out[len] = 0;
+  ARES_UNSAFE_BUFFERS(out[len]) = 0;
   return out;
 }
 
@@ -109,20 +109,18 @@ size_t ares_strcpy(char *dest, const char *src, size_t dest_size)
     memcpy(dest, src, len);
   }
 
-  dest[len] = 0;
+  ARES_UNSAFE_BUFFERS(dest[len]) = 0;
   return len;
 }
 
 ares_bool_t ares_str_isnum(const char *str)
 {
-  size_t i;
-
   if (str == NULL || *str == 0) {
     return ARES_FALSE;
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    if (!ares_isdigit(str[i])) {
+  for (; *str != 0; ARES_UNSAFE_BUFFERS(str++)) {
+    if (!ares_isdigit(*str)) {
       return ARES_FALSE;
     }
   }
@@ -182,14 +180,12 @@ ares_bool_t ares_parse_port(const char *str, unsigned short *port,
 
 ares_bool_t ares_str_isalnum(const char *str)
 {
-  size_t i;
-
   if (str == NULL || *str == 0) {
     return ARES_FALSE;
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    if (!ares_isdigit(str[i]) && !ares_isalpha(str[i])) {
+  for (; *str != 0; ARES_UNSAFE_BUFFERS(str++)) {
+    if (!ares_isdigit(*str) && !ares_isalpha(*str)) {
       return ARES_FALSE;
     }
   }
@@ -207,35 +203,33 @@ void ares_str_rtrim(char *str)
 
   len = ares_strlen(str);
   for (i = len; i > 0; i--) {
-    if (!ares_isspace(str[i - 1])) {
+    if (!ares_isspace(ARES_UNSAFE_BUFFERS(str[i - 1]))) {
       break;
     }
   }
-  str[i] = 0;
+  ARES_UNSAFE_BUFFERS(str[i]) = 0;
 }
 
 void ares_str_ltrim(char *str)
 {
-  size_t i;
-  size_t len;
+  const char *start = str;
+  size_t      len;
 
   if (str == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; str[i] != 0 && ares_isspace(str[i]); i++) {
-    /* Do nothing */
+  while (ares_isspace(*start)) {
+    ARES_UNSAFE_BUFFERS(start++);
   }
 
-  if (i == 0) {
+  if (start == str) {
     return;
   }
 
-  len = ares_strlen(str);
-  if (i != len) {
-    memmove(str, str + i, len - i);
-  }
-  str[len - i] = 0;
+  /* Move the terminator too */
+  len = ares_strlen(start);
+  memmove(str, start, len + 1);
 }
 
 void ares_str_trim(char *str)
@@ -271,19 +265,18 @@ static const unsigned char ares_tolower_lookup[] = {
 
 unsigned char ares_tolower(unsigned char c)
 {
-  return ares_tolower_lookup[c];
+  /* The table has an entry for every value of an unsigned char */
+  return ARES_UNSAFE_BUFFERS(ares_tolower_lookup[c]);
 }
 
 void ares_str_lower(char *str)
 {
-  size_t i;
-
   if (str == NULL) {
     return;
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    str[i] = (char)ares_tolower((unsigned char)str[i]);
+  for (; *str != 0; ARES_UNSAFE_BUFFERS(str++)) {
+    *str = (char)ares_tolower((unsigned char)*str);
   }
 }
 
@@ -301,7 +294,7 @@ unsigned char *ares_memmem(const unsigned char *big, size_t big_len,
   return ptr;
 #else
   while (1) {
-    ptr = memchr(big, little[0], big_len);
+    ptr = memchr(big, *little, big_len);
     if (ptr == NULL) {
       break;
     }
@@ -316,7 +309,7 @@ unsigned char *ares_memmem(const unsigned char *big, size_t big_len,
       return ptr;
     }
 
-    big++;
+    ARES_UNSAFE_BUFFERS(big++);
     big_len--;
   }
 
@@ -335,7 +328,8 @@ ares_bool_t ares_memeq_ci(const unsigned char *ptr, const unsigned char *val,
 {
   size_t i;
   for (i = 0; i < len; i++) {
-    if (ares_tolower_lookup[ptr[i]] != ares_tolower_lookup[val[i]]) {
+    if (ares_tolower(ARES_UNSAFE_BUFFERS(ptr[i])) !=
+        ares_tolower(ARES_UNSAFE_BUFFERS(val[i]))) {
       return ARES_FALSE;
     }
   }
@@ -344,14 +338,12 @@ ares_bool_t ares_memeq_ci(const unsigned char *ptr, const unsigned char *val,
 
 ares_bool_t ares_is_hostname(const char *str)
 {
-  size_t i;
-
   if (str == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    if (!ares_is_hostnamech(str[i])) {
+  for (; *str != 0; ARES_UNSAFE_BUFFERS(str++)) {
+    if (!ares_is_hostnamech(*str)) {
       return ARES_FALSE;
     }
   }
@@ -367,7 +359,7 @@ ares_bool_t ares_str_isprint(const char *str, size_t len)
   }
 
   for (i = 0; i < len; i++) {
-    if (!ares_isprint(str[i])) {
+    if (!ares_isprint(ARES_UNSAFE_BUFFERS(str[i]))) {
       return ARES_FALSE;
     }
   }
@@ -451,8 +443,8 @@ int ares_strcasecmp(const char *a, const char *b)
    * locales, and macOS folds the Latin-1 letters 0xC0-0xDE in UTF-8 locales.
    * DNS names are case-insensitive over ASCII only (RFC 4343, section 3). */
   for (i = 0; i < (size_t)-1; i++) {
-    int c1 = ares_tolower((unsigned char)a[i]);
-    int c2 = ares_tolower((unsigned char)b[i]);
+    int c1 = ares_tolower((unsigned char)ARES_UNSAFE_BUFFERS(a[i]));
+    int c2 = ares_tolower((unsigned char)ARES_UNSAFE_BUFFERS(b[i]));
     if (c1 != c2) {
       return c1 - c2;
     }
@@ -491,8 +483,8 @@ int ares_strncasecmp(const char *a, const char *b, size_t n)
 
   /* ASCII-only fold, see ares_strcasecmp() */
   for (i = 0; i < n; i++) {
-    int c1 = ares_tolower((unsigned char)a[i]);
-    int c2 = ares_tolower((unsigned char)b[i]);
+    int c1 = ares_tolower((unsigned char)ARES_UNSAFE_BUFFERS(a[i]));
+    int c2 = ares_tolower((unsigned char)ARES_UNSAFE_BUFFERS(b[i]));
     if (c1 != c2) {
       return c1 - c2;
     }
@@ -526,7 +518,8 @@ ares_bool_t ares_str_caseendswith(const char *str, const char *suffix)
     return ARES_FALSE;
   }
 
-  return ares_strcaseeq(str + str_len - suffix_len, suffix);
+  return ares_strcaseeq(ARES_UNSAFE_BUFFERS(str + (str_len - suffix_len)),
+                        suffix);
 }
 
 ares_bool_t ares_str_casestrip_suffix(char *str, const char *suffix)
@@ -539,8 +532,8 @@ ares_bool_t ares_str_casestrip_suffix(char *str, const char *suffix)
     return ARES_FALSE;
   }
 
-  str_len                   = ares_strlen(str);
-  str[str_len - suffix_len] = '\0';
+  str_len                                        = ares_strlen(str);
+  ARES_UNSAFE_BUFFERS(str[str_len - suffix_len]) = '\0';
   return ARES_TRUE;
 }
 
@@ -563,7 +556,7 @@ ares_bool_t ares_str_append(char *dest, const char *src, size_t dest_size)
     return ARES_FALSE;
   }
 
-  memcpy(dest + dest_len, src, src_len + 1);
+  memcpy(ARES_UNSAFE_BUFFERS(dest + dest_len), src, src_len + 1);
   return ARES_TRUE;
 }
 
@@ -588,12 +581,12 @@ void ares_free_array(void *arrp, size_t nmembers, void (*freefunc)(void *))
 
   if (freefunc != NULL) {
     if (nmembers == SIZE_MAX) {
-      for (i = 0; arr[i] != NULL; i++) {
-        freefunc(arr[i]);
+      for (i = 0; ARES_UNSAFE_BUFFERS(arr[i]) != NULL; i++) {
+        freefunc(ARES_UNSAFE_BUFFERS(arr[i]));
       }
     } else {
       for (i = 0; i < nmembers; i++) {
-        freefunc(arr[i]);
+        freefunc(ARES_UNSAFE_BUFFERS(arr[i]));
       }
     }
   }
