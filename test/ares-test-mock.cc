@@ -450,18 +450,43 @@ TEST_P(MockUDPChannelTest, DNS0x20BadReply) {
     0x01, 0x02, 0x03, 0x04
   };
 
-  ON_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
-    .WillByDefault(SetReplyData(&server_, reply));
+  /* The UDP reply will be thrown out due to mismatched case for DNS 0x20 in the
+   * response, and the query is sent to the server over TCP, where the case
+   * doesn't matter.  Its technically possible that there is only one request if
+   * somehow the PRNG returns all lowercase domain name so we need to make this
+   * domain fairly long to make sure those odds are very very very low */
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReplyData(&server_, reply));
 
-  /* Reply will be thrown out due to mismatched case for DNS 0x20 in response,
-   * its technically possible this test case may not fail if somehow the
-   * PRNG returns all lowercase domain name so we need to make this domain
-   * fairly long to make sure those odds are very very very low */
+  HostResult result;
+  ares_gethostbyname(channel_, "www.somelongdomainnamebecauseprng.com.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_THAT(ss.str(), testing::HasSubstr("addrs=[1.2.3.4]"));
+}
+
+TEST_P(MockUDPChannelTest, DNS0x20OtherNameReply) {
+  /* A reply for another name is not a reason to use TCP */
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.anotherlongdomainnamebecauseprng.com", T_A))
+    .add_answer(new DNSARR("www.anotherlongdomainnamebecauseprng.com", 100, {1, 2, 3, 4}));
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .Times(3)
+    .WillRepeatedly(SetReplyData(&server_, reply.data()));
+
   HostResult result;
   ares_gethostbyname(channel_, "www.somelongdomainnamebecauseprng.com.", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+  EXPECT_EQ(3, result.timeouts_);
 }
 
 TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {

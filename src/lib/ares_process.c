@@ -59,8 +59,10 @@ static ares_status_t process_answer(ares_channel_t      *channel,
                                     ares_array_t        **requeue);
 static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
                               ares_status_t failure_status);
+static ares_bool_t uses_dns0x20(const ares_query_t *query);
 static ares_bool_t same_questions(const ares_query_t      *query,
-                                  const ares_dns_record_t *arec);
+                                  const ares_dns_record_t *arec,
+                                  ares_bool_t              match_case);
 static void end_query(ares_channel_t *channel, ares_server_t *server,
                       ares_query_t *query, ares_status_t status,
                       ares_dns_record_t *dnsrec, ares_array_t **requeue);
@@ -1213,7 +1215,8 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
    * first two checks are only a guard */
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(qrec));
-  if (query == NULL || query->conn != conn || !same_questions(query, qrec) ||
+  if (query == NULL || query->conn != conn ||
+      !same_questions(query, qrec, uses_dns0x20(query)) ||
       ares_cookie_expected(query, conn)) {
     status = ARES_SUCCESS;
     goto done;
@@ -1302,9 +1305,17 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* Both the query id and the questions must be the same. We will drop any
    * replies that aren't for the same query as this is considered invalid. */
-  if (!same_questions(query, rdnsrec)) {
+  if (!same_questions(query, rdnsrec, uses_dns0x20(query))) {
     /* Possible qid conflict due to delayed response, that's ok */
     status = ARES_SUCCESS;
+
+    /* If only the case of the name differs, either the answer is spoofed or the
+     * server doesn't preserve the case.  Such a server would do the same on
+     * every UDP retry, so ask it over TCP, which doesn't need DNS 0x20. */
+    if (query->conn == conn && same_questions(query, rdnsrec, ARES_FALSE)) {
+      query->using_tcp = ARES_TRUE;
+      status           = ares_append_requeue(requeue, query, server);
+    }
     goto cleanup;
   }
 
@@ -2012,14 +2023,22 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   return ARES_SUCCESS;
 }
 
+/* Whether the case of the query name was randomized (DNS 0x20) and has to be
+ * the same in the answer */
+static ares_bool_t uses_dns0x20(const ares_query_t *query)
+{
+  return (query->channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
 static ares_bool_t same_questions(const ares_query_t      *query,
-                                  const ares_dns_record_t *arec)
+                                  const ares_dns_record_t *arec,
+                                  ares_bool_t              match_case)
 {
   size_t                   i;
-  ares_bool_t              rv      = ARES_FALSE;
-  const ares_dns_record_t *qrec    = query->query;
-  const ares_channel_t    *channel = query->channel;
-
+  ares_bool_t              rv   = ARES_FALSE;
+  const ares_dns_record_t *qrec = query->query;
 
   if (ares_dns_record_query_cnt(qrec) != ares_dns_record_query_cnt(arec)) {
     goto done;
@@ -2049,7 +2068,7 @@ static ares_bool_t same_questions(const ares_query_t      *query,
       goto done;
     }
 
-    if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
+    if (match_case) {
       /* NOTE: for DNS 0x20, part of the protection is to use a case-sensitive
        *       comparison of the DNS query name.  This expects the upstream DNS
        *       server to preserve the case of the name in the response packet.
