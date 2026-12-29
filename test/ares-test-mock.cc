@@ -471,6 +471,135 @@ TEST_P(MockUDPChannelTest, DNS0x20BadReply) {
   EXPECT_THAT(ss.str(), testing::HasSubstr("addrs=[1.2.3.4]"));
 }
 
+/* A resource record given as the bytes on the wire */
+struct DNSRawRR : public DNSRR {
+  DNSRawRR(int rrtype, const std::vector<byte> &raw)
+    : DNSRR("", rrtype, 0), raw_(raw)
+  {
+  }
+
+  std::vector<byte> data(const ares_dns_record_t *) const override
+  {
+    return raw_;
+  }
+
+  std::vector<byte> raw_;
+};
+
+/* An alias whose names are not compressed and end with the name in the request.
+ * The name in the request is stored in sent. */
+struct DNSCopyRR : public DNSRR {
+  DNSCopyRR(const std::string &owner, const std::string &target,
+            std::string *sent)
+    : DNSRR("", T_CNAME, 0), owner_(owner), target_(target), sent_(sent)
+  {
+  }
+
+  std::vector<byte> data(const ares_dns_record_t *dnsrec) const override
+  {
+    const char *name = NULL;
+    ares_dns_record_query_get(dnsrec, 0, &name, NULL, NULL);
+    *sent_ = name;
+    return DNSCnameRR(owner_ + name, 100, target_ + name).data(dnsrec);
+  }
+
+  std::string  owner_;
+  std::string  target_;
+  std::string *sent_;
+};
+
+TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
+{
+  /* The question has the case of the request.  Like the usual servers do,
+   * compress the names in the answer with pointers to it, except in the last
+   * two records. */
+  std::string sent;
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.somelongdomainnamebecauseprng.com", T_A))
+    .add_answer(
+      new DNSRawRR(T_CNAME,
+                   {
+                     0xc0, 0x0c,                          // question name
+                     0x00, 0x05, 0x00, 0x01,              // CNAME IN
+                     0x00, 0x00, 0x00, 0x64, 0x00, 0x02,  // TTL, rdata length
+                     0xc0, 0x10                  // question name without "www"
+                   }))
+    .add_answer(new DNSRawRR(T_A, { 0xc0, 0x10,  // question name without "www"
+                                    0x00, 0x01, 0x00, 0x01,  // A IN
+                                    0x00, 0x00, 0x00, 0x64, 0x00,
+                                    0x04,  // TTL, rdata length
+                                    0x01, 0x02, 0x03, 0x04 }))
+    .add_answer(new DNSCopyRR("", "a.", &sent))
+    .add_answer(new DNSCopyRR("b.", "c\\.", &sent));
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .WillOnce(SetReply(&server_, &reply));
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.SomeLongDomainnameBecausePRNG.com",
+                              ARES_CLASS_IN, ARES_REC_TYPE_A, QueryCallback,
+                              &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+
+  const ares_dns_record_t *rec   = result.dnsrec_.dnsrec_;
+  const char              *qname = NULL;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_get(rec, 0, &qname, NULL, NULL));
+  EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com", qname);
+  ASSERT_EQ(4U, ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER));
+  const ares_dns_rr_t *cname =
+    ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 0);
+  EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_name(cname));
+  EXPECT_STREQ("SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
+  const ares_dns_rr_t *addr =
+    ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 1);
+  EXPECT_STREQ("SomeLongDomainnameBecausePRNG.com", ares_dns_rr_get_name(addr));
+  cname = ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 2);
+  EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_name(cname));
+  EXPECT_STREQ("a.www.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
+  cname = ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 3);
+  EXPECT_STREQ("b.www.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_name(cname));
+  /* The first label is "c.www", which isn't in the name that was sent */
+  EXPECT_NE("www.SomeLongDomainnameBecausePRNG.com", sent);
+  EXPECT_EQ("c\\." + sent.substr(0, 4) + "SomeLongDomainnameBecausePRNG.com",
+            ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
+}
+
+// If the case can't be restored because memory runs out, the query must not be
+// left behind on a connection that gets closed
+TEST_P(MockUDPChannelTest, DNS0x20AllocFail)
+{
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &reply));
+
+  for (int i = 1; i <= 64; i++) {
+    QueryResult result;
+    ClearFails();
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "www.Google.com", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+    SetAllocFail(i);
+    Process();
+    ASSERT_TRUE(result.done_) << "allocation " << i;
+  }
+  ClearFails();
+}
+
 TEST_P(MockUDPChannelTest, DNS0x20OtherNameReply) {
   /* A reply for another name is not a reason to use TCP */
   DNSPacket reply;

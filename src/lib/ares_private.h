@@ -201,6 +201,9 @@ struct ares_query {
   /*! Query cache key, derived from the caller's request before the send path
    *  can mutate query->query.  NULL when the cache is disabled. */
   char                *qcache_key;
+  /*! Query name as requested by the caller, if its case was randomized for DNS
+   *  0x20, otherwise NULL. */
+  char                *orig_name;
 
   /*
    * Node object for each list entry the query belongs to in order to
@@ -914,6 +917,38 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
 
+/*! Characters that a name converted by ares_dns_name_to_wire() may hold */
+typedef enum {
+  /*! Any octet, as written or escaped */
+  ARES_DNS_NAME_CHARS_ANY,
+  /*! Characters accepted by ares_is_hostnamech() */
+  ARES_DNS_NAME_CHARS_HOSTNAME,
+  /*! A hostname in the LDH syntax of RFC 952 as updated by RFC 1123 section
+   *  2.1: ASCII letters, digits and hyphens only, no escape sequences, no
+   *  label beginning or ending with a hyphen, no trailing '.', and at most 253
+   *  characters */
+  ARES_DNS_NAME_CHARS_LDH
+} ares_dns_name_chars_t;
+
+/*! Parse the escaped presentation form of a name (RFC 1035 5.1) and append its
+ *  wire form to a buffer: length-prefixed labels without the terminating zero
+ *  octet (RFC 1035 3.1).  The root name, "" or ".", has an empty wire form.  A
+ *  single trailing "." is permitted; any other empty label is rejected, as are
+ *  labels over 63 octets and names over ARES_MAX_NAME_PRESENTATION_LEN
+ *  unescaped characters.
+ *
+ *  \param[in,out] wire   Initialized buffer object to append to
+ *  \param[in]     chars  Restricts the characters the name may hold.
+ *                        ARES_DNS_NAME_CHARS_LDH also applies the other LDH
+ *                        hostname rules listed with it.
+ *  \param[in]     name   Name in presentation format, may contain escapes.
+ *  \return ARES_SUCCESS, ARES_EBADNAME if the name is not valid, ARES_ENOMEM on
+ *          allocation failure, or ARES_EFORMERR on invalid parameters.
+ */
+ares_status_t ares_dns_name_to_wire(ares_buf_t           *wire,
+                                    ares_dns_name_chars_t chars,
+                                    const char           *name);
+
 /*! Determine whether a name in presentation format ends in the given
  *  top-level label once its escape sequences (RFC 1035 5.1) are decoded
  *  exactly as ares_dns_name_write() decodes them, so the result describes the
@@ -936,6 +971,32 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
  */
 ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
                                    ares_bool_t allow_bare, ares_bool_t *match);
+
+/*! Undo the case randomization of the query name (DNS 0x20) in a name of the
+ *  answer.  A server can compress a name with a pointer to any label of the
+ *  question, so the last labels that the name has in common with the name that
+ *  was sent are replaced by those of the name that was requested.  The labels
+ *  are compared case-sensitively, in wire form.
+ *
+ *  \param[in]  name       Name to restore in presentation format, may contain
+ *                         escapes.
+ *  \param[in,out] sent_wire  Query name as it was sent, converted with
+ *                            ares_dns_name_to_wire().  Can be used again for
+ *                            the next name, its position is not changed.  Its
+ *                            tag is cleared.
+ *  \param[in,out] orig_wire  Query name as it was requested, likewise.  Must
+ *                            only differ from sent_wire in its case.
+ *  \param[out] restored   Set to the new name, which must be ares_free()'d by
+ *                         the caller, or to NULL if the name is NULL, if it has
+ *                         no label in common with sent_wire, or if it can't be
+ *                         encoded.
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR if
+ *          sent_wire, orig_wire or restored is NULL.
+ */
+ares_status_t ares_dns_name_restore_case(const char *name,
+                                         ares_buf_t *sent_wire,
+                                         ares_buf_t *orig_wire,
+                                         char      **restored);
 
 /*! Validate that a name is a hostname in the LDH (letters, digits, hyphen)
  *  syntax of RFC 952 as updated by RFC 1123 section 2.1: one or more labels
