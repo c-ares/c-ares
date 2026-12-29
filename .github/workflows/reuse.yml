@@ -4,16 +4,9 @@
 
 name: REUSE compliance
 
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  workflow_call:
 
 permissions: {}
 

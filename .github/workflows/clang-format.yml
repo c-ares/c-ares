@@ -11,17 +11,9 @@ name: clang-format
 # at runtime from the llvm.sh installer script.  Our configuration requires
 # at least clang-format 20 (AlignFunctionDeclarations).
 
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  pull_request:
-    paths:
-      - '**.c'
-      - '**.h'
-      - '.clang-format'
-      - '.github/workflows/clang-format.yml'
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  workflow_call:
 
 jobs:
   clang-format:
