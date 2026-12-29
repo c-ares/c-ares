@@ -26,6 +26,11 @@
 #include "ares_private.h"
 #include "ares_array.h"
 
+/* ares_array is the bounds-checked dynamic array that the rest of the library
+ * uses instead of raw arrays, so its implementation does the raw element
+ * access, checked against the element counts it keeps. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 #define ARES__ARRAY_MIN 4
 
 struct ares_array {
@@ -488,3 +493,5 @@ ares_status_t ares_array_strsplit(const char *in, const char *delms,
 
   return ARES_SUCCESS;
 }
+
+ARES_UNSAFE_BUFFERS_END
