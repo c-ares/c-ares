@@ -37,6 +37,10 @@
 #  include <sys/random.h>
 #endif
 
+/* ares_rand is the random number primitive.  Its implementation works on the
+ * fixed size RC4 state and cache of random bytes, and fills caller buffers of
+ * a length passed with them. */
+ARES_UNSAFE_BUFFERS_BEGIN
 
 typedef enum {
   ARES_RAND_OS   = 1 << 0, /* OS-provided such as RtlGenRandom or arc4random */
@@ -393,3 +397,5 @@ unsigned short ares_generate_new_id(ares_rand_state *state)
   ares_rand_bytes(state, (unsigned char *)&r, sizeof(r));
   return r;
 }
+
+ARES_UNSAFE_BUFFERS_END

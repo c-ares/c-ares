@@ -58,7 +58,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	inet_net_pton.c
 	inet_ntop.c
 	legacy/ares_fds.c
-	util/ares_rand.c
 )
 CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
 IF (HAVE_WUNSAFE_BUFFER_USAGE)
