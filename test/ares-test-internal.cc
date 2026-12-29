@@ -7783,6 +7783,47 @@ TEST_F(LibraryTest, ArrayMisuse) {
   EXPECT_EQ(NULL, ares_realloc_array(NULL, 2, SIZE_MAX));
 }
 
+/* Inserts within the size passed to ares_array_set_size() need no memory, also
+ * when members were removed before.  Removing the first ones leaves a gap in
+ * front, so the inserts then have to move the rest. */
+TEST_F(LibraryTest, ArraySetSizeReserves)
+{
+  ares_array_t *arr   = ares_array_create(sizeof(size_t), NULL);
+  size_t        next  = 0;
+  size_t        first = 0;
+
+  ASSERT_NE(nullptr, arr);
+  ASSERT_EQ(ARES_SUCCESS, ares_array_set_size(arr, 8));
+
+  for (int i = 1; i <= 64; i++) {
+    SetAllocFail(i);
+  }
+
+  for (size_t removed = 0; removed <= 8; removed++) {
+    while (ares_array_len(arr) < 8) {
+      EXPECT_EQ(ARES_SUCCESS, ares_array_insertdata_last(arr, &next));
+      next++;
+    }
+    for (size_t i = 0; i < 8; i++) {
+      const size_t *val = (const size_t *)ares_array_at_const(arr, i);
+      ASSERT_NE(nullptr, val);
+      EXPECT_EQ(first + i, *val);
+    }
+    for (size_t i = 0; i < removed; i++) {
+      EXPECT_EQ(ARES_SUCCESS, ares_array_remove_first(arr));
+      first++;
+    }
+  }
+
+  /* The array is empty by now, and there is still no memory */
+  EXPECT_EQ((size_t)0, ares_array_len(arr));
+  EXPECT_EQ(ARES_SUCCESS, ares_array_insertdata_first(arr, &next));
+  EXPECT_EQ(nullptr, ares_malloc(1));
+
+  ClearFails();
+  ares_array_destroy(arr);
+}
+
 TEST_F(LibraryTest, ArrayAlloc) {
   unsigned int *arr;
   unsigned int *grown;

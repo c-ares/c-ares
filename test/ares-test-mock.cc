@@ -6192,6 +6192,56 @@ TEST_F(LibraryTest, SockStateCloseReportedWithoutMemory)
   EXPECT_EQ((size_t)0, a.n_watched);
 }
 
+// Same when the closings are queued behind other notifications.  Each socket
+// waits to be writable, and the call that reports it as writable also reads an
+// error from it, so it is first reported as read-only and then as closed.
+TEST_F(LibraryTest, SockStateCloseReportedAfterOtherChanges)
+{
+  for (int ii = 1; ii <= 20; ii++) {
+    ares_channel_t                 *chan = nullptr;
+    FakeSockData                    a;
+    struct ares_options             opts;
+    struct ares_socket_functions_ex funcs;
+    ares_fd_events_t                events[3];
+    int                             optmask =
+      ARES_OPT_UDP_MAX_QUERIES | ARES_OPT_TRIES | ARES_OPT_SOCK_STATE_CB;
+
+    SCOPED_TRACE("failing allocation " + std::to_string(ii));
+    memset(&a, 0, sizeof(a));
+    memset(&opts, 0, sizeof(opts));
+    opts.udp_max_queries    = 1; /* a connection for each query */
+    opts.tries              = 1;
+    opts.sock_state_cb      = FakeSockStateCallback;
+    opts.sock_state_cb_data = &a;
+    ASSERT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+    a.channel = chan;
+    a.next_fd = 100;
+    FakeSockMakeFuncs(&funcs, 0);
+    EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &a));
+
+    for (size_t i = 0; i < 3; i++) {
+      events[i].fd           = a.next_fd;
+      events[i].events       = ARES_FD_EVENT_READ | ARES_FD_EVENT_WRITE;
+      a.send_wouldblock_once = true;
+      ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                        FakeSockQueryCallback, &a, NULL);
+    }
+    EXPECT_EQ((size_t)3, a.n_watched);
+    a.recv_refuse_after_answer = true; /* right away, there is no answer */
+
+    SetAllocFail(ii);
+    ares_process_fds(chan, events, 3, ARES_PROCESS_FLAG_NONE);
+    ClearFails();
+    ares_destroy(chan);
+
+    EXPECT_EQ((size_t)3, a.query_callbacks);
+    EXPECT_EQ((size_t)3, a.close_calls);
+    EXPECT_EQ((size_t)0, a.closed_watched);
+    EXPECT_EQ((size_t)0, a.n_watched);
+  }
+}
+
 struct LegacySockCounts {
   unsigned int asocket;
   unsigned int aclose;
