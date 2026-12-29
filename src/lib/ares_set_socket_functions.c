@@ -116,7 +116,7 @@ ares_status_t
 
   /* Check to see if we know the version referenced */
   for (i = 0; i < sizeof(known_versions) / sizeof(*known_versions); i++) {
-    if (funcs->version == known_versions[i]) {
+    if (funcs->version == ARES_UNSAFE_BUFFERS(known_versions[i])) {
       break;
     }
   }

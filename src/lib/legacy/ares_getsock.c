@@ -65,7 +65,7 @@ int ares_getsock(const ares_channel_t *channel, ares_socket_t *socks,
         continue;
       }
 
-      socks[sockindex] = conn->fd;
+      ARES_UNSAFE_BUFFERS(socks[sockindex]) = conn->fd;
 
       if (active_queries || conn->flags & ARES_CONN_FLAG_TCP) {
         bitmap |= ARES_GETSOCK_READABLE(setbits, sockindex);

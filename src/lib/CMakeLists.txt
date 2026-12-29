@@ -48,23 +48,16 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_addrinfo_localhost.c
 	ares_android.c
 	ares_gethostbyname.c
-	ares_getnameinfo.c
-	ares_init.c
-	ares_library_init.c
 	ares_metrics.c
-	ares_options.c
-	ares_set_socket_functions.c
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
 	ares_sysconfig_pase.c
-	ares_update_servers.c
 	crypto/ares_schannel.c
 	dsa/ares_array.c
 	dsa/ares_htable.c
 	dsa/ares_htable_asvp.c
 	dsa/ares_htable_dict.c
 	dsa/ares_slist.c
-	event/ares_event_epoll.c
 	event/ares_event_kqueue.c
 	event/ares_event_poll.c
 	event/ares_event_select.c
@@ -73,7 +66,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	inet_net_pton.c
 	inet_ntop.c
 	legacy/ares_fds.c
-	legacy/ares_getsock.c
 	str/ares_buf.c
 	str/ares_str.c
 	util/ares_iface_ips.c

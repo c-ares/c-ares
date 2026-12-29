@@ -99,27 +99,27 @@ static unsigned int ares_addr6_word(const struct ares_in6_addr *addr,
 {
   switch (idx) {
     case 0:
-      return ((unsigned int)addr->_S6_un._S6_u8[0] << 24) |
-             ((unsigned int)addr->_S6_un._S6_u8[1] << 16) |
-             ((unsigned int)addr->_S6_un._S6_u8[2] << 8) |
-             (unsigned int)addr->_S6_un._S6_u8[3];
+      return ARES_UNSAFE_BUFFERS(((unsigned int)addr->_S6_un._S6_u8[0] << 24) |
+                                 ((unsigned int)addr->_S6_un._S6_u8[1] << 16) |
+                                 ((unsigned int)addr->_S6_un._S6_u8[2] << 8) |
+                                 (unsigned int)addr->_S6_un._S6_u8[3]);
     case 1:
-      return ((unsigned int)addr->_S6_un._S6_u8[4] << 24) |
-             ((unsigned int)addr->_S6_un._S6_u8[5] << 16) |
-             ((unsigned int)addr->_S6_un._S6_u8[6] << 8) |
-             (unsigned int)addr->_S6_un._S6_u8[7];
+      return ARES_UNSAFE_BUFFERS(((unsigned int)addr->_S6_un._S6_u8[4] << 24) |
+                                 ((unsigned int)addr->_S6_un._S6_u8[5] << 16) |
+                                 ((unsigned int)addr->_S6_un._S6_u8[6] << 8) |
+                                 (unsigned int)addr->_S6_un._S6_u8[7]);
     case 2:
-      return ((unsigned int)addr->_S6_un._S6_u8[8] << 24) |
-             ((unsigned int)addr->_S6_un._S6_u8[9] << 16) |
-             ((unsigned int)addr->_S6_un._S6_u8[10] << 8) |
-             (unsigned int)addr->_S6_un._S6_u8[11];
+      return ARES_UNSAFE_BUFFERS(((unsigned int)addr->_S6_un._S6_u8[8] << 24) |
+                                 ((unsigned int)addr->_S6_un._S6_u8[9] << 16) |
+                                 ((unsigned int)addr->_S6_un._S6_u8[10] << 8) |
+                                 (unsigned int)addr->_S6_un._S6_u8[11]);
     default:
       break;
   }
-  return ((unsigned int)addr->_S6_un._S6_u8[12] << 24) |
-         ((unsigned int)addr->_S6_un._S6_u8[13] << 16) |
-         ((unsigned int)addr->_S6_un._S6_u8[14] << 8) |
-         (unsigned int)addr->_S6_un._S6_u8[15];
+  return ARES_UNSAFE_BUFFERS(((unsigned int)addr->_S6_un._S6_u8[12] << 24) |
+                             ((unsigned int)addr->_S6_un._S6_u8[13] << 16) |
+                             ((unsigned int)addr->_S6_un._S6_u8[14] << 8) |
+                             (unsigned int)addr->_S6_un._S6_u8[15]);
 }
 
 /* Number of leading bits two 32 bit values have in common, 0 to 32. */
@@ -234,8 +234,10 @@ static ares_bool_t ares_server_blacklisted(const struct ares_addr *addr)
   for (i = 0; i < sizeof(blacklist_v6) / sizeof(*blacklist_v6); i++) {
     struct ares_addr subnet;
     subnet.family = AF_INET6;
-    memcpy(&subnet.addr.addr6, blacklist_v6[i].netbase, 16);
-    if (ares_subnet_match(addr, &subnet, blacklist_v6[i].netmask)) {
+    memcpy(&subnet.addr.addr6, ARES_UNSAFE_BUFFERS(blacklist_v6[i].netbase),
+           16);
+    if (ares_subnet_match(addr, &subnet,
+                          ARES_UNSAFE_BUFFERS(blacklist_v6[i].netmask))) {
       return ARES_TRUE;
     }
   }
@@ -297,7 +299,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   ll_scope = strchr(hoststr, '%');
   if (ll_scope != NULL) {
     *ll_scope = 0;
-    ll_scope++;
+    ARES_UNSAFE_BUFFERS(ll_scope++);
     ares_strcpy(sconfig->ll_iface, ll_scope, sizeof(sconfig->ll_iface));
   }
 
@@ -1203,7 +1205,7 @@ ares_status_t ares_in_addr_to_sconfig_llist(const struct in_addr *servers,
     }
 
     sconfig->addr.family = AF_INET;
-    memcpy(&sconfig->addr.addr.addr4, &servers[i],
+    memcpy(&sconfig->addr.addr.addr4, ARES_UNSAFE_BUFFERS(&servers[i]),
            sizeof(sconfig->addr.addr.addr4));
 
     if (ares_llist_insert_last(s, sconfig) == NULL) {
