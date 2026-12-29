@@ -284,6 +284,10 @@ struct ares_channeldata {
    *  Insertion order is preserved, so an application observes the same
    *  sequence of state changes it would have seen inline. */
   ares_array_t        *sock_state_queue;
+  /*! Descriptors the application has been told to watch.  sock_state_queue has
+   *  room reserved for the close of each one, so queueing it can't fail, and is
+   *  kept between deliveries while this is non-zero. */
+  size_t               sock_state_reserved;
   /*! Depth of nested library entry points that may produce a deferred
    *  application notification.  Queues are delivered as this returns to
    *  zero.  Shared by every deferred callback kind rather than one counter

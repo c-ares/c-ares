@@ -136,6 +136,7 @@ void ares_destroy(ares_channel_t *channel)
 #ifndef NDEBUG
   assert(channel->pending_servers == NULL);
   assert(channel->pending_conns == NULL);
+  assert(channel->sock_state_reserved == 0);
 #endif
 
 #ifndef NDEBUG
