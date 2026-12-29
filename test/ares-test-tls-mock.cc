@@ -324,6 +324,42 @@ TEST_F(MockDoTServerTest, QueuedQueryWriteFails)
   EXPECT_LT(0, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
 }
 
+/* A TLS record holds at most 16 KB (RFC 8446 section 5.1), so a larger query is
+ * written in several parts.  The socket must be waited on for writing until all
+ * of it was sent, although the read that completed the handshake stopped
+ * because nothing more had arrived. */
+TEST_F(MockDoTServerTest, QueryLargerThanARecord)
+{
+  ReplyA(kMockDoTHostname);
+
+  std::vector<unsigned char> txt(250, 'x');
+  ares_dns_record_t         *query = nullptr;
+  ares_dns_rr_t             *rr    = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&query, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(query, kMockDoTHostname, ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, query, ARES_SECTION_ADDITIONAL,
+                                   kMockDoTHostname, ARES_REC_TYPE_TXT,
+                                   ARES_CLASS_IN, 1));
+  for (int i = 0; i < 200; i++) {
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                                 txt.data(), txt.size()));
+  }
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel_, query, QueryCallback, &result, nullptr));
+  ares_dns_record_destroy(query);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((size_t)0, result.timeouts_);
+}
+
 /* The first query establishes and caches a TLS session; after the server
  * closes that connection, a second query opens a fresh connection that must
  * resume the cached session rather than perform another full handshake. */
