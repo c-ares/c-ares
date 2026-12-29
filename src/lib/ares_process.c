@@ -912,7 +912,7 @@ static ares_bool_t udp_query_id_matches(ares_conn_t *conn, size_t msg_len)
 
   ares_buf_tag(conn->in_buf);
   /* Can't fail, the whole message is buffered */
-  ares_buf_fetch_be16(conn->in_buf, &id);
+  (void)ares_buf_fetch_be16(conn->in_buf, &id);
   ares_buf_tag_rollback(conn->in_buf);
 
   query = ares_htable_szvp_get_direct(channel->queries_by_qid, id);
