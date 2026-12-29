@@ -83,6 +83,16 @@ int ares_parse_a_reply(const unsigned char *abuf, int alen,
     goto fail;
   }
 
+  /* Without a CNAME, ai.name is the question name from the reply, which is
+   * returned as hostent->h_name.  Reject characters outside the hostname set
+   * so a malicious reply cannot inject them (CVE-2021-3672); see
+   * ares_is_hostnamech(). */
+  if (status == ARES_SUCCESS && ai.cnames == NULL && ai.name != NULL &&
+      !ares_is_hostname(ai.name)) {
+    status = ARES_EBADRESP;
+    goto fail;
+  }
+
   if (host != NULL) {
     status = ares_addrinfo2hostent(&ai, AF_INET, host);
     if (status != ARES_SUCCESS && status != ARES_ENODATA) {
