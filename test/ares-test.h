@@ -340,6 +340,12 @@ public:
     return tcpport_;
   }
 
+  // The most recent request, without the length prefix of TCP.
+  const std::vector<byte> &LastRequest() const
+  {
+    return last_request_;
+  }
+
   // Whether the most recent request arrived over TCP.
   bool LastRequestTCP() const
   {
@@ -455,6 +461,7 @@ private:
   bool                    disconnect_after_reply_;
   unsigned char          *tcp_data_;
   size_t                  tcp_data_len_;
+  std::vector<byte>       last_request_;
   // Where the most recent request came from, for SendUnsolicited().
   ares_socket_t           last_fd_;
   struct sockaddr_storage last_addr_;
