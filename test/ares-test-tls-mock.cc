@@ -715,6 +715,72 @@ TEST_F(MockDoTServerTest, EarlyDataBatchedQueryUpdate)
   EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
 }
 
+static int dot_block_sends = 0;
+
+/* The first write of a connection over a real network: with TCP Fast Open
+ * enabled c-ares tries it right after connect(), and unless the peer's cookie
+ * is cached the socket is not connected yet.  Loopback connects at once, so
+ * this has to be simulated. */
+static ares_ssize_t DoTBlockFirstSendto(ares_socket_t s, const void *buf,
+                                        size_t len, int flags,
+                                        const struct sockaddr *addr,
+                                        ares_socklen_t         addr_len,
+                                        void                  *user_data)
+{
+  (void)user_data;
+  if (dot_block_sends > 0) {
+    dot_block_sends--;
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EAGAIN;
+#  endif
+    return -1;
+  }
+  return dot_orig_asendto(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* A query queued while the early data flight of a resuming connection is still
+ * blocked (the socket isn't connected yet) must not be taken as sent along
+ * with it: OpenSSL only flushes the data of the first call then, but reports
+ * the length passed to the retry. */
+TEST_F(MockDoTServerTest, EarlyDataQueryQueuedWhileBlocked)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data for this crypto build";
+  }
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_orig_asendto                      = funcs.asendto;
+  funcs.asendto                         = DoTBlockFirstSendto;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, channel_));
+
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ReplyA("third.test");
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("second.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("third.test", T_A)).Times(1);
+
+  QueryA("first.test");
+  dot_block_sends = 1;
+
+  /* Each lookup flushes on its own, before the connection is established */
+  HostResult result2;
+  HostResult result3;
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  ares_gethostbyname(channel_, "third.test", AF_INET, HostCallback, &result3);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+  EXPECT_TRUE(result3.done_);
+  EXPECT_EQ(ARES_SUCCESS, result3.status_);
+  EXPECT_EQ(0, result3.timeouts_);
+
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+}
+
 #  ifdef CARES_THREADS /* The event thread needs threading support */
 /* Run a DoT query under c-ares's own event thread, parametrized over every
  * event backend the platform supports (epoll / kqueue / poll / select / IOCP)

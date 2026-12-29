@@ -220,12 +220,23 @@ ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
     if (ed_len > conn->tls_earlydata_sent) {
       size_t ew = ed_len - conn->tls_earlydata_sent;
 
+      /* When only the flush of a write blocked, OpenSSL has already taken its
+       * data: the retry just finishes the flush, but reports the length it is
+       * given as written.  A query queued in the meantime would be taken as
+       * sent and lost, so offer the same length again.  The rest is sent once
+       * the handshake completes. */
+      if (conn->tls_earlydata_blocked > 0) {
+        ew = conn->tls_earlydata_blocked;
+      }
+      conn->tls_earlydata_blocked = ew;
+
       err = ares_tlsimp_earlydata_write(
         conn->tls, ares_conn_tls_peek_at(buf, conn->tls_earlydata_sent), &ew);
       if (err != ARES_CONN_ERR_SUCCESS) {
         return err;
       }
-      conn->tls_earlydata_sent += ew;
+      conn->tls_earlydata_blocked  = 0;
+      conn->tls_earlydata_sent    += ew;
     }
   }
 
