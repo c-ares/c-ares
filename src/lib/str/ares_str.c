@@ -35,6 +35,12 @@
 #  include <stdint.h>
 #endif
 
+/* ares_str implements the string and character primitives that the rest of the
+ * library uses instead of walking raw strings, so it walks them itself: up to
+ * the terminator, a length passed with the string, or within fixed lookup
+ * tables. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 size_t ares_strnlen(const char *str, size_t maxlen)
 {
   const char *p = NULL;
@@ -606,3 +612,5 @@ void ares_free_str_member(void *member)
   char **str = member;
   ares_free(*str);
 }
+
+ARES_UNSAFE_BUFFERS_END
