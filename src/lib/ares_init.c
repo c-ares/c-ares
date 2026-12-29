@@ -507,11 +507,9 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
     return ARES_EFORMERR;
   }
 
-  ares_channel_lock(channel);
+  ares_channel_lock_notify(channel);
 
   ares_rand_state_reinit(channel->rand_state);
-
-  ares_deferred_cb_enter(channel);
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
@@ -532,8 +530,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
 
   ares_check_cleanup_conns(channel);
 
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
   return ARES_SUCCESS;
 }
 

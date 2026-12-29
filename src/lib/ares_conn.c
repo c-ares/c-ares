@@ -161,6 +161,18 @@ void ares_deferred_cb_leave(ares_channel_t *channel)
   ares_deferred_cb_flush(channel);
 }
 
+void ares_channel_lock_notify(ares_channel_t *channel)
+{
+  ares_channel_lock(channel);
+  ares_deferred_cb_enter(channel);
+}
+
+void ares_channel_unlock_notify(ares_channel_t *channel)
+{
+  ares_deferred_cb_leave(channel);
+  ares_channel_unlock(channel);
+}
+
 ares_bool_t ares_conn_sock_state_cb_close(ares_conn_t *conn)
 {
   ares_channel_t       *channel = conn->server->channel;
