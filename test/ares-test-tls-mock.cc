@@ -280,6 +280,44 @@ INSTANTIATE_TEST_SUITE_P(Modes, MockDoTVerifyTest,
                            return std::string(info.param.name);
                          });
 
+#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32) && !defined(__APPLE__)
+/* The server's CA is only known through SSL_CERT_FILE, which OpenSSL reads
+ * when the first TLS connection of the channel loads the trust anchors */
+class MockDoTEnvCATest : public MockDoTServerTest,
+                         public ::testing::WithParamInterface<bool> {
+public:
+  MockDoTEnvCATest()
+    : MockDoTServerTest(kTlsCertValid, false, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs,
+                        ARES_FLAG_EDNS | (GetParam() ? ARES_FLAG_NOENV : 0))
+  {
+  }
+};
+
+TEST_P(MockDoTEnvCATest, Query)
+{
+  TempFile   bundle(tls_ctx_->CaPEM());
+  EnvValue   env("SSL_CERT_FILE", bundle.filename());
+  HostResult result;
+
+  if (GetParam()) {
+    /* ARES_FLAG_NOENV: the environment must not add a trusted CA */
+    EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+    Query(&result);
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  } else {
+    ReplyA(kMockDoTHostname);
+    QueryA(kMockDoTHostname);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Flags, MockDoTEnvCATest,
+                         ::testing::Values(false, true),
+                         [](const testing::TestParamInfo<bool> &info) {
+                           return std::string(info.param ? "NoEnv" : "Env");
+                         });
+#  endif
+
 /* The channel's send function before DoTFailEstablishedSendto() replaced it
  * (the default one, which ignores its user data) */
 static decltype(ares_socket_functions_ex::asendto) dot_orig_asendto = nullptr;

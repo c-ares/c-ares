@@ -148,6 +148,8 @@ domain is non-compliant.
 Do not read c-ares or resolver environment variables: \fILOCALDOMAIN\fP
 and \fIRES_OPTIONS\fP are not applied, \fIHOSTALIASES\fP is not honored, and
 \fICARES_HOSTS\fP is ignored even when \fIARES_AI_ENVHOSTS\fP is requested.
+For DNS over TLS, \fISSL_CERT_FILE\fP and \fISSL_CERT_DIR\fP do not select the
+trusted CA certificates.
 Useful for applications that want their resolver configuration to come only
 from system configuration and explicitly set options.  Regardless of this
 flag, these environment variables are always ignored when the system

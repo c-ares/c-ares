@@ -207,7 +207,7 @@ backend on Windows (so DoT works with no external dependency) and
 Certificates are verified against the system trust anchors: the system
 certificate store on Windows and macOS.  Elsewhere the OpenSSL backend first
 uses OpenSSL's own defaults (honoring the `SSL_CERT_FILE` and `SSL_CERT_DIR`
-environment variables), then the first well-known CA bundle file that holds
+environment variables, unless the channel has `ARES_FLAG_NOENV`), then the first well-known CA bundle file that holds
 certificates (e.g. `/etc/ssl/certs/ca-certificates.crt`,
 `/etc/pki/tls/certs/ca-bundle.crt`), and only if there is none, the files of a
 certificate directory (`/etc/ssl/certs`, or the Android system CA
