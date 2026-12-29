@@ -152,6 +152,24 @@ TEST_F(LibraryTest, ParsePtrReplyAdditional) {
   ares_free_hostent(host);
 }
 
+TEST_F(LibraryTest, ParsePtrReplyInvalidHostname)
+{
+  byte      addrv4[4] = { 0x10, 0x20, 0x30, 0x40 };
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("64.48.32.16.in-addr.arpa", T_PTR))
+    .add_answer(new DNSPtrRR("64.48.32.16.in-addr.arpa", 100, "bad host"));
+  std::vector<byte> data = pkt.data();
+
+  struct hostent *host = nullptr;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_ptr_reply(data.data(), (int)data.size(), addrv4,
+                                 sizeof(addrv4), AF_INET, &host));
+  EXPECT_EQ(nullptr, host);
+}
+
 TEST_F(LibraryTest, ParsePtrReplyErrors) {
   byte addrv4[4] = {0x10, 0x20, 0x30, 0x40};
   DNSPacket pkt;

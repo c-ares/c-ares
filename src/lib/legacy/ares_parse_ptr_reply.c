@@ -144,9 +144,12 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
 
     /* Save most recent PTR record as the hostname */
     hostname = ares_dns_rr_get_str(rr, ARES_RR_PTR_DNAME);
-    if (hostname == NULL) {
-      status = ARES_EBADRESP; /* LCOV_EXCL_LINE: DefensiveCoding */
-      goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
+    /* The DNAME is returned to the application as a hostname.  Reject
+     * characters outside the hostname set so a malicious response cannot
+     * inject them (CVE-2021-3672); see ares_is_hostnamech(). */
+    if (!ares_is_hostname(hostname)) {
+      status = ARES_EBADRESP;
+      goto done;
     }
 
     /* Append as an alias */
