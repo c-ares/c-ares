@@ -32,6 +32,11 @@
 #include "ares_ipv6.h"
 #include "ares_inet_net_pton.h"
 
+/* Legacy inet_net_pton()/inet_pton() code, which parses addresses into
+ * fixed size buffers by walking raw pointers.  Until it is rewritten on
+ * ares_buf, it stays exempt as a whole. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 #ifdef USE_WINSOCK
 #  define SOCKERRNO        ((int)WSAGetLastError())
 #  define SET_SOCKERRNO(x) (WSASetLastError((int)(x)))
@@ -459,3 +464,5 @@ int ares_inet_pton(int af, const char *src, void *dst)
    * valid address. */
   return (result > -1) ? 1 : 0;
 }
+
+ARES_UNSAFE_BUFFERS_END
