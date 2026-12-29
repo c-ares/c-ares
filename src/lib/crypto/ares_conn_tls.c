@@ -267,17 +267,17 @@ ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
 {
   ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
 
-  /* Queued data alone is the wrong signal for TLS: arming WRITE while TLS
+  /* Queued data alone is the wrong signal for TLS: arming WRITE while a write
    * waits for a readable socket (handshake, post-handshake messages)
    * busy-spins a level-triggered loop on the writable fd.  Arm it when
    * TLS wants to write, or once established for a partial write that set
-   * no want-flag.  process_read() flushes after a handshake completes. */
+   * no want-flag.  A read that waits for more data doesn't hold that up.
+   * process_read() flushes after a handshake completes. */
   if (sf & (ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE)) {
     return ARES_TRUE;
   }
   if (ares_tlsimp_get_state(conn->tls) == ARES_TLS_STATE_ESTABLISHED &&
-      ares_buf_len(conn->out_buf) > 0 &&
-      !(sf & (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD))) {
+      ares_buf_len(conn->out_buf) > 0 && !(sf & ARES_TLS_SF_WRITE_WANTREAD)) {
     return ARES_TRUE;
   }
   return ARES_FALSE;
