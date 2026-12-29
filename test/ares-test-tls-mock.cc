@@ -779,6 +779,7 @@ TEST_F(MockDoTServerTest, EarlyDataQueryQueuedWhileBlocked)
   EXPECT_EQ(0, result3.timeouts_);
 
   EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_LT((size_t)0, server_.TLSEarlyDataQueries());
 }
 
 #  ifdef CARES_THREADS /* The event thread needs threading support */
