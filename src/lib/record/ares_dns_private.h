@@ -53,6 +53,33 @@ ares_status_t        ares_dns_rr_set_abin_own(ares_dns_rr_t          *dns_rr,
 ares_status_t        ares_dns_rr_set_opt_own(ares_dns_rr_t    *dns_rr,
                                              ares_dns_rr_key_t key, unsigned short opt,
                                              unsigned char *val, size_t val_len);
+/*! Append an option without checking for an existing entry with the same
+ *  code.  Used by the parser so that adding n options is not O(n^2).  The
+ *  caller must call ares_dns_rr_opt_dedup() afterwards unless it knows every
+ *  appended code is unique.
+ *
+ *  \param[in] dns_rr  Resource record
+ *  \param[in] key     Option key (ARES_DATATYPE_OPT)
+ *  \param[in] opt     Option code
+ *  \param[in] val     Option value, ownership taken on success
+ *  \param[in] val_len Length of val
+ *  \return ARES_SUCCESS on success, ARES_ENOMEM on allocation failure,
+ *          ARES_EFORMERR on invalid key */
+ares_status_t ares_dns_rr_append_opt_own(ares_dns_rr_t    *dns_rr,
+                                         ares_dns_rr_key_t key,
+                                         unsigned short opt, unsigned char *val,
+                                         size_t val_len);
+/*! Collapse repeated option codes the way ares_dns_rr_set_opt_own() would
+ *  have on insert: each code keeps the position of its first occurrence and
+ *  the value of its last, and other options keep their order.  O(n log n),
+ *  with one temporary array of n entries.
+ *
+ *  \param[in] dns_rr  Resource record
+ *  \param[in] key     Option key (ARES_DATATYPE_OPT)
+ *  \return ARES_SUCCESS on success, ARES_ENOMEM on allocation failure,
+ *          ARES_EFORMERR on invalid key */
+ares_status_t ares_dns_rr_opt_dedup(ares_dns_rr_t    *dns_rr,
+                                    ares_dns_rr_key_t key);
 ares_status_t        ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
                                                  ares_dns_section_t sect, size_t cnt);
 ares_dns_rr_t       *ares_dns_get_opt_rr(ares_dns_record_t *rec);
