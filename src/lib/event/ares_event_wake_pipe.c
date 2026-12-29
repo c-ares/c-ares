@@ -44,8 +44,8 @@ static void ares_pipeevent_destroy(ares_pipeevent_t *p)
   if (p->filedes[0] != -1) {
     close(p->filedes[0]);
   }
-  if (p->filedes[1] != -1) {
-    close(p->filedes[1]);
+  if (ARES_UNSAFE_BUFFERS(p->filedes[1]) != -1) {
+    close(ARES_UNSAFE_BUFFERS(p->filedes[1]));
   }
 
   ares_free(p);
@@ -63,8 +63,8 @@ static ares_pipeevent_t *ares_pipeevent_init(void)
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  p->filedes[0] = -1;
-  p->filedes[1] = -1;
+  p->filedes[0]                      = -1;
+  ARES_UNSAFE_BUFFERS(p->filedes[1]) = -1;
 
 #  ifdef HAVE_PIPE2
   if (pipe2(p->filedes, O_NONBLOCK | O_CLOEXEC) != 0) {
@@ -86,23 +86,23 @@ static ares_pipeevent_t *ares_pipeevent_init(void)
     }
     fcntl(p->filedes[0], F_SETFL, val);
 
-    val = fcntl(p->filedes[1], F_GETFL, 0);
+    val = fcntl(ARES_UNSAFE_BUFFERS(p->filedes[1]), F_GETFL, 0);
     if (val >= 0) {
       val |= O_NONBLOCK;
     }
-    fcntl(p->filedes[1], F_SETFL, val);
+    fcntl(ARES_UNSAFE_BUFFERS(p->filedes[1]), F_SETFL, val);
   }
 #    endif
 
 #    ifdef FD_CLOEXEC
   fcntl(p->filedes[0], F_SETFD, FD_CLOEXEC);
-  fcntl(p->filedes[1], F_SETFD, FD_CLOEXEC);
+  fcntl(ARES_UNSAFE_BUFFERS(p->filedes[1]), F_SETFD, FD_CLOEXEC);
 #    endif
 #  endif
 
 #  ifdef F_SETNOSIGPIPE
   fcntl(p->filedes[0], F_SETNOSIGPIPE, 1);
-  fcntl(p->filedes[1], F_SETNOSIGPIPE, 1);
+  fcntl(ARES_UNSAFE_BUFFERS(p->filedes[1]), F_SETNOSIGPIPE, 1);
 #  endif
 
   return p;
@@ -121,7 +121,7 @@ static void ares_pipeevent_signal(const ares_event_t *e)
    * happen when the pipe buffer is already full, which means a wakeup is
    * already pending.  The result is consumed to satisfy warn_unused_result
    * (a plain (void) cast does not silence it under _FORTIFY_SOURCE). */
-  if (write(p->filedes[1], "1", 1) < 0) {
+  if (write(ARES_UNSAFE_BUFFERS(p->filedes[1]), "1", 1) < 0) {
     return;
   }
 }

@@ -65,7 +65,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	event/ares_event_kqueue.c
 	event/ares_event_poll.c
 	event/ares_event_select.c
-	event/ares_event_wake_pipe.c
 	event/ares_event_win32.c
 	inet_net_pton.c
 	inet_ntop.c
