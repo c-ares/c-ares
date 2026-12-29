@@ -407,6 +407,15 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
     return ARES_SUCCESS;
   }
 
+  /* The search below is for an OpenSSL whose built-in locations don't match
+   * the system.  It must not add to trust anchors chosen through the
+   * environment: nothing being loaded yet can also mean a directory, which is
+   * only read on lookup, or an unusable file. */
+  if (!ignore_env && (ares_getenv(X509_get_default_cert_file_env()) != NULL ||
+                      ares_getenv(X509_get_default_cert_dir_env()) != NULL)) {
+    return ARES_ENOTFOUND;
+  }
+
   return ares_ossl_load_ca_paths(store, libctx, cafiles, cadirs);
 }
 #  endif

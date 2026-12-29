@@ -53,6 +53,7 @@ extern "C" {
 #  include <netinet/in.h>
 #  include <fcntl.h>
 #  include <unistd.h>
+#  include <fstream>
 #  include <vector>
 #endif
 
@@ -476,11 +477,27 @@ public:
 
   /* trust_ca == false leaves the generated CA out of the client store, so
    * certificate verification must fail.  max_early > 0 makes the server
-   * advertise TLSv1.3 early data support in its session tickets. */
-  bool Init(bool trust_ca, unsigned int max_early = 0)
+   * advertise TLSv1.3 early data support in its session tickets.  ca_path
+   * names a file to write the CA to before the client loads its trust
+   * anchors.  flags are the ARES_FLAG_* of the channel, 0 for the defaults. */
+  bool Init(bool trust_ca, unsigned int max_early = 0,
+            const char *ca_path = nullptr, int flags = 0)
   {
-    if (!pki_.Init() || ares_init(&channel_) != ARES_SUCCESS) {
+    struct ares_options opts = {};
+    opts.flags               = flags;
+    if (!pki_.Init() ||
+        ares_init_options(&channel_, &opts, flags != 0 ? ARES_OPT_FLAGS : 0) !=
+          ARES_SUCCESS) {
       return false;
+    }
+
+    if (ca_path != nullptr) {
+      std::ofstream ca(ca_path);
+      ca << pki_.CaPEM();
+      ca.close();
+      if (!ca) {
+        return false;
+      }
     }
 
     /* The fake conn is driven directly rather than through a library entry
@@ -1531,6 +1548,62 @@ TEST_F(LibraryTest, CryptoCARootPaths)
             ares_tls_load_ca_paths(ctx, nofiles.c_str(), dirs.c_str()));
   ares_crypto_ctx_destroy(ctx);
 }
+
+#  ifdef HAVE_CONTAINER
+/* The test CA takes the place of the system bundle, which must not add to the
+ * trust anchors selected through the environment */
+static const char      kSystemBundle[] = "/etc/ssl/certs/ca-certificates.crt";
+static NameContentList systemca        = {
+  { kSystemBundle,         ""                    },
+  { "/etc/private/README", "not a certificate\n" }
+};
+
+CONTAINED_TEST_F(LibraryTest, ContainerCASystemBundle, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  /* Inherited variables would select other trust anchors */
+  if (getenv("SSL_CERT_FILE") != nullptr || getenv("SSL_CERT_DIR") != nullptr) {
+    return 0;
+  }
+  TLSHarness h;
+  EXPECT_TRUE(h.Init(false, 0, kSystemBundle));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  return HasFailure();
+}
+
+CONTAINED_TEST_F(LibraryTest, ContainerCAEnvDir, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  EnvValue   env("SSL_CERT_DIR", "/etc/private");
+  TLSHarness h;
+  EXPECT_TRUE(h.Init(false, 0, kSystemBundle));
+  EXPECT_EQ(ARES_CONN_ERR_SECURITY, h.PumpHandshake());
+  return HasFailure();
+}
+
+CONTAINED_TEST_F(LibraryTest, ContainerCAEnvDirNoEnv, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  /* ARES_FLAG_NOENV: the variable must not turn off the system bundle either */
+  EnvValue   env("SSL_CERT_DIR", "/etc/private");
+  TLSHarness h;
+  EXPECT_TRUE(
+    h.Init(false, 0, kSystemBundle, ARES_FLAG_EDNS | ARES_FLAG_NOENV));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  return HasFailure();
+}
+
+CONTAINED_TEST_F(LibraryTest, ContainerCAEnvFileUnusable, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  EnvValue   envfile("SSL_CERT_FILE", "/etc/private/README");
+  EnvValue   envdir("SSL_CERT_DIR", "/etc/private");
+  TLSHarness h;
+  EXPECT_TRUE(h.Init(false, 0, kSystemBundle));
+  EXPECT_EQ(ARES_CONN_ERR_SECURITY, h.PumpHandshake());
+  return HasFailure();
+}
+#  endif
 
 #endif /* CARES_TEST_TLS_HARNESS */
 

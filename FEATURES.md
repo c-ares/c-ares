@@ -232,7 +232,10 @@ environment variables, unless the channel has `ARES_FLAG_NOENV`), then the
 first well-known CA bundle file that holds certificates (e.g.
 `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`), and
 only if there is none, the files of a certificate directory (`/etc/ssl/certs`,
-or the Android system CA directories).
+or the Android system CA directories).  If the environment is honored and
+`SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only OpenSSL's own defaults are used
+and the well-known locations are not searched.  OpenSSL keeps its built-in
+default for the one that is not set, so set both to replace the system's CAs.
 
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
