@@ -53,6 +53,10 @@ including
 .BR ares_cancel (3)
 and the server configuration functions. The channel lock is recursive and the
 library holds no query, connection or server state across the callback.
+The exception is
+.BR ares_destroy (3):
+the callback must not destroy the channel it was invoked for; doing so is not
+supported.  Destroy the channel only after the callback has returned.
 
 Notifications are queued and delivered once the library has finished the work
 that produced them, rather than part-way through it. A notification is
