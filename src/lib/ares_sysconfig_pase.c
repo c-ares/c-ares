@@ -102,10 +102,12 @@ const unsigned char ares_ebcdic_to_ascii_table[256] = {
 void ares_ebcdic_to_ascii_str(const char *ebcdic, size_t len, char *out)
 {
   size_t i;
-  for (i = 0; i < len && ebcdic[i] != '\0'; i++) {
-    out[i] = (char)ares_ebcdic_to_ascii_table[(unsigned char)ebcdic[i]];
+  for (i = 0; i < len && ARES_UNSAFE_BUFFERS(ebcdic[i]) != '\0'; i++) {
+    /* The table has an entry for every value of an unsigned char */
+    ARES_UNSAFE_BUFFERS(out[i]) = (char)ARES_UNSAFE_BUFFERS(
+      ares_ebcdic_to_ascii_table[(unsigned char)ebcdic[i]]);
   }
-  out[i] = '\0';
+  ARES_UNSAFE_BUFFERS(out[i]) = '\0';
 }
 
 /* EBCDIC space character (CCSID 37: 0x40 = space) */
