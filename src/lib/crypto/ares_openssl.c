@@ -616,8 +616,11 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
    * rejects the RSA-2048 certificates common on public resolvers. */
   SSL_CTX_set_security_level((*ctx)->sslctx, 2);
   SSL_CTX_set_mode((*ctx)->sslctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
-                                     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
-                                     SSL_MODE_AUTO_RETRY);
+                                     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  /* On by default.  With it SSL_read_ex() only returns for application data or
+   * a drained socket, so a server that keeps sending session tickets would
+   * keep it from returning; ares_tlsimp_read() retries, with a limit. */
+  SSL_CTX_clear_mode((*ctx)->sslctx, SSL_MODE_AUTO_RETRY);
   /* A DoT client never needs TLS 1.2 renegotiation (also a DoS vector) */
   SSL_CTX_set_options((*ctx)->sslctx, SSL_OP_NO_RENEGOTIATION);
   SSL_CTX_set_verify((*ctx)->sslctx, SSL_VERIFY_PEER, NULL);
@@ -870,21 +873,49 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
                                 ARES_TLS_SF_WRITE_WANTWRITE);
 }
 
+/*! Most records in a row a single read accepts without any application data in
+ *  them.  TLS 1.3 sets no limit on post-handshake messages (NewSessionTicket,
+ *  KeyUpdate), but servers send a few tickets after the handshake, not a stream
+ *  of them. */
+#  define ARES_OSSL_MAX_NONAPP_RECORDS 32
+
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len)
 {
-  int rv;
-  int err;
+  size_t want   = *buf_len;
+  size_t nonapp = 0;
+  int    err;
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
 
-  ERR_clear_error();
-  rv = SSL_read_ex(tls->ssl, buf, *buf_len, buf_len);
-  if (rv == 1) {
-    return ARES_CONN_ERR_SUCCESS;
+  while (1) {
+    int rv;
+
+    ERR_clear_error();
+    tls->last_io_error = ARES_CONN_ERR_SUCCESS;
+    rv                 = SSL_read_ex(tls->ssl, buf, want, buf_len);
+    if (rv == 1) {
+      return ARES_CONN_ERR_SUCCESS;
+    }
+
+    err = SSL_get_error(tls->ssl, rv);
+    if (err != SSL_ERROR_WANT_READ ||
+        tls->last_io_error != ARES_CONN_ERR_SUCCESS) {
+      break;
+    }
+
+    /* Not blocked: OpenSSL processed a record without application data.  Read
+     * on, as the socket is always drained, but give up on a server that sends
+     * nothing else: nothing on the channel, including timeouts, is processed
+     * until this returns. */
+    nonapp++;
+    if (nonapp > ARES_OSSL_MAX_NONAPP_RECORDS) {
+      ERR_clear_error();
+      tls->state = ARES_TLS_STATE_ERROR;
+      return ARES_CONN_ERR_CONNRESET;
+    }
   }
 
-  err = SSL_get_error(tls->ssl, rv);
   if (err == SSL_ERROR_ZERO_RETURN) {
     /* close_notify: a DoT server closing an idle connection.  Answer with our
      * own (RFC 8446 section 6.1): OpenSSL marks the session of an SSL freed
