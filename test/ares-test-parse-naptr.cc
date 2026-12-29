@@ -65,6 +65,23 @@ TEST_F(LibraryTest, ParseNaptrReplyOK) {
   ares_free_data(naptr);
 }
 
+TEST_F(LibraryTest, ParseNaptrReplyInvalidHostname)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_NAPTR))
+    .add_answer(new DNSNaptrRR("example.com", 100, 10, 20, "SP", "service",
+                               "regexp", "bad host"));
+  std::vector<byte>        data = pkt.data();
+
+  struct ares_naptr_reply *naptr = nullptr;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_naptr_reply(data.data(), (int)data.size(), &naptr));
+  EXPECT_EQ(nullptr, naptr);
+}
+
 TEST_F(LibraryTest, ParseNaptrReplyErrors) {
   DNSPacket pkt;
   pkt.set_qid(0x1234).set_response().set_aa()
