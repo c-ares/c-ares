@@ -1475,6 +1475,11 @@ TEST_F(LibraryTest, CryptoTLSTicketFlood)
     TLSHarness h;
     ASSERT_TRUE(h.Init(true));
     ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    /* Room for every ticket: the default AF_UNIX buffer (8 KiB on macOS)
+     * holds fewer than the limit */
+    int sndbuf = 256 * 1024;
+    ASSERT_EQ(
+      0, setsockopt(h.sv_[1], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)));
     ASSERT_TRUE(h.ServerSendTickets(64));
     n = sizeof(buf);
     EXPECT_EQ(ARES_CONN_ERR_CONNRESET, ares_tlsimp_read(h.tls_, buf, &n));

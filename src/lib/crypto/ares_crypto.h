@@ -362,7 +362,14 @@ ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
                                             const unsigned char *buf,
                                             size_t              *buf_len);
 
-/*! Read decrypted application data.
+/*! Most records in a row a single ares_tlsimp_read() accepts without any
+ *  application data in them.  TLS 1.3 sets no limit on post-handshake messages
+ *  (NewSessionTicket, KeyUpdate), but servers send a few tickets after the
+ *  handshake, not a stream of them. */
+#define ARES_TLS_MAX_NONAPP_RECORDS 32
+
+/*! Read decrypted application data.  A server that sends more than
+ *  ARES_TLS_MAX_NONAPP_RECORDS records in a row without any is given up on.
  *
  *  \param[in]     tls     TLS session object
  *  \param[out]    buf     Buffer to fill

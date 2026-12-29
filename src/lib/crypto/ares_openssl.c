@@ -873,12 +873,6 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
                                 ARES_TLS_SF_WRITE_WANTWRITE);
 }
 
-/*! Most records in a row a single read accepts without any application data in
- *  them.  TLS 1.3 sets no limit on post-handshake messages (NewSessionTicket,
- *  KeyUpdate), but servers send a few tickets after the handshake, not a stream
- *  of them. */
-#  define ARES_OSSL_MAX_NONAPP_RECORDS 32
-
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len)
 {
@@ -909,7 +903,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
      * nothing else: nothing on the channel, including timeouts, is processed
      * until this returns. */
     nonapp++;
-    if (nonapp > ARES_OSSL_MAX_NONAPP_RECORDS) {
+    if (nonapp > ARES_TLS_MAX_NONAPP_RECORDS) {
       ERR_clear_error();
       tls->state = ARES_TLS_STATE_ERROR;
       return ARES_CONN_ERR_CONNRESET;

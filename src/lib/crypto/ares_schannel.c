@@ -1010,6 +1010,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len)
 {
   size_t want;
+  size_t nonapp = 0;
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
 
@@ -1033,6 +1034,14 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       SecBuffer      *pdata;
       SecBuffer      *pextra;
       ares_conn_err_t herr;
+
+      /* Read on past records without application data, as the socket is always
+       * drained, but give up on a server that sends nothing else: nothing on
+       * the channel, including timeouts, is processed until this returns. */
+      if (nonapp > ARES_TLS_MAX_NONAPP_RECORDS) {
+        tls->state = ARES_TLS_STATE_ERROR;
+        return ARES_CONN_ERR_CONNRESET;
+      }
 
       if (tls->enc_in_len == 0) {
         ares_conn_err_t rerr = schan_read_fill(tls);
@@ -1083,6 +1092,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
         if (herr != ARES_CONN_ERR_SUCCESS) {
           return herr;
         }
+        nonapp++;
         continue;
       }
 
@@ -1111,6 +1121,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
         break; /* have plaintext to return */
       }
       /* Zero-length app record (e.g. a lone ticket already consumed); loop */
+      nonapp++;
     }
   }
 
