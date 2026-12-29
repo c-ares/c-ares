@@ -1,16 +1,9 @@
 # Copyright (C) The c-ares project and its contributors
 # SPDX-License-Identifier: MIT
 name: Android
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.ref }}-android
-  cancel-in-progress: true
+  workflow_call:
 
 env:
   CMAKE_DEFAULT_FLAGS: "-DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -G Ninja -DANDROID_PLATFORM=android-23"
