@@ -80,8 +80,48 @@ TEST_P(MockUDPEventThreadTest, GetHostByNameParallelLookups) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[2.3.4.5]}", ss3.str());
 }
 
+// BadLoopbackServerNoTimeouts expects the ICMP port unreachable error to fail
+// each try before the try times out.  With the fixture default of 250ms, a
+// runner stall (seen on macOS CI) between sending a try and processing the
+// error lets the timeout win.  The error normally arrives within a few ms, so
+// a longer timeout costs nothing while letting no realistic stall reach it.
+// 5000ms is the cap on the initial timeout without ARES_OPT_MAXTIMEOUTMS.
+// The platforms where the error is not reliably delivered accept timeouts and
+// keep the default so that they do not wait out the longer timeouts.
+class MockUDPLongTimeoutEventThreadTest
+  : public MockEventThreadOptsTest,
+    public ::testing::WithParamInterface<std::tuple<ares_evsys_t, int>> {
+public:
+  MockUDPLongTimeoutEventThreadTest()
+    : MockEventThreadOptsTest(1, std::get<0>(GetParam()),
+                              std::get<1>(GetParam()), false,
+                              FillOptions(&opts_), FillOptmask())
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->timeout = 5000;
+    return opts;
+  }
+
+  static int FillOptmask()
+  {
+#  if defined(__sun) || defined(_WIN32) || defined(__NetBSD__)
+    return 0;
+#  else
+    return ARES_OPT_TIMEOUTMS;
+#  endif
+  }
+
+private:
+  struct ares_options opts_;
+};
+
 // c-ares issue #819
-TEST_P(MockUDPEventThreadTest, BadLoopbackServerNoTimeouts) {
+TEST_P(MockUDPLongTimeoutEventThreadTest, BadLoopbackServerNoTimeouts)
+{
   ares_set_servers_csv(channel_, "127.0.0.1:12345");
 #define BADLOOPBACK_TESTCNT 5
   HostResult result[BADLOOPBACK_TESTCNT];
@@ -660,7 +700,7 @@ TEST_P(MockTCPEventThreadTest, YXDomainResponse) {
   ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ENODATA, result.status_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
 }
 
 class MockExtraOptsEventThreadTest
@@ -2013,6 +2053,88 @@ TEST_F(LibraryTest, EventThreadStaleEventAfterFdReuse)
     ares_destroy(data.channel);
   }
 }
+
+// The UDP socket is connected to itself, so each query comes straight back to
+// us, as happens when the kernel picks the server's port as the source port.
+// arecvfrom() reports the server as the sender so the source check passes.
+// The echo is a query (QR clear, RFC 1035 section 4.1.1), so it must be
+// ignored, not taken as an empty answer.
+struct SelfEchoData {
+  struct sockaddr_storage server;
+  ares_socklen_t          server_len;
+};
+
+static int SelfEchoConnect(ares_socket_t sock, const struct sockaddr *addr,
+                           ares_socklen_t len, unsigned int, void *data)
+{
+  SelfEchoData      *d = static_cast<SelfEchoData *>(data);
+  struct sockaddr_in self;
+  socklen_t          self_len = sizeof(self);
+
+  memcpy(&d->server, addr, len);
+  d->server_len = len;
+  memset(&self, 0, sizeof(self));
+  self.sin_family      = AF_INET;
+  self.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(sock, (struct sockaddr *)&self, sizeof(self)) != 0 ||
+      getsockname(sock, (struct sockaddr *)&self, &self_len) != 0) {
+    return -1;
+  }
+  return connect(sock, (struct sockaddr *)&self, self_len);
+}
+
+static ares_ssize_t SelfEchoRecvfrom(ares_socket_t s, void *b, size_t n, int f,
+                                     struct sockaddr *a, ares_socklen_t *l,
+                                     void *data)
+{
+  SelfEchoData *d  = static_cast<SelfEchoData *>(data);
+  ssize_t       rv = recvfrom(s, b, n, f, NULL, NULL);
+
+  if (rv >= 0 && a != NULL && l != NULL && *l >= d->server_len) {
+    memcpy(a, &d->server, d->server_len);
+    *l = d->server_len;
+  }
+  return (ares_ssize_t)rv;
+}
+
+TEST_F(LibraryTest, EventThreadSelfEchoedQueryIgnored)
+{
+  struct ares_socket_functions_ex funcs;
+  struct ares_options             opts;
+  ares_channel_t                 *channel = NULL;
+  SelfEchoData                    data{};
+  QueryResult                     result;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version     = 1;
+  funcs.flags       = ARES_SOCKFUNC_FLAG_NONBLOCKING;
+  funcs.asocket     = StaleFdSocket;
+  funcs.aconnect    = SelfEchoConnect;
+  funcs.aclose      = [](ares_socket_t s, void *) { return close(s); };
+  funcs.asetsockopt = [](ares_socket_t, ares_socket_opt_t, const void *,
+                         ares_socklen_t, void *) { return -1; };
+  funcs.arecvfrom   = SelfEchoRecvfrom;
+  funcs.asendto     = [](ares_socket_t s, const void *b, size_t n, int f,
+                         const struct sockaddr *, ares_socklen_t,
+                         void *) { return (ares_ssize_t)send(s, b, n, f); };
+
+  memset(&opts, 0, sizeof(opts));
+  opts.tries   = 1;
+  opts.timeout = 100;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_EVENT_THREAD | ARES_OPT_TRIES |
+                                ARES_OPT_TIMEOUTMS));
+  ares_set_socket_functions_ex(channel, &funcs, &data);
+  ares_set_servers_ports_csv(channel, "127.0.0.1:53");
+  ares_query_dnsrec(channel, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, NULL);
+  ares_queue_wait_empty(channel, -1);
+
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+  ares_destroy(channel);
+}
 #  endif
 
 static const char *evsys_tostr(ares_evsys_t evsys)
@@ -2047,7 +2169,8 @@ static std::string PrintEvsysFamilyMode(const testing::TestParamInfo<std::tuple<
   return name;
 }
 
-static std::string PrintEvsysFamily(const testing::TestParamInfo<std::tuple<ares_evsys_t, int>> &info)
+std::string PrintEvsysFamily(
+  const testing::TestParamInfo<std::tuple<ares_evsys_t, int>> &info)
 {
   std::string name;
 
@@ -2057,9 +2180,66 @@ static std::string PrintEvsysFamily(const testing::TestParamInfo<std::tuple<ares
   return name;
 }
 
+// ares_destroy(3) must not be called from within a callback of the channel
+// being destroyed.  With the event thread the callback runs on that thread,
+// which the teardown would have to join; such a call is ignored instead, and
+// the channel keeps working.
+struct DestroyInEtCbData {
+  ares_channel_t *channel;
+  bool            done;
+  ares_status_t   status;
+};
+
+static void DestroyInEtQueryCallback(void *arg, ares_status_t status,
+                                     size_t                   timeouts,
+                                     const ares_dns_record_t *dnsrec)
+{
+  DestroyInEtCbData *d = static_cast<DestroyInEtCbData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  ares_destroy(d->channel);
+  d->status = status;
+  d->done   = true;
+}
+
+TEST_P(MockUDPEventThreadTest, DestroyInQueryCallbackIgnored)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  DestroyInEtCbData data;
+  data.channel = channel_;
+  data.done    = false;
+  data.status  = ARES_SUCCESS;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DestroyInEtQueryCallback, &data,
+                              NULL));
+  Process();
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_SUCCESS, data.status);
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families_modes), ares::test::PrintEvsysFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPLongTimeoutEventThreadTest,
+                         ::testing::ValuesIn(ares::test::evsys_families),
+                         ares::test::PrintEvsysFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPEventThreadMaxQueriesTest, ::testing::ValuesIn(ares::test::evsys_families), ares::test::PrintEvsysFamily);
 

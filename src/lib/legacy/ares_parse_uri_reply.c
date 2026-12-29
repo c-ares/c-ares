@@ -99,6 +99,9 @@ int ares_parse_uri_reply(const unsigned char *abuf, int alen_int,
   }
 
 done:
+  if (status == ARES_SUCCESS && uri_head == NULL) {
+    status = ARES_ENODATA;
+  }
   /* clean up on error */
   if (status != ARES_SUCCESS) {
     if (uri_head) {

@@ -45,6 +45,16 @@ ares_bool_t ares_dns_rec_allow_name_comp(ares_dns_rec_type_t type);
  *  \return ARES_TRUE if compressed RDATA names may be parsed. */
 ares_bool_t ares_dns_rec_allow_name_comp_read(ares_dns_rec_type_t type);
 ares_bool_t ares_dns_opcode_isvalid(ares_dns_opcode_t opcode);
+
+/*! Extract the OPCODE from the 16-bit flags word of a DNS message header
+ *  (RFC 1035 section 4.1.1: the four bits after QR).
+ *
+ *  \param[in] flags Header flags word, the second 16-bit word of the header,
+ *                   in host byte order
+ *  \return the opcode, which may be one c-ares has no name for (see
+ *          ares_dns_opcode_isvalid())
+ */
+ares_dns_opcode_t ares_dns_flags_get_opcode(unsigned short flags);
 ares_bool_t ares_dns_rcode_isvalid(ares_dns_rcode_t rcode);
 ares_bool_t ares_dns_flags_arevalid(unsigned short flags);
 ares_bool_t ares_dns_rec_type_isvalid(ares_dns_rec_type_t type,

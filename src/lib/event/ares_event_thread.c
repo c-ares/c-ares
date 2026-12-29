@@ -421,6 +421,9 @@ static void *ares_event_thread(void *arg)
     }
   }
 
+  /* While the channel's crypto context is still alive */
+  ares_crypto_thread_cleanup(e->channel->crypto_ctx);
+
   /* Lets cleanup while we're in the thread itself */
   ares_event_thread_cleanup(e);
 

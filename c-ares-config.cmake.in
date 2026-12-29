@@ -3,6 +3,22 @@
 
 @PACKAGE_INIT@
 
+# A static library links OpenSSL privately, which CMake still records in the
+# exported link interface as $<LINK_ONLY:OpenSSL::SSL>, so the imported targets
+# must exist before the targets file is included.
+include(CMakeFindDependencyMacro)
+if("@CARES_CRYPTO_OPENSSL@" AND "@CARES_STATIC@")
+	find_dependency(OpenSSL)
+	# Consumers of a static c-ares link OpenSSL themselves, so it must be the
+	# major version c-ares was built against (its ABI changes between them)
+	if(NOT OPENSSL_VERSION MATCHES "^@CARES_OPENSSL_VERSION_MAJOR@\\.")
+		set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)
+		set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE
+			"c-ares was built against OpenSSL @CARES_OPENSSL_VERSION_MAJOR@.x, but OpenSSL ${OPENSSL_VERSION} was found (set OPENSSL_ROOT_DIR to an OpenSSL @CARES_OPENSSL_VERSION_MAJOR@.x installation)")
+		return()
+	endif()
+endif()
+
 set_and_check(c-ares_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
 
 include("${CMAKE_CURRENT_LIST_DIR}/c-ares-config-version.cmake")

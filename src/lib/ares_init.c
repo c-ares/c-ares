@@ -181,9 +181,9 @@ ares_status_t ares_init_domains_by_default(ares_channel_t *channel)
 
 static ares_status_t init_by_defaults(ares_channel_t *channel)
 {
-  ares_status_t    rc = ARES_SUCCESS;
-  struct ares_addr addr;
-  ares_llist_t    *sconfig = NULL;
+  ares_status_t  rc = ARES_SUCCESS;
+  ares_sconfig_t sc;
+  ares_llist_t  *sconfig = NULL;
 
   /* Enable EDNS by default */
   if (!(channel->optmask & ARES_OPT_FLAGS)) {
@@ -210,10 +210,11 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
       goto error;
     }
 
-    addr.family            = AF_INET;
-    addr.addr.addr4.s_addr = htonl(INADDR_LOOPBACK);
+    memset(&sc, 0, sizeof(sc));
+    sc.addr.family            = AF_INET;
+    sc.addr.addr.addr4.s_addr = htonl(INADDR_LOOPBACK);
 
-    rc = ares_sconfig_append(channel, &sconfig, &addr, 0, 0, NULL);
+    rc = ares_sconfig_append(channel, &sconfig, &sc);
     if (rc != ARES_SUCCESS) {
       goto error; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -282,12 +283,17 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  status = ares_crypto_ctx_init(&channel->crypto_ctx);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
   /* Generate random key */
   channel->rand_state = ares_init_rand_state();
   if (channel->rand_state == NULL) {
     status = ARES_ENOMEM;
     DEBUGF(fprintf(stderr, "Error: init_id_key failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     goto done;
   }
 
@@ -340,7 +346,7 @@ int ares_init_options(ares_channel_t           **channelptr,
   status = ares_init_by_options(channel, options, optmask);
   if (status != ARES_SUCCESS) {
     DEBUGF(fprintf(stderr, "Error: init_by_options failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     /* If we fail to apply user-specified options, fail the whole init process
      */
     goto done;
@@ -359,7 +365,7 @@ int ares_init_options(ares_channel_t           **channelptr,
     status = ares_init_by_sysconfig(channel);
     if (status != ARES_SUCCESS) {
       DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
   }
 
@@ -370,7 +376,7 @@ int ares_init_options(ares_channel_t           **channelptr,
   status = init_by_defaults(channel);
   if (status != ARES_SUCCESS) {
     DEBUGF(fprintf(stderr, "Error: init_by_defaults failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     goto done;
   }
 
@@ -389,7 +395,7 @@ int ares_init_options(ares_channel_t           **channelptr,
     status = ares_event_configchg_init(&e->configchg, e);
     if (status != ARES_SUCCESS && status != ARES_ENOTIMP) {
       DEBUGF(fprintf(stderr, "Error: ares_event_configchg_init failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
     status = ARES_SUCCESS;
   }
@@ -416,7 +422,7 @@ static void *ares_reinit_thread(void *arg)
     status = ares_init_by_sysconfig(channel);
     if (status != ARES_SUCCESS) {
       DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
 
     ares_channel_lock(channel);
@@ -507,11 +513,9 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
     return ARES_EFORMERR;
   }
 
-  ares_channel_lock(channel);
+  ares_channel_lock_notify(channel);
 
   ares_rand_state_reinit(channel->rand_state);
-
-  ares_deferred_cb_enter(channel);
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
@@ -532,8 +536,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
 
   ares_check_cleanup_conns(channel);
 
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
   return ARES_SUCCESS;
 }
 

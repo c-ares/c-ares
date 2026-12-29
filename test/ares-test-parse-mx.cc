@@ -86,6 +86,21 @@ TEST_F(LibraryTest, ParseMxReplyMalformed) {
   ASSERT_EQ(nullptr, mx);
 }
 
+TEST_F(LibraryTest, ParseMxReplyInvalidHostname)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_MX))
+    .add_answer(new DNSMxRR("example.com", 100, 100, "bad host"));
+  std::vector<byte>     data = pkt.data();
+
+  struct ares_mx_reply *mx = nullptr;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_mx_reply(data.data(), (int)data.size(), &mx));
+  EXPECT_EQ(nullptr, mx);
+}
 
 TEST_F(LibraryTest, ParseMxReplyErrors) {
   DNSPacket pkt;
@@ -125,7 +140,7 @@ TEST_F(LibraryTest, ParseMxReplyErrors) {
   pkt.answers_.clear();
   pkt.add_answer(new DNSSrvRR("example.abc.def.com", 180, 0, 10, 8160, "example.abc.def.com"));
   data = pkt.data();
-  EXPECT_EQ(ARES_SUCCESS, ares_parse_mx_reply(data.data(), (int)data.size(), &mx));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_mx_reply(data.data(), (int)data.size(), &mx));
   EXPECT_EQ(nullptr, mx);
   pkt.answers_.clear();
   pkt.add_answer(new DNSMxRR("example.com", 100, 100, "mx1.example.com"));
@@ -163,6 +178,18 @@ TEST_F(LibraryTest, ParseMxReplyAllocFail) {
     SetAllocFail(ii);
     EXPECT_EQ(ARES_ENOMEM, ares_parse_mx_reply(data.data(), (int)data.size(), &mx)) << ii;
   }
+}
+
+
+TEST_F(LibraryTest, ParseMxReplyNoData) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_MX))
+    .add_answer(new DNSCnameRR("example.com", 100, "target.example.com"));
+  std::vector<byte> data = rsp.data();
+  struct ares_mx_reply *mx = nullptr;
+  EXPECT_EQ(ARES_ENODATA, ares_parse_mx_reply(data.data(), (int)data.size(), &mx));
+  EXPECT_EQ(nullptr, mx);
 }
 
 }  // namespace test

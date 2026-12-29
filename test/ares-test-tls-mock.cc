@@ -1,0 +1,773 @@
+/* MIT License
+ *
+ * Copyright (c) 2026 Brad House
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/* Focused DNS-over-TLS edge-case tests driven through the gmock mock server.
+ *
+ * Unlike the socketpair backend harness (ares-test-tls.cc), these run a real
+ * ares_gethostbyname() through the full process loop against a MockServer that
+ * terminates TLS with whichever crypto backend c-ares was built against.  That
+ * means the same tests exercise the OpenSSL and Schannel client backends
+ * without either needing the other's library.  We only sanity check the
+ * edge cases specific to TLS, not the whole query suite. */
+
+#include "ares-test.h"
+
+extern "C" {
+// Remove command-line defines of package variables for the test project...
+#undef PACKAGE_NAME
+#undef PACKAGE_BUGREPORT
+#undef PACKAGE_STRING
+#undef PACKAGE_TARNAME
+// ... so we can include the library's config without symbol redefinitions.
+#include "ares_private.h"
+}
+
+/* Needs the crypto subsystem and symbol visibility into the library
+ * (ares_tls_set_cadata / channel->crypto_ctx).  Backend-agnostic and not
+ * POSIX-only: runs anywhere the mock server's TLS termination is available. */
+#if defined(CARES_USE_CRYPTO) && !defined(CARES_SYMBOL_HIDING)
+
+#  include <memory>
+#  include <sstream>
+#  include <vector>
+
+namespace ares {
+namespace test {
+
+/* Channel options for the mock DoT tests: deterministic (no search domains,
+ * no query cache), the library's default flags, and the given query
+ * timeout */
+static const int          kDoTOptMask = ARES_OPT_DOMAINS | ARES_OPT_TIMEOUTMS |
+                                        ARES_OPT_TRIES | ARES_OPT_QUERY_CACHE |
+                                        ARES_OPT_FLAGS;
+
+/* Long, so the promptness checks have a wide margin on slow (valgrind/ASAN)
+ * CI legs, and a slow runner can't time a query out */
+static const unsigned int kDoTTimeoutMs = 5000;
+
+static struct ares_options *DoTOptions(struct ares_options *opts,
+                                       unsigned int timeout_ms, int flags)
+{
+  memset(opts, 0, sizeof(*opts));
+  opts->ndomains       = 0;
+  opts->timeout        = (int)timeout_ms;
+  opts->tries          = 2;
+  opts->qcache_max_ttl = 0;
+  opts->flags          = flags;
+  return opts;
+}
+
+/* A MockChannelOptsTest whose mock server is a DoT server presenting a
+ * certificate of the given kind.  trust injects the server's CA into the
+ * client trust store; verify selects the URI verification mode; hostname
+ * (optional) sets SNI / the authentication name. */
+class MockDoTServerTest : public MockChannelOptsTest {
+public:
+  MockDoTServerTest(TlsCertKind kind = kTlsCertValid, bool trust = true,
+                    const char  *verify     = "strict",
+                    const char  *hostname   = kMockDoTHostname,
+                    unsigned int timeout_ms = kDoTTimeoutMs,
+                    int          flags      = ARES_FLAG_EDNS)
+    : MockChannelOptsTest(
+        1, AF_INET, false, false, DoTOptions(&opts_, timeout_ms, flags),
+        kDoTOptMask,
+        MockTLSConfig(TlsServerCtx::Create(kind), trust, verify, hostname))
+  {
+  }
+
+  void SetUp() override
+  {
+    if (tls_ctx_ == nullptr) {
+      GTEST_SKIP() << "no mock DoT server backend for this crypto build "
+                      "or certificate kind";
+    }
+  }
+
+  /* Answer A queries for name with 1.2.3.4 */
+  void ReplyA(const char *name)
+  {
+    std::unique_ptr<DNSPacket> rsp(new DNSPacket());
+    rsp->set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 1, 2, 3, 4 }));
+    ON_CALL(server_, OnRequest(name, T_A))
+      .WillByDefault(SetReply(&server_, rsp.get()));
+    rsps_.push_back(std::move(rsp));
+  }
+
+  void Query(HostResult *result, const char *name = kMockDoTHostname)
+  {
+    ares_gethostbyname(channel_, name, AF_INET, HostCallback, result);
+    Process();
+    EXPECT_TRUE(result->done_);
+  }
+
+  /* Look up name, expecting the 1.2.3.4 ReplyA() answers with on the first
+   * attempt: a request lost on the way would only be answered once its
+   * retry is sent, after the query timed out */
+  void QueryA(const char *name)
+  {
+    HostResult result;
+    Query(&result, name);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(0, result.timeouts_);
+    ASSERT_EQ((size_t)1, result.host_.addrs_.size());
+    EXPECT_EQ("1.2.3.4", result.host_.addrs_[0]);
+  }
+
+  /* The query must fail, and promptly: a failure mishandled as WOULDBLOCK
+   * would only end at the (long) query timeout */
+  void ExpectPromptFailure(unsigned int timeout_ms)
+  {
+    HostResult result;
+    auto       start = std::chrono::steady_clock::now();
+    Query(&result);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    EXPECT_NE(ARES_SUCCESS, result.status_);
+    EXPECT_LT(elapsed_ms, timeout_ms);
+  }
+
+  /* Drive the client and server by hand while the server stalls the TLS
+   * handshake (kTlsHsStall).  Returns true once select() idles to its timeout
+   * with the ClientHello delivered: the client is blocked waiting to read, not
+   * spinning on a writable socket. */
+  bool PumpUntilHandshakeIdle()
+  {
+    bool saw_idle = false;
+    for (int iter = 0; iter < 200 && !saw_idle; iter++) {
+      fd_set                  readers;
+      fd_set                  writers;
+      int                     nfds = 0;
+      struct timeval          tv;
+      std::set<ares_socket_t> sfds = server_.fds();
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      for (ares_socket_t f : sfds) {
+        FD_SET(f, &readers);
+        if ((int)f + 1 > nfds) {
+          nfds = (int)f + 1;
+        }
+      }
+
+      tv.tv_sec  = 0;
+      tv.tv_usec = 20 * 1000;
+      if (select(nfds, &readers, &writers, nullptr, &tv) == 0) {
+        /* Nothing ready within the timeout: the client is blocked on read, not
+         * spinning on a writable socket.  Only accept this once the ClientHello
+         * has reached the server, so a pre-connect lull can't masquerade as the
+         * settled state. */
+        if (server_.PendingTLSHandshakes() > 0) {
+          saw_idle = true;
+        }
+        continue;
+      }
+      ares_process(channel_, &readers, &writers);
+      for (ares_socket_t f : sfds) {
+        if (FD_ISSET(f, &readers)) {
+          server_.ProcessFD(f);
+        }
+      }
+    }
+    return saw_idle;
+  }
+
+private:
+  /* The replies ReplyA() configured, which the mock server points to */
+  std::vector<std::unique_ptr<DNSPacket>> rsps_;
+  struct ares_options                     opts_;
+};
+
+/* Verification modes against certificates that chain to the test CA */
+struct DoTVerifyCase {
+  const char *name;
+  TlsCertKind cert;
+  bool        trust;
+  const char *verify;
+  const char *hostname;
+  bool        succeeds;
+};
+
+class MockDoTVerifyTest : public MockDoTServerTest,
+                          public ::testing::WithParamInterface<DoTVerifyCase> {
+public:
+  MockDoTVerifyTest()
+    : MockDoTServerTest(GetParam().cert, GetParam().trust, GetParam().verify,
+                        GetParam().hostname)
+  {
+  }
+};
+
+TEST_P(MockDoTVerifyTest, Query)
+{
+  const DoTVerifyCase &c = GetParam();
+  HostResult           result;
+
+  if (c.succeeds) {
+    ReplyA(kMockDoTHostname);
+  } else {
+    /* Verification fails during the handshake, before the query is sent */
+    EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  }
+
+  Query(&result);
+  if (c.succeeds) {
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ("{'dot.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  } else {
+    /* A failed verification is retried like a refused connection */
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  }
+}
+
+static const DoTVerifyCase kDoTVerifyCases[] = {
+  { "Strict",                 kTlsCertValid,           true,  "strict",        kMockDoTHostname,    true  },
+  /* default resolves to strict with a name, opportunistic without (RFC 8310) */
+  { "DefaultWithName",        kTlsCertValid,           true,  "default",       kMockDoTHostname,    true  },
+  { "DefaultNoNameUntrusted", kTlsCertValid,           false, "default",       nullptr,             true  },
+  /* Opportunistic encrypts without verifying */
+  { "OpportunisticUntrusted", kTlsCertValid,           false, "opportunistic", nullptr,
+   true                                                                                                   },
+  { "StrictUntrusted",        kTlsCertValid,           false, "strict",        kMockDoTHostname,
+   false                                                                                                  },
+  { "StrictNameMismatch",     kTlsCertValid,           true,  "strict",        "wrong.example.com",
+   false                                                                                                  },
+  { "DefaultNameMismatch",    kTlsCertValid,           true,  "default",       "wrong.example.com",
+   false                                                                                                  },
+  { "StrictExpired",          kTlsCertExpired,         true,  "strict",        kMockDoTHostname,    false },
+  { "StrictNotYetValid",      kTlsCertNotYetValid,     true,  "strict",        kMockDoTHostname,
+   false                                                                                                  },
+  /* The name only in the subject CN, and a partial wildcard: the reference
+   * identity is matched against SAN dNSName entries only, and a wildcard must
+   * be a whole label (RFC 9525 section 6.3) */
+  { "StrictCNOnly",           kTlsCertCNOnly,          true,  "strict",        kMockDoTHostname,    false },
+  { "StrictPartialWildcard",  kTlsCertPartialWildcard, true,  "strict",
+   kMockDoTHostname,                                                                                false },
+};
+
+INSTANTIATE_TEST_SUITE_P(Modes, MockDoTVerifyTest,
+                         ::testing::ValuesIn(kDoTVerifyCases),
+                         [](const testing::TestParamInfo<DoTVerifyCase> &info) {
+                           return std::string(info.param.name);
+                         });
+
+/* The channel's send function before DoTFailEstablishedSendto() replaced it
+ * (the default one, which ignores its user data) */
+static decltype(ares_socket_functions_ex::asendto) dot_orig_asendto = nullptr;
+
+/* Send function that fails every write on a DoT connection once its handshake
+ * has completed, so the handshake itself succeeds but the query can't be
+ * sent. */
+static ares_ssize_t DoTFailEstablishedSendto(ares_socket_t s, const void *buf,
+                                             size_t len, int flags,
+                                             const struct sockaddr *addr,
+                                             ares_socklen_t         addr_len,
+                                             void                  *user_data)
+{
+  const ares_channel_t *channel = (const ares_channel_t *)user_data;
+  const ares_conn_t    *conn    = ares_conn_from_fd(channel, s);
+
+  if (conn != NULL && conn->tls != NULL &&
+      ares_tlsimp_get_state(conn->tls) == ARES_TLS_STATE_ESTABLISHED) {
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAECONNRESET);
+#  else
+    errno = ECONNRESET;
+#  endif
+    return -1;
+  }
+  return dot_orig_asendto(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* The handshake succeeds but writing the query queued behind it fails: the
+ * connection must fail right away and the query with it, rather than the
+ * query being taken as sent and waiting out its timeout. */
+TEST_F(MockDoTServerTest, QueuedQueryWriteFails)
+{
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_orig_asendto                      = funcs.asendto;
+  funcs.asendto                         = DoTFailEstablishedSendto;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, channel_));
+
+  EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  ExpectPromptFailure(kDoTTimeoutMs);
+  EXPECT_LT(0, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+}
+
+/* The first query establishes and caches a TLS session; after the server
+ * closes that connection, a second query opens a fresh connection that must
+ * resume the cached session rather than perform another full handshake. */
+TEST_F(MockDoTServerTest, SessionResumption)
+{
+  ReplyA(kMockDoTHostname);
+
+  server_.DisconnectAfterReply();
+  HostResult r1;
+  Query(&r1);
+  ASSERT_EQ(ARES_SUCCESS, r1.status_);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+
+  HostResult r2;
+  Query(&r2);
+  ASSERT_EQ(ARES_SUCCESS, r2.status_);
+  EXPECT_EQ(1, server_.TLSResumedHandshakes())
+    << "second connection did not resume the TLS session";
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+}
+
+/* Two queries issued together share a single TLS connection: exactly one
+ * handshake, no resumption.  This also exercises the coalesced/pipelined
+ * read path (two responses over one connection). */
+TEST_F(MockDoTServerTest, ConnectionReuse)
+{
+  DNSPacket rsp1;
+  rsp1.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("a.example.com", T_A))
+    .add_answer(new DNSARR("a.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("a.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp1));
+  DNSPacket rsp2;
+  rsp2.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("b.example.com", T_A))
+    .add_answer(new DNSARR("b.example.com", 100, { 5, 6, 7, 8 }));
+  ON_CALL(server_, OnRequest("b.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp2));
+
+  /* Both queries in flight before processing, so they share one connection */
+  HostResult r1;
+  HostResult r2;
+  ares_gethostbyname(channel_, "a.example.com", AF_INET, HostCallback, &r1);
+  ares_gethostbyname(channel_, "b.example.com", AF_INET, HostCallback, &r2);
+  Process();
+  EXPECT_TRUE(r1.done_);
+  EXPECT_EQ(ARES_SUCCESS, r1.status_);
+  EXPECT_TRUE(r2.done_);
+  EXPECT_EQ(ARES_SUCCESS, r2.status_);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+}
+
+/* A tampered application-data record must fail the query promptly, not hang
+ * or be misclassified as a retriable transport error. */
+TEST_F(MockDoTServerTest, TamperedRecord)
+{
+  ReplyA(kMockDoTHostname);
+  server_.SetTLSCorruptAppData();
+
+  ExpectPromptFailure(kDoTTimeoutMs);
+  /* The failure is at the application-data layer, after a handshake.  How
+   * often it then retries is backend-specific. */
+  EXPECT_GE(server_.TLSFullHandshakes(), 1);
+}
+
+/* Server drops the connection mid-handshake: the query must fail promptly,
+ * not hang or fall back to plaintext. */
+TEST_F(MockDoTServerTest, MidHandshakeClose)
+{
+  server_.SetTLSHandshakeMode(MockServer::kTlsHsCloseDuringHandshake);
+  ExpectPromptFailure(kDoTTimeoutMs);
+}
+
+/* A short query timeout, for a test that waits it out */
+class MockDoTShortTimeoutTest : public MockDoTServerTest {
+public:
+  MockDoTShortTimeoutTest()
+    : MockDoTServerTest(kTlsCertValid, true, "strict", kMockDoTHostname, 1000)
+  {
+  }
+};
+
+/* Server accepts but never responds to the ClientHello: the handshake must
+ * time out and the query fail. */
+TEST_F(MockDoTShortTimeoutTest, HandshakeStallTimeout)
+{
+  server_.SetTLSHandshakeMode(MockServer::kTlsHsStall);
+
+  HostResult result;
+  Query(&result);
+  EXPECT_NE(ARES_SUCCESS, result.status_);
+}
+
+/* Regression test for the handshake busy-spin (and its counterpart, the
+ * post-handshake query flush).
+ *
+ * A DoT query is queued behind the TLS handshake and can't drain until the
+ * handshake completes.  The connection must therefore not stay armed for the
+ * write event while the handshake is blocked on a *readable* socket -- doing
+ * so pins a level-triggered event loop at 100% CPU on the persistently
+ * writable fd.  This drives the loop manually against a stalled server and
+ * proves the connection settles onto read-only interest (select() blocks to
+ * its timeout instead of returning writable every iteration).
+ *
+ * It then releases the stall so the handshake completes on a read event with
+ * the write event unarmed -- the exact path where the read side must re-flush
+ * the queued query, or it would strand and time out. */
+TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
+{
+  server_.SetTLSHandshakeMode(MockServer::kTlsHsStall);
+  ReplyA(kMockDoTHostname);
+
+  HostResult result;
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+
+  /* Pump while the server stalls the handshake.  With the busy-spin the
+   * connection stays armed for write on a persistently-writable socket, so
+   * select() returns immediately every iteration and never idles.  With the
+   * fix the handshake blocks on read, so once the ClientHello is sent (and the
+   * TFO connect-notification write consumed) select() blocks to its timeout. */
+  bool saw_idle = PumpUntilHandshakeIdle();
+  EXPECT_TRUE(saw_idle) << "DoT handshake busy-spun on a writable socket "
+                           "instead of blocking on read";
+
+  /* Directly confirm the wait-set: read armed, write not armed. */
+  {
+    ares_socket_t socks[ARES_GETSOCK_MAXNUM];
+    int           bits     = ares_getsock(channel_, socks, ARES_GETSOCK_MAXNUM);
+    bool          any      = false;
+    bool          readable = false;
+    bool          writable = false;
+    for (int i = 0; i < ARES_GETSOCK_MAXNUM; i++) {
+      if (ARES_GETSOCK_READABLE(bits, i)) {
+        readable = true;
+        any      = true;
+      }
+      if (ARES_GETSOCK_WRITABLE(bits, i)) {
+        writable = true;
+        any      = true;
+      }
+    }
+    EXPECT_TRUE(any);
+    EXPECT_TRUE(readable);
+    EXPECT_FALSE(writable);
+  }
+
+  /* Release the stall: the server emits its flight from the ClientHello it
+   * already buffered.  The client completes the handshake on a read event with
+   * the write event unarmed, so the queued query only goes out if the read
+   * path re-flushes it. */
+  server_.SetTLSHandshakeMode(MockServer::kTlsHsNormal);
+  server_.ResumeStalledHandshakes();
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
+/* The channel's receive function before DoTRecvWouldBlock() replaced it (the
+ * default one, which ignores its user data), and how many more calls to
+ * report as would-block without reading */
+static decltype(ares_socket_functions_ex::arecvfrom) dot_orig_arecvfrom =
+  nullptr;
+static int dot_recv_wouldblock = 0;
+
+/* Receive function that reports would-block for the next dot_recv_wouldblock
+ * calls without reading anything, leaving the data in the socket */
+static ares_ssize_t DoTRecvWouldBlock(ares_socket_t s, void *buf, size_t len,
+                                      int flags, struct sockaddr *addr,
+                                      ares_socklen_t *addr_len, void *user_data)
+{
+  (void)user_data;
+  if (dot_recv_wouldblock > 0) {
+    dot_recv_wouldblock--;
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EWOULDBLOCK;
+#  endif
+    return -1;
+  }
+  return dot_orig_arecvfrom(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* A handshake that completes in the read pass must flush the query queued
+ * behind it from there.  The server's flight is held back (kTlsHsStall) until
+ * the client has settled on read-only interest, then released.  The readable
+ * event is also mapped to a logical write (the handshake wants to read) and
+ * the write pass runs first, so the receive function reports would-block once
+ * to keep the handshake from completing there; it completes in the read pass
+ * instead, with the write event unarmed.  Without the flush in process_read()
+ * the query would only go out on its retry, after the timeout.  The timeout
+ * is long so a slow runner can't time the query out either way. */
+TEST_F(MockDoTServerTest, HandshakeCompletesOnReadFlushesQuery)
+{
+  server_.SetTLSHandshakeMode(MockServer::kTlsHsStall);
+  ReplyA(kMockDoTHostname);
+
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_orig_arecvfrom                    = funcs.arecvfrom;
+  dot_recv_wouldblock                   = 0;
+  funcs.arecvfrom                       = DoTRecvWouldBlock;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, channel_));
+
+  HostResult result;
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  ASSERT_TRUE(PumpUntilHandshakeIdle());
+
+  server_.SetTLSHandshakeMode(MockServer::kTlsHsNormal);
+  dot_recv_wouldblock = 1;
+  server_.ResumeStalledHandshakes();
+
+  Process();
+
+  /* The write pass's receive was the one held back */
+  EXPECT_EQ(0, dot_recv_wouldblock);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  /* Answered on the first attempt, not after the query timed out and was
+   * resent */
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+}
+
+/* STAYOPEN keeps an idle connection open */
+class MockDoTStayOpenTest : public MockDoTServerTest {
+public:
+  MockDoTStayOpenTest()
+    : MockDoTServerTest(kTlsCertValid, true, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+};
+
+/* Sequential queries reuse the idle connection */
+TEST_F(MockDoTStayOpenTest, SequentialQueriesReuseConnection)
+{
+  ReplyA("first.test");
+  ReplyA("again.test");
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("again.test", T_A)).Times(1);
+
+  QueryA("first.test");
+  QueryA("again.test");
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+}
+
+/* TLSv1.3 Early Data (0-RTT): the first query establishes and caches a
+ * session; once that connection goes idle and closes, the next query opens a
+ * fresh connection that resumes the session and sends the query in the 0-RTT
+ * flight. */
+TEST_F(MockDoTServerTest, EarlyData)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data for this crypto build";
+  }
+  ReplyA("first.test");
+  ReplyA("second.test");
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("second.test", T_A)).Times(1);
+
+  QueryA("first.test");
+  EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+  QueryA("second.test");
+
+  /* Two connections, the second resuming and carrying the query as early
+   * data, and no query lost or duplicated */
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
+}
+
+/* The server refuses 0-RTT on the resuming connection: the client must re-send
+ * the query in the normal stream, neither dropping nor duplicating it */
+TEST_F(MockDoTServerTest, EarlyDataReject)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data for this crypto build";
+  }
+  ReplyA("first.test");
+  ReplyA("second.test");
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("second.test", T_A)).Times(1);
+
+  QueryA("first.test");
+  /* The session resumes, but its early data is refused */
+  ASSERT_TRUE(tls_ctx_->SetEarlyData(0));
+  QueryA("second.test");
+
+  EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+  EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+}
+
+/* A caller-built RFC 2136 UPDATE, a non-QUERY opcode the mock server answers,
+ * for name */
+static void DoTSendUpdate(ares_channel_t *channel, const char *name,
+                          QueryResult *result)
+{
+  ares_dns_record_t *update = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&update, 0x1234, 0, ARES_OPCODE_UPDATE,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            update, name, ARES_REC_TYPE_SOA, ARES_CLASS_IN));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel, update, QueryCallback, result, nullptr));
+  ares_dns_record_destroy(update);
+}
+
+/* Only a standard QUERY is replay-safe as 0-RTT early data: an UPDATE on the
+ * resuming connection is held back to the normal post-handshake flight */
+TEST_F(MockDoTServerTest, EarlyDataQueryOpcodeOnly)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data for this crypto build";
+  }
+  ReplyA("first.test");
+  DNSPacket updatersp;
+  updatersp.opcode_ = O_UPDATE;
+  updatersp.set_response().set_aa().add_question(
+    new DNSQuestion("update.test", T_SOA));
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("update.test", T_SOA))
+    .WillOnce(SetReply(&server_, &updatersp));
+
+  QueryA("first.test");
+
+  QueryResult result;
+  DoTSendUpdate(channel_, "update.test", &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+
+  /* The second connection resumed, so early data was possible */
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+}
+
+static void EarlyDataNoopPendingWrite(void *data)
+{
+  (void)data;
+}
+
+/* Several requests queued before the first flush of a resuming connection go
+ * out together.  Only the leading run of QUERY messages may ride 0-RTT: an
+ * UPDATE queued behind a QUERY must be held back to the post-handshake flight
+ * even though the QUERY in front of it is sent as early data. */
+TEST_F(MockDoTServerTest, EarlyDataBatchedQueryUpdate)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data for this crypto build";
+  }
+  ReplyA("first.test");
+  ReplyA("second.test");
+  DNSPacket updatersp;
+  updatersp.opcode_ = O_UPDATE;
+  updatersp.set_response().set_aa().add_question(
+    new DNSQuestion("update.test", T_SOA));
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("second.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("update.test", T_SOA))
+    .WillOnce(SetReply(&server_, &updatersp));
+
+  QueryA("first.test");
+
+  /* Queue a QUERY and then an UPDATE before anything is written */
+  ares_set_pending_write_cb(channel_, EarlyDataNoopPendingWrite, nullptr);
+
+  HostResult result2;
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  QueryResult result3;
+  DoTSendUpdate(channel_, "update.test", &result3);
+
+  ares_process_pending_write(channel_);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_TRUE(result3.done_);
+  EXPECT_EQ(ARES_SUCCESS, result3.status_);
+
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
+}
+
+#  ifdef CARES_THREADS /* The event thread needs threading support */
+/* Run a DoT query under c-ares's own event thread, parametrized over every
+ * event backend the platform supports (epoll / kqueue / poll / select / IOCP)
+ * and both address families.  The want-flag remapping the TLS layer performs
+ * is exactly the kind of thing that behaves differently per backend, so this
+ * is the DoT-specific sweep. */
+class MockDoTEventThreadTest
+  : public MockEventThreadOptsTest,
+    public ::testing::WithParamInterface<std::tuple<ares_evsys_t, int>> {
+public:
+  MockDoTEventThreadTest()
+    : MockEventThreadOptsTest(
+        1, std::get<0>(GetParam()), std::get<1>(GetParam()), false,
+        DoTOptions(&opts_, 1000, ARES_FLAG_EDNS), kDoTOptMask,
+        MockTLSConfig(TlsServerCtx::Create(), true, "strict", kMockDoTHostname))
+  {
+  }
+
+  void SetUp() override
+  {
+    if (tls_ctx_ == nullptr) {
+      GTEST_SKIP() << "no mock DoT server backend for this crypto build";
+    }
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+TEST_P(MockDoTEventThreadTest, Query)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("dot.example.com", T_A))
+    .add_answer(new DNSARR("dot.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server_, OnRequest("dot.example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  HostResult result;
+  ares_gethostbyname(channel_, "dot.example.com", AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
+INSTANTIATE_TEST_SUITE_P(EventBackends, MockDoTEventThreadTest,
+                         ::testing::ValuesIn(ares::test::evsys_families),
+                         PrintEvsysFamily);
+#  endif /* CARES_THREADS */
+
+}  // namespace test
+}  // namespace ares
+
+#endif /* CARES_USE_CRYPTO && !CARES_SYMBOL_HIDING */

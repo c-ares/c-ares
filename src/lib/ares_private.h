@@ -61,6 +61,7 @@
 #include "util/ares_threads.h"
 #include "ares_socket.h"
 #include "ares_conn.h"
+#include "crypto/ares_conn_tls.h"
 #include "ares_str.h"
 #include "ares_punycode.h"
 #include "util/ares_uri.h"
@@ -286,7 +287,15 @@ struct ares_channeldata {
   /*! Depth of nested library entry points that may produce a deferred
    *  application notification.  Queues are delivered as this returns to
    *  zero.  Shared by every deferred callback kind rather than one counter
-   *  per kind, so the delivery rule exists in exactly one place. */
+   *  per kind, so the delivery rule exists in exactly one place.
+   *
+   *  Every application callback runs while this is non-zero (see
+   *  ares_deferred_cb_enter() for where the outermost region is opened), so
+   *  ares_destroy() also reads it: seen non-zero under the channel lock, it
+   *  means the caller is inside a callback of this channel, and the call is
+   *  ignored.  The socket functions (ares_set_socket_functions()) are not
+   *  callbacks in this sense: they may run outside any region, e.g. while a
+   *  server string is parsed, and must not call into the channel at all. */
   size_t               deferred_cb_depth;
 
   /*! Servers and connections that have been unlinked from every lookup
@@ -368,6 +377,8 @@ struct ares_channeldata {
    * pending one may have read the system configuration before the change that
    * call was made for, so it reads it again before it finishes. */
   ares_bool_t                         reinit_again;
+  /* Crypto subsystem state */
+  ares_crypto_ctx_t                  *crypto_ctx;
 
   /* Whether the system is up or not.  This is mainly to prevent deadlocks
    * and access violations during the cleanup process.  Some things like
@@ -720,10 +731,32 @@ ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
 ares_status_t ares_servers_update(ares_channel_t *channel,
                                   ares_llist_t   *server_list,
                                   ares_bool_t     user_specified);
-ares_status_t
-  ares_sconfig_append(const ares_channel_t *channel, ares_llist_t **sconfig,
-                      const struct ares_addr *addr, unsigned short udp_port,
-                      unsigned short tcp_port, const char *ll_iface);
+
+/*! Server configuration entry as parsed from a configuration source,
+ *  before being realized as an ares_server_t */
+typedef struct {
+  struct ares_addr  addr;
+  unsigned short    tcp_port;
+  unsigned short    udp_port;
+
+  char              ll_iface[64];
+  unsigned int      ll_scope;
+
+  ares_tls_config_t tls; /* DNS-over-TLS settings */
+} ares_sconfig_t;
+
+/*! Append a copy of a server configuration entry to a list.  Entries that
+ *  can't be used (a blacklisted address, or a link-local address without a
+ *  usable interface) are silently skipped.
+ *
+ *  \param[in]     channel Initialized ares channel
+ *  \param[in,out] sconfig List to append to; created when *sconfig is NULL
+ *  \param[in]     s       Server configuration entry to copy
+ *  \return ARES_SUCCESS (also when the entry is skipped), or ARES_ENOMEM
+ */
+ares_status_t ares_sconfig_append(const ares_channel_t *channel,
+                                  ares_llist_t        **sconfig,
+                                  const ares_sconfig_t *s);
 ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
                                           ares_llist_t        **sconfig,
                                           const char           *str,
@@ -875,6 +908,26 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
 ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
                                    ares_bool_t allow_bare, ares_bool_t *match);
 
+/*! Validate that a name is a hostname in the LDH (letters, digits, hyphen)
+ *  syntax of RFC 952 as updated by RFC 1123 section 2.1: one or more labels
+ *  separated by '.', each 1 to 63 ASCII letters, digits or hyphens, neither
+ *  beginning nor ending with a hyphen, at most 253 characters in total.  The
+ *  name is checked with the same conversion ares_dns_name_write() uses, with
+ *  stricter rules: characters outside that set, such as '_', '*' or '/', and
+ *  escape sequences are rejected.  A trailing '.' (an empty root label) is
+ *  rejected too; a caller that accepts a fully-qualified name strips one
+ *  trailing '.' first.  Case is not significant and is not checked.
+ *
+ *  \param[in]  name        Name to check.
+ *  \param[out] num_labels  Optional.  Set to the number of labels when the
+ *                          name is valid, 0 otherwise.
+ *  \return ARES_SUCCESS if the name is a valid LDH hostname, ARES_EBADNAME if
+ *          it is not (including NULL, "" and "."), or ARES_ENOMEM on
+ *          allocation failure.
+ */
+ares_status_t ares_dns_name_validate_ldh_hostname(const char *name,
+                                                  size_t     *num_labels);
+
 /*! Check if the queue is empty, if so, wake any waiters.  This is only
  *  effective if built with threading support.
  *
@@ -920,15 +973,29 @@ void ares_server_reap(ares_server_t *server);
  *  Nesting is counted; queued notifications are delivered by the outermost
  *  leave.
  *
- *  The outermost region must be opened by the public entry point itself
+ *  The outermost region must be opened on behalf of the public entry point
  *  (ares_send_dnsrec(), ares_query_dnsrec(), ares_search(), ares_getaddrinfo(),
  *  ares_process_fds(), ares_set_servers_*(), ...), with the channel lock
- *  held, around everything it does.  Internal helpers such as
- *  ares_send_nolock() open nested regions of their own, but their callers
+ *  held, around everything it does.  Most public entry points do so
+ *  themselves with ares_channel_lock_notify() and
+ *  ares_channel_unlock_notify() rather than pairing this with
+ *  ares_channel_lock() by hand.  The exceptions call this function once the
+ *  lock is held: ares_process_fds(), ares_process() and the event thread
+ *  open it in ares_process_fds_nolock(), ares_set_servers_*() in
+ *  ares_servers_update(), and ares_destroy() itself.  Internal helpers such
+ *  as ares_send_nolock() open nested regions of their own, but their callers
  *  often keep using lookup state afterwards -- a host or search query, a
  *  query id out-pointer -- that a callback reentering the library may end
  *  and free.  If such a helper were the outermost region, its leave would
  *  run the callbacks while that state is still in use.
+ *
+ *  Every application callback, including one a public entry point invokes
+ *  for an argument or allocation failure, must run inside a region: that is
+ *  how ares_destroy() recognizes being called from within a callback and
+ *  ignores the call.  The socket functions (ares_set_socket_functions()) are
+ *  the exception: they may also run outside any region, e.g. from
+ *  ares_sconfig_linklocal() while ares_set_servers_csv() parses its input
+ *  before taking the lock, so they must not call into the channel at all.
  *
  *  \param[in] channel  Initialized ares channel.
  */
@@ -940,6 +1007,30 @@ void ares_deferred_cb_enter(ares_channel_t *channel);
  *  \param[in] channel  Initialized ares channel.
  */
 void ares_deferred_cb_leave(ares_channel_t *channel);
+
+/*! Take the channel lock and open a deferred-callback region, in that order.
+ *  This is how a public entry point that may deliver an application callback
+ *  or notification -- a query callback, including one invoked for an argument
+ *  or allocation failure, or a socket-state or server-state change -- brackets
+ *  everything it does, so that the region always exists, is always the
+ *  outermost one and is always opened under the lock.  Pair it with
+ *  ares_channel_unlock_notify() on every exit path (single-exit `goto done`).
+ *
+ *  Internals that already hold the lock use ares_deferred_cb_enter() and
+ *  ares_deferred_cb_leave() directly, and entry points that can produce no
+ *  notification keep using plain ares_channel_lock().
+ *
+ *  \param[in] channel  Initialized ares channel, must not be NULL.
+ */
+void ares_channel_lock_notify(ares_channel_t *channel);
+
+/*! Leave the region opened by ares_channel_lock_notify() and then release the
+ *  channel lock.  When this closes the outermost region, the queued
+ *  notifications are delivered before the lock is released.
+ *
+ *  \param[in] channel  Initialized ares channel, must not be NULL.
+ */
+void ares_channel_unlock_notify(ares_channel_t *channel);
 
 /*! Deliver every server-state notification the channel has queued.  Called
  *  only from the shared deferred-callback flush.

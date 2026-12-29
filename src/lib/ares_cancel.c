@@ -37,8 +37,7 @@ void ares_cancel(ares_channel_t *channel)
     return;
   }
 
-  ares_channel_lock(channel);
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
 
   if (ares_llist_len(channel->all_queries) > 0) {
     ares_llist_node_t *node = NULL;
@@ -66,6 +65,5 @@ void ares_cancel(ares_channel_t *channel)
   ares_check_cleanup_conns(channel);
 
   ares_queue_notify_empty(channel);
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 }

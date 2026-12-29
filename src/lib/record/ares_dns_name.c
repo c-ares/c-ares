@@ -96,9 +96,37 @@ static ares_status_t ares_nameoffset_create(ares_array_t **list,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_parse_dns_name_escape(ares_buf_t *namebuf,
-                                                ares_buf_t *label,
-                                                ares_bool_t validate_hostname)
+/* Which characters a name converted by ares_dns_name_to_wire() may hold */
+typedef enum {
+  /* Any octet, as written or escaped */
+  ARES_DNS_NAME_CHARS_ANY,
+  /* Characters accepted by ares_is_hostnamech() */
+  ARES_DNS_NAME_CHARS_HOSTNAME,
+  /* A hostname in the LDH syntax of RFC 952 as updated by RFC 1123 section
+   * 2.1: ASCII letters, digits and hyphens only, no escape sequences, no
+   * label beginning or ending with a hyphen, no trailing '.', and at most 253
+   * characters */
+  ARES_DNS_NAME_CHARS_LDH
+} ares_dns_name_chars_t;
+
+static ares_bool_t ares_dns_name_char_ok(ares_dns_name_chars_t chars,
+                                         unsigned char         c)
+{
+  switch (chars) {
+    case ARES_DNS_NAME_CHARS_ANY:
+      return ARES_TRUE;
+    case ARES_DNS_NAME_CHARS_HOSTNAME:
+      return ares_is_hostnamech(c) ? ARES_TRUE : ARES_FALSE;
+    case ARES_DNS_NAME_CHARS_LDH:
+      return (ares_isalpha(c) || ares_isdigit(c) || c == '-') ? ARES_TRUE
+                                                              : ARES_FALSE;
+  }
+  return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+}
+
+static ares_status_t ares_parse_dns_name_escape(ares_buf_t           *namebuf,
+                                                ares_buf_t           *label,
+                                                ares_dns_name_chars_t chars)
 {
   ares_status_t status;
   unsigned char c;
@@ -133,7 +161,7 @@ static ares_status_t ares_parse_dns_name_escape(ares_buf_t *namebuf,
       return ARES_EBADNAME;
     }
 
-    if (validate_hostname && !ares_is_hostnamech((unsigned char)val)) {
+    if (!ares_dns_name_char_ok(chars, (unsigned char)val)) {
       return ARES_EBADNAME;
     }
 
@@ -141,7 +169,7 @@ static ares_status_t ares_parse_dns_name_escape(ares_buf_t *namebuf,
   }
 
   /* We can just output the character */
-  if (validate_hostname && !ares_is_hostnamech(c)) {
+  if (!ares_dns_name_char_ok(chars, c)) {
     return ARES_EBADNAME;
   }
 
@@ -174,24 +202,27 @@ static ares_status_t ares_dns_name_flush_label(ares_buf_t *wire,
  * octet (RFC 1035 3.1).  The root name, "" or ".", has an empty wire form.  A
  * single trailing "." is permitted; any other empty label is rejected, as are
  * labels over 63 octets and names over ARES_MAX_NAME_PRESENTATION_LEN
- * unescaped characters.  If `validate_hostname` is set, every character must
- * also be a valid hostname character. */
-static ares_status_t ares_dns_name_to_wire(ares_buf_t *wire,
-                                           ares_bool_t validate_hostname,
-                                           const char *name)
+ * unescaped characters.  `chars` restricts the characters the name may hold;
+ * ARES_DNS_NAME_CHARS_LDH also applies the other LDH hostname rules listed
+ * with it. */
+static ares_status_t ares_dns_name_to_wire(ares_buf_t           *wire,
+                                           ares_dns_name_chars_t chars,
+                                           const char           *name)
 {
   ares_status_t status;
   ares_buf_t   *namebuf = NULL;
   ares_buf_t   *label   = NULL;
   unsigned char c;
+  ares_bool_t   ends_in_hyphen = ARES_FALSE;
+  ares_bool_t   ldh            = chars == ARES_DNS_NAME_CHARS_LDH;
 
   if (wire == NULL || name == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  /* Root name */
+  /* Root name, which is not a hostname */
   if (ares_streq(name, "") || ares_streq(name, ".")) {
-    return ARES_SUCCESS;
+    return ldh ? ARES_EBADNAME : ARES_SUCCESS;
   }
 
   namebuf =
@@ -203,8 +234,12 @@ static ares_status_t ares_dns_name_to_wire(ares_buf_t *wire,
   }
 
   while (ares_buf_fetch_bytes(namebuf, &c, 1) == ARES_SUCCESS) {
-    /* End of label */
+    /* End of label.  An LDH label may not end with a hyphen (RFC 952). */
     if (c == '.') {
+      if (ldh && ends_in_hyphen) {
+        status = ARES_EBADNAME;
+        goto done;
+      }
       status = ares_dns_name_flush_label(wire, label);
       if (status != ARES_SUCCESS) {
         goto done;
@@ -212,25 +247,39 @@ static ares_status_t ares_dns_name_to_wire(ares_buf_t *wire,
       continue;
     }
 
-    /* Escape */
+    /* Escape, which an LDH hostname can't hold */
     if (c == '\\') {
-      status = ares_parse_dns_name_escape(namebuf, label, validate_hostname);
+      if (ldh) {
+        status = ARES_EBADNAME;
+        goto done;
+      }
+      status = ares_parse_dns_name_escape(namebuf, label, chars);
       if (status != ARES_SUCCESS) {
         goto done;
       }
       continue;
     }
 
-    /* Output direct character */
-    if (validate_hostname && !ares_is_hostnamech(c)) {
+    /* Output direct character.  An LDH label may not begin with a hyphen
+     * (RFC 952). */
+    if (!ares_dns_name_char_ok(chars, c) ||
+        (ldh && c == '-' && ares_buf_len(label) == 0)) {
       status = ARES_EBADNAME;
       goto done;
     }
+    ends_in_hyphen = c == '-' ? ARES_TRUE : ARES_FALSE;
 
     status = ares_buf_append_byte(label, c);
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
+  }
+
+  /* An LDH hostname has no trailing "." and its last label may not end with a
+   * hyphen */
+  if (ldh && (ares_buf_len(label) == 0 || ends_in_hyphen)) {
+    status = ARES_EBADNAME;
+    goto done;
   }
 
   /* Last label, unless the name ended with a "." */
@@ -245,6 +294,14 @@ static ares_status_t ares_dns_name_to_wire(ares_buf_t *wire,
    * each label plus one length octet, so it is one octet longer than the
    * presentation form's labels and separating dots. */
   if (ares_buf_len(wire) > ARES_MAX_NAME_PRESENTATION_LEN + 1) {
+    status = ARES_EBADNAME;
+    goto done;
+  }
+
+  /* An LDH hostname is at most 255 octets on the wire including the
+   * terminating zero octet (RFC 1123 section 2.1, RFC 1035 section 2.3.4),
+   * which is 253 characters */
+  if (ldh && ares_buf_len(wire) + 1 > 255) {
     status = ARES_EBADNAME;
     goto done;
   }
@@ -332,7 +389,10 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
   /* Validate the whole name and build its wire form before looking for a
    * compression target, so every label is checked however the name ends up
    * encoded */
-  status = ares_dns_name_to_wire(wire, validate_hostname, name);
+  status = ares_dns_name_to_wire(
+    wire,
+    validate_hostname ? ARES_DNS_NAME_CHARS_HOSTNAME : ARES_DNS_NAME_CHARS_ANY,
+    name);
   if (status != ARES_SUCCESS) {
     goto done;
   }
@@ -425,7 +485,7 @@ ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
   /* Decode the name exactly as ares_dns_name_write() would put it on the
    * wire.  A name it can't encode is never sent, so it isn't within any
    * domain. */
-  status = ares_dns_name_to_wire(wire, ARES_FALSE, name);
+  status = ares_dns_name_to_wire(wire, ARES_DNS_NAME_CHARS_ANY, name);
   if (status == ARES_EBADNAME) {
     status = ARES_SUCCESS;
     goto done;
@@ -451,6 +511,50 @@ ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
   }
 
   status = ARES_SUCCESS;
+
+done:
+  ares_buf_destroy(wire);
+  return status;
+}
+
+ares_status_t ares_dns_name_validate_ldh_hostname(const char *name,
+                                                  size_t     *num_labels)
+{
+  ares_buf_t   *wire   = NULL;
+  size_t        labels = 0;
+  unsigned char len;
+  ares_status_t status;
+
+  if (num_labels != NULL) {
+    *num_labels = 0;
+  }
+
+  if (name == NULL) {
+    return ARES_EBADNAME;
+  }
+
+  wire = ares_buf_create();
+  if (wire == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_name_to_wire(wire, ARES_DNS_NAME_CHARS_LDH, name);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  /* Count the length-prefixed labels */
+  while (ares_buf_fetch_bytes(wire, &len, 1) == ARES_SUCCESS) {
+    labels++;
+    status = ares_buf_consume(wire, len);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+  }
+
+  if (num_labels != NULL) {
+    *num_labels = labels;
+  }
 
 done:
   ares_buf_destroy(wire);

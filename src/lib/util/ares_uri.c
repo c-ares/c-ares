@@ -758,6 +758,15 @@ char **ares_uri_get_query_keys(const ares_uri_t *uri, size_t *num)
   return ares_htable_dict_keys(uri->query, num);
 }
 
+size_t ares_uri_num_query_keys(const ares_uri_t *uri)
+{
+  if (uri == NULL) {
+    return 0;
+  }
+
+  return ares_htable_dict_num_keys(uri->query);
+}
+
 static ares_status_t ares_uri_set_fragment_own(ares_uri_t *uri, char *fragment)
 {
   if (uri == NULL) {

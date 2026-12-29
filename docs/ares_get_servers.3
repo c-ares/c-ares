@@ -44,6 +44,14 @@ addresses simultaneously, rendering \fBares_save_options(3)\fP with
 optmask \fBARES_OPT_SERVERS\fP functionally obsolete except for
 IPv4-only name server usage.
 
+The returned structures can not represent DNS over TLS, so servers configured
+with the \fBdns+tls://\fP scheme (see \fBares_set_servers_csv(3)\fP) are left
+out of the returned list.  Passing the list back to \fBares_set_servers(3)\fP
+or \fBares_set_servers_ports(3)\fP therefore removes those servers rather than
+turning them into plaintext DNS servers; if every server uses DNS over TLS the
+returned list is empty.  Use \fBares_get_servers_csv(3)\fP to retrieve the
+complete configuration.
+
 .SH RETURN VALUES
 This function may return any of the following values:
 .TP 15

@@ -155,6 +155,72 @@ TEST_F(LibraryTest, OptionsChannelInit) {
   ares_destroy(channel2);
 }
 
+TEST_F(LibraryTest, OptionsNullAndStaleCounts) {
+  struct ares_options opts;
+  struct ares_options saved;
+  ares_channel_t     *channel = nullptr;
+  int                 optmask = ARES_OPT_SERVERS | ARES_OPT_DOMAINS |
+                    ARES_OPT_SORTLIST;
+
+  /* NULL arrays with stale counts must not be dereferenced on init, and
+   * the corresponding optmask bits must be cleared. */
+  memset(&opts, 0, sizeof(opts));
+  opts.nservers = 2;
+  opts.ndomains = 2;
+  opts.nsort    = 2;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  ASSERT_NE(nullptr, channel);
+  EXPECT_EQ(0U, channel->optmask & ARES_OPT_SERVERS);
+  EXPECT_EQ(0U, channel->optmask & ARES_OPT_DOMAINS);
+  EXPECT_EQ(0U, channel->optmask & ARES_OPT_SORTLIST);
+
+  /* Stale counts must be cleared when the pointers are reset, both for
+   * an invalid channel and for a successful save. */
+  memset(&saved, 0, sizeof(saved));
+  saved.nservers = 3;
+  saved.ndomains = 3;
+  saved.nsort    = 3;
+  optmask        = 123;
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(nullptr, &saved, &optmask));
+  EXPECT_EQ(0, optmask);
+  EXPECT_EQ(nullptr, saved.servers);
+  EXPECT_EQ(nullptr, saved.domains);
+  EXPECT_EQ(nullptr, saved.sortlist);
+  EXPECT_EQ(0, saved.nservers);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(0, saved.nsort);
+
+  saved.nservers = 3;
+  saved.ndomains = 3;
+  saved.nsort    = 3;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &optmask));
+  EXPECT_EQ(0, saved.nservers);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(0, saved.nsort);
+
+  /* Destroying clears the counts (and pointers), and NULL is accepted. */
+  saved.nservers = 3;
+  saved.ndomains = 3;
+  saved.nsort    = 3;
+  ares_destroy_options(&saved);
+  EXPECT_EQ(nullptr, saved.servers);
+  EXPECT_EQ(nullptr, saved.domains);
+  EXPECT_EQ(nullptr, saved.sortlist);
+  EXPECT_EQ(0, saved.nservers);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(0, saved.nsort);
+  ares_destroy_options(nullptr);
+
+  /* NULL output arguments are rejected, clearing optmask when possible. */
+  optmask = 123;
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(channel, nullptr, &optmask));
+  EXPECT_EQ(0, optmask);
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(channel, &saved, nullptr));
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(nullptr, nullptr, nullptr));
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, DefaultQueryCacheNotSaved) {
   struct ares_options opts;
   struct ares_options saved_opts;

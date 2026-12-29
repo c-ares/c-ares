@@ -16,6 +16,7 @@ on:
     paths:
     - 'src/**'
     - 'include/**'
+    - '.github/workflows/codespell.yml'
 
 concurrency:
   group: ${{ github.ref }}-codespell
@@ -23,7 +24,8 @@ concurrency:
 
 jobs:
   codespell:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     name: Codespell
     steps:
       - name: Checkout

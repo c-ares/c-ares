@@ -99,7 +99,17 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
   csv = malloc(size + 1);
   memcpy(csv, data, size);
   csv[size] = '\0';
-  ares_set_servers_csv(channel, csv);
+  if (ares_set_servers_csv(channel, csv) == ARES_SUCCESS) {
+    /* Round trip: the canonical form written back out (including any
+     * dns+tls:// parameters) must be accepted again */
+    char *out = ares_get_servers_csv(channel);
+    if (out != NULL) {
+      if (ares_set_servers_csv(channel, out) != ARES_SUCCESS) {
+        abort();
+      }
+      ares_free_string(out);
+    }
+  }
   free(csv);
 
   ares_destroy(channel);

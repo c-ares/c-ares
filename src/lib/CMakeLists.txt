@@ -39,9 +39,11 @@ ENDIF ()
 # -Wunsafe-buffer-usage holds every library source to that, as an error with
 # CARES_WERROR, except the files below.  They still need raw buffer access.
 # A file should only be on this list until it is converted to ares_buf; then
-# remove it.  Do not add new files to it.  Where a few accesses are left that
-# are known to stay in bounds, mark those with ARES_UNSAFE_BUFFERS() instead of
-# exempting the whole file.
+# remove it.  Do not add new files to it without an agreed reason.  Where a
+# few accesses are left that are known to stay in bounds, mark those with
+# ARES_UNSAFE_BUFFERS() instead of exempting the whole file.  The only agreed
+# exception is crypto/ares_schannel.c: Schannel decrypts TLS records in place
+# and returns pointers into the buffer.
 SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_addrinfo_localhost.c
 	ares_android.c
@@ -50,6 +52,7 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
 	ares_sysconfig_pase.c
+	crypto/ares_schannel.c
 	dsa/ares_array.c
 	dsa/ares_htable.c
 	dsa/ares_htable_asvp.c
@@ -168,6 +171,24 @@ IF (CARES_RELRO AND CARES_SHARED AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAK
 	ENDIF ()
 ENDIF ()
 
+# Crypto backend libraries, for both the shared and the static library.
+# crypt32 enumerates the Windows certificate store for either backend.
+MACRO (CARES_LINK_CRYPTO target)
+	IF (CARES_USE_CRYPTO AND APPLE)
+		TARGET_LINK_LIBRARIES (${target} PRIVATE "-framework CoreFoundation" "-framework Security")
+	ENDIF ()
+	IF (CARES_USE_CRYPTO AND WIN32)
+		TARGET_LINK_LIBRARIES (${target} PRIVATE crypt32)
+	ENDIF ()
+	IF (CARES_CRYPTO_OPENSSL)
+		TARGET_INCLUDE_DIRECTORIES (${target} PRIVATE "${OPENSSL_INCLUDE_DIR}")
+		TARGET_LINK_LIBRARIES (${target} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+	ENDIF ()
+	IF (CARES_CRYPTO_SCHANNEL)
+		TARGET_LINK_LIBRARIES (${target} PRIVATE secur32)
+	ENDIF ()
+ENDMACRO ()
+
 # Build the dynamic/shared library
 IF (CARES_SHARED)
 	ADD_LIBRARY (${PROJECT_NAME} SHARED ${CSOURCES})
@@ -232,6 +253,8 @@ IF (CARES_SHARED)
 		PUBLIC ${CARES_DEPENDENT_LIBS}
 		PRIVATE ${CMAKE_THREAD_LIBS_INIT}
 	)
+
+	CARES_LINK_CRYPTO (${PROJECT_NAME})
 
 	IF (CARES_INSTALL)
 		INSTALL (TARGETS ${PROJECT_NAME}
@@ -305,7 +328,13 @@ IF (CARES_STATIC)
 		TARGET_COMPILE_DEFINITIONS (${LIBNAME} PUBLIC CARES_STATICLIB)
 	ENDIF()
 
-	TARGET_LINK_LIBRARIES (${LIBNAME} PUBLIC ${CARES_DEPENDENT_LIBS})
+	TARGET_LINK_LIBRARIES (${LIBNAME}
+		PUBLIC ${CARES_DEPENDENT_LIBS}
+		PRIVATE ${CMAKE_THREAD_LIBS_INIT}
+	)
+
+	CARES_LINK_CRYPTO (${LIBNAME})
+
 	IF (CARES_INSTALL)
 		INSTALL (TARGETS ${LIBNAME} EXPORT ${PROJECT_NAME}-targets COMPONENT Devel
 			${TARGETS_INST_DEST}
