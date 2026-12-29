@@ -1513,6 +1513,22 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
     ares_destroy(dup);
   }
 
+  /* Fail each allocation in turn until writing the addr%iface URI host
+   * succeeds; every failure must come back as NULL, not a partial string */
+  bool sweep_done = false;
+  for (int fail = 1; fail <= 64; fail++) {
+    SetAllocFail(fail);
+    char *csv = ares_get_servers_csv(channel);
+    ClearFails();
+    if (csv != nullptr) {
+      EXPECT_EQ("dns://[fe80::1%veth~1]:5353?tcpport=53", std::string(csv));
+      ares_free_string(csv);
+      sweep_done = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(sweep_done);
+
   ares_destroy(channel);
 }
 
