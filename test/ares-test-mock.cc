@@ -3599,6 +3599,26 @@ TEST_P(MockChannelTest, GetHostByAddrIPv6)
   EXPECT_EQ("host.example", result.host_.name_);
 }
 
+TEST_P(MockChannelTest, GetHostByAddrInvalidHostname)
+{
+  const char *name = "1.2.0.192.in-addr.arpa";
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion(name, T_PTR))
+    .add_answer(new DNSPtrRR(name, 60, "bad host"));
+  EXPECT_CALL(server_, OnRequest(name, T_PTR))
+    .WillOnce(SetReply(&server_, &reply));
+
+  byte       addr[4] = { 192, 0, 2, 1 };
+  HostResult result;
+  ares_gethostbyaddr(channel_, addr, sizeof(addr), AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+}
+
 TEST_P(MockChannelTest, GetNameInfoNumericAndService)
 {
   struct sockaddr_in  sa4;
