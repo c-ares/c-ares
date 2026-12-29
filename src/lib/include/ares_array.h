@@ -81,6 +81,10 @@ CARES_EXTERN ares_array_t *ares_array_create(size_t member_size,
 /*! Request the array be at least the requested size.  Useful if the desired
  *  array size is known prior to populating the array to prevent reallocations.
  *
+ *  Inserts that keep the array within the requested size never allocate, and
+ *  removing members never shrinks the allocation, so this can also be used to
+ *  reserve room for a later insert that must not fail.
+ *
  *  \param[in] arr  Initialized array object.
  *  \param[in] size Minimum number of members
  *  \return ARES_SUCCESS on success, ARES_EFORMERR on misuse,
