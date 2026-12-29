@@ -54,7 +54,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	event/ares_event_poll.c
 	event/ares_event_select.c
 	event/ares_event_win32.c
-	legacy/ares_fds.c
 )
 CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
 IF (HAVE_WUNSAFE_BUFFER_USAGE)
