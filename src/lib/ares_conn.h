@@ -113,6 +113,13 @@ struct ares_conn {
   /*! Next connection awaiting reclamation.  Set only while this connection is
    *  on channel->pending_conns; see ares_deferred_reclaim(). */
   ares_conn_t            *next_pending;
+
+  /*! Descriptor of a closed connection whose close notification could not be
+   *  queued for lack of memory, otherwise ARES_SOCKET_BAD.  Still open: it is
+   *  closed once the application has been notified, before this connection is
+   *  reclaimed.  Separate from \c fd so that a stale holder of the connection
+   *  cannot use it. */
+  ares_socket_t           unqueued_fd;
 };
 
 /*! Various buckets for grouping history */
@@ -267,10 +274,14 @@ ares_conn_t *ares_conn_from_fd(const ares_channel_t *channel, ares_socket_t fd);
  *  including by application code running from a deferred query callback,
  *  before the notification naming it is delivered.
  *
- *  \param[in] conn  Connection being closed.
- *  \return ARES_TRUE if the queued notification took the descriptor, in which
- *          case the caller must not close it; ARES_FALSE if no notification is
- *          due, and the caller closes the descriptor itself.
+ *  If there is no memory to queue the notification, the connection keeps the
+ *  descriptor in its place, and the notification is delivered from there.
+ *
+ *  \param[in] conn  Connection being closed.  The caller must be about to put
+ *                   it on channel->pending_conns.
+ *  \return ARES_TRUE if a notification is due and took the descriptor, in
+ *          which case the caller must not close it; ARES_FALSE if no
+ *          notification is due, and the caller closes the descriptor itself.
  */
 ares_bool_t ares_conn_sock_state_cb_close(ares_conn_t *conn);
 

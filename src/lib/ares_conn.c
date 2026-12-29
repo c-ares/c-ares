@@ -61,6 +61,24 @@ static ares_bool_t ares_sock_state_queue(ares_channel_t              *channel,
   return ARES_TRUE;
 }
 
+/*! Pass one notification to the application, then close the descriptor if the
+ *  notification owns it. */
+static void ares_sock_state_deliver(ares_channel_t              *channel,
+                                    const ares_sock_state_msg_t *msg)
+{
+  if (channel->sock_state_cb != NULL) {
+    /* The public callback takes ints. */
+    channel->sock_state_cb(channel->sock_state_cb_data, msg->fd,
+                           msg->readable ? 1 : 0, msg->writable ? 1 : 0);
+  }
+
+  /* Told first, closed second -- the ordering the application depends on to
+   * keep its descriptor set honest. */
+  if (msg->owns_fd) {
+    ares_socket_close(channel, msg->fd);
+  }
+}
+
 /*! Deliver every socket-state notification the channel has queued.  Loops
  *  rather than snapshotting: a callback is allowed to re-enter the library and
  *  queue more, and those belong to this same delivery point. */
@@ -74,21 +92,45 @@ static void ares_sock_state_dispatch(ares_channel_t *channel)
       break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
-    if (channel->sock_state_cb != NULL) {
-      /* The public callback takes ints. */
-      channel->sock_state_cb(channel->sock_state_cb_data, msg.fd,
-                             msg.readable ? 1 : 0, msg.writable ? 1 : 0);
-    }
-
-    /* Told first, closed second -- the ordering the application depends on to
-     * keep its descriptor set honest. */
-    if (msg.owns_fd) {
-      ares_socket_close(channel, msg.fd);
-    }
+    ares_sock_state_deliver(channel, &msg);
   }
 
   ares_array_destroy(channel->sock_state_queue);
   channel->sock_state_queue = NULL;
+}
+
+/*! Deliver the close notification of one connection that is waiting for
+ *  reclamation and had no memory to queue it.
+ *
+ *  Only one, so that the caller empties the queue again before the next: the
+ *  callback may re-enter the library, and what that queues for a descriptor
+ *  has to reach the application before the descriptor's close does.
+ *
+ *  \param[in] channel  Channel, with its lock held.
+ *  \return ARES_TRUE if a notification was delivered, ARES_FALSE if no
+ *          connection is waiting for one.
+ */
+static ares_bool_t ares_sock_state_dispatch_unqueued(ares_channel_t *channel)
+{
+  ares_conn_t          *conn = channel->pending_conns;
+  ares_sock_state_msg_t msg;
+
+  while (conn != NULL && conn->unqueued_fd == ARES_SOCKET_BAD) {
+    conn = conn->next_pending;
+  }
+
+  if (conn == NULL) {
+    return ARES_FALSE;
+  }
+
+  msg.fd            = conn->unqueued_fd;
+  msg.readable      = ARES_FALSE;
+  msg.writable      = ARES_FALSE;
+  msg.owns_fd       = ARES_TRUE;
+  conn->unqueued_fd = ARES_SOCKET_BAD;
+
+  ares_sock_state_deliver(channel, &msg);
+  return ARES_TRUE;
 }
 
 static void ares_deferred_cb_flush(ares_channel_t *channel)
@@ -114,12 +156,16 @@ static void ares_deferred_cb_flush(ares_channel_t *channel)
   /* Both kinds of deferred notification share this one delivery point.  Loop
    * rather than calling each once: a socket-state callback may put the library
    * on a path that queues a server-state notification, and the reverse, and
-   * both belong to this delivery point rather than the next one. */
-  while (ares_array_len(channel->sock_state_queue) > 0 ||
-         ares_array_len(channel->server_state_queue) > 0) {
-    ares_sock_state_dispatch(channel);
-    ares_server_state_dispatch(channel);
-  }
+   * both belong to this delivery point rather than the next one.  The close
+   * notifications that could not be queued come last, since anything queued
+   * for the same descriptor is older. */
+  do {
+    while (ares_array_len(channel->sock_state_queue) > 0 ||
+           ares_array_len(channel->server_state_queue) > 0) {
+      ares_sock_state_dispatch(channel);
+      ares_server_state_dispatch(channel);
+    }
+  } while (ares_sock_state_dispatch_unqueued(channel));
 
   /* The outermost call is unwinding and the callbacks above have run, so
    * nothing can still be holding a server or connection that was unlinked
@@ -195,8 +241,12 @@ ares_bool_t ares_conn_sock_state_cb_close(ares_conn_t *conn)
   msg.writable = ARES_FALSE;
   msg.owns_fd  = ARES_TRUE;
 
+  /* Out of memory is no reason to close a descriptor the application still
+   * watches.  The connection itself outlives this call, on
+   * channel->pending_conns, so let it carry the descriptor to the delivery
+   * point instead of the message. */
   if (!ares_sock_state_queue(channel, &msg)) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+    conn->unqueued_fd = conn->fd;
   }
 
   conn->state_flags &= ~((unsigned int)ARES_CONN_STATE_CBFLAGS);
@@ -645,6 +695,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
 
   memset(conn, 0, sizeof(*conn));
   conn->fd              = ARES_SOCKET_BAD;
+  conn->unqueued_fd     = ARES_SOCKET_BAD;
   conn->server          = server;
   conn->queries_to_conn = ares_llist_create(NULL);
   conn->flags           = is_tcp ? ARES_CONN_FLAG_TCP : ARES_CONN_FLAG_NONE;
