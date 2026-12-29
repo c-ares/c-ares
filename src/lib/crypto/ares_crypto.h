@@ -64,8 +64,9 @@ typedef enum {
   /*! Strict when an authentication name is configured, opportunistic
    *  otherwise (RFC 8310) */
   ARES_TLS_VERIFY_DEFAULT = 0,
-  /*! Verify the certificate chain and the authentication name (which
-   *  configuration requires for strict); fail the connection otherwise */
+  /*! Verify the certificate chain and either the authentication name or,
+   *  when none is configured, the server's IP address; fail the connection
+   *  otherwise */
   ARES_TLS_VERIFY_STRICT = 1,
   /*! Encrypt but perform no certificate verification */
   ARES_TLS_VERIFY_OPPORTUNISTIC = 2

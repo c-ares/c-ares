@@ -1119,9 +1119,14 @@ void MockChannelOptsTest::ConfigureDoTServers(int                  family,
       csv << ",";
     }
     csv << "dns+tls://" << (family == AF_INET ? "127.0.0.1" : "[::1]") << ":"
-        << server->tcpport() << "?verify=" << tls.verify;
-    if (tls.hostname != nullptr) {
-      csv << "&hostname=" << tls.hostname;
+        << server->tcpport();
+    if (tls.verify != nullptr) {
+      csv << "?verify=" << tls.verify;
+      if (tls.hostname != nullptr) {
+        csv << "&hostname=" << tls.hostname;
+      }
+    } else if (tls.hostname != nullptr) {
+      csv << "?hostname=" << tls.hostname;
     }
   }
 

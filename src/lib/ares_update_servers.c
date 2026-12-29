@@ -366,8 +366,9 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
         goto done;
       }
 
-      /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and only
-       * dNSName SANs are matched, so strict verification could never pass */
+      /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and
+       * hostname= only matches dNSName SANs (omit hostname= to authenticate
+       * the server by its IP address instead) */
       if (ares_dns_pton(sconfig->tls.hostname, &ip, &addrlen) != NULL) {
         status = ARES_EBADSTR;
         goto done;
@@ -395,13 +396,9 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       goto done;
     }
 
-    /* Strict needs an authentication name (RFC 8310 sections 6.6 and 8.1),
-     * or it would silently be chain-only */
-    if (sconfig->tls.verify == ARES_TLS_VERIFY_STRICT &&
-        ares_tls_auth_name(&sconfig->tls) == NULL) {
-      status = ARES_EBADSTR;
-      goto done;
-    }
+    /* verify=strict without a hostname authenticates the server by its IP
+     * address against certificate SAN iPAddress entries (RFC 9462 section 4.2,
+     * RFC 9525 section 6.4) */
   }
 
 done:

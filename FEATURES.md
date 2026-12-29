@@ -187,8 +187,9 @@ labels (letters, digits and hyphens, RFC 1123; no wildcards or IP literals); an
 invalid name is rejected when the servers are configured.  The `verify`
 parameter selects the verification mode (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310)):
 
-- `strict` — verify the certificate chain and the authentication name
-  (`hostname` is required); fail the connection otherwise.
+- `strict` — verify the certificate chain and either the authentication name
+  (`hostname`), or the server's IP address against SAN `iPAddress` entries
+  when `hostname` is omitted; fail the connection otherwise.
 - `opportunistic` — encrypt but perform no certificate verification.
 - `default` (the default) — `strict` when an authentication name is
   configured, `opportunistic` otherwise.

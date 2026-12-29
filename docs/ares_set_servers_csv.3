@@ -92,15 +92,16 @@ underscore or other characters; internationalized names in their \fIxn--\fP
 form). A single trailing dot is accepted and removed (the name is used without
 it). Case is preserved; matching is case-insensitive. Otherwise
 \fIARES_EBADSTR\fP is returned.
-Recommended (and required for \fIverify=strict\fP). May not be combined
+Recommended when a hostname is known. May not be combined
 with \fIverify=opportunistic\fP, which never authenticates the name.
 
 \fIverify\fP - Only for \fIdns+tls://\fP. Certificate verification mode, per
 RFC 8310. One of \fIstrict\fP (verify the certificate chain and the
-authentication name given by \fIhostname\fP, which is required; fail the
-connection otherwise), \fIopportunistic\fP (encrypt but perform no certificate
-verification), or \fIdefault\fP (strict when a hostname is configured,
-opportunistic otherwise). Defaults to \fIdefault\fP.
+authentication name given by \fIhostname\fP, or the server's IP address
+against certificate SAN iPAddress entries when \fIhostname\fP is omitted; fail
+the connection otherwise), \fIopportunistic\fP (encrypt but perform no
+certificate verification), or \fIdefault\fP (strict when a hostname is
+configured, opportunistic otherwise). Defaults to \fIdefault\fP.
 
 \fIdomain\fP - Not yet implemented; currently parsed but ignored. When
 implemented, this will mark the server as a domain-specific server so that
