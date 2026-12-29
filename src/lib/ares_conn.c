@@ -253,8 +253,8 @@ void ares_conn_sock_state_cb_update(ares_conn_t            *conn,
   conn->state_flags |= flags;
 }
 
-ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
-                               size_t *read_bytes)
+ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
+                                   size_t *read_bytes)
 {
   ares_channel_t *channel = conn->server->channel;
   ares_conn_err_t err;
@@ -403,8 +403,8 @@ static ares_status_t ares_conn_set_self_ip(ares_conn_t *conn, ares_bool_t early)
   return ARES_SUCCESS;
 }
 
-ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
-                                size_t *written)
+ares_conn_err_t ares_conn_write_raw(ares_conn_t *conn, const void *data,
+                                    size_t len, size_t *written)
 {
   ares_channel_t         *channel = conn->server->channel;
   ares_bool_t             is_tfo  = ARES_FALSE;
@@ -478,14 +478,36 @@ done:
   return err;
 }
 
+ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
+                               size_t *read_bytes)
+{
+  if (conn->flags & ARES_CONN_FLAG_TLS) {
+    return ares_conn_tls_read(conn, data, len, read_bytes);
+  }
+  return ares_conn_read_raw(conn, data, len, read_bytes);
+}
+
+ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
+                                size_t *written)
+{
+  size_t avail = 0;
+
+  if (conn->flags & ARES_CONN_FLAG_TLS) {
+    return ares_conn_tls_write(conn, buf, len, written);
+  }
+
+  /* len never exceeds what ares_conn_flush() found queued */
+  *written = 0;
+  return ares_conn_write_raw(conn, ares_buf_peek(buf, &avail), len, written);
+}
+
 ares_status_t ares_conn_flush(ares_conn_t *conn)
 {
-  const unsigned char *data;
-  size_t               data_len;
-  size_t               count;
-  ares_conn_err_t      err;
-  ares_status_t        status;
-  ares_bool_t          tfo = ARES_FALSE;
+  size_t          data_len;
+  size_t          count;
+  ares_conn_err_t err;
+  ares_status_t   status;
+  ares_bool_t     tfo = ARES_FALSE;
 
   if (conn == NULL) {
     return ARES_EFORMERR;
@@ -502,7 +524,8 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     }
 
     if (conn->flags & ARES_CONN_FLAG_TCP) {
-      data = ares_buf_peek(conn->out_buf, &data_len);
+      data_len = ares_buf_len(conn->out_buf);
+      err      = ares_conn_write(conn, conn->out_buf, data_len, &count);
     } else {
       unsigned short msg_len;
 
@@ -513,17 +536,18 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
       if (status != ARES_SUCCESS) {
         return status;
       }
-      data = ares_buf_peek(conn->out_buf, &data_len);
-      ares_buf_tag_rollback(conn->out_buf);
 
-      if (data_len < msg_len) {
+      if (ares_buf_len(conn->out_buf) < msg_len) {
+        ares_buf_tag_rollback(conn->out_buf);
         status = ARES_EFORMERR;
         goto done;
       }
       data_len = msg_len;
+
+      err = ares_conn_write(conn, conn->out_buf, data_len, &count);
+      ares_buf_tag_rollback(conn->out_buf);
     }
 
-    err = ares_conn_write(conn, data, data_len, &count);
     if (err == ARES_CONN_ERR_NOBUFS && !(conn->flags & ARES_CONN_FLAG_TCP)) {
       /* A queue below the socket dropped the datagram.  Linux reports this
        * only with IP_RECVERR; macOS and the BSDs report it without any option.
@@ -534,6 +558,8 @@ ares_status_t ares_conn_flush(ares_conn_t *conn)
     }
     if (err != ARES_CONN_ERR_SUCCESS) {
       if (err != ARES_CONN_ERR_WOULDBLOCK) {
+        /* Including ARES_CONN_ERR_SECURITY: a failed verification is retried
+         * like a refused connection (a terminal status is #1255) */
         status = ARES_ECONNREFUSED;
         goto done;
       }
@@ -564,9 +590,14 @@ done:
       flags |= ARES_CONN_STATE_WRITE;
     }
 
-    /* If data remains queued (a partial TCP write or a UDP datagram the socket
-     * reported as would-block), we need to also wait on a write event */
-    if (ares_buf_len(conn->out_buf)) {
+    if (conn->flags & ARES_CONN_FLAG_TLS) {
+      if (ares_conn_tls_want_write(conn)) {
+        flags |= ARES_CONN_STATE_WRITE;
+      }
+    } else if (ares_buf_len(conn->out_buf)) {
+      /* If data remains queued (a partial TCP write or a UDP datagram the
+       * socket reported as would-block), we need to also wait on a write
+       * event */
       flags |= ARES_CONN_STATE_WRITE;
     }
 
@@ -628,8 +659,17 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
     /* LCOV_EXCL_STOP */
   }
 
+  /* is_tcp is always set for a TLS server: ares_send_query_int() forces TCP */
+  if (server->tls.use_tls) {
+    status = ares_conn_tls_create(conn);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
   /* Try to enable TFO always if using TCP. it will fail later on if its
-   * really not supported when we try to enable it on the socket. */
+   * really not supported when we try to enable it on the socket.  With TLS
+   * the ClientHello (and any early data) rides the SYN. */
   if (conn->flags & ARES_CONN_FLAG_TCP) {
     conn->flags |= ARES_CONN_FLAG_TFO;
   }
@@ -760,6 +800,7 @@ done:
   if (status != ARES_SUCCESS) {
     ares_llist_node_claim(node);
     ares_llist_destroy(conn->queries_to_conn);
+    ares_conn_tls_destroy(conn);
     ares_socket_close(channel, conn->fd);
     ares_buf_destroy(conn->out_buf);
     ares_buf_destroy(conn->in_buf);

@@ -35,6 +35,8 @@
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 
+#include "ares-test-tls-server.h"
+
 #if defined(HAVE_USER_NAMESPACE) && defined(HAVE_UTS_NAMESPACE)
 #  define HAVE_CONTAINER
 #endif
@@ -101,6 +103,9 @@ extern const std::vector<std::tuple<ares_evsys_t, int>> all_evsys_both_families;
 // Which parameters to use in tests
 extern std::vector<int>                                 families;
 extern std::vector<std::tuple<ares_evsys_t, int>>       evsys_families;
+/* Test name for an evsys_families parameter (ares-test-mock-et.cc) */
+std::string PrintEvsysFamily(
+  const testing::TestParamInfo<std::tuple<ares_evsys_t, int>> &info);
 extern std::vector<std::pair<int, bool>>                families_modes;
 extern std::vector<std::tuple<ares_evsys_t, int, bool>> evsys_families_modes;
 
@@ -296,6 +301,9 @@ public:
       sclose(fd);
     }
     connfds_.clear();
+#ifdef CARES_USE_CRYPTO
+    tls_conns_.clear();
+#endif
     free(tcp_data_);
     tcp_data_     = NULL;
     tcp_data_len_ = 0;
@@ -337,6 +345,82 @@ public:
   {
     return last_fd_ != ARES_SOCKET_BAD && last_fd_ != udpfd_;
   }
+#ifdef CARES_USE_CRYPTO
+  // Terminate TLS on accepted TCP connections using the given (backend-
+  // agnostic) server context, turning this into a mock DoT server.  Must be
+  // set before the client connects.
+  void SetTLSCtx(std::shared_ptr<test::TlsServerCtx> ctx)
+  {
+    tls_ctx_ = ctx;
+  }
+
+  // Injected server misbehavior during the TLS handshake, for testing the
+  // client's error/timeout handling.
+  enum TlsHandshakeMode {
+    kTlsHsNormal = 0,
+    kTlsHsCloseDuringHandshake,  // drop the connection after the first flight
+    kTlsHsStall                  // accept but never respond (client times out)
+  };
+
+  void SetTLSHandshakeMode(TlsHandshakeMode mode)
+  {
+    tls_hs_mode_ = mode;
+  }
+
+  // Corrupt (flip a byte of) every application-data TLS record sent to the
+  // client from now on, to test that a tampered record fails the connection
+  // cleanly rather than hanging or being misclassified as a transient error.
+  void SetTLSCorruptAppData()
+  {
+    tls_corrupt_app_ = true;
+  }
+
+  // Advance any handshake deferred by kTlsHsStall using the client bytes
+  // already buffered, emitting the server's flight.  Lets a test release a
+  // stalled handshake even though the client is blocked waiting on the server
+  // (so no fresh client bytes would arrive to drive ProcessFD).
+  void ResumeStalledHandshakes()
+  {
+    for (auto &it : tls_conns_) {
+      test::TlsServerConn *conn = it.second.get();
+      if (conn->Established()) {
+        continue;
+      }
+      bool fatal = false;
+      conn->Handshake(&fatal);
+      FlushTLS(it.first, conn);
+    }
+  }
+
+  // Number of accepted TLS connections whose handshake hasn't completed.
+  size_t PendingTLSHandshakes() const
+  {
+    size_t n = 0;
+    for (const auto &it : tls_conns_) {
+      if (!it.second->Established()) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  // Count of completed TLS handshakes that were full vs. resumed sessions.
+  int TLSFullHandshakes() const
+  {
+    return tls_full_handshakes_;
+  }
+
+  int TLSResumedHandshakes() const
+  {
+    return tls_resumed_handshakes_;
+  }
+
+  // Count of requests that arrived entirely within TLS 1.3 early data.
+  size_t TLSEarlyDataQueries() const
+  {
+    return tls_early_queries_;
+  }
+#endif
 
 private:
   void           ProcessRequest(ares_socket_t fd, struct sockaddr_storage *addr,
@@ -348,6 +432,17 @@ private:
   void           SendData(ares_socket_t fd, struct sockaddr_storage *addr,
                           ares_socklen_t addrlen, int qid,
                           std::vector<byte> reply);
+  // Append received TCP bytes to tcp_data_ and dispatch any complete
+  // length-prefixed frames.  Returns the number of frames dispatched.
+  size_t ProcessTCPFrames(ares_socket_t fd, struct sockaddr_storage *addr,
+                          ares_socklen_t addrlen, const byte *data, size_t len);
+  // Close and forget a TCP (or TLS) connection fd.
+  void CloseConn(ares_socket_t fd);
+#ifdef CARES_USE_CRYPTO
+  // Write any pending outbound ciphertext for a TLS connection to its socket.
+  void FlushTLS(ares_socket_t fd, test::TlsServerConn *conn,
+                bool corrupt = false);
+#endif
   unsigned short udpport_;
   unsigned short tcpport_;
   ares_socket_t  udpfd_;
@@ -364,6 +459,40 @@ private:
   ares_socket_t           last_fd_;
   struct sockaddr_storage last_addr_;
   ares_socklen_t          last_addrlen_;
+#ifdef CARES_USE_CRYPTO
+  std::shared_ptr<test::TlsServerCtx>                           tls_ctx_;
+  std::map<ares_socket_t, std::unique_ptr<test::TlsServerConn>> tls_conns_;
+  TlsHandshakeMode tls_hs_mode_            = kTlsHsNormal;
+  int              tls_full_handshakes_    = 0;
+  int              tls_resumed_handshakes_ = 0;
+  size_t           tls_early_queries_      = 0;
+  bool             tls_corrupt_app_        = false;
+#endif
+};
+
+// Optional DNS-over-TLS setup for MockChannelOptsTest.  With a server
+// context, the mock servers terminate TLS with it (a mock DoT server) and the
+// channel is configured with dns+tls:// servers instead of plain ones.
+struct MockTLSConfig {
+  MockTLSConfig()
+  {
+  }
+#ifdef CARES_USE_CRYPTO
+  MockTLSConfig(std::shared_ptr<TlsServerCtx> c, bool t, const char *v,
+                const char *h)
+    : ctx(c), trust(t), verify(v), hostname(h)
+  {
+  }
+
+  // Server-side TLS; nullptr for plain DNS
+  std::shared_ptr<TlsServerCtx> ctx;
+#endif
+  // Inject the server's CA into the client trust store
+  bool        trust = true;
+  // URI verify= mode
+  const char *verify = "strict";
+  // URI hostname= (SNI / authentication name), none if nullptr
+  const char *hostname = nullptr;
 };
 
 // Test fixture that uses a mock DNS server.
@@ -371,7 +500,7 @@ class MockChannelOptsTest : public LibraryTest {
 public:
   MockChannelOptsTest(int count, int family, bool force_tcp,
                       bool honor_sysconfig, struct ares_options *givenopts,
-                      int optmask);
+                      int optmask, const MockTLSConfig &tls = MockTLSConfig());
   ~MockChannelOptsTest();
 
   // Process all pending work on ares-owned and mock-server-owned file
@@ -394,6 +523,14 @@ protected:
   // Convenience reference to first server.
   NiceMockServer        &server_;
   ares_channel_t        *channel_;
+#ifdef CARES_USE_CRYPTO
+  // Server-side TLS of the mock servers, if they are DoT servers
+  std::shared_ptr<TlsServerCtx> tls_ctx_;
+#endif
+
+private:
+  // Point the channel at the mock servers as dns+tls:// servers
+  void ConfigureDoTServers(int family, const MockTLSConfig &tls);
 };
 
 class MockChannelTest
@@ -429,10 +566,11 @@ class MockEventThreadOptsTest : public MockChannelOptsTest {
 public:
   MockEventThreadOptsTest(int count, ares_evsys_t evsys, int family,
                           bool force_tcp, struct ares_options *givenopts,
-                          int optmask)
+                          int                  optmask,
+                          const MockTLSConfig &tls = MockTLSConfig())
     : MockChannelOptsTest(count, family, force_tcp, false,
                           FillOptionsET(&evopts_, givenopts, evsys),
-                          optmask | ARES_OPT_EVENT_THREAD)
+                          optmask | ARES_OPT_EVENT_THREAD, tls)
   {
   }
 

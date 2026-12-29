@@ -33,11 +33,12 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgmock-dev
+          sudo apt-get install -y libgmock-dev libssl-dev
       - name: Run build-wrapper
         run: |
           mkdir build
-          cmake -DCARES_BUILD_TESTS=ON -S . -B build
+          # Enable crypto so SonarCloud analyzes the DoT/OpenSSL backend
+          cmake -DCARES_BUILD_TESTS=ON -DCARES_CRYPTO=ON -S . -B build
           build-wrapper-linux-x86-64 --out-dir ${{ env.BUILD_WRAPPER_OUT_DIR }} cmake --build build/ --config Release
       # Secretless analysis: exchanges the job's GitHub OIDC token for a
       # short-lived SonarQube Cloud token, exported as SONAR_TOKEN for the scan.

@@ -286,12 +286,16 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
 
   ares_tvnow(&now);
 
+  /* TLS want-state remapping is done per pass: the write pass can advance a
+   * handshake, which changes what the read pass must act on */
+
   /* Process write events */
   for (i = 0; i < nevents; i++) {
     const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
 
     if (event->fd == ARES_SOCKET_BAD ||
-        !(event->events & ARES_FD_EVENT_WRITE)) {
+        !(ares_conn_tls_interpret_fd_event(channel, event) &
+          ARES_FD_EVENT_WRITE)) {
       continue;
     }
     status = process_write(channel, event->fd);
@@ -306,7 +310,9 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
   for (i = 0; i < nevents; i++) {
     const ares_fd_events_t *event = ARES_UNSAFE_BUFFERS(&events[i]);
 
-    if (event->fd == ARES_SOCKET_BAD || !(event->events & ARES_FD_EVENT_READ)) {
+    if (event->fd == ARES_SOCKET_BAD ||
+        !(ares_conn_tls_interpret_fd_event(channel, event) &
+          ARES_FD_EVENT_READ)) {
       continue;
     }
     status = process_read(channel, event->fd, &now);
@@ -615,7 +621,9 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
      * or are using TCP and read the maximum buffer size */
     read_again = ARES_FALSE;
     if (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
-        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len)) {
+        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len ||
+         (conn->flags & ARES_CONN_FLAG_TLS &&
+          ares_conn_tls_read_pending(conn)))) {
       read_again = ARES_TRUE;
     }
 
@@ -1018,6 +1026,17 @@ static ares_status_t process_read(ares_channel_t       *channel,
    * Its queries have moved to the new configuration, so drop the answers. */
   if (conn->flags & ARES_CONN_FLAG_DEAD) {
     return ARES_SUCCESS;
+  }
+
+  /* A failed flush tears the connection down below, after read_answers().
+   * Like the receive function above, the flush may tear it down itself. */
+  if (!conn_error && (conn->flags & ARES_CONN_FLAG_TLS)) {
+    if (ares_conn_tls_flush_after_read(conn) != ARES_SUCCESS) {
+      conn_error = ARES_TRUE;
+    }
+    if (conn->flags & ARES_CONN_FLAG_DEAD) {
+      return ARES_SUCCESS;
+    }
   }
 
   status = read_answers(conn, now);
@@ -1830,6 +1849,11 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   if (server == NULL) {
     end_query(channel, server, query, ARES_ENOSERVER /* ? */, NULL, requeue);
     return ARES_ENOSERVER;
+  }
+
+  /* DNS-over-TLS servers only speak TLS over TCP */
+  if (server->tls.use_tls) {
+    query->using_tcp = ARES_TRUE;
   }
 
   /* If a query is directed to a specific server, or the query is being

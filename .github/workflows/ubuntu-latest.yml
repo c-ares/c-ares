@@ -25,7 +25,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build autoconf automake libtool g++ libgmock-dev pkg-config clang clang-tools lldb gdb valgrind
+          sudo apt-get install -y cmake ninja-build autoconf automake libtool g++ libgmock-dev pkg-config clang clang-tools lldb gdb valgrind libssl-dev
       - name: Checkout c-ares
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: "Make sure TCP FastOpen is enabled"
@@ -39,6 +39,23 @@ jobs:
         run: |
           ./ci/build.sh
           sudo ./ci/test.sh
+      - name: "CMake: (crypto/DoT) build and test c-ares"
+        env:
+          BUILD_TYPE: CMAKE
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -G Ninja"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
+          TEST_DEBUGGER: gdb
+        run: |
+          ./ci/build.sh
+          sudo ./ci/test.sh
+      - name: "Autotools: (crypto/DoT) build and test c-ares"
+        env:
+          BUILD_TYPE: autotools
+          CONFIG_OPTS: "--enable-cares-crypto"
+          TEST_DEBUGGER: gdb
+        run: |
+          ./ci/build.sh
+          ./ci/test.sh
       - name: "Autotools: build and test c-ares"
         env:
           BUILD_TYPE: autotools
@@ -92,6 +109,8 @@ jobs:
           BUILD_TYPE: "ubsan"
           CC: "clang"
           CXX: "clang++"
+          # Enable crypto so the DoT tests run under UBSAN
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -G Ninja"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
           CFLAGS: "-fsanitize=undefined -fno-sanitize-recover"
           CXXFLAGS: "-fsanitize=undefined -fno-sanitize-recover"
@@ -106,11 +125,13 @@ jobs:
           readelf -n cmakebld/lib/libcares.so | grep 'IBT, SHSTK'
           readelf -d cmakebld/lib/libcares.so | grep BIND_NOW
           sudo ./ci/test.sh
-      - name: "CMake: ASAN: build and test c-ares"
+      - name: "CMake: ASAN (crypto/DoT): build and test c-ares"
         env:
           BUILD_TYPE: "asan"
           CC: "clang"
           CXX: "clang++"
+          # Crypto on, like the UBSAN/valgrind legs; crypto off is the plain leg
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -G Ninja"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
           CFLAGS: "-fsanitize=address"
           CXXFLAGS: "-fsanitize=address"
@@ -124,6 +145,8 @@ jobs:
           BUILD_TYPE: "analyze"
           CC: "clang"
           CXX: "clang++"
+          # Enable crypto so the static analyzer covers the DoT/OpenSSL backend.
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -G Ninja"
           SCAN_WRAP: "scan-build -v --status-bugs"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=OFF"
           TEST_DEBUGGER: "lldb"
@@ -133,6 +156,8 @@ jobs:
       - name: "Valgrind: build and test c-ares (no TCP FastOpen)"
         env:
           BUILD_TYPE: "valgrind"
+          # Enable crypto so the DoT tests run under valgrind
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -G Ninja"
           TEST_WRAP: "valgrind --leak-check=full"
           TEST_FILTER: "--gtest_filter=-*Container*:*LiveSearchANY*:*LiveSearchTXT*"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON -DCARES_AUTO_VAR_INIT=OFF"

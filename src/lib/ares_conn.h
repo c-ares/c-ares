@@ -27,6 +27,7 @@
 #define __ARES_CONN_H
 
 #include "ares_socket.h"
+#include "crypto/ares_crypto.h"
 
 struct ares_conn;
 typedef struct ares_conn ares_conn_t;
@@ -57,7 +58,9 @@ typedef enum {
    *  captured it before the teardown can still read it; see
    *  ares_deferred_reclaim().  Teardown is idempotent -- a second
    *  ares_close_connection() on a dead connection does nothing. */
-  ARES_CONN_FLAG_DEAD = 1 << 4
+  ARES_CONN_FLAG_DEAD = 1 << 4,
+  /*! Connection uses TLS */
+  ARES_CONN_FLAG_TLS = 1 << 5
 } ares_conn_flags_t;
 
 typedef enum {
@@ -80,6 +83,10 @@ struct ares_conn {
   struct ares_addr        self_ip;
   ares_conn_flags_t       flags;
   ares_conn_state_flags_t state_flags;
+  ares_tls_t             *tls;
+  /*! Bytes at the head of out_buf sent as TLS 1.3 early data, kept queued
+   *  until the handshake confirms the server accepted them */
+  size_t                  tls_earlydata_sent;
 
   /*! Outbound buffered data that is not yet sent.  Exists as one contiguous
    *  stream in TCP format (big endian 16bit length prefix followed by DNS
@@ -171,6 +178,8 @@ struct ares_server {
   char                  ll_iface[64];    /* IPv6 Link Local Interface */
   unsigned int          ll_scope;        /* IPv6 Link Local Scope */
 
+  ares_tls_config_t     tls; /* DNS-over-TLS (RFC 7858) configuration */
+
   size_t                consec_failures; /* Consecutive query failure count
                                           * can be hard errors or timeouts
                                           */
@@ -205,11 +214,49 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
                                    ares_server_t *server, ares_bool_t is_tcp);
 
-ares_conn_err_t ares_conn_write(ares_conn_t *conn, const void *data, size_t len,
+/*! Write data to a connection, through the TLS layer when the connection
+ *  uses TLS.
+ *
+ *  \param[in]  conn     Connection to write to
+ *  \param[in]  buf      Buffer holding the data at its current position,
+ *                       which is not changed.  Non-const: choosing what may
+ *                       be sent as TLS early data uses the buffer tag
+ *  \param[in]  len      Number of bytes at the current position to write
+ *  \param[out] written  Number of bytes written
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ */
+ares_conn_err_t ares_conn_write(ares_conn_t *conn, ares_buf_t *buf, size_t len,
                                 size_t *written);
 ares_status_t ares_conn_flush(ares_conn_t *conn);
 ares_conn_err_t ares_conn_read(ares_conn_t *conn, void *data, size_t len,
                                size_t *read_bytes);
+
+/*! Read from a connection's socket, bypassing any TLS layering (for the
+ *  TLS backends' I/O).
+ *
+ *  \param[in]  conn       Connection to read from
+ *  \param[out] data       Buffer to fill
+ *  \param[in]  len        Size of \p data
+ *  \param[out] read_bytes Number of bytes read
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ *          (ARES_CONN_ERR_WOULDBLOCK if nothing is ready)
+ */
+ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
+                                   size_t *read_bytes);
+
+/*! Write to a connection's socket, bypassing any TLS layering (for the TLS
+ *  backends' I/O).
+ *
+ *  \param[in]  conn    Connection to write to
+ *  \param[in]  data    Data to write
+ *  \param[in]  len     Length of \p data
+ *  \param[out] written Number of bytes written
+ *  \return ARES_CONN_ERR_SUCCESS on success, otherwise an error code
+ *          (ARES_CONN_ERR_WOULDBLOCK if the socket buffer is full)
+ */
+ares_conn_err_t ares_conn_write_raw(ares_conn_t *conn, const void *data,
+                                    size_t len, size_t *written);
+
 ares_conn_t *ares_conn_from_fd(const ares_channel_t *channel, ares_socket_t fd);
 
 /*! Queue the "stop watching this descriptor" notification for a connection

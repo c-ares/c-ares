@@ -61,6 +61,7 @@
 #include "util/ares_threads.h"
 #include "ares_socket.h"
 #include "ares_conn.h"
+#include "crypto/ares_conn_tls.h"
 #include "ares_str.h"
 #include "ares_punycode.h"
 #include "util/ares_uri.h"
@@ -376,6 +377,8 @@ struct ares_channeldata {
    * pending one may have read the system configuration before the change that
    * call was made for, so it reads it again before it finishes. */
   ares_bool_t                         reinit_again;
+  /* Crypto subsystem state */
+  ares_crypto_ctx_t                  *crypto_ctx;
 
   /* Whether the system is up or not.  This is mainly to prevent deadlocks
    * and access violations during the cleanup process.  Some things like
@@ -728,10 +731,32 @@ ares_status_t ares_addrinfo_localhost(const char *name, unsigned short port,
 ares_status_t ares_servers_update(ares_channel_t *channel,
                                   ares_llist_t   *server_list,
                                   ares_bool_t     user_specified);
-ares_status_t
-  ares_sconfig_append(const ares_channel_t *channel, ares_llist_t **sconfig,
-                      const struct ares_addr *addr, unsigned short udp_port,
-                      unsigned short tcp_port, const char *ll_iface);
+
+/*! Server configuration entry as parsed from a configuration source,
+ *  before being realized as an ares_server_t */
+typedef struct {
+  struct ares_addr  addr;
+  unsigned short    tcp_port;
+  unsigned short    udp_port;
+
+  char              ll_iface[64];
+  unsigned int      ll_scope;
+
+  ares_tls_config_t tls; /* DNS-over-TLS settings */
+} ares_sconfig_t;
+
+/*! Append a copy of a server configuration entry to a list.  Entries that
+ *  can't be used (a blacklisted address, or a link-local address without a
+ *  usable interface) are silently skipped.
+ *
+ *  \param[in]     channel Initialized ares channel
+ *  \param[in,out] sconfig List to append to; created when *sconfig is NULL
+ *  \param[in]     s       Server configuration entry to copy
+ *  \return ARES_SUCCESS (also when the entry is skipped), or ARES_ENOMEM
+ */
+ares_status_t ares_sconfig_append(const ares_channel_t *channel,
+                                  ares_llist_t        **sconfig,
+                                  const ares_sconfig_t *s);
 ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
                                           ares_llist_t        **sconfig,
                                           const char           *str,
@@ -882,6 +907,26 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
  */
 ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
                                    ares_bool_t allow_bare, ares_bool_t *match);
+
+/*! Validate that a name is a hostname in the LDH (letters, digits, hyphen)
+ *  syntax of RFC 952 as updated by RFC 1123 section 2.1: one or more labels
+ *  separated by '.', each 1 to 63 ASCII letters, digits or hyphens, neither
+ *  beginning nor ending with a hyphen, at most 253 characters in total.  The
+ *  name is checked with the same conversion ares_dns_name_write() uses, with
+ *  stricter rules: characters outside that set, such as '_', '*' or '/', and
+ *  escape sequences are rejected.  A trailing '.' (an empty root label) is
+ *  rejected too; a caller that accepts a fully-qualified name strips one
+ *  trailing '.' first.  Case is not significant and is not checked.
+ *
+ *  \param[in]  name        Name to check.
+ *  \param[out] num_labels  Optional.  Set to the number of labels when the
+ *                          name is valid, 0 otherwise.
+ *  \return ARES_SUCCESS if the name is a valid LDH hostname, ARES_EBADNAME if
+ *          it is not (including NULL, "" and "."), or ARES_ENOMEM on
+ *          allocation failure.
+ */
+ares_status_t ares_dns_name_validate_ldh_hostname(const char *name,
+                                                  size_t     *num_labels);
 
 /*! Check if the queue is empty, if so, wake any waiters.  This is only
  *  effective if built with threading support.

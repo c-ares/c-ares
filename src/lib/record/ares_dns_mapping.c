@@ -38,6 +38,11 @@ ares_bool_t ares_dns_opcode_isvalid(ares_dns_opcode_t opcode)
   return ARES_FALSE;
 }
 
+ares_dns_opcode_t ares_dns_flags_get_opcode(unsigned short flags)
+{
+  return (ares_dns_opcode_t)((flags >> 11) & 0xF);
+}
+
 ares_bool_t ares_dns_rcode_isvalid(ares_dns_rcode_t rcode)
 {
   switch (rcode) {
