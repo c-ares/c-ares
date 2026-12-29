@@ -50,7 +50,7 @@ int ares_parse_soa_reply(const unsigned char *abuf, int alen_int,
   }
 
   if (ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER) == 0) {
-    status = ARES_EBADRESP; /* ENODATA might make more sense */
+    status = ARES_ENODATA;
     goto done;
   }
 
@@ -103,7 +103,7 @@ int ares_parse_soa_reply(const unsigned char *abuf, int alen_int,
   }
 
   if (soa == NULL) {
-    status = ARES_EBADRESP;
+    status = ARES_ENODATA;
   }
 
 done:

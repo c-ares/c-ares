@@ -328,5 +328,17 @@ TEST_F(LibraryTest, ParseTxtReplyAllocFail) {
 }
 
 
+
+TEST_F(LibraryTest, ParseTxtReplyNoData) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_TXT))
+    .add_answer(new DNSCnameRR("example.com", 100, "target.example.com"));
+  std::vector<byte> data = rsp.data();
+  struct ares_txt_reply *txt = nullptr;
+  EXPECT_EQ(ARES_ENODATA, ares_parse_txt_reply(data.data(), (int)data.size(), &txt));
+  EXPECT_EQ(nullptr, txt);
+}
+
 }  // namespace test
 }  // namespace ares

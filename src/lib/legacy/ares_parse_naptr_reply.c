@@ -127,6 +127,9 @@ int ares_parse_naptr_reply(const unsigned char *abuf, int alen_int,
   }
 
 done:
+  if (status == ARES_SUCCESS && naptr_head == NULL) {
+    status = ARES_ENODATA;
+  }
   /* clean up on error */
   if (status != ARES_SUCCESS) {
     if (naptr_head) {

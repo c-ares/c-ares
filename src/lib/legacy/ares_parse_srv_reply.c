@@ -110,6 +110,9 @@ int ares_parse_srv_reply(const unsigned char *abuf, int alen_int,
   }
 
 done:
+  if (status == ARES_SUCCESS && srv_head == NULL) {
+    status = ARES_ENODATA;
+  }
   /* clean up on error */
   if (status != ARES_SUCCESS) {
     if (srv_head) {
