@@ -164,18 +164,22 @@ static void sort_addresses(const struct hostent  *host,
    * coming last.  There is no particular order amongst IPs that tie
    * in this sorting scheme.
    */
-  for (i1 = 0; host->h_addr_list[i1]; i1++) {
-    memcpy(&a1, host->h_addr_list[i1], sizeof(struct in_addr));
+  for (i1 = 0; ARES_UNSAFE_BUFFERS(host->h_addr_list[i1]); i1++) {
+    memcpy(&a1, ARES_UNSAFE_BUFFERS(host->h_addr_list[i1]),
+           sizeof(struct in_addr));
     ind1 = get_address_index(&a1, sortlist, nsort);
     for (i2 = i1 - 1; i2 >= 0; i2--) {
-      memcpy(&a2, host->h_addr_list[i2], sizeof(struct in_addr));
+      memcpy(&a2, ARES_UNSAFE_BUFFERS(host->h_addr_list[i2]),
+             sizeof(struct in_addr));
       ind2 = get_address_index(&a2, sortlist, nsort);
       if (ind2 <= ind1) {
         break;
       }
-      memcpy(host->h_addr_list[i2 + 1], &a2, sizeof(struct in_addr));
+      memcpy(ARES_UNSAFE_BUFFERS(host->h_addr_list[i2 + 1]), &a2,
+             sizeof(struct in_addr));
     }
-    memcpy(host->h_addr_list[i2 + 1], &a1, sizeof(struct in_addr));
+    memcpy(ARES_UNSAFE_BUFFERS(host->h_addr_list[i2 + 1]), &a1,
+           sizeof(struct in_addr));
   }
 }
 
@@ -193,11 +197,13 @@ static size_t get_address_index(const struct in_addr  *addr,
   memcpy(&aaddr.addr.addr4, addr, 4);
 
   for (i = 0; i < nsort; i++) {
-    if (sortlist[i].addr.family != AF_INET) {
+    const struct apattern *pat = ARES_UNSAFE_BUFFERS(&sortlist[i]);
+
+    if (pat->addr.family != AF_INET) {
       continue;
     }
 
-    if (ares_subnet_match(&aaddr, &sortlist[i].addr, sortlist[i].mask)) {
+    if (ares_subnet_match(&aaddr, &pat->addr, pat->mask)) {
       break;
     }
   }
@@ -225,18 +231,22 @@ static void sort6_addresses(const struct hostent  *host,
    * coming last.  There is no particular order amongst IPs that tie
    * in this sorting scheme.
    */
-  for (i1 = 0; host->h_addr_list[i1]; i1++) {
-    memcpy(&a1, host->h_addr_list[i1], sizeof(struct ares_in6_addr));
+  for (i1 = 0; ARES_UNSAFE_BUFFERS(host->h_addr_list[i1]); i1++) {
+    memcpy(&a1, ARES_UNSAFE_BUFFERS(host->h_addr_list[i1]),
+           sizeof(struct ares_in6_addr));
     ind1 = get6_address_index(&a1, sortlist, nsort);
     for (i2 = i1 - 1; i2 >= 0; i2--) {
-      memcpy(&a2, host->h_addr_list[i2], sizeof(struct ares_in6_addr));
+      memcpy(&a2, ARES_UNSAFE_BUFFERS(host->h_addr_list[i2]),
+             sizeof(struct ares_in6_addr));
       ind2 = get6_address_index(&a2, sortlist, nsort);
       if (ind2 <= ind1) {
         break;
       }
-      memcpy(host->h_addr_list[i2 + 1], &a2, sizeof(struct ares_in6_addr));
+      memcpy(ARES_UNSAFE_BUFFERS(host->h_addr_list[i2 + 1]), &a2,
+             sizeof(struct ares_in6_addr));
     }
-    memcpy(host->h_addr_list[i2 + 1], &a1, sizeof(struct ares_in6_addr));
+    memcpy(ARES_UNSAFE_BUFFERS(host->h_addr_list[i2 + 1]), &a1,
+           sizeof(struct ares_in6_addr));
   }
 }
 
@@ -254,11 +264,13 @@ static size_t get6_address_index(const struct ares_in6_addr *addr,
   memcpy(&aaddr.addr.addr6, addr, 16);
 
   for (i = 0; i < nsort; i++) {
-    if (sortlist[i].addr.family != AF_INET6) {
+    const struct apattern *pat = ARES_UNSAFE_BUFFERS(&sortlist[i]);
+
+    if (pat->addr.family != AF_INET6) {
       continue;
     }
 
-    if (ares_subnet_match(&aaddr, &sortlist[i].addr, sortlist[i].mask)) {
+    if (ares_subnet_match(&aaddr, &pat->addr, pat->mask)) {
       break;
     }
   }
