@@ -48,6 +48,18 @@ TEST_F(LibraryTest, ParseNsReplyOK) {
   ares_free_hostent(host);
 }
 
+TEST_F(LibraryTest, ParseNsReplyInvalidQuestionHostname) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("bad host", T_NS))
+    .add_answer(new DNSNsRR("bad host", 100, "ns.example.com"));
+  std::vector<byte> data = pkt.data();
+  struct hostent *host = nullptr;
+  EXPECT_EQ(ARES_EBADRESP, ares_parse_ns_reply(data.data(), (int)data.size(),
+                                               &host));
+  EXPECT_EQ(nullptr, host);
+}
+
 TEST_F(LibraryTest, ParseNsReplyMultiple) {
   DNSPacket pkt;
   pkt.set_qid(10501).set_response().set_rd().set_ra()

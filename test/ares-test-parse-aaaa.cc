@@ -62,6 +62,22 @@ TEST_F(LibraryTest, ParseAaaaReplyOK) {
                                                 nullptr, info, &count));
 }
 
+TEST_F(LibraryTest, ParseAaaaReplyInvalidQuestionHostname) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("bad host", T_AAAA))
+    .add_answer(new DNSAaaaRR("bad host", 100,
+                              {0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02,
+                               0x03, 0x03, 0x03, 0x03, 0x04, 0x04, 0x04, 0x04}));
+  std::vector<byte> data = pkt.data();
+  struct hostent *host = nullptr;
+  struct ares_addr6ttl info[5];
+  int count = 5;
+  EXPECT_EQ(ARES_EBADRESP, ares_parse_aaaa_reply(data.data(), (int)data.size(),
+                                                 &host, info, &count));
+  EXPECT_EQ(nullptr, host);
+}
+
 TEST_F(LibraryTest, ParseAaaaReplyAnyQuestion) {
   DNSPacket pkt;
   pkt.set_qid(0x1234).set_response().set_aa()

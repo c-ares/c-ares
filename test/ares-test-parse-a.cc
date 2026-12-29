@@ -97,6 +97,20 @@ TEST_F(LibraryTest, ParseAReplyOK) {
   EXPECT_EQ("2.3.4.5", AddressToString(&(info[0].ipaddr), 4));
 }
 
+TEST_F(LibraryTest, ParseAReplyInvalidQuestionHostname) {
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa()
+    .add_question(new DNSQuestion("bad host", T_A))
+    .add_answer(new DNSARR("bad host", 100, {2, 3, 4, 5}));
+  std::vector<byte> data = pkt.data();
+  struct hostent *host = nullptr;
+  struct ares_addrttl info[2];
+  int count = 2;
+  EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), (int)data.size(),
+                                              &host, info, &count));
+  EXPECT_EQ(nullptr, host);
+}
+
 TEST_F(LibraryTest, ParseAReplyAnyQuestion) {
   DNSPacket pkt;
   pkt.set_qid(0x1234).set_response().set_aa()
