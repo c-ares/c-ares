@@ -1216,10 +1216,9 @@ TEST_F(LibraryTest, CryptoTLSSessionResumption)
   EXPECT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
 }
 
-/* Strict IP-SAN mode verifies the server's IP without sending SNI (RFC 6066
- * section 3, RFC 9462 section 4.2, RFC 9525 section 6.4), whereas configuring
- * a hostname sends it as SNI.  Also verify fail-closed on an unknown address
- * family. */
+/* Strict IP-SAN mode verifies the server's IP without sending SNI (RFC 9525
+ * sections 6.4 and 7.4, RFC 6066 section 3), whereas configuring a hostname
+ * sends it as SNI.  Also verify fail-closed on an unknown address family. */
 TEST_F(LibraryTest, CryptoTLSIPStrictNoSNI)
 {
   {

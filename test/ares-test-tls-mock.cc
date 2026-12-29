@@ -769,7 +769,7 @@ INSTANTIATE_TEST_SUITE_P(EventBackends, MockDoTEventThreadTest,
 
 /* Strict IP-in-SAN verification matrix across IPv4 (127.0.0.1) and IPv6
  * ([::1]), parameterized over ares::test::families so -4 skips IPv6.
- * RFC 9462 section 4.2, RFC 9525 section 6.4. */
+ * RFC 9525 section 6.4. */
 struct DoTIPVerifyCase {
   const char *name;
   TlsCertKind cert_v4;

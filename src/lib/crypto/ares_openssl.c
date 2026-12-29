@@ -693,8 +693,8 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SNI and peer identity verification.  When an authentication name is
    * configured it is sent as SNI and matched against SAN dNSName entries;
    * otherwise strict mode matches the server's IP against SAN iPAddress
-   * entries (RFC 9462 section 4.2, RFC 9525 section 6.4) without sending SNI
-   * (RFC 6066 section 3 forbids IP literals as SNI). */
+   * entries (RFC 9525 section 6.4) without sending SNI, which can only carry
+   * names (RFC 9525 section 7.4, RFC 6066 section 3). */
   auth_name = ares_tls_auth_name(&conn->server->tls);
   if (auth_name != NULL) {
     /* Match SAN dNSName entries only, never the CN (RFC 6125, RFC 8310), and
@@ -709,25 +709,16 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
     }
   } else if (ares_tls_effective_verify(conn) == ARES_TLS_VERIFY_STRICT) {
-    X509_VERIFY_PARAM   *param = SSL_get0_param(state->ssl);
-    const unsigned char *ip    = NULL;
-    size_t               iplen = 0;
-
-    if (conn->server->addr.family == AF_INET) {
-      ip    = (const unsigned char *)&conn->server->addr.addr.addr4;
-      iplen = sizeof(conn->server->addr.addr.addr4);
-    } else if (conn->server->addr.family == AF_INET6) {
-      ip = (const unsigned char *)&conn->server->addr.addr.addr6._S6_un._S6_u8;
-      iplen = sizeof(conn->server->addr.addr.addr6._S6_un._S6_u8);
-    }
+    size_t               iplen;
+    const unsigned char *ip = ares_addr_bytes(&conn->server->addr, &iplen);
 
     /* Fail closed: X509_VERIFY_PARAM_set1_ip() with a NULL or zero-length
      * address would clear the check and still return 1 */
-    if (param == NULL || ip == NULL) {
+    if (ip == NULL) {
       status = ARES_EFORMERR;
       goto done;
     }
-    if (X509_VERIFY_PARAM_set1_ip(param, ip, iplen) != 1) {
+    if (X509_VERIFY_PARAM_set1_ip(SSL_get0_param(state->ssl), ip, iplen) != 1) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
     }

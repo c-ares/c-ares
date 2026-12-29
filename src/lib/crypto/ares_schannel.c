@@ -567,27 +567,22 @@ done:
 }
 
 /* Match the server's binary IP address against the certificate's
- * subjectAltName iPAddress entries (RFC 9462 section 4.2, RFC 9525 section
- * 6.4): exact 4-byte IPv4 or 16-byte IPv6 match only.  Fails closed on a
- * missing extension or decode error. */
+ * subjectAltName iPAddress entries (RFC 9525 sections 6.4 and 7.4): exact
+ * 4-byte IPv4 or 16-byte IPv6 match only.  Fails closed on a missing extension
+ * or decode error. */
 static ares_bool_t schan_cert_matches_ip(PCCERT_CONTEXT          cert,
                                          const struct ares_addr *addr)
 {
   const unsigned char *ip;
-  DWORD                iplen;
+  size_t               iplen;
   PCERT_EXTENSION      ext;
   CERT_ALT_NAME_INFO  *alt     = NULL;
   DWORD                alt_len = 0;
   DWORD                i;
   ares_bool_t          matched = ARES_FALSE;
 
-  if (addr->family == AF_INET) {
-    ip    = (const unsigned char *)&addr->addr.addr4;
-    iplen = (DWORD)sizeof(addr->addr.addr4);
-  } else if (addr->family == AF_INET6) {
-    ip    = (const unsigned char *)&addr->addr.addr6._S6_un._S6_u8;
-    iplen = (DWORD)sizeof(addr->addr.addr6._S6_un._S6_u8);
-  } else {
+  ip = ares_addr_bytes(addr, &iplen);
+  if (ip == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
@@ -605,11 +600,12 @@ static ares_bool_t schan_cert_matches_ip(PCCERT_CONTEXT          cert,
   }
 
   for (i = 0; i < alt->cAltEntry; i++) {
-    const CERT_ALT_NAME_ENTRY *e = &alt->rgAltEntry[i];
+    /* rgAltEntry has cAltEntry entries */
+    const CERT_ALT_NAME_ENTRY *e = ARES_UNSAFE_BUFFERS(&alt->rgAltEntry[i]);
 
     if (e->dwAltNameChoice == CERT_ALT_NAME_IP_ADDRESS &&
-        e->IPAddress.pbData != NULL && e->IPAddress.cbData == iplen &&
-        memcmp(e->IPAddress.pbData, ip, (size_t)iplen) == 0) {
+        e->IPAddress.pbData != NULL && (size_t)e->IPAddress.cbData == iplen &&
+        memcmp(e->IPAddress.pbData, ip, iplen) == 0) {
       matched = ARES_TRUE;
       break;
     }

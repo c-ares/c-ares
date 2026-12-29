@@ -286,38 +286,29 @@ static void ares_cookie_clear_server(ares_cookie_t *cookie)
 static ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
                                    const struct ares_addr *addr2)
 {
+  const unsigned char *bytes1;
+  const unsigned char *bytes2;
+  size_t               len;
+
   if (addr1->family != addr2->family) {
     return ARES_FALSE;
   }
 
-  switch (addr1->family) {
-    case AF_INET:
-      if (memcmp(&addr1->addr.addr4, &addr2->addr.addr4,
-                 sizeof(addr1->addr.addr4)) == 0) {
-        return ARES_TRUE;
-      }
-      break;
-    case AF_INET6:
-      /* This structure is weird, and due to padding SonarCloud complains if
-       * you don't punch all the way down.  At some point we should rework
-       * this structure */
-      if (memcmp(&addr1->addr.addr6._S6_un._S6_u8,
-                 &addr2->addr.addr6._S6_un._S6_u8,
-                 sizeof(addr1->addr.addr6._S6_un._S6_u8)) == 0) {
-        return ARES_TRUE;
-      }
-      break;
-    case AF_UNSPEC:
-      /* Both source IPs are unknown, e.g. when there's no getsockname socket
-       * callback to fetch it.  Two unspecified addresses haven't changed
-       * relative to each other, so treat them as equal to keep cookies usable
-       */
-      return ARES_TRUE;
-    default:
-      break; /* LCOV_EXCL_LINE */
+  /* Both source IPs are unknown, e.g. when there's no getsockname socket
+   * callback to fetch it.  Two unspecified addresses haven't changed relative
+   * to each other, so treat them as equal to keep cookies usable */
+  if (addr1->family == AF_UNSPEC) {
+    return ARES_TRUE;
   }
 
-  return ARES_FALSE;
+  /* Same family, so the same length */
+  bytes1 = ares_addr_bytes(addr1, &len);
+  bytes2 = ares_addr_bytes(addr2, &len);
+  if (bytes1 == NULL || bytes2 == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  return memcmp(bytes1, bytes2, len) == 0 ? ARES_TRUE : ARES_FALSE;
 }
 
 void ares_cookie_reset_client(ares_server_t *server)

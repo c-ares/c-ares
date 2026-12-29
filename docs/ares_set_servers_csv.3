@@ -95,13 +95,15 @@ it). Case is preserved; matching is case-insensitive. Otherwise
 Recommended when a hostname is known. May not be combined
 with \fIverify=opportunistic\fP, which never authenticates the name.
 
-\fIverify\fP - Only for \fIdns+tls://\fP. Certificate verification mode, per
-RFC 8310. One of \fIstrict\fP (verify the certificate chain and the
-authentication name given by \fIhostname\fP, or the server's IP address
-against certificate SAN iPAddress entries when \fIhostname\fP is omitted; fail
-the connection otherwise), \fIopportunistic\fP (encrypt but perform no
-certificate verification), or \fIdefault\fP (strict when a hostname is
-configured, opportunistic otherwise). Defaults to \fIdefault\fP.
+\fIverify\fP - Only for \fIdns+tls://\fP. Certificate verification mode. One
+of \fIstrict\fP (verify the certificate chain and the authentication name
+given by \fIhostname\fP, per RFC 8310; or, when \fIhostname\fP is omitted,
+verify the chain and require the server's IP address in a certificate SAN
+iPAddress entry, per RFC 9525 section 6.4. No SNI is sent then, so the server
+must present that certificate without one. Fail the connection otherwise),
+\fIopportunistic\fP (encrypt but perform no certificate verification), or
+\fIdefault\fP (strict when a hostname is configured, opportunistic otherwise).
+Defaults to \fIdefault\fP.
 
 \fIdomain\fP - Not yet implemented; currently parsed but ignored. When
 implemented, this will mark the server as a domain-specific server so that
