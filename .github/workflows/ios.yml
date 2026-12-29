@@ -19,7 +19,13 @@ env:
   CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=OFF"
 
 jobs:
+  # Apple runners are scarce: only request one after the commit has built
+  # and passed the offline tests on Linux (see linux-gate.yml).
+  linux-gate:
+    name: "iOS gate"
+    uses: ./.github/workflows/linux-gate.yml
   build:
+    needs: linux-gate
     runs-on: macos-latest
     name: "iOS"
     steps:

@@ -18,7 +18,13 @@ env:
   MAKE: make
 
 jobs:
+  # Apple runners are scarce: only request one after the commit has built
+  # and passed the offline tests on Linux (see linux-gate.yml).
+  linux-gate:
+    name: "MacOS gate"
+    uses: ./.github/workflows/linux-gate.yml
   build:
+    needs: linux-gate
     runs-on: macos-latest
     name: "MacOS"
     steps:

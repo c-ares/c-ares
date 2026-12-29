@@ -1,0 +1,47 @@
+# Copyright (C) The c-ares project and its contributors
+# SPDX-License-Identifier: MIT
+name: Linux gate
+
+# Reusable quick Linux build + test, called by the macOS and iOS workflows as
+# a prerequisite for their Apple jobs.  GitHub-hosted Apple runners are scarce
+# (jobs get dropped after sitting in the queue for hours), so an Apple runner
+# is only requested once this has shown the commit builds with -Werror and
+# passes the offline test suite on Linux, where runners are plentiful.
+#
+# It runs inside the calling workflow's run, so the Apple jobs still report
+# their checks on the PR head commit (and "All Checks" still gates on them),
+# and the caller's concurrency group cancels it along with the rest of the run.
+
+on:
+  workflow_call:
+
+env:
+  # Offline only: a flaky live-DNS test here would hold back the Apple jobs.
+  TEST_FILTER: "--gtest_filter=-*Live*"
+  CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -G Ninja"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    name: "Linux build and test"
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libgmock-dev pkg-config
+      - name: Checkout c-ares
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: "CMake: build and test c-ares"
+        env:
+          BUILD_TYPE: CMAKE
+          # clang, like the Apple toolchains being gated.
+          CC: "clang"
+          CXX: "clang++"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
+          TEST_DEBUGGER: "none"
+        run: |
+          ./ci/build.sh
+          ./ci/test.sh
