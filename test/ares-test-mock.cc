@@ -2298,7 +2298,7 @@ TEST_P(MockTCPChannelTest, YXDomainResponse) {
   ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ENODATA, result.status_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
 }
 
 class MockExtraOptsTest

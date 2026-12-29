@@ -1195,7 +1195,7 @@ const char *ares_dns_rcode_tostr(ares_dns_rcode_t rcode)
 ares_status_t ares_dns_query_reply_tostatus(ares_dns_rcode_t rcode,
                                             size_t           ancount)
 {
-  ares_status_t status = ARES_SUCCESS;
+  ares_status_t status = ARES_EBADRESP;
 
   switch (rcode) {
     case ARES_RCODE_NOERROR:
@@ -1215,6 +1215,11 @@ ares_status_t ares_dns_query_reply_tostatus(ares_dns_rcode_t rcode,
       break;
     case ARES_RCODE_REFUSED:
       status = ARES_EREFUSED;
+      break;
+    /* RFC 6672 section 2.2: for a query, YXDOMAIN means DNAME substitution
+     * produced a name longer than allowed, so the name cannot exist. */
+    case ARES_RCODE_YXDOMAIN:
+      status = ARES_ENOTFOUND;
       break;
     default:
       break;
