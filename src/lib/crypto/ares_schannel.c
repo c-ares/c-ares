@@ -146,6 +146,11 @@ static ares_conn_err_t schan_flush(ares_tls_t *tls)
   return ARES_CONN_ERR_SUCCESS;
 }
 
+/* enc_in is a raw buffer because DecryptMessage() decrypts it in place (see
+ * struct ares_tls).  The code from here to ARES_UNSAFE_BUFFERS_END reads into
+ * enc_in and keeps its unconsumed tail, within enc_in_alloc and enc_in_len. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 /* Pull more inbound ciphertext from the socket into enc_in.  Returns SUCCESS,
  * WOULDBLOCK, CONNCLOSED on EOF (the caller decides what that means for the
  * state), or a transport error, which moves the session to the error state. */
@@ -183,6 +188,18 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
   tls->enc_in_len += got;
   return ARES_CONN_ERR_SUCCESS;
 }
+
+/* Keep only the trailing `extra` bytes of enc_in (the unconsumed remainder
+ * SSPI reported via a SECBUFFER_EXTRA; 0 when there is none). */
+static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
+{
+  if (extra < tls->enc_in_len) {
+    memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
+    tls->enc_in_len = extra;
+  }
+}
+
+ARES_UNSAFE_BUFFERS_END
 
 /* schan_flush() / schan_fill() during a handshake or shutdown, recording the
  * socket direction a retry needs for either logical operation */
@@ -233,16 +250,6 @@ static ares_bool_t schan_queue_output(ares_tls_t *tls, const SecBuffer *sb)
   return ok;
 }
 
-/* Keep only the trailing `extra` bytes of enc_in (the unconsumed remainder
- * SSPI reported via a SECBUFFER_EXTRA; 0 when there is none). */
-static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
-{
-  if (extra < tls->enc_in_len) {
-    memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
-    tls->enc_in_len = extra;
-  }
-}
-
 /* The first of cnt buffers of the given type, or NULL if there is none */
 static SecBuffer *schan_find_secbuf(SecBuffer *bufs, size_t cnt,
                                     unsigned long type)
@@ -250,8 +257,10 @@ static SecBuffer *schan_find_secbuf(SecBuffer *bufs, size_t cnt,
   size_t i;
 
   for (i = 0; i < cnt; i++) {
-    if (bufs[i].BufferType == type) {
-      return &bufs[i];
+    /* bufs has cnt entries */
+    SecBuffer *sb = ARES_UNSAFE_BUFFERS(&bufs[i]);
+    if (sb->BufferType == type) {
+      return sb;
     }
   }
   return NULL;
@@ -1144,9 +1153,11 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       bufs[0].pvBuffer   = tls->enc_in;
       bufs[0].cbBuffer   = (unsigned long)tls->enc_in_len;
       for (i = 1; i < 4; i++) {
-        bufs[i].BufferType = SECBUFFER_EMPTY;
-        bufs[i].pvBuffer   = NULL;
-        bufs[i].cbBuffer   = 0;
+        /* bufs has 4 entries */
+        SecBuffer *sb  = ARES_UNSAFE_BUFFERS(&bufs[i]);
+        sb->BufferType = SECBUFFER_EMPTY;
+        sb->pvBuffer   = NULL;
+        sb->cbBuffer   = 0;
       }
       desc.ulVersion = SECBUFFER_VERSION;
       desc.cBuffers  = 4;
@@ -1271,16 +1282,19 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
     if (rec == NULL) {
       return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    memcpy(rec + tls->sizes.cbHeader, buf + consumed, chunk);
+    /* rec has room for avail bytes, and consumed + chunk is at most *buf_len,
+     * the length of buf */
+    memcpy(ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader),
+           ARES_UNSAFE_BUFFERS(buf + consumed), chunk);
 
     bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
     bufs[0].pvBuffer   = rec;
     bufs[0].cbBuffer   = tls->sizes.cbHeader;
     bufs[1].BufferType = SECBUFFER_DATA;
-    bufs[1].pvBuffer   = rec + tls->sizes.cbHeader;
+    bufs[1].pvBuffer   = ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader);
     bufs[1].cbBuffer   = (unsigned long)chunk;
     bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
-    bufs[2].pvBuffer   = rec + tls->sizes.cbHeader + chunk;
+    bufs[2].pvBuffer   = ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader + chunk);
     bufs[2].cbBuffer   = tls->sizes.cbTrailer;
     bufs[3].BufferType = SECBUFFER_EMPTY;
     bufs[3].pvBuffer   = NULL;
