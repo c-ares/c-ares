@@ -99,13 +99,23 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
     return 0; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  /* FD_ZERO() and FD_SET() can be statements, which can't go in
+   * ARES_UNSAFE_BUFFERS(), and on glibc and the BSDs they index the bit array
+   * of the fd_set.  FD_ZERO() stays within the fd_set, and
+   * ares_evsys_select_event_add() refuses descriptors at or above FD_SETSIZE
+   * before they reach FD_SET() below. */
+  ARES_UNSAFE_BUFFERS_BEGIN
   FD_ZERO(&read_fds);
   FD_ZERO(&write_fds);
   FD_ZERO(&except_fds);
+  ARES_UNSAFE_BUFFERS_END
 
   for (i = 0; i < num_fds; i++) {
-    const ares_event_t *ev =
-      ares_htable_asvp_get_direct(e->ev_sock_handles, fdlist[i]);
+    /* fdlist has num_fds entries */
+    const ares_event_t *ev = ares_htable_asvp_get_direct(
+      e->ev_sock_handles, ARES_UNSAFE_BUFFERS(fdlist[i]));
+    /* See FD_ZERO() above */
+    ARES_UNSAFE_BUFFERS_BEGIN
     if (ev->flags & ARES_EVENT_FLAG_READ) {
       FD_SET(ev->fd, &read_fds);
     }
@@ -113,6 +123,7 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
       FD_SET(ev->fd, &write_fds);
     }
     FD_SET(ev->fd, &except_fds);
+    ARES_UNSAFE_BUFFERS_END
     if (ev->fd + 1 > nfds) {
       nfds = ev->fd + 1;
     }
@@ -127,19 +138,23 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
   rv = select(nfds, &read_fds, &write_fds, &except_fds, tout);
   if (rv > 0) {
     for (i = 0; i < num_fds; i++) {
+      ares_socket_t      fd = ARES_UNSAFE_BUFFERS(fdlist[i]);
       ares_event_t      *ev;
       ares_event_flags_t flags = 0;
 
-      ev = ares_htable_asvp_get_direct(e->ev_sock_handles, fdlist[i]);
+      ev = ares_htable_asvp_get_direct(e->ev_sock_handles, fd);
       if (ev == NULL || ev->cb == NULL) {
         continue; /* LCOV_EXCL_LINE: DefensiveCoding */
       }
 
-      if (FD_ISSET(fdlist[i], &read_fds) || FD_ISSET(fdlist[i], &except_fds)) {
+      /* FD_ISSET() indexes the bit array of the fd_set on glibc and the BSDs;
+       * fd is below FD_SETSIZE, see FD_ZERO() above */
+      if (ARES_UNSAFE_BUFFERS(FD_ISSET(fd, &read_fds)) ||
+          ARES_UNSAFE_BUFFERS(FD_ISSET(fd, &except_fds))) {
         flags |= ARES_EVENT_FLAG_READ;
       }
 
-      if (FD_ISSET(fdlist[i], &write_fds)) {
+      if (ARES_UNSAFE_BUFFERS(FD_ISSET(fd, &write_fds))) {
         flags |= ARES_EVENT_FLAG_WRITE;
       }
 
@@ -149,7 +164,7 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
 
       cnt++;
 
-      ev->cb(e, fdlist[i], ev->data, flags);
+      ev->cb(e, fd, ev->data, flags);
     }
   }
 
