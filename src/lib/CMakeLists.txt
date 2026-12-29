@@ -45,7 +45,6 @@ ENDIF ()
 # exception is crypto/ares_schannel.c: Schannel decrypts TLS records in place
 # and returns pointers into the buffer.
 SET (CARES_UNSAFE_BUFFERS_SOURCES
-	ares_android.c
 	ares_gethostbyname.c
 	ares_sysconfig.c
 	ares_sysconfig_mac.c
