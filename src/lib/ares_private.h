@@ -94,6 +94,32 @@
 #  define ARES_UNSAFE_BUFFERS(expr) (expr)
 #endif
 
+/*! Starts a region of raw buffer access that clang's -Wunsafe-buffer-usage
+ *  does not warn about, up to the matching ARES_UNSAFE_BUFFERS_END.  Only for
+ *  the implementations of the raw buffer primitives that the rest of the
+ *  library uses instead of raw buffers (ares_buf, ares_str, the data
+ *  structures in dsa/, ares_rand, the legacy inet_* code) and for code that
+ *  can not be written as an expression for ARES_UNSAFE_BUFFERS(), such as a
+ *  statement-like system macro.  Always put a comment next to it that says
+ *  why the region needs raw buffer access.  Everywhere else, mark each access
+ *  with ARES_UNSAFE_BUFFERS().  Regions do not nest, and ARES_UNSAFE_BUFFERS()
+ *  must not be used inside one: clang rejects a nested unsafe_buffer_usage
+ *  pragma as an error.  Expands to nothing for compilers without the
+ *  warning, so they never see the pragma. */
+#ifdef CARES_HAVE_UNSAFE_BUFFER_PRAGMA
+#  define ARES_UNSAFE_BUFFERS_BEGIN _Pragma("clang unsafe_buffer_usage begin")
+#else
+#  define ARES_UNSAFE_BUFFERS_BEGIN
+#endif
+
+/*! Ends a region started with ARES_UNSAFE_BUFFERS_BEGIN.  Expands to nothing
+ *  for compilers without clang's -Wunsafe-buffer-usage. */
+#ifdef CARES_HAVE_UNSAFE_BUFFER_PRAGMA
+#  define ARES_UNSAFE_BUFFERS_END _Pragma("clang unsafe_buffer_usage end")
+#else
+#  define ARES_UNSAFE_BUFFERS_END
+#endif
+
 #if defined(USE_WINSOCK)
 #  define WIN_NS_NT_KEY "System\\CurrentControlSet\\Services\\Tcpip\\Parameters"
 #  define PATH_RESOLV_CONF ""
