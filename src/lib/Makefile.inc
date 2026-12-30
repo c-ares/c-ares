@@ -88,6 +88,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
   record/ares_dns_name.c		\
   record/ares_dns_parse.c		\
   record/ares_dns_record.c		\
+  record/ares_dns_svcb.c		\
   record/ares_dns_write.c		\
   str/ares_buf.c			\
   str/ares_idnamap.c			\

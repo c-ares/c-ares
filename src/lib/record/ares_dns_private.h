@@ -63,6 +63,50 @@ ares_bool_t ares_dns_class_isvalid(ares_dns_class_t    qclass,
                                    ares_dns_rec_type_t type,
                                    ares_bool_t         is_query);
 ares_bool_t ares_dns_section_isvalid(ares_dns_section_t sect);
+
+/*! Check the ALPN list of an SVCB or HTTPS record.
+ *  \param[in] rr Record to inspect
+ *  \param[in] protocol Protocol ID (case sensitive)
+ *  \param[out] found True for a match, false if absent
+ *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
+ *          data or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_svcb_alpn(const ares_dns_rr_t *rr, const char *protocol,
+                                 ares_bool_t *found);
+
+/*! Read the port of an SVCB or HTTPS record.
+ *  \param[in] rr Record to inspect
+ *  \param[out] port Port in host byte order, unchanged if absent
+ *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
+ *          data or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_svcb_port(const ares_dns_rr_t *rr, unsigned short *port);
+
+/*! Validate both address hints of an SVCB or HTTPS record.
+ *  \param[in] rr Record to inspect
+ *  \param[in] addr IPv4 or IPv6 address to match
+ *  \param[out] found True for a match, false if absent
+ *  \return ARES_SUCCESS, ARES_ENODATA if the family's hint is absent,
+ *          ARES_EBADRESP for malformed data, ARES_EFORMERR for an invalid
+ *          address or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
+                                 const struct ares_addr *addr,
+                                 ares_bool_t            *found);
+
+/*! Check the mandatory keys of an SVCB or HTTPS record.
+ *  \param[in] rr Record to inspect
+ *  \param[in] keys Supported keys
+ *  \param[in] nkeys Number of supported keys
+ *  \param[out] supported True if all mandatory keys are supported or none
+ * listed
+ *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
+ *          data or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_svcb_mandatory(const ares_dns_rr_t  *rr,
+                                      const unsigned short *keys, size_t nkeys,
+                                      ares_bool_t *supported);
+
 ares_status_t ares_dns_rr_set_str_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, char *val);
 ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,

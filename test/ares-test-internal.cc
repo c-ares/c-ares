@@ -10188,6 +10188,156 @@ static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
   return ARES_TRUE;
 }
 
+class SvcbTest : public LibraryTest {
+protected:
+  SvcbTest()
+  {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_create(&rec, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                     ARES_RCODE_NOERROR));
+  }
+
+  ~SvcbTest() override
+  {
+    ares_dns_record_destroy(rec);
+  }
+
+  ares_dns_rr_t *Add(ares_dns_rec_type_t type = ARES_REC_TYPE_SVCB,
+                     const char *owner = "svc.example", unsigned int ttl = 60,
+                     ares_dns_section_t section = ARES_SECTION_ANSWER)
+  {
+    ares_dns_rr_t *rr = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(&rr, rec, section, owner,
+                                                   type, ARES_CLASS_IN, ttl));
+    return rr;
+  }
+
+  void Param(ares_dns_rr_t *rr, unsigned short key,
+             const std::vector<unsigned char> &value)
+  {
+    auto params = ares_dns_rr_get_type(rr) == ARES_REC_TYPE_HTTPS
+                    ? ARES_RR_HTTPS_PARAMS
+                    : ARES_RR_SVCB_PARAMS;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_opt(rr, params, key, value.data(), value.size()));
+  }
+
+  ares_dns_record_t *rec = nullptr;
+};
+
+TEST_F(SvcbTest, Alpn)
+{
+  auto        rr = Add(ARES_REC_TYPE_HTTPS);
+  ares_bool_t found;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_alpn(rr, "dot", &found));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2', 3, 'd', 'o', 't' });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "dot", &found));
+  EXPECT_TRUE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "Dot", &found));
+  EXPECT_FALSE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "do", &found));
+  EXPECT_FALSE(found);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 0 },
+         { 4, 'd', 'o', 't' },
+         { 3, 'd', 'o', 't', 0 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_ALPN, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_alpn(rr, "dot", &found));
+  }
+}
+
+TEST_F(SvcbTest, Port)
+{
+  auto           rr   = Add();
+  unsigned short port = 853;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_port(rr, &port));
+  EXPECT_EQ(853, port);
+  Param(rr, ARES_SVCB_PARAM_PORT, { 1, 2 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_port(rr, &port));
+  EXPECT_EQ(258, port);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1 },
+         { 1, 2, 3 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_PORT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_port(rr, &port));
+  }
+}
+
+TEST_F(SvcbTest, AddressHints)
+{
+  auto        rr = Add();
+  auto        v4 = TestAddr("192.0.2.1");
+  auto        v6 = TestAddr("2001:db8::1");
+  ares_bool_t found;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_hint(rr, &v4, &found));
+  Param(rr, ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2, 2, 192, 0, 2, 1 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  EXPECT_TRUE(found);
+  v4 = TestAddr("192.0.2.3");
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  EXPECT_FALSE(found);
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT,
+        { 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v6, &found));
+  EXPECT_TRUE(found);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1, 2, 3, 4 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_IPV6HINT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v6, &found));
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v4, &found));
+  }
+  rr = Add();
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1, 2, 3 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_IPV4HINT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v4, &found));
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v6, &found));
+  }
+}
+
+TEST_F(SvcbTest, Mandatory)
+{
+  auto                 rr     = Add();
+  const unsigned short keys[] = { ARES_SVCB_PARAM_ALPN, ARES_SVCB_PARAM_PORT };
+  ares_bool_t          supported;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_mandatory(rr, keys, 2, &supported));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2' });
+  Param(rr, ARES_SVCB_PARAM_PORT, { 0, 80 });
+  Param(rr, ARES_SVCB_PARAM_MANDATORY, { 0, 1, 0, 3 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_mandatory(rr, keys, 2, &supported));
+  EXPECT_TRUE(supported);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_mandatory(rr, keys, 1, &supported));
+  EXPECT_FALSE(supported);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 0 },
+         { 0, 0 },
+         { 0, 3, 0, 1 },
+         { 0, 1, 0, 1 },
+         { 0, 4 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_MANDATORY, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_mandatory(rr, keys, 2, &supported));
+  }
+}
+
+TEST_F(SvcbTest, AllocationFailure)
+{
+  auto           rr = Add();
+  unsigned short port;
+  Param(rr, ARES_SVCB_PARAM_PORT, { 3, 85 });
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_svcb_port(rr, &port));
+}
+
 TEST_F(LibraryTest, AddrEqual)
 {
   auto a = TestAddr("192.0.2.1");
