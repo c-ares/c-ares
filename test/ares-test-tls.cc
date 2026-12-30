@@ -1487,6 +1487,44 @@ TEST_F(LibraryTest, CryptoTLSTicketFlood)
   }
 }
 
+/* The limit holds for the connection, not for one read call: a server sending
+ * one ticket at a time, with the socket drained in between, is given up on as
+ * well.  Application data starts the count again. */
+TEST_F(LibraryTest, CryptoTLSTicketDrip)
+{
+  unsigned char msg[] = { 'o', 'k' };
+  unsigned char buf[16];
+  size_t        n;
+  TLSHarness    h;
+  ASSERT_TRUE(h.Init(true));
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  /* PumpHandshake() may leave the tickets of the handshake unread */
+  ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+  n = sizeof(buf);
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+
+  for (size_t round = 0; round < 2; round++) {
+    for (size_t i = 0; i < ARES_TLS_MAX_NONAPP_RECORDS; i++) {
+      ASSERT_TRUE(h.ServerSendTickets(1));
+      n = sizeof(buf);
+      ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_read(h.tls_, buf, &n))
+        << "round " << round << " ticket " << i;
+    }
+    if (round == 0) {
+      ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+      n = sizeof(buf);
+      ASSERT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+      ASSERT_EQ(sizeof(msg), n);
+    }
+  }
+
+  ASSERT_TRUE(h.ServerSendTickets(1));
+  n = sizeof(buf);
+  EXPECT_EQ(ARES_CONN_ERR_CONNRESET, ares_tlsimp_read(h.tls_, buf, &n));
+  EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+}
+
 TEST_F(LibraryTest, CryptoTLSReadPending)
 {
   TLSHarness h;

@@ -67,6 +67,8 @@ struct ares_tls {
   ares_cryptoimp_ctx_t *ctx;
   SSL                  *ssl;
   ares_conn_err_t       last_io_error;
+  /* Records without application data in a row, see ares_tlsimp_read() */
+  size_t                nonapp_records;
   ares_tls_state_t      state;
   ares_tls_stateflag_t  flags;
 };
@@ -876,8 +878,7 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len)
 {
-  size_t want   = *buf_len;
-  size_t nonapp = 0;
+  size_t want = *buf_len;
   int    err;
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
@@ -889,6 +890,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
     tls->last_io_error = ARES_CONN_ERR_SUCCESS;
     rv                 = SSL_read_ex(tls->ssl, buf, want, buf_len);
     if (rv == 1) {
+      tls->nonapp_records = 0;
       return ARES_CONN_ERR_SUCCESS;
     }
 
@@ -901,9 +903,10 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
     /* Not blocked: OpenSSL processed a record without application data.  Read
      * on, as the socket is always drained, but give up on a server that sends
      * nothing else: nothing on the channel, including timeouts, is processed
-     * until this returns. */
-    nonapp++;
-    if (nonapp > ARES_TLS_MAX_NONAPP_RECORDS) {
+     * until this returns.  Counted across calls, so sending them slowly does
+     * not help. */
+    tls->nonapp_records++;
+    if (tls->nonapp_records > ARES_TLS_MAX_NONAPP_RECORDS) {
       ERR_clear_error();
       tls->state = ARES_TLS_STATE_ERROR;
       return ARES_CONN_ERR_CONNRESET;
