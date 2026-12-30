@@ -448,7 +448,15 @@ public:
 
   void Process(unsigned int cancel_ms = 0);
 
+  // Process until no queries remain, calling ares_cancel() once, as soon as
+  // cancel_cond() returns true.  Lets a test cancel on observable channel
+  // state rather than after a fixed amount of wall-clock time.
+  void ProcessCancelWhen(const std::function<bool()> &cancel_cond);
+
 private:
+  // Wait up to tv for activity on the mock servers' descriptors and serve it.
+  void                ProcessMockFDs(struct timeval *tv);
+
   struct ares_options evopts_;
 };
 
