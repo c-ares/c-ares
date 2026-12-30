@@ -146,11 +146,6 @@ static ares_conn_err_t schan_flush(ares_tls_t *tls)
   return ARES_CONN_ERR_SUCCESS;
 }
 
-/* enc_in is a raw buffer because DecryptMessage() decrypts it in place (see
- * struct ares_tls).  The code from here to ARES_UNSAFE_BUFFERS_END reads into
- * enc_in and keeps its unconsumed tail, within enc_in_alloc and enc_in_len. */
-ARES_UNSAFE_BUFFERS_BEGIN
-
 /* Pull more inbound ciphertext from the socket into enc_in.  Returns SUCCESS,
  * WOULDBLOCK, CONNCLOSED on EOF (the caller decides what that means for the
  * state), or a transport error, which moves the session to the error state. */
@@ -171,7 +166,10 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
     tls->enc_in_alloc = newalloc;
   }
 
-  err = ares_conn_read_raw(tls->conn, tls->enc_in + tls->enc_in_len,
+  /* enc_in is a raw buffer because DecryptMessage() decrypts it in place (see
+   * struct ares_tls).  enc_in_len is at most enc_in_alloc. */
+  err = ares_conn_read_raw(tls->conn,
+                           ARES_UNSAFE_BUFFERS(tls->enc_in + tls->enc_in_len),
                            tls->enc_in_alloc - tls->enc_in_len, &got);
   if (err != ARES_CONN_ERR_SUCCESS) {
     if (err != ARES_CONN_ERR_WOULDBLOCK) {
@@ -188,18 +186,6 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
   tls->enc_in_len += got;
   return ARES_CONN_ERR_SUCCESS;
 }
-
-/* Keep only the trailing `extra` bytes of enc_in (the unconsumed remainder
- * SSPI reported via a SECBUFFER_EXTRA; 0 when there is none). */
-static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
-{
-  if (extra < tls->enc_in_len) {
-    memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
-    tls->enc_in_len = extra;
-  }
-}
-
-ARES_UNSAFE_BUFFERS_END
 
 /* schan_flush() / schan_fill() during a handshake or shutdown, recording the
  * socket direction a retry needs for either logical operation */
@@ -248,6 +234,20 @@ static ares_bool_t schan_queue_output(ares_tls_t *tls, const SecBuffer *sb)
          : ARES_FALSE;
   FreeContextBuffer(sb->pvBuffer);
   return ok;
+}
+
+/* Keep only the trailing `extra` bytes of enc_in (the unconsumed remainder
+ * SSPI reported via a SECBUFFER_EXTRA; 0 when there is none). */
+static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
+{
+  if (extra < tls->enc_in_len) {
+    /* enc_in is a raw buffer because DecryptMessage() decrypts it in place
+     * (see struct ares_tls).  The tail starts within the enc_in_len bytes. */
+    memmove(tls->enc_in,
+            ARES_UNSAFE_BUFFERS(tls->enc_in + (tls->enc_in_len - extra)),
+            extra);
+    tls->enc_in_len = extra;
+  }
 }
 
 /* The first of cnt buffers of the given type, or NULL if there is none */

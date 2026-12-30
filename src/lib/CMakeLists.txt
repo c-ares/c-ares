@@ -41,9 +41,8 @@ ENDIF ()
 # ARES_UNSAFE_BUFFERS() marks a single access that is known to stay in bounds,
 # and ARES_UNSAFE_BUFFERS_BEGIN/END regions, each with a comment that says why,
 # are only for the raw buffer primitives themselves (ares_buf, ares_str, dsa/,
-# ares_rand, the legacy inet_* code), the in-place decryption buffer of
-# crypto/ares_schannel.c and the statement-like FD_ZERO()/FD_SET() in
-# legacy/ares_fds.c and event/ares_event_select.c.  No file is exempt.
+# ares_rand, the legacy inet_* code) and the statement-like FD_ZERO()/FD_SET()
+# in legacy/ares_fds.c and event/ares_event_select.c.  No file is exempt.
 CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
 IF (HAVE_WUNSAFE_BUFFER_USAGE)
 	# clang 16 has the warning, but not yet the pragma of ARES_UNSAFE_BUFFERS().
