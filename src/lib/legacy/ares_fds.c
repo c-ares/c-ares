@@ -73,8 +73,12 @@ int ares_fds(const ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
       }
 #endif
 
-      /* Always wait on read */
-      FD_SET(conn->fd, read_fds);
+      /* Always wait on read, unless TLS is blocked on a write and couldn't use
+       * the event */
+      if ((conn->state_flags & ARES_CONN_STATE_CBFLAGS) !=
+          ARES_CONN_STATE_WRITE) {
+        FD_SET(conn->fd, read_fds);
+      }
 
       if (conn->fd >= nfds) {
         nfds = conn->fd + 1;
