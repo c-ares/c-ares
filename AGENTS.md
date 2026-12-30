@@ -69,7 +69,8 @@ ninja -C build
   ares_str, `dsa/`, ares_rand, legacy inet_*) and statement-like system
   macros (`FD_ZERO()`, `FD_SET()`).
   Regions do not nest, and an `ARES_UNSAFE_BUFFERS()` inside one is a
-  clang error.
+  clang error.  The check is CMake-only (`configure.ac` has no
+  equivalent); the CMake CI jobs built with clang enforce it.
 - Errors: return `ares_status_t`; single-exit `goto done` cleanup.
 - Strings/ctype: `ares_str.h` helpers (`ares_streq`, `ares_strcaseeq`,
   `ares_isdigit`, `ares_str_parse_uint`, ...).  libc `str*`, `atoi`,
