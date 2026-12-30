@@ -10145,6 +10145,28 @@ static struct ares_addr TestAddr(const std::string &ip)
   return addr;
 }
 
+#  ifdef CARES_USE_CRYPTO
+TEST_F(LibraryTest, TlsSessionKeyPort)
+{
+  ares_server_t server = {};
+  ares_conn_t   conn   = {};
+  server.addr          = TestAddr("192.0.2.1");
+  server.tcp_port      = 853;
+  server.tls.use_tls   = ARES_TRUE;
+  ares_strcpy(server.tls.hostname, "dns.example", sizeof(server.tls.hostname));
+  conn.server = &server;
+  conn.port   = server.tcp_port;
+  char *key   = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;dns.example@[192.0.2.1]:853", key);
+  ares_free(key);
+
+  conn.port = 8853;
+  key       = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;dns.example@[192.0.2.1]:8853", key);
+  ares_free(key);
+}
+#  endif
+
 /* Return base with one bit inverted, bit 0 being the most significant */
 static struct ares_addr TestAddrFlipBit(struct ares_addr base, size_t bit)
 {

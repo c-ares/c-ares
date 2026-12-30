@@ -80,6 +80,8 @@ typedef enum {
 struct ares_conn {
   ares_server_t          *server;
   ares_socket_t           fd;
+  /*! Destination port in host byte order, fixed when the connection opens. */
+  unsigned short          port;
   struct ares_addr        self_ip;
   ares_conn_flags_t       flags;
   ares_conn_state_flags_t state_flags;

@@ -113,7 +113,7 @@ ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
  * none) keeps different names on one ip:port apart, and the effective verify
  * mode keeps an unverified session from being resumed by a strict
  * connection. */
-static char *ares_tls_session_key(ares_conn_t *conn)
+char *ares_tls_session_key(const ares_conn_t *conn)
 {
   ares_buf_t *buf                    = ares_buf_create();
   char        addr[INET6_ADDRSTRLEN] = "";
@@ -133,7 +133,7 @@ static char *ares_tls_session_key(ares_conn_t *conn)
       ares_buf_append_str(buf, "@[") != ARES_SUCCESS ||
       ares_buf_append_str(buf, addr) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "]:") != ARES_SUCCESS ||
-      ares_buf_append_num_dec(buf, conn->server->tcp_port, 0) != ARES_SUCCESS) {
+      ares_buf_append_num_dec(buf, conn->port, 0) != ARES_SUCCESS) {
     /* Never return a partial key: it could alias another server's sessions */
     ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
     return NULL;           /* LCOV_EXCL_LINE: OutOfMemory */

@@ -650,6 +650,7 @@ public:
 
     memset(&conn_, 0, sizeof(conn_));
     conn_.server = &server_;
+    conn_.port   = server_.tcp_port;
     conn_.fd     = sv_[0];
     conn_.flags  = (ares_conn_flags_t)(ARES_CONN_FLAG_TCP | ARES_CONN_FLAG_TLS);
     conn_.state_flags = ARES_CONN_STATE_CONNECTED;

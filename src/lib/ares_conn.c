@@ -322,8 +322,6 @@ static ares_status_t ares_conn_set_sockaddr(const ares_conn_t *conn,
                                             ares_socklen_t    *salen)
 {
   const ares_server_t *server = conn->server;
-  unsigned short       port =
-    conn->flags & ARES_CONN_FLAG_TCP ? server->tcp_port : server->udp_port;
   struct sockaddr_in  *sin;
   struct sockaddr_in6 *sin6;
 
@@ -336,7 +334,7 @@ static ares_status_t ares_conn_set_sockaddr(const ares_conn_t *conn,
       *salen = sizeof(*sin);
       memset(sin, 0, sizeof(*sin));
       sin->sin_family = AF_INET;
-      sin->sin_port   = htons(port);
+      sin->sin_port   = htons(conn->port);
       memcpy(&sin->sin_addr, &server->addr.addr.addr4, sizeof(sin->sin_addr));
       return ARES_SUCCESS;
     case AF_INET6:
@@ -347,7 +345,7 @@ static ares_status_t ares_conn_set_sockaddr(const ares_conn_t *conn,
       *salen = sizeof(*sin6);
       memset(sin6, 0, sizeof(*sin6));
       sin6->sin6_family = AF_INET6;
-      sin6->sin6_port   = htons(port);
+      sin6->sin6_port   = htons(conn->port);
       memcpy(&sin6->sin6_addr, &server->addr.addr.addr6,
              sizeof(sin6->sin6_addr));
 #ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
@@ -644,6 +642,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   memset(conn, 0, sizeof(*conn));
   conn->fd              = ARES_SOCKET_BAD;
   conn->server          = server;
+  conn->port            = is_tcp ? server->tcp_port : server->udp_port;
   conn->queries_to_conn = ares_llist_create(NULL);
   conn->flags           = is_tcp ? ARES_CONN_FLAG_TCP : ARES_CONN_FLAG_NONE;
   conn->out_buf         = ares_buf_create();

@@ -165,6 +165,12 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
  */
 ares_tls_verify_t ares_tls_effective_verify(const struct ares_conn *conn);
 
+/*! Build the TLS session cache key for a connection.
+ *  \param[in] conn  TLS connection
+ *  \return Key to release with ares_free(), or NULL on allocation failure.
+ */
+char *ares_tls_session_key(const struct ares_conn *conn);
+
 /*! Add trusted CA certificate(s) in PEM form.  They supplement the system
  *  roots on every backend -- a server certificate is accepted if it chains to
  *  either -- they never replace them.  May be called more than once; each call
