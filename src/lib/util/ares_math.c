@@ -93,11 +93,12 @@ size_t ares_log2(size_t n)
     56, 45, 25, 31, 35, 16, 9,  12, 44, 24, 15, 8,  23, 7,  6,  5
   };
 
+  /* The shift leaves 5 bits for tab32 and 6 bits for tab64 */
   if (!ares_is_64bit()) {
-    return tab32[(n * 0x077CB531) >> 27];
+    return ARES_UNSAFE_BUFFERS(tab32[(n * 0x077CB531) >> 27]);
   }
 
-  return tab64[(n * 0x07EDD5E59A4E28C2) >> 58];
+  return ARES_UNSAFE_BUFFERS(tab64[(n * 0x07EDD5E59A4E28C2) >> 58]);
 }
 
 size_t ares_count_hexdigits(size_t n)
@@ -122,7 +123,7 @@ unsigned char ares_count_bits_u8(unsigned char x)
 #define B4(n) B2(n), B2(n + 1), B2(n + 1), B2(n + 2)
 #define B6(n) B4(n), B4(n + 1), B4(n + 1), B4(n + 2)
   static const unsigned char lookup[256] = { B6(0), B6(1), B6(1), B6(2) };
-  return lookup[x];
+  return ARES_UNSAFE_BUFFERS(lookup[x]);
 }
 
 unsigned char ares_count_bits_u32(unsigned int x)
