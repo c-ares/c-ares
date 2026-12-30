@@ -578,6 +578,85 @@ TEST_F(MockDoTStayOpenTest, SequentialQueriesReuseConnection)
   EXPECT_EQ(0, server_.TLSResumedHandshakes());
 }
 
+/* The channel's send function before DoTSendWouldBlock() replaced it (the
+ * default one, which ignores its user data), and whether to report that the
+ * send buffer is full */
+static decltype(ares_socket_functions_ex::asendto) dot_full_asendto = nullptr;
+static bool                                        dot_send_full    = false;
+
+static ares_ssize_t DoTSendWouldBlock(ares_socket_t s, const void *buf,
+                                      size_t len, int flags,
+                                      const struct sockaddr *addr,
+                                      ares_socklen_t addr_len, void *user_data)
+{
+  (void)user_data;
+  if (dot_send_full) {
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EWOULDBLOCK;
+#  endif
+    return -1;
+  }
+  return dot_full_asendto(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* The server requests a KeyUpdate while the send buffer is full, so the TLS
+ * layer can't go on reading before the socket is writable.  As long as that
+ * lasts, waiting for a read event as well would make a level-triggered event
+ * loop spin on the data that is left in the socket. */
+TEST_F(MockDoTStayOpenTest, KeyUpdateBlockedWaitsForWriteOnly)
+{
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_full_asendto                      = funcs.asendto;
+  dot_send_full                         = false;
+  funcs.asendto                         = DoTSendWouldBlock;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, nullptr));
+
+  ReplyA("first.test");
+  ReplyA("second.test");
+  QueryA("first.test");
+
+  ares_socket_t fds[ARES_GETSOCK_MAXNUM];
+  int           bits = ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM);
+  ASSERT_TRUE(ARES_GETSOCK_READABLE(bits, 0));
+  EXPECT_FALSE(ARES_GETSOCK_WRITABLE(bits, 0));
+
+  /* The second one stays in the socket, unread */
+  dot_send_full = true;
+  if (!server_.RequestKeyUpdate() || !server_.RequestKeyUpdate()) {
+    dot_send_full = false;
+    GTEST_SKIP() << "no KeyUpdate for this crypto build";
+  }
+
+  fd_set         readers;
+  fd_set         writers;
+  struct timeval tv = { 5, 0 };
+  FD_ZERO(&readers);
+  FD_SET(fds[0], &readers);
+  ASSERT_EQ(1, select((int)fds[0] + 1, &readers, nullptr, nullptr, &tv));
+  ares_process_fd(channel_, fds[0], ARES_SOCKET_BAD);
+
+  bits = ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM);
+  EXPECT_FALSE(ARES_GETSOCK_READABLE(bits, 0));
+  EXPECT_TRUE(ARES_GETSOCK_WRITABLE(bits, 0));
+  FD_ZERO(&readers);
+  FD_ZERO(&writers);
+  EXPECT_LT((int)fds[0], ares_fds(channel_, &readers, &writers));
+  EXPECT_FALSE(FD_ISSET(fds[0], &readers));
+  EXPECT_TRUE(FD_ISSET(fds[0], &writers));
+
+  /* Once there is room, everything goes on where it was */
+  dot_send_full = false;
+  ares_process_fd(channel_, ARES_SOCKET_BAD, fds[0]);
+  bits = ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM);
+  EXPECT_TRUE(ARES_GETSOCK_READABLE(bits, 0));
+  EXPECT_FALSE(ARES_GETSOCK_WRITABLE(bits, 0));
+  QueryA("second.test");
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+}
+
 /* TLSv1.3 Early Data (0-RTT): the first query establishes and caches a
  * session; once that connection goes idle and closes, the next query opens a
  * fresh connection that resumes the session and sends the query in the 0-RTT

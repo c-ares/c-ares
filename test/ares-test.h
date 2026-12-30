@@ -392,6 +392,20 @@ public:
     }
   }
 
+  // Send a KeyUpdate that requests one in return on every established TLS
+  // connection.  Returns false if there is none or the TLS backend can't.
+  bool RequestKeyUpdate()
+  {
+    bool sent = false;
+    for (auto &it : tls_conns_) {
+      if (it.second->Established() && it.second->RequestKeyUpdate()) {
+        FlushTLS(it.first, it.second.get());
+        sent = true;
+      }
+    }
+    return sent;
+  }
+
   // Number of accepted TLS connections whose handshake hasn't completed.
   size_t PendingTLSHandshakes() const
   {

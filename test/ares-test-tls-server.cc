@@ -285,6 +285,12 @@ public:
     return SSL_session_reused(ssl_) == 1;
   }
 
+  bool RequestKeyUpdate() override
+  {
+    return SSL_key_update(ssl_, SSL_KEY_UPDATE_REQUESTED) == 1 &&
+           SSL_do_handshake(ssl_) == 1;
+  }
+
   std::vector<unsigned char> TakeEarlyData() override
   {
     std::vector<unsigned char> out;
