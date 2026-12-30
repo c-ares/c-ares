@@ -641,6 +641,23 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
   /* Level 2 (112-bit).  Level 3 disables session tickets, and so 0-RTT, and
    * rejects the RSA-2048 certificates common on public resolvers. */
   SSL_CTX_set_security_level((*ctx)->sslctx, 2);
+  /* TLS 1.2 only with ECDHE and authenticated encryption.  RFC 9325 section
+   * 4.1 says not to negotiate RSA key transport or finite-field DHE (no
+   * forward secrecy, fragile), and section 4.2 recommends the ECDHE AES-GCM
+   * suites.  ChaCha20-Poly1305 is added for hosts without AES hardware, and
+   * CBC is left out entirely even though section 4.2 allows it with
+   * encrypt-then-MAC.  TLS 1.3 suites are configured separately and all
+   * qualify. */
+  if (SSL_CTX_set_cipher_list((*ctx)->sslctx,
+                              "ECDHE-ECDSA-AES128-GCM-SHA256:"
+                              "ECDHE-RSA-AES128-GCM-SHA256:"
+                              "ECDHE-ECDSA-AES256-GCM-SHA384:"
+                              "ECDHE-RSA-AES256-GCM-SHA384:"
+                              "ECDHE-ECDSA-CHACHA20-POLY1305:"
+                              "ECDHE-RSA-CHACHA20-POLY1305") != 1) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
   SSL_CTX_set_mode((*ctx)->sslctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
                                      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   /* On by default.  With it SSL_read_ex() only returns for application data or

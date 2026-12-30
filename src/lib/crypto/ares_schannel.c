@@ -44,6 +44,7 @@
  * without it schannel.h fails to parse on recent SDKs. */
 #  include <winternl.h>
 #  include <wincrypt.h>
+#  include <bcrypt.h>
 #  include <security.h>
 #  include <sspi.h>
 #  include <schannel.h>
@@ -316,16 +317,31 @@ static ares_conn_err_t schan_map_error(ares_tls_t *tls, SECURITY_STATUS ss)
      SCH_USE_STRONG_CRYPTO)
 
 #  ifdef SCH_CREDENTIALS_VERSION
+/* Point a UNICODE_STRING at a NUL-terminated array of size bytes */
+static void schan_set_ustr(UNICODE_STRING *ustr, WCHAR *str, size_t size)
+{
+  ustr->Buffer        = str;
+  ustr->MaximumLength = (USHORT)size;
+  ustr->Length        = (USHORT)(size - sizeof(*str));
+}
+
 /* Modern credentials (SCH_CREDENTIALS), the only way to get TLS 1.3 from
  * Schannel.  Only Windows 10 1809 / Server 2019 and later accept them. */
 static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
 {
+  static WCHAR    alg_rsa[]  = BCRYPT_RSA_ALGORITHM;
+  static WCHAR    alg_dh[]   = BCRYPT_DH_ALGORITHM;
+  static WCHAR    alg_aes[]  = BCRYPT_AES_ALGORITHM;
+  static WCHAR    mode_cbc[] = BCRYPT_CHAIN_MODE_CBC;
   SCH_CREDENTIALS creds;
   TLS_PARAMETERS  tls_params;
+  CRYPTO_SETTINGS disabled[3];
+  UNICODE_STRING  cbc;
   TimeStamp       expiry;
 
   memset(&creds, 0, sizeof(creds));
   memset(&tls_params, 0, sizeof(tls_params));
+  memset(disabled, 0, sizeof(disabled));
   creds.dwVersion = SCH_CREDENTIALS_VERSION;
   creds.dwFlags   = ARES_SCHAN_CRED_FLAGS;
   /* TLS 1.2 minimum (RFC 8310, BCP 195): SCH_USE_STRONG_CRYPTO only restricts
@@ -333,8 +349,22 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
   tls_params.grbitDisabledProtocols =
     (DWORD)(SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT | SP_PROT_TLS1_0_CLIENT |
             SP_PROT_TLS1_1_CLIENT);
-  creds.cTlsParameters = 1;
-  creds.pTlsParameters = &tls_params;
+  /* TLS 1.2 only with ECDHE and authenticated encryption, the same policy as
+   * the OpenSSL backend: no RSA key transport, finite-field DHE or CBC, which
+   * SCH_USE_STRONG_CRYPTO keeps enabled */
+  disabled[0].eAlgorithmUsage = TlsParametersCngAlgUsageKeyExchange;
+  schan_set_ustr(&disabled[0].strCngAlgId, alg_rsa, sizeof(alg_rsa));
+  disabled[1].eAlgorithmUsage = TlsParametersCngAlgUsageKeyExchange;
+  schan_set_ustr(&disabled[1].strCngAlgId, alg_dh, sizeof(alg_dh));
+  disabled[2].eAlgorithmUsage = TlsParametersCngAlgUsageCipher;
+  schan_set_ustr(&disabled[2].strCngAlgId, alg_aes, sizeof(alg_aes));
+  schan_set_ustr(&cbc, mode_cbc, sizeof(mode_cbc));
+  disabled[2].cChainingModes     = 1;
+  disabled[2].rgstrChainingModes = &cbc;
+  tls_params.cDisabledCrypto     = sizeof(disabled) / sizeof(*disabled);
+  tls_params.pDisabledCrypto     = disabled;
+  creds.cTlsParameters           = 1;
+  creds.pTlsParameters           = &tls_params;
 
   return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
                                    SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
@@ -344,9 +374,11 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
 
 /* Legacy credentials (SCHANNEL_CRED), accepted by every supported Windows
  * version but limited to TLS 1.2 here: allowlist TLS 1.2 to enforce the same
- * 1.2 minimum as the modern path. */
+ * 1.2 minimum as the modern path.  The algorithm list allows only ECDHE key
+ * exchange; it has no way to tell CBC from GCM, so CBC suites remain. */
 static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
 {
+  static ALG_ID algs[] = { CALG_ECDH_EPHEM };
   SCHANNEL_CRED creds;
   TimeStamp     expiry;
 
@@ -354,6 +386,8 @@ static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
   creds.dwVersion             = SCHANNEL_CRED_VERSION;
   creds.dwFlags               = ARES_SCHAN_CRED_FLAGS;
   creds.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+  creds.cSupportedAlgs        = sizeof(algs) / sizeof(*algs);
+  creds.palgSupportedAlgs     = algs;
 
   return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
                                    SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,

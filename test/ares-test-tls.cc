@@ -941,6 +941,52 @@ TEST_F(LibraryTest, CryptoTLSVerifyFail)
   EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
 }
 
+/* Every cipher suite the client offers has forward secrecy and authenticated
+ * encryption (RFC 9325 sections 4.1 and 4.2) */
+TEST_F(LibraryTest, CryptoTLSOfferedCiphers)
+{
+  TLSHarness h;
+  size_t     tls12 = 0;
+  ASSERT_TRUE(h.Init(true));
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  const STACK_OF(SSL_CIPHER) *ciphers = SSL_get_client_ciphers(h.sssl_);
+  ASSERT_NE(nullptr, ciphers);
+  for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+    const SSL_CIPHER *c  = sk_SSL_CIPHER_value(ciphers, i);
+    int               kx = SSL_CIPHER_get_kx_nid(c);
+    EXPECT_EQ(1, SSL_CIPHER_is_aead(c)) << SSL_CIPHER_get_name(c);
+    /* TLS 1.3 suites don't name a key exchange */
+    EXPECT_TRUE(kx == NID_kx_ecdhe || kx == NID_kx_any)
+      << SSL_CIPHER_get_name(c);
+    if (kx == NID_kx_ecdhe) {
+      tls12++;
+    }
+  }
+  EXPECT_LT((size_t)0, tls12);
+}
+
+/* A TLS 1.2 server is still reachable with a recommended suite, but not when
+ * it only supports a CBC suite */
+TEST_F(LibraryTest, CryptoTLS12Ciphers)
+{
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(1, SSL_set_max_proto_version(h.sssl_, TLS1_2_VERSION));
+    ASSERT_EQ(1, SSL_set_cipher_list(h.sssl_, "ECDHE-ECDSA-AES128-GCM-SHA256"));
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  }
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(1, SSL_set_max_proto_version(h.sssl_, TLS1_2_VERSION));
+    ASSERT_EQ(1, SSL_set_cipher_list(h.sssl_, "ECDHE-ECDSA-AES128-SHA"));
+    EXPECT_NE(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+  }
+}
+
 TEST_F(LibraryTest, CryptoTLSWantFlags)
 {
   TLSHarness h;

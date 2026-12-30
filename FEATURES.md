@@ -194,7 +194,12 @@ parameter selects the verification mode (per [RFC8310](https://datatracker.ietf.
   configured, `opportunistic` otherwise.
 
 Secure connections are established over TLS 1.2 or later, and session
-resumption is used to avoid a full handshake on reconnect.
+resumption is used to avoid a full handshake on reconnect.  TLS 1.2 is only
+used with forward secrecy and authenticated encryption (ECDHE with AES-GCM or
+ChaCha20-Poly1305), following
+[RFC9325](https://datatracker.ietf.org/doc/html/rfc9325) section 4, which says
+not to use suites without forward secrecy.  Windows versions without TLS 1.3
+support in Schannel (see below) also accept ECDHE with AES-CBC.
 
 ### No silent downgrade
 
