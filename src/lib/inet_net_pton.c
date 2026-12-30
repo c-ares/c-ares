@@ -369,8 +369,7 @@ static int ares_inet_net_pton_ipv6(const char *src, unsigned char *dst,
   }
   ares_strcpy(buf, src, sizeof buf);
 
-  sep = (char *)ares_memmem((const unsigned char *)buf, ares_strlen(buf),
-                            (const unsigned char *)"/", 1);
+  sep = ares_strchr_mut(buf, '/');
   if (sep != NULL) {
     *sep++ = '\0';
   }

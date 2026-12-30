@@ -907,8 +907,7 @@ static ares_status_t ares_uri_write_authority(const ares_uri_t *uri,
   }
 
   /* We need to write ipv6 addresses with [ ] */
-  if (ares_memmem((const unsigned char *)uri->host, ares_strlen(uri->host),
-                  (const unsigned char *)"%", 1) != NULL) {
+  if (ares_strchr(uri->host, '%') != NULL) {
     /* If we have a % in the name, it must be ipv6 link local scope, so we
      * don't need to check anything else */
     is_ipv6 = ARES_TRUE;

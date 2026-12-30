@@ -279,6 +279,30 @@ unsigned char ares_tolower(unsigned char c)
   return ares_tolower_lookup[c];
 }
 
+const char *ares_strchr(const char *str, char c)
+{
+  unsigned char ch = (unsigned char)c;
+
+  if (str == NULL || c == '\0') {
+    return NULL;
+  }
+
+  return (const char *)ares_memmem((const unsigned char *)str, ares_strlen(str),
+                                   &ch, 1);
+}
+
+char *ares_strchr_mut(char *str, char c)
+{
+  unsigned char ch = (unsigned char)c;
+
+  if (str == NULL || c == '\0') {
+    return NULL;
+  }
+
+  return (char *)ares_memmem((const unsigned char *)str, ares_strlen(str), &ch,
+                             1);
+}
+
 ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val)
 {
   if (val == NULL) {

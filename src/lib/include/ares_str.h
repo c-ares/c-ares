@@ -84,6 +84,28 @@ CARES_EXTERN void ares_str_lower(char *str);
 
 CARES_EXTERN unsigned char ares_tolower(unsigned char c);
 
+/*! Find the first occurrence of a character in a NULL-terminated string.
+ *  This takes the place of strchr(): newer C libraries make strchr() a macro
+ *  that needs C11 _Generic.  Use ares_strchr_mut() when the result is written
+ *  through.
+ *
+ *  \param[in] str  NULL-terminated string to search, may be NULL
+ *  \param[in] c    character to find.  The NULL terminator is never found.
+ *  \return pointer to the first occurrence of c in str, or NULL if not found,
+ *          if str is NULL or if c is '\0'
+ */
+CARES_EXTERN const char *ares_strchr(const char *str, char c);
+
+/*! Same as ares_strchr(), but for a modifiable string, so the caller can
+ *  write through the result, such as to terminate the string there.
+ *
+ *  \param[in] str  NULL-terminated string to search, may be NULL
+ *  \param[in] c    character to find.  The NULL terminator is never found.
+ *  \return pointer to the first occurrence of c in str, or NULL if not found,
+ *          if str is NULL or if c is '\0'
+ */
+CARES_EXTERN char *ares_strchr_mut(char *str, char c);
+
 /*! Get the value of a hexadecimal digit.  This does not depend on the locale
  *  and accepts both upper and lower case.
  *

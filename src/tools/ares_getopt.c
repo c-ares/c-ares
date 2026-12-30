@@ -68,8 +68,7 @@ void ares_getopt_init(ares_getopt_state_t *state, int nargc,
  */
 int ares_getopt(ares_getopt_state_t *state, const char *ostr)
 {
-  const char   *oli; /* option letter list index */
-  unsigned char optc;
+  const char *oli; /* option letter list index */
 
   /* update scanning pointer */
   if (!*state->place) {
@@ -98,9 +97,7 @@ int ares_getopt(ares_getopt_state_t *state, const char *ostr)
   /* option letter okay? */
   state->optopt = *(state->place);
   state->place++;
-  optc = (unsigned char)state->optopt;
-  oli  = (const char *)ares_memmem((const unsigned char *)ostr,
-                                   ares_strlen(ostr), &optc, 1);
+  oli = ares_strchr(ostr, (char)state->optopt);
 
   if (oli == NULL) {
     if (!(*state->place)) {
