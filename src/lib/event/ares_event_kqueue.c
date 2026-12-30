@@ -257,10 +257,14 @@ static size_t ares_evsys_kqueue_wait(ares_event_thread_t *e,
 
     cnt++;
 
+    /* An error is reported as readable, as with the other event systems, but
+     * also as writable if that is what was waited for: DNS over TLS can't use
+     * a read event while it is blocked on a write */
     if (kq->eventlist[i].filter == EVFILT_READ ||
         kq->eventlist[i].flags & (EV_EOF | EV_ERROR)) {
       flags |= ARES_EVENT_FLAG_READ;
-    } else {
+    }
+    if (kq->eventlist[i].filter == EVFILT_WRITE) {
       flags |= ARES_EVENT_FLAG_WRITE;
     }
 
