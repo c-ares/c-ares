@@ -231,11 +231,11 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
     sc.addr.addr.addr4.s_addr = htonl(INADDR_LOOPBACK);
 
     rc = ares_sconfig_append(channel, &sconfig, &sc);
-    if (rc != ARES_SUCCESS) {
-      goto error; /* LCOV_EXCL_LINE: OutOfMemory */
+    if (rc == ARES_SUCCESS) {
+      rc = ares_servers_update(channel, sconfig, ARES_FALSE);
     }
 
-    rc = ares_servers_update(channel, sconfig, ARES_FALSE);
+    /* The list may have been created even if the append failed */
     ares_llist_destroy(sconfig);
 
     if (rc != ARES_SUCCESS) {

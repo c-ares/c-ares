@@ -327,6 +327,66 @@ TEST_F(LibraryTest, ChannelAllocFail) {
   }
 }
 
+// LibraryTest's allocator, keeping count of what has not been freed yet.
+static size_t live_allocs = 0;
+
+static void *CountingMalloc(size_t size)
+{
+  void *ptr = LibraryTest::amalloc(size);
+  if (ptr != nullptr) {
+    live_allocs++;
+  }
+  return ptr;
+}
+
+static void *CountingRealloc(void *ptr, size_t size)
+{
+  void *out = LibraryTest::arealloc(ptr, size);
+  if (ptr == nullptr && out != nullptr) {
+    live_allocs++;
+  }
+  return out;
+}
+
+static void CountingFree(void *ptr)
+{
+  if (ptr != nullptr) {
+    live_allocs--;
+  }
+  LibraryTest::afree(ptr);
+}
+
+// The default server is added when the system configuration names none, and
+// also when reading it failed.  The first failure here makes the channel lose
+// whatever servers the system has, so that this doesn't depend on them, and the
+// second one is in turn each of the allocations made to list the default one.
+TEST_F(LibraryTest, DefaultServerAllocFail)
+{
+  live_allocs = 0;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_library_init_mem(ARES_LIB_INIT_ALL, CountingMalloc,
+                                  CountingFree, CountingRealloc));
+
+  for (int first = 1; first <= 61; first++) {
+    for (int second = first + 1; second <= first + 3; second++) {
+      ares_channel_t *channel = nullptr;
+      SetAllocFail(first);
+      SetAllocFail(second);
+      int rc = ares_init(&channel);
+      ClearFails();
+      if (rc != ARES_SUCCESS) {
+        EXPECT_EQ(nullptr, channel);
+      }
+      ares_destroy(channel);
+      EXPECT_EQ((size_t)0, live_allocs)
+        << "failing allocations " << first << " and " << second;
+      live_allocs = 0;
+    }
+  }
+
+  ares_library_cleanup();
+}
+
 TEST_F(LibraryTest, OptionsChannelAllocFail) {
   struct ares_options opts;
   int optmask = 0;
