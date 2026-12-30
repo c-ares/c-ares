@@ -217,6 +217,19 @@ Applications that prefer an answer over privacy can set
 tier while every server of the better ones is failing.  Failed servers are tried
 again as described in [Failed Server Isolation](#failed-server-isolation).
 
+### Padding
+
+The size of an encrypted message is still visible, and can leak information
+about the names being resolved.  Queries sent over DoT are therefore padded to a
+multiple of 128 octets with the EDNS padding option
+([RFC7830](https://datatracker.ietf.org/doc/html/rfc7830),
+[RFC8467](https://datatracker.ietf.org/doc/html/rfc8467)).  Servers that support
+the option then pad their responses too.
+
+This needs EDNS (`ARES_FLAG_EDNS`, on by default).  A query given to
+`ares_send()` that already has a padding option, or additional records besides
+OPT (such as a TSIG signature), is sent as it is.
+
 ### Crypto backends
 
 The TLS implementation is provided by a pluggable crypto backend selected at
@@ -271,9 +284,6 @@ with everything queued behind it.
 
 ### Limitations
 
-- **No EDNS(0) padding yet** (RFC 7830 / RFC 8467).  The connection is
-  encrypted, but query and response *sizes* remain observable to a passive
-  on-path observer, which can leak information about the names being resolved.
 - **`verify=opportunistic` cannot be combined with a `hostname`.**  The
   combination is rejected at configuration time (`ARES_EBADSTR`): an
   authentication name that is never checked provides no security, so the intent

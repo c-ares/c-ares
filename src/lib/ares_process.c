@@ -1816,8 +1816,13 @@ static ares_status_t ares_conn_query_write(ares_conn_t          *conn,
   }
 
   /* We write using the TCP format even for UDP, we just strip the length
-   * before putting on the wire */
-  status = ares_dns_write_buf_tcp(query->query, conn->out_buf);
+   * before putting on the wire.  The length of an encrypted query would be a
+   * hint at the name in it, so it is padded. */
+  if (conn->flags & ARES_CONN_FLAG_TLS) {
+    status = ares_dns_write_buf_tcp_padded(query->query, conn->out_buf);
+  } else {
+    status = ares_dns_write_buf_tcp(query->query, conn->out_buf);
+  }
   if (status != ARES_SUCCESS) {
     return status;
   }

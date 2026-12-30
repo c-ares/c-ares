@@ -130,7 +130,8 @@ used to test or debug name servers.
 .TP 23
 .B ARES_FLAG_EDNS
 Include an EDNS pseudo-resource record (RFC 2671) in generated requests.  As of
-v1.22, this is on by default if flags are otherwise not set.
+v1.22, this is on by default if flags are otherwise not set.  Queries sent over
+DNS over TLS are only padded (RFC 7830) with this flag.
 .TP 23
 .B ARES_FLAG_NO_DFLT_SVR
 Do not attempt to add a default local named server if there are no other

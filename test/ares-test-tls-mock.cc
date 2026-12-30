@@ -966,6 +966,235 @@ TEST_F(MockDoTServerTest, EarlyDataReject)
   EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
 }
 
+/* The number of EDNS padding options in the last request of the server, and the
+ * value of the first one */
+static size_t PaddingOptions(const MockServer &server, std::string *value)
+{
+  const std::vector<byte> &req    = server.LastRequest();
+  ares_dns_record_t       *dnsrec = nullptr;
+  size_t                   cnt    = 0;
+
+  value->clear();
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(req.data(), req.size(), 0, &dnsrec));
+  const ares_dns_rr_t *rr = ares_dns_get_opt_rr_const(dnsrec);
+  for (size_t i = 0;
+       rr != nullptr && i < ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS);
+       i++) {
+    const unsigned char *val = nullptr;
+    size_t               len = 0;
+    if (ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, i, &val, &len) !=
+        ARES_OPT_PARAM_PADDING) {
+      continue;
+    }
+    if (cnt++ == 0) {
+      value->assign((const char *)val, len);
+    }
+  }
+  ares_dns_record_destroy(dnsrec);
+  return cnt;
+}
+
+/* Queries are padded to a multiple of 128 octets */
+TEST_F(MockDoTServerTest, Padding)
+{
+  const struct {
+    size_t label_len; /* length of each of the four labels */
+    size_t request_len;
+    size_t padding;
+  } cases[] = {
+    { 1,  128, 88  },
+    { 5,  128, 72  },
+    { 23, 128, 0   },
+    { 24, 256, 124 }
+  };
+
+  for (const auto &c : cases) {
+    std::string label(c.label_len, 'a');
+    std::string name = label + "." + label + "." + label + "." + label;
+    std::string value;
+    ReplyA(name.c_str());
+    QueryA(name.c_str());
+    EXPECT_EQ(c.request_len, server_.LastRequest().size()) << name;
+    EXPECT_EQ((size_t)1, PaddingOptions(server_, &value));
+    EXPECT_EQ(std::string(c.padding, '\0'), value);
+  }
+}
+
+/* A retry is padded like the first attempt, and not twice */
+TEST_F(MockDoTServerTest, PaddingRetry)
+{
+  HostResult  result;
+  std::string value;
+  DNSPacket   rsp;
+
+  rsp.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReply(&server_, &rsp));
+  Query(&result, "www.example.com");
+  EXPECT_EQ(ARES_ESERVFAIL, result.status_);
+  EXPECT_EQ((size_t)128, server_.LastRequest().size());
+  EXPECT_EQ((size_t)1, PaddingOptions(server_, &value));
+}
+
+/* A query that was sent over TLS first and then moves to a plaintext server is
+ * not padded there */
+TEST_F(MockDoTServerTest, PaddingNotInPlaintext)
+{
+  HostResult  result;
+  std::string value;
+  DNSPacket   rsp;
+
+  servers_.push_back(
+    std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+  NiceMockServer &plain = *servers_.back();
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(plain, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&plain, &rsp));
+
+  /* The DoT server gets the query, but the servers are changed instead of an
+   * answer */
+  std::stringstream csv;
+  csv << "dns://127.0.0.1:" << plain.udpport()
+      << "?tcpport=" << plain.tcpport();
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillOnce([this, &csv](const std::string &, int) {
+      EXPECT_EQ((size_t)128, server_.LastRequest().size());
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_set_servers_csv(channel_, csv.str().c_str()));
+    });
+  Query(&result, "www.example.com");
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((size_t)0, PaddingOptions(plain, &value));
+}
+
+/* With ARES_FLAG_DNS_ALLOW_DOWNGRADE, a query over TLS can make c-ares probe a
+ * failed plaintext server with the same question, which is not padded either */
+TEST_F(MockDoTServerTest, PaddingNotInPlaintextProbe)
+{
+  std::string value;
+  DNSPacket   rsp;
+
+  channel_->flags               |= ARES_FLAG_DNS_ALLOW_DOWNGRADE;
+  channel_->server_retry_chance  = 1;
+  channel_->server_retry_delay   = 0;
+
+  servers_.push_back(
+    std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+  NiceMockServer &plain = *servers_.back();
+  rsp.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  ON_CALL(plain, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&plain, &rsp));
+
+  char             *dot = ares_get_servers_csv(channel_);
+  std::stringstream csv;
+  csv << "dns://127.0.0.1:" << plain.udpport()
+      << "?tcpport=" << plain.tcpport();
+  const std::string plain_only = csv.str();
+  csv << "," << dot;
+  ares_free_string(dot);
+
+  /* The first query fails on the plaintext server */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, plain_only.c_str()));
+  HostResult failed;
+  Query(&failed, "www.example.com");
+  EXPECT_EQ(ARES_ESERVFAIL, failed.status_);
+
+  /* The second one goes to the DoT server and probes the plaintext one */
+  EXPECT_CALL(plain, OnRequest("www.example.com", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A)).Times(1);
+  ReplyA("www.example.com");
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.str().c_str()));
+  HostResult result;
+  Query(&result, "www.example.com");
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((size_t)1, PaddingOptions(server_, &value));
+  EXPECT_EQ((size_t)128, server_.LastRequest().size());
+  EXPECT_EQ((size_t)0, PaddingOptions(plain, &value));
+}
+
+/* Send an A query for www.example.com with one EDNS option, and optionally with
+ * a TSIG record */
+static void DoTSendCustom(ares_channel_t *channel, unsigned short opt,
+                          size_t opt_len, bool tsig, QueryResult *result)
+{
+  const std::vector<unsigned char> data(opt_len, 0);
+  ares_dns_record_t               *dnsrec = nullptr;
+  ares_dns_rr_t                   *rr     = nullptr;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
+                            &dnsrec, "www.example.com", ARES_CLASS_IN,
+                            ARES_REC_TYPE_A, 0, ARES_FLAG_RD, 1232));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_opt(ares_dns_get_opt_rr(dnsrec),
+                                              ARES_RR_OPT_OPTIONS, opt,
+                                              data.data(), data.size()));
+  if (tsig) {
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                              &rr, dnsrec, ARES_SECTION_ADDITIONAL, "key.test",
+                              ARES_REC_TYPE_RAW_RR, ARES_CLASS_ANY, 0));
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_RAW_RR_TYPE, 250));
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_RAW_RR_DATA,
+                                                data.data(), data.size()));
+  }
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel, dnsrec, QueryCallback, result, nullptr));
+  ares_dns_record_destroy(dnsrec);
+}
+
+/* Messages that c-ares doesn't pad: with padding of the application, and signed
+ * ones */
+TEST_F(MockDoTServerTest, PaddingLeftToApplication)
+{
+  const unsigned short kOtherOption = 65001; /* local use, RFC 6891 */
+
+  const struct {
+    unsigned short opt;
+    size_t         opt_len;
+    bool           tsig;
+    size_t         padding_options;
+    size_t         padding;
+  } cases[] = {
+    { ARES_OPT_PARAM_PADDING, 5, false, 1, 5  },
+    { kOtherOption,           5, true,  0, 0  },
+    { kOtherOption,           5, false, 1, 71 }
+  };
+
+  ReplyA("www.example.com");
+  for (const auto &c : cases) {
+    QueryResult result;
+    std::string value;
+    DoTSendCustom(channel_, c.opt, c.opt_len, c.tsig, &result);
+    Process();
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(c.padding_options, PaddingOptions(server_, &value));
+    EXPECT_EQ(c.padding, value.size());
+  }
+}
+
+/* Without EDNS there is no way to pad a query */
+class MockDoTNoEDNSTest : public MockDoTServerTest {
+public:
+  MockDoTNoEDNSTest()
+    : MockDoTServerTest(kTlsCertValid, true, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, 0)
+  {
+  }
+};
+
+TEST_F(MockDoTNoEDNSTest, NoPadding)
+{
+  std::string value;
+  ReplyA("www.example.com");
+  QueryA("www.example.com");
+  EXPECT_EQ((size_t)33, server_.LastRequest().size());
+  EXPECT_EQ((size_t)0, PaddingOptions(server_, &value));
+}
+
 /* A caller-built RFC 2136 UPDATE, a non-QUERY opcode the mock server answers,
  * for name */
 static void DoTSendUpdate(ares_channel_t *channel, const char *name,

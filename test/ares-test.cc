@@ -939,6 +939,8 @@ void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,
 
   arestest_strtolower(lower_name, name, sizeof(lower_name));
 
+  last_request_ = req;
+
   // Remember the requester so SendUnsolicited() can reach it.
   last_fd_ = fd;
   memcpy(&last_addr_, addr, sizeof(last_addr_));

@@ -7300,6 +7300,45 @@ TEST_F(LibraryTest, DNSWriteBufTCPLargePrefixKeepsCompression)
   ares_dns_record_destroy(dnsrec);
 }
 
+/* Messages for encrypted connections are padded to a multiple of 128 octets,
+ * unless that makes them larger than 64k.  The record is not changed. */
+TEST_F(LibraryTest, DNSWriteBufTCPPadded)
+{
+  const struct {
+    size_t opt_len; /* length of another EDNS option */
+    size_t msg_len;
+  } cases[] = {
+    { 0,     128   },
+    { 76,    128   },
+    { 77,    256   },
+    { 65356, 65408 },
+    { 65357, 65405 }, /* no room for padding */
+  };
+
+  for (const auto &c : cases) {
+    const std::vector<unsigned char> opt(c.opt_len, 'x');
+    ares_dns_record_t               *dnsrec = nullptr;
+    ares_buf_t                      *buf    = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
+                              &dnsrec, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, 0, ARES_FLAG_RD, 1232));
+    ares_dns_rr_t *rr = ares_dns_get_opt_rr(dnsrec);
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_opt(rr, ARES_RR_OPT_OPTIONS, 65001,
+                                                opt.data(), opt.size()));
+
+    /* The padding doesn't depend on what is in the buffer before */
+    for (size_t i = 1; i <= 2; i++) {
+      EXPECT_EQ(ARES_SUCCESS, ares_dns_write_buf_tcp_padded(dnsrec, buf));
+      EXPECT_EQ(i * (c.msg_len + 2), ares_buf_len(buf));
+    }
+    EXPECT_EQ((size_t)1, ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS));
+
+    ares_buf_destroy(buf);
+    ares_dns_record_destroy(dnsrec);
+  }
+}
+
 /* The datagrams a UDP connection sends, or none while the socket is blocked */
 struct DatagramSink {
   bool                                    blocked;
