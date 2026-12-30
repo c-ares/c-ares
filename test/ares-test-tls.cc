@@ -1677,7 +1677,7 @@ TEST_F(LibraryTest, CryptoTLSHandshakeFlood)
            sent < 4 * ARES_TLS_MAX_HANDSHAKE_BYTES) {
       size_t n = h.ServerSendHelloRequests(256);
       ASSERT_NE((size_t)0, n);
-      sent  += n;
+      sent += n;
       err   = ares_tlsimp_connect(h.tls_);
     }
     EXPECT_EQ(ARES_CONN_ERR_CONNRESET, err);
