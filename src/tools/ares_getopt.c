@@ -40,6 +40,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "ares_setup.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

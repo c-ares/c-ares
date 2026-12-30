@@ -149,10 +149,13 @@ ares_bool_t ares_str_parse_uint(const char *str, unsigned long max,
   }
 
   /* out is unsigned int, so a max above UINT_MAX would let strtoul's result
-   * truncate silently on assignment.  Cap it. */
+   * truncate silently on assignment.  Cap it.  Only needed where unsigned long
+   * is wider than unsigned int; elsewhere the comparison is always false. */
+#if ULONG_MAX > UINT_MAX
   if (max > UINT_MAX) {
     max = UINT_MAX;
   }
+#endif
 
   errno = 0;
   val   = strtoul(str, &end, 10);
