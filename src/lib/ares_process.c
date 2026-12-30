@@ -569,6 +569,23 @@ done:
   ares_channel_unlock_notify(channel);
 }
 
+/* An error or end of file was read from a connection.  A server may close a
+ * TCP connection that no query is waiting on whenever it likes, and clients
+ * that keep connections open must be robust to that (RFC 7766 section 6.2.4,
+ * RFC 7858 section 3.4), so it is not held against the server: counting it as
+ * a failure would send the next queries to another server. */
+static void handle_conn_read_error(ares_conn_t *conn)
+{
+  ares_bool_t is_failure = ARES_TRUE;
+
+  if (conn->flags & ARES_CONN_FLAG_TCP &&
+      ares_llist_len(conn->queries_to_conn) == 0) {
+    is_failure = ARES_FALSE;
+  }
+
+  handle_conn_error(conn, is_failure, ARES_ECONNREFUSED);
+}
+
 static ares_status_t read_conn_packets(ares_conn_t *conn,
                                        ares_bool_t *conn_error)
 {
@@ -648,7 +665,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
      * immediate connection-failure behavior so retries happen promptly.
      * Only defer if there is buffered data to parse first. */
     if (ares_buf_len(conn->in_buf) == 0) {
-      handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
+      handle_conn_read_error(conn);
       return ARES_ECONNREFUSED;
     }
 
@@ -1051,7 +1068,7 @@ static ares_status_t process_read(ares_channel_t       *channel,
      * re-resolved by descriptor: read_answers() may have run callbacks
      * that reconfigured the channel and recycled the descriptor number
      * for a new connection, which must not be failed for this error. */
-    handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
+    handle_conn_read_error(conn);
   }
 
   return ARES_SUCCESS;
