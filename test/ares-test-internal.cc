@@ -10204,11 +10204,12 @@ protected:
 
   ares_dns_rr_t *Add(ares_dns_rec_type_t type = ARES_REC_TYPE_SVCB,
                      const char *owner = "svc.example", unsigned int ttl = 60,
-                     ares_dns_section_t section = ARES_SECTION_ANSWER)
+                     ares_dns_section_t section = ARES_SECTION_ANSWER,
+                     ares_dns_class_t   cls     = ARES_CLASS_IN)
   {
     ares_dns_rr_t *rr = nullptr;
-    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(&rr, rec, section, owner,
-                                                   type, ARES_CLASS_IN, ttl));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, rec, section, owner, type, cls, ttl));
     return rr;
   }
 
@@ -10236,6 +10237,8 @@ TEST_F(SvcbTest, Alpn)
   EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "Dot", &found));
   EXPECT_FALSE(found);
   EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "do", &found));
+  EXPECT_FALSE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "dots", &found));
   EXPECT_FALSE(found);
   for (const auto &v : std::vector<std::vector<unsigned char>>{
          {},
@@ -10295,7 +10298,8 @@ TEST_F(SvcbTest, AddressHints)
   rr = Add();
   for (const auto &v : std::vector<std::vector<unsigned char>>{
          {},
-         { 1, 2, 3 }
+         { 1, 2, 3 },
+         { 192, 0, 2, 3, 1 }
   }) {
     Param(rr, ARES_SVCB_PARAM_IPV4HINT, v);
     EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v4, &found));
@@ -10404,6 +10408,47 @@ TEST_F(DdrTest, DefaultAndExplicitPort)
   Check(true, 30);
   Service(50);
   Check(true, 30);
+}
+
+TEST_F(DdrTest, Question)
+{
+  Service();
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_set_type(rec, 0, ARES_REC_TYPE_HTTPS));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_set_type(rec, 0, ARES_REC_TYPE_SVCB));
+  Check(true, 60);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                      ARES_CLASS_IN));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, QuestionClass)
+{
+  ares_dns_record_destroy(rec);
+  rec = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                      ARES_CLASS_CHAOS));
+  Service();
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+/* Records with another owner or class aren't part of the RRset */
+TEST_F(DdrTest, OtherRecordSets)
+{
+  Service(90);
+  Service(10, "dns.example", "other.example");
+  Add(ARES_REC_TYPE_SVCB, "svc.example", 60, ARES_SECTION_ANSWER,
+      ARES_CLASS_CHAOS);
+  Add(ARES_REC_TYPE_A, "dns.example", 60, ARES_SECTION_ADDITIONAL,
+      ARES_CLASS_CHAOS);
+  Check(true, 90);
 }
 
 TEST_F(DdrTest, OtherPorts)
