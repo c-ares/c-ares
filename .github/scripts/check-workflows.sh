@@ -5,12 +5,22 @@
 # Guards the "All Checks" aggregator in ci.yml.  "All Checks" only gates the
 # jobs listed in its needs, so a workflow that runs on pull requests on its
 # own, or a reusable workflow that ci.yml never calls, or a ci.yml job left out
-# of the needs list, would silently not gate merges.  Fail on any of those.
+# of the needs list, would silently not gate merges.  Neither would an
+# "All Checks" job that is renamed (the ruleset requires that name) or that
+# lacks 'if: always()' (a skipped required check counts as passing).  Fail on
+# any of those.
 #
 # Usage: check-workflows.sh [workflow-dir]   (default .github/workflows)
 # Requires mikefarah yq v4 (preinstalled on GitHub-hosted runners).
 
 set -euo pipefail
+
+# Other yq implementations (e.g. the Python one) take different arguments.
+if ! yqver=$(yq --version 2>&1) ||
+   ! grep -qE 'mikefarah/yq.* v?4\.' <<<"${yqver}"; then
+  echo "::error::$0 requires mikefarah yq v4 (https://github.com/mikefarah/yq), found: ${yqver:-none}"
+  exit 1
+fi
 
 dir="${1:-.github/workflows}"
 ci="${dir}/ci.yml"
@@ -51,11 +61,15 @@ if [ ! -f "${ci}" ]; then
   exit 1
 fi
 
+# yq output is captured into variables before iterating, so a yq failure
+# trips errexit (it would not inside '< <(...)').
+
 # Local reusable workflows ci.yml calls, by file name.
+uses=$(yq '.jobs[].uses // "" | select(test("^\./\.github/workflows/"))' "${ci}")
 called=()
 while IFS= read -r u; do
   [ -n "${u}" ] && called+=("${u##*/}")
-done < <(yq '.jobs[].uses // "" | select(test("^\./\.github/workflows/"))' "${ci}")
+done <<<"${uses}"
 
 for f in "${dir}"/*.yml "${dir}"/*.yaml; do
   [ -f "${f}" ] || continue
@@ -74,17 +88,36 @@ for f in "${dir}"/*.yml "${dir}"/*.yaml; do
   fi
 done
 
+# The aggregator itself: the name is the required status context, always()
+# makes it run (and fail) when a dependency failed or the run was cancelled,
+# and it must not hold a full runner.
+agg_name=$(yq ".jobs.\"${aggregator}\".name // \"\"" "${ci}")
+agg_if=$(yq ".jobs.\"${aggregator}\".if // \"\"" "${ci}")
+agg_runs_on=$(yq ".jobs.\"${aggregator}\".\"runs-on\" // \"\"" "${ci}")
+agg_if="${agg_if//[[:space:]]/}"
+[ "${agg_if}" = "\${{always()}}" ] && agg_if="always()"
+if [ "${agg_name}" != "All Checks" ]; then
+  fail "${ci}" "ci.yml job '${aggregator}' must be named \"All Checks\" (the required status check), not \"${agg_name}\"."
+fi
+if [ "${agg_if}" != "always()" ]; then
+  fail "${ci}" "ci.yml job '${aggregator}' must have 'if: always()', or it is skipped (and passes) when a needed job fails or the run is cancelled."
+fi
+if [ "${agg_runs_on}" != "ubuntu-slim" ]; then
+  fail "${ci}" "ci.yml job '${aggregator}' must run on ubuntu-slim, not '${agg_runs_on}'."
+fi
+
 needs=$(yq ".jobs.\"${aggregator}\".needs | (select(tag == \"!!seq\") | .[]), select(tag == \"!!str\")" "${ci}")
 if [ -z "${needs}" ]; then
   fail "${ci}" "ci.yml has no '${aggregator}' job with needs."
 fi
+jobs=$(yq '.jobs | keys | .[]' "${ci}")
 while IFS= read -r job; do
   [ "${job}" = "${aggregator}" ] && continue
   in_list "${job}" ${nongating[@]+"${nongating[@]}"} && continue
   if ! grep -qxF "${job}" <<<"${needs}"; then
     fail "${ci}" "ci.yml job '${job}' is missing from '${aggregator}' needs, so it does not gate merges."
   fi
-done < <(yq '.jobs | keys | .[]' "${ci}")
+done <<<"${jobs}"
 
 if [ "${errors}" -ne 0 ]; then
   echo "${errors} workflow gating problem(s) found"
