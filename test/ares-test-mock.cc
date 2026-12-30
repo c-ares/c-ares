@@ -1295,11 +1295,13 @@ TEST_P(CacheQueriesTest, QueryIdExhaustionCacheHit)
   ares_socket_functions    sock_funcs = {};
   unsigned short           qid        = 0;
 
+  /* Long TTL: under Valgrind with sharded CI runs this test can take longer
+   * than 100 s, which would expire a short-lived cache entry. */
   DNSPacket                rsp;
   rsp.set_response()
     .set_aa()
     .add_question(new DNSQuestion("cached.example", T_A))
-    .add_answer(new DNSARR("cached.example", 100, { 2, 3, 4, 5 }));
+    .add_answer(new DNSARR("cached.example", 86400, { 2, 3, 4, 5 }));
   EXPECT_CALL(server_, OnRequest("cached.example", T_A))
     .WillOnce(SetReply(&server_, &rsp));
   EXPECT_CALL(server_, OnRequest("pending.example", T_A)).Times(0);
