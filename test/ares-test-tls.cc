@@ -555,7 +555,7 @@ TEST_F(LibraryTest, CryptoManyContexts)
        * connection takes).  The data holds no certificate, so success of the
        * backend init shows as ARES_EBADSTR rather than ARES_ENOMEM. */
       EXPECT_EQ(ARES_EBADSTR,
-                ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1))
+                ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 0))
         << "context " << j;
     }
 
@@ -588,11 +588,18 @@ TEST_F(LibraryTest, CryptoContextAPI)
   /* Backend creation fails cleanly when out of memory, and is retried by the
    * next caller */
   SetAllocFail(1);
-  EXPECT_EQ(ARES_ENOMEM, ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1));
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 0));
   ClearFails();
-  EXPECT_EQ(ARES_EBADSTR, ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, nullptr, 0));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, notpem, 0));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_tls_set_cadata(ctx, nullptr, 0, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, nullptr, 1, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, notpem, 0, 0));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_tls_set_cadata(ctx, nullptr, 0, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 1u << 31));
   ares_crypto_thread_cleanup(ctx);
 
   ares_crypto_ctx_destroy(ctx);
@@ -668,8 +675,8 @@ public:
     if (trust_ca) {
       std::string pem = pki_.CaPEM();
       if (ares_tls_set_cadata(channel_->crypto_ctx,
-                              (const unsigned char *)pem.data(),
-                              pem.size()) != ARES_SUCCESS) {
+                              (const unsigned char *)pem.data(), pem.size(),
+                              0) != ARES_SUCCESS) {
         return false;
       }
     }

@@ -1074,6 +1074,18 @@ TEST_F(LibraryTest, EnvInitAllocFail) {
 }
 #endif
 
+#ifndef CARES_USE_CRYPTO
+TEST_F(DefaultChannelTest, SetTLSCertificatesNotImplemented)
+{
+  static const unsigned char pem[] = "-----BEGIN CERTIFICATE-----";
+  EXPECT_EQ(ARES_ENOTIMP,
+            ares_set_tls_cadata(channel_, pem, sizeof(pem) - 1, 0));
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_cadata(channel_, nullptr, 0, 0));
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_cafile(channel_, "ca.pem", 0));
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_cafile(channel_, nullptr, 0));
+}
+#endif
+
 TEST_F(DefaultChannelTest, SetAddresses) {
   ares_set_local_ip4(channel_, 0x01020304);
   byte addr6[16] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,

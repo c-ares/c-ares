@@ -60,7 +60,10 @@ typedef enum {
    *  ares_close_connection() on a dead connection does nothing. */
   ARES_CONN_FLAG_DEAD = 1 << 4,
   /*! Connection uses TLS */
-  ARES_CONN_FLAG_TLS = 1 << 5
+  ARES_CONN_FLAG_TLS = 1 << 5,
+  /*! The TLS sessions of the connection are not cached for resumption: the
+   *  trusted CA certificates have been changed since it was opened */
+  ARES_CONN_FLAG_NOSESSION = 1 << 6
 } ares_conn_flags_t;
 
 typedef enum {
