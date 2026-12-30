@@ -56,14 +56,20 @@ ninja -C build
   `ares_malloc_zero_array`, `ares_realloc_zero_array`, or
   `ares_size_t_mul_overflow`).  Never `malloc(0)`.
 - Safe Buffers: every library source builds with clang's
-  `-Wunsafe-buffer-usage` except those in `CARES_UNSAFE_BUFFERS_SOURCES`
-  (`src/lib/CMakeLists.txt`), so no pointer arithmetic and no indexing
-  through raw pointers in new code.  Remove a file from that list once
-  it is converted to `ares_buf`; never add one.
+  `-Wunsafe-buffer-usage` (`src/lib/CMakeLists.txt`), so no pointer
+  arithmetic and no indexing through raw pointers.  No file is exempt;
+  never add a per-file exemption.
   `ARES_UNSAFE_BUFFERS()` marks a single access that is known to stay in
   bounds (fixed table, string up to its terminator, index checked
   against the element count passed with the array), never a position
-  or length read from a buffer.
+  or length read from a buffer.  In a loop, mark one element pointer
+  per iteration (`x = ARES_UNSAFE_BUFFERS(&arr[i]);`) rather than every
+  field access.  `ARES_UNSAFE_BUFFERS_BEGIN`/`_END` regions, with a
+  comment saying why, are only for the raw buffer primitives (ares_buf,
+  ares_str, `dsa/`, ares_rand, legacy inet_*), Schannel's in-place
+  decryption buffer, and statement-like system macros (`FD_ZERO()`, `FD_SET()`).
+  Regions do not nest, and an `ARES_UNSAFE_BUFFERS()` inside one is a
+  clang error.
 - Errors: return `ares_status_t`; single-exit `goto done` cleanup.
 - Strings/ctype: `ares_str.h` helpers (`ares_streq`, `ares_strcaseeq`,
   `ares_isdigit`, `ares_str_parse_uint`, ...).  libc `str*`, `atoi`,

@@ -37,15 +37,13 @@ ENDIF ()
 # through raw pointers; all buffer access goes through ares_buf and the other
 # internal containers (see "Internal library" in AGENTS.md).  clang's
 # -Wunsafe-buffer-usage holds every library source to that, as an error with
-# CARES_WERROR, except the files below.  They still need raw buffer access.
-# A file should only be on this list until it is converted to ares_buf; then
-# remove it.  Do not add new files to it without an agreed reason.  Where a
-# few accesses are left that are known to stay in bounds, mark those with
-# ARES_UNSAFE_BUFFERS() instead of exempting the whole file.  The only agreed
-# exception is crypto/ares_schannel.c: Schannel decrypts TLS records in place
-# and returns pointers into the buffer.
-SET (CARES_UNSAFE_BUFFERS_SOURCES
-)
+# CARES_WERROR.  Every exception is visible in the source instead:
+# ARES_UNSAFE_BUFFERS() marks a single access that is known to stay in bounds,
+# and ARES_UNSAFE_BUFFERS_BEGIN/END regions, each with a comment that says why,
+# are only for the raw buffer primitives themselves (ares_buf, ares_str, dsa/,
+# ares_rand, the legacy inet_* code), the in-place decryption buffer of
+# crypto/ares_schannel.c and the statement-like FD_ZERO()/FD_SET() in
+# legacy/ares_fds.c and event/ares_event_select.c.  No file is exempt.
 CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
 IF (HAVE_WUNSAFE_BUFFER_USAGE)
 	# clang 16 has the warning, but not yet the pragma of ARES_UNSAFE_BUFFERS().
@@ -62,15 +60,8 @@ IF (HAVE_WUNSAFE_BUFFER_USAGE)
 	CMAKE_POP_CHECK_STATE ()
 ENDIF ()
 IF (CARES_HAVE_UNSAFE_BUFFER_PRAGMA)
-	# CMake 3.5 has no way to remove a flag from a single source, so set it on
-	# each source that is not on the list instead of on the target.
-	FOREACH (SRC ${CSOURCES})
-		LIST (FIND CARES_UNSAFE_BUFFERS_SOURCES "${SRC}" SRC_INDEX)
-		IF (SRC_INDEX EQUAL -1)
-			SET_SOURCE_FILES_PROPERTIES ("${SRC}" PROPERTIES
-				COMPILE_FLAGS "-Wunsafe-buffer-usage -DCARES_HAVE_UNSAFE_BUFFER_PRAGMA")
-		ENDIF ()
-	ENDFOREACH ()
+	SET_SOURCE_FILES_PROPERTIES (${CSOURCES} PROPERTIES
+		COMPILE_FLAGS "-Wunsafe-buffer-usage -DCARES_HAVE_UNSAFE_BUFFER_PRAGMA")
 ENDIF ()
 
 # Write ares_config.h configuration file.  This is used only for the build.
