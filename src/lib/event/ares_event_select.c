@@ -138,6 +138,7 @@ static size_t ares_evsys_select_wait(ares_event_thread_t *e,
   rv = select(nfds, &read_fds, &write_fds, &except_fds, tout);
   if (rv > 0) {
     for (i = 0; i < num_fds; i++) {
+      /* fdlist has num_fds entries */
       ares_socket_t      fd = ARES_UNSAFE_BUFFERS(fdlist[i]);
       ares_event_t      *ev;
       ares_event_flags_t flags = 0;

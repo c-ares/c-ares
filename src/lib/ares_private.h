@@ -80,12 +80,15 @@
  */
 #define CARES_INADDR_CAST(type, var) ((type)((const void *)var))
 
-/* Marks an access through a raw pointer that is known to stay in bounds, such
- * as an index into a fixed table, a walk over a string up to its terminator or
- * an index checked against the element count passed with the array.  Every
- * library source is held to clang's -Wunsafe-buffer-usage (see "Safe Buffers"
- * in src/lib/CMakeLists.txt).  Never use it for a position or length that was
- * read from a buffer, that is what ares_buf is for. */
+/*! Marks an access through a raw pointer that is known to stay in bounds,
+ *  such as an index into a fixed table, a walk over a string up to its
+ *  terminator or an index checked against the element count passed with the
+ *  array.  Every library source is held to clang's -Wunsafe-buffer-usage (see
+ *  "Safe Buffers" in src/lib/CMakeLists.txt).  Never use it for a position or
+ *  length that was read from a buffer, that is what ares_buf is for.
+ *
+ *  \param[in] expr  The expression that does the access
+ *  \return The value of expr */
 #ifdef CARES_HAVE_UNSAFE_BUFFER_PRAGMA
 #  define ARES_UNSAFE_BUFFERS(expr)                  \
     _Pragma("clang unsafe_buffer_usage begin")(expr) \

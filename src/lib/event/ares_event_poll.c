@@ -106,6 +106,7 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
   }
 
   for (i = 0; i < num_fds; i++) {
+    /* pollfd has num_fds entries */
     const struct pollfd *pfd = ARES_UNSAFE_BUFFERS(&pollfd[i]);
     ares_event_t        *ev;
     ares_event_flags_t   flags = 0;

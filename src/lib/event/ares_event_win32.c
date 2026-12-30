@@ -1002,7 +1002,8 @@ static size_t ares_evsys_win32_wait(ares_event_thread_t *e,
     CARES_DEBUG_LOG("\t** GetQueuedCompletionStatusEx returned %lu entries\n",
                     (unsigned long)nentries);
     for (i = 0; i < (size_t)nentries; i++) {
-      /* nentries is no more than the maxentries entries of entries */
+      /* GetQueuedCompletionStatusEx() returns at most maxentries entries,
+       * the size of the entries array */
       const OVERLAPPED_ENTRY       *entry = ARES_UNSAFE_BUFFERS(&entries[i]);
       ares_evsys_win32_eventdata_t *ed    = NULL;
       ares_bool_t                   rc;
