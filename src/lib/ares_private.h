@@ -1051,6 +1051,14 @@ void ares_server_state_dispatch(ares_channel_t *channel);
  */
 const unsigned char *ares_addr_bytes(const struct ares_addr *addr, size_t *len);
 
+/*! Compare two IP addresses.
+ *  \param[in] addr1 First address
+ *  \param[in] addr2 Second address
+ *  \return True for equal IPs, two AF_UNSPEC addresses or two NULL pointers.
+ */
+ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
+                            const struct ares_addr *addr2);
+
 /*! Return the number of leading bits two addresses of the same family have
  *  in common.
  *

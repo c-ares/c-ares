@@ -10188,6 +10188,24 @@ static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
   return ARES_TRUE;
 }
 
+TEST_F(LibraryTest, AddrEqual)
+{
+  auto a = TestAddr("192.0.2.1");
+  auto b = TestAddr("192.0.2.2");
+  auto c = TestAddr("2001:db8::1");
+  auto d = TestAddr("2001:db8::2");
+  EXPECT_TRUE(ares_addr_equal(&a, &a));
+  EXPECT_TRUE(ares_addr_equal(&c, &c));
+  EXPECT_FALSE(ares_addr_equal(&a, &b));
+  EXPECT_FALSE(ares_addr_equal(&c, &d));
+  EXPECT_FALSE(ares_addr_equal(&a, &c));
+  EXPECT_FALSE(ares_addr_equal(&a, nullptr));
+  EXPECT_FALSE(ares_addr_equal(nullptr, &a));
+  EXPECT_TRUE(ares_addr_equal(nullptr, nullptr));
+  a.family = b.family = AF_UNSPEC;
+  EXPECT_TRUE(ares_addr_equal(&a, &b));
+}
+
 TEST_F(LibraryTest, AddrBytes)
 {
   struct ares_addr     v4           = TestAddr("192.0.2.129");
