@@ -64,6 +64,26 @@ static ares_bool_t ddr_address(const ares_dns_record_t *rec, const char *target,
   return hint;
 }
 
+/* Whether a record has this type and owner. */
+static ares_bool_t ddr_match(const ares_dns_rr_t *rr, ares_dns_rec_type_t type,
+                             const char *owner)
+{
+  return ares_dns_rr_get_type(rr) == type &&
+             ares_dns_rr_get_class(rr) == ARES_CLASS_IN &&
+             ares_strcaseeq(owner, ares_dns_rr_get_name(rr))
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+/* RFC 9460 section 2.5: a target of ".", which is empty after parsing, stands
+ * for the owner name in ServiceMode and for no service in AliasMode. */
+static const char *ddr_target(const ares_dns_rr_t *rr, const char *root)
+{
+  const char *target = ares_dns_rr_get_str(rr, ARES_RR_SVCB_TARGET);
+  return ares_strlen(target) == 0 || ares_streq(target, ".") ? root : target;
+}
+
+/* RFC 9460 sections 2.2 and 7.1: validate even incompatible records. */
 static ares_status_t ddr_params(const ares_dns_rr_t    *rr,
                                 const struct ares_addr *addr,
                                 ares_bool_t *compatible, ares_bool_t *hint)
@@ -78,10 +98,9 @@ static ares_status_t ddr_params(const ares_dns_rr_t    *rr,
   ares_status_t  status;
   size_t         len;
 
-  /* RFC 9460 sections 2.2 and 7.1: validate even incompatible records. */
   if (ares_dns_rr_get_opt_byid(rr, ARES_RR_SVCB_PARAMS,
                                ARES_SVCB_PARAM_NO_DEFAULT_ALPN, NULL, &len) &&
-      len) {
+      len != 0) {
     return ARES_EBADRESP;
   }
   status = ares_dns_svcb_alpn(rr, "dot", &dot);
@@ -115,7 +134,6 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
   size_t              hops = 0;
   size_t              n    = ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER);
   const char         *owner;
-  const char         *next = NULL;
   ares_dns_rec_type_t type;
   ares_dns_class_t    cls;
   ares_bool_t         found   = ARES_FALSE;
@@ -126,7 +144,7 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
   *alias  = NULL;
   if (ares_dns_record_query_cnt(rec) != 1 || n > DDR_MAX_RECORDS ||
       ares_dns_record_rr_cnt(rec, ARES_SECTION_ADDITIONAL) > DDR_MAX_RECORDS ||
-      ares_dns_record_query_get(rec, 0, &owner, &type, &cls) ||
+      ares_dns_record_query_get(rec, 0, &owner, &type, &cls) != ARES_SUCCESS ||
       type != ARES_REC_TYPE_SVCB || cls != ARES_CLASS_IN) {
     return ARES_EBADRESP;
   }
@@ -136,9 +154,7 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
     for (i = 0; i < n; i++) {
       const ares_dns_rr_t *rr =
         ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
-      if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_CNAME &&
-          ares_dns_rr_get_class(rr) == ARES_CLASS_IN &&
-          ares_strcaseeq(owner, ares_dns_rr_get_name(rr))) {
+      if (ddr_match(rr, ARES_REC_TYPE_CNAME, owner)) {
         if (++hops > n) {
           return ARES_EBADRESP;
         }
@@ -148,6 +164,18 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
     }
   } while (i < n);
 
+  /* RFC 9460 sections 2.4.1 and 2.4.2: AliasMode overrides every ServiceMode
+   * record in the set, and its own parameters are ignored. */
+  for (i = 0; i < n; i++) {
+    const ares_dns_rr_t *rr =
+      ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
+    if (ddr_match(rr, ARES_REC_TYPE_SVCB, owner) &&
+        ares_dns_rr_get_u16(rr, ARES_RR_SVCB_PRIORITY) == 0) {
+      *alias = ddr_target(rr, NULL);
+      return ARES_SUCCESS;
+    }
+  }
+
   for (i = 0; i < n; i++) {
     const ares_dns_rr_t *rr =
       ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
@@ -155,31 +183,14 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
     ares_bool_t   hint;
     ares_bool_t   compatible;
     ares_status_t status;
-    if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_SVCB ||
-        ares_dns_rr_get_class(rr) != ARES_CLASS_IN ||
-        !ares_strcaseeq(owner, ares_dns_rr_get_name(rr))) {
+    if (!ddr_match(rr, ARES_REC_TYPE_SVCB, owner)) {
       continue;
     }
     status = ddr_params(rr, addr, &compatible, &hint);
     if (status != ARES_SUCCESS) {
       return status;
     }
-    target = ares_dns_rr_get_str(rr, ARES_RR_SVCB_TARGET);
-    /* RFC 9460 sections 2.4 and 2.5: AliasMode wins regardless of order.
-     * The root (empty after parsing) means no service in
-     * AliasMode, but the owner name in ServiceMode. */
-    if (!ares_strlen(target) || ares_streq(target, ".")) {
-      target = "";
-    }
-    if (!ares_dns_rr_get_u16(rr, ARES_RR_SVCB_PRIORITY)) {
-      if (!next) {
-        next = target;
-      }
-      continue;
-    }
-    if (!*target) {
-      target = owner;
-    }
+    target = ddr_target(rr, owner);
     /* RFC 9462 section 4: resolver.arpa is reserved for discovery. */
     if (!compatible || ares_strcaseeq(target, "resolver.arpa") ||
         ares_str_caseendswith(target, ".resolver.arpa") ||
@@ -191,11 +202,7 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
     }
     found = ARES_TRUE;
   }
-  if (next) {
-    *alias = *next ? next : NULL;
-  } else {
-    *usable = found;
-    *ttl    = minimum;
-  }
+  *usable = found;
+  *ttl    = minimum;
   return ARES_SUCCESS;
 }

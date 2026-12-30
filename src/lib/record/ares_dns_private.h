@@ -98,8 +98,7 @@ ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
  *  \param[in] rr Record to inspect
  *  \param[in] keys Supported keys
  *  \param[in] nkeys Number of supported keys
- *  \param[out] supported True if all mandatory keys are supported or none
- * listed
+ *  \param[out] supported False if any mandatory key is unsupported
  *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
  *          data or ARES_ENOMEM on allocation failure.
  */

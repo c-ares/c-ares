@@ -76,8 +76,9 @@ ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
     return ARES_FALSE;
   }
 
-  /* With no getsockname callback the source IP stays unknown. Keep the
-   * cookie until the address actually changes. */
+  /* Both addresses are unknown, e.g. a cookie's source IP when there's no
+   * getsockname socket callback to fetch it.  They haven't changed relative to
+   * each other, so treat them as equal to keep cookies usable */
   if (addr1->family == AF_UNSPEC) {
     return ARES_TRUE;
   }

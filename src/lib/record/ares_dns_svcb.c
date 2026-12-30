@@ -43,7 +43,7 @@ static ares_status_t svcb_value(const ares_dns_rr_t *rr, unsigned short key,
   if (!ares_dns_rr_get_opt_byid(rr, svcb_params(rr), key, &val, &len)) {
     return ARES_ENODATA;
   }
-  if (!len) {
+  if (len == 0) {
     return ARES_EBADRESP;
   }
   *buf = ares_buf_create_const(val, len);
@@ -64,9 +64,9 @@ ares_status_t ares_dns_svcb_alpn(const ares_dns_rr_t *rr, const char *protocol,
     return status;
   }
   /* RFC 9460 section 7.1.1: check the entire list even after a match. */
-  while (ares_buf_len(buf)) {
+  while (ares_buf_len(buf) != 0) {
     unsigned char len;
-    if (ares_buf_fetch_bytes(buf, &len, 1) || !len) {
+    if (ares_buf_fetch_bytes(buf, &len, 1) != ARES_SUCCESS || len == 0) {
       status = ARES_EBADRESP;
       break;
     }
@@ -74,7 +74,7 @@ ares_status_t ares_dns_svcb_alpn(const ares_dns_rr_t *rr, const char *protocol,
         ares_buf_begins_with(buf, (const unsigned char *)protocol, len)) {
       *found = ARES_TRUE;
     }
-    if (ares_buf_consume(buf, len)) {
+    if (ares_buf_consume(buf, len) != ARES_SUCCESS) {
       status = ARES_EBADRESP;
       break;
     }
@@ -92,7 +92,8 @@ ares_status_t ares_dns_svcb_port(const ares_dns_rr_t *rr, unsigned short *port)
     return status;
   }
   /* RFC 9460 section 7.2: exactly one two-octet port. */
-  if (ares_buf_fetch_be16(buf, port) || ares_buf_len(buf)) {
+  if (ares_buf_fetch_be16(buf, port) != ARES_SUCCESS ||
+      ares_buf_len(buf) != 0) {
     status = ARES_EBADRESP;
   }
   ares_buf_destroy(buf);
@@ -114,12 +115,12 @@ ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
   ares_status_t status;
 
   *found = ARES_FALSE;
-  if (!ip) {
+  if (ip == NULL) {
     return ARES_EFORMERR;
   }
   /* A malformed hint of either family invalidates the record. */
   if (ares_dns_rr_get_opt_byid(rr, svcb_params(rr), other, NULL, &len) &&
-      (!len || len % (width == 4 ? 16 : 4))) {
+      (len == 0 || len % (width == 4 ? 16 : 4) != 0)) {
     return ARES_EBADRESP;
   }
   status = svcb_value(rr, key, &buf);
@@ -127,11 +128,11 @@ ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
     return status;
   }
   /* RFC 9460 section 7.3: a sequence of complete addresses. */
-  while (ares_buf_len(buf)) {
+  while (ares_buf_len(buf) != 0) {
     if (ares_buf_begins_with(buf, ip, width)) {
       *found = ARES_TRUE;
     }
-    if (ares_buf_consume(buf, width)) {
+    if (ares_buf_consume(buf, width) != ARES_SUCCESS) {
       status = ARES_EBADRESP;
       break;
     }
@@ -154,10 +155,10 @@ ares_status_t ares_dns_svcb_mandatory(const ares_dns_rr_t  *rr,
   }
   /* RFC 9460 section 8: strictly increasing, excluding mandatory itself.
    * A missing key is malformed, an unknown key just means incompatible. */
-  while (ares_buf_len(buf)) {
+  while (ares_buf_len(buf) != 0) {
     unsigned short key;
     size_t         i;
-    if (ares_buf_fetch_be16(buf, &key) || key <= prev ||
+    if (ares_buf_fetch_be16(buf, &key) != ARES_SUCCESS || key <= prev ||
         !ares_dns_rr_get_opt_byid(rr, svcb_params(rr), key, NULL, NULL)) {
       status = ARES_EBADRESP;
       break;

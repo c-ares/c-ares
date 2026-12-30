@@ -10499,6 +10499,17 @@ TEST_F(DdrTest, AliasFirst)
   Check(false, 0, "other.example");
 }
 
+/* RFC 9460 sections 2.4.1 and 2.4.2 */
+TEST_F(DdrTest, AliasIgnoresParameters)
+{
+  Param(Service(), ARES_SVCB_PARAM_PORT, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  auto rr = Service(60, "other.example");
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, 0));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 0 });
+  Check(false, 0, "other.example");
+}
+
 TEST_F(DdrTest, AliasRoot)
 {
   Alias("");
