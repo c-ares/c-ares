@@ -5717,6 +5717,7 @@ struct FakeSockStream {
   std::vector<unsigned char> pending;
   std::vector<size_t>        chunks;
   std::vector<int>           statuses;
+  size_t                     repeat_reads = 0;
 };
 
 struct FakeSockData {
@@ -5730,6 +5731,7 @@ struct FakeSockData {
   bool               recv_answer_then_reconfigure;
   bool               recv_answered;
   bool               recv_answer;
+  size_t             recv_junk;
   bool               close_reconfigure;
   unsigned char      query[512];
   size_t             query_len;
@@ -5783,6 +5785,11 @@ static ares_ssize_t FakeSockStreamRecv(FakeSockStream *s, void *buffer,
                                        size_t length)
 {
   size_t len;
+  if (s->repeat_reads > 0) {
+    memset(buffer, 0, length);
+    s->repeat_reads--;
+    return static_cast<ares_ssize_t>(length);
+  }
   if (s->chunks.empty()) {
     FakeSockSetErrno(true);
     return -1;
@@ -5795,6 +5802,23 @@ static ares_ssize_t FakeSockStreamRecv(FakeSockStream *s, void *buffer,
   s->pending.erase(s->pending.begin(),
                    s->pending.begin() + static_cast<std::ptrdiff_t>(len));
   return static_cast<ares_ssize_t>(len);
+}
+
+static void FakeSockSetRecvPeer(const FakeSockData *d, struct sockaddr *address,
+                                ares_socklen_t *address_len)
+{
+  if (address == NULL || address_len == NULL ||
+      *address_len < (ares_socklen_t)sizeof(d->peer)) {
+    return;
+  }
+
+  memcpy(address, &d->peer, sizeof(d->peer));
+  if (d->recv_no_port) {
+    reinterpret_cast<struct sockaddr_in *>(address)->sin_port = 0;
+  } else if (d->recv_port != 0) {
+    reinterpret_cast<struct sockaddr_in *>(address)->sin_port = d->recv_port;
+  }
+  *address_len = sizeof(d->peer);
 }
 
 static ares_socket_t FakeSockSocket(int domain, int type, int protocol,
@@ -5883,6 +5907,16 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
   if (d->stream != NULL) {
     return FakeSockStreamRecv(d->stream, buffer, length);
   }
+  if (d->recv_junk > 0) {
+    if (length == 0) {
+      FakeSockSetErrno(true);
+      return -1;
+    }
+    d->recv_junk--;
+    *static_cast<unsigned char *>(buffer) = 0;
+    FakeSockSetRecvPeer(d, address, address_len);
+    return 1;
+  }
   if (d->recv_tcp_partial_then_close) {
     size_t frame_len;
     if (d->recv_tcp_stage > 0) {
@@ -5941,16 +5975,7 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
   // Answer the query: the same message with QR set, no records.
   memcpy(buffer, d->query, d->query_len);
   static_cast<unsigned char *>(buffer)[2] |= 0x80;
-  if (address != NULL && address_len != NULL &&
-      *address_len >= (ares_socklen_t)sizeof(d->peer)) {
-    memcpy(address, &d->peer, sizeof(d->peer));
-    if (d->recv_no_port) {
-      reinterpret_cast<struct sockaddr_in *>(address)->sin_port = 0;
-    } else if (d->recv_port != 0) {
-      reinterpret_cast<struct sockaddr_in *>(address)->sin_port = d->recv_port;
-    }
-    *address_len = sizeof(d->peer);
-  }
+  FakeSockSetRecvPeer(d, address, address_len);
   return static_cast<ares_ssize_t>(d->query_len);
 }
 
@@ -6561,6 +6586,35 @@ TEST_F(LibraryTest, UDPReplyWithUnknownQueryIdNotParsed)
   ares_destroy(chan);
 }
 
+// A peer that can keep a nonblocking UDP socket readable must not retain the
+// processing thread indefinitely.  After yielding, the same connection still
+// accepts an ordinary answer for its pending query.
+TEST_F(LibraryTest, UDPReadBudgetYieldsAndResumes)
+{
+  ares_channel_t *chan = nullptr;
+  FakeSockData    data;
+
+  memset(&data, 0, sizeof(data));
+  FakeSockInit(&chan, &data, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    FakeSockQueryCallback, &data, NULL);
+  ASSERT_NE((size_t)0, data.query_len);
+
+  data.recv_junk = 1000;
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_GT(data.recv_junk, (size_t)0);
+  EXPECT_LT(data.recv_calls, (size_t)1000);
+  EXPECT_FALSE(data.done);
+
+  data.recv_junk   = 0;
+  data.recv_answer = true;
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_ENODATA, data.status);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
+  ares_destroy(chan);
+}
+
 // A read pass that delivers an answer and then reports ECONNREFUSED on the
 // same connection must apply the deferred error after the answer callback
 // runs: the connection is closed and the other query is resent.  Before the
@@ -6800,7 +6854,7 @@ static void TcpFrameCallback(void *arg, ares_status_t status, size_t timeouts,
 // in its own 2-byte length frame) by filling d->stream.pending with the frames,
 // in order.  The caller queues the chunks.
 static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
-                          size_t nqueries)
+                          size_t nqueries, unsigned int sockfunc_flags)
 {
   FakeSockStream *s   = &d->stream;
   size_t          pos = 0;
@@ -6808,7 +6862,7 @@ static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
 
   memset(&d->sock, 0, sizeof(d->sock));
   d->sock.stream = s;
-  FakeSockInit(chan, &d->sock, ARES_FLAG_USEVC, 0, false);
+  FakeSockInit(chan, &d->sock, ARES_FLAG_USEVC, sockfunc_flags, false);
   ASSERT_NE(nullptr, *chan);
 
   for (i = 0; i < nqueries; i++) {
@@ -6853,7 +6907,7 @@ TEST_F(LibraryTest, TcpAnswersSplitAcrossReads)
 
   {
     ares_channel_t *chan = nullptr;
-    TcpFrameSetup(&chan, &data, 2);
+    TcpFrameSetup(&chan, &data, 2, 0);
     total     = data.stream.pending.size();
     first_len = 2 + (((size_t)data.stream.pending[0] << 8) |
                      (size_t)data.stream.pending[1]);
@@ -6866,7 +6920,7 @@ TEST_F(LibraryTest, TcpAnswersSplitAcrossReads)
     ares_channel_t *chan = nullptr;
 
     SCOPED_TRACE("cut " + std::to_string(cut));
-    TcpFrameSetup(&chan, &d, 2);
+    TcpFrameSetup(&chan, &d, 2, 0);
     ASSERT_EQ(total, d.stream.pending.size());
 
     d.stream.chunks.push_back(cut);
@@ -6896,7 +6950,7 @@ TEST_F(LibraryTest, TcpAnswersOneByteReads)
   size_t          total;
   size_t          i;
 
-  TcpFrameSetup(&chan, &d, 2);
+  TcpFrameSetup(&chan, &d, 2, 0);
   total = d.stream.pending.size();
   first_len =
     2 + (((size_t)d.stream.pending[0] << 8) | (size_t)d.stream.pending[1]);
@@ -6920,6 +6974,31 @@ TEST_F(LibraryTest, TcpAnswersOneByteReads)
   ASSERT_EQ((size_t)2, d.stream.statuses.size());
   EXPECT_EQ(ARES_ENODATA, d.stream.statuses[0]);
   EXPECT_EQ(ARES_ENODATA, d.stream.statuses[1]);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
+  ares_destroy(chan);
+}
+
+// Full-sized reads from a continuously readable TCP stream are bounded too.
+// Zero-length DNS frames are legal to ignore; a valid answer queued after the
+// yield must still be framed and delivered normally.
+TEST_F(LibraryTest, TCPReadBudgetYieldsAndResumes)
+{
+  TcpFrameData    d;
+  ares_channel_t *chan = nullptr;
+
+  TcpFrameSetup(&chan, &d, 1, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  d.stream.repeat_reads = 20;
+
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  EXPECT_GT(d.stream.repeat_reads, (size_t)0);
+  EXPECT_TRUE(d.stream.statuses.empty());
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  d.stream.repeat_reads = 0;
+  d.stream.chunks.push_back(d.stream.pending.size());
+  ares_process_fd(chan, 100, ARES_SOCKET_BAD);
+  ASSERT_EQ((size_t)1, d.stream.statuses.size());
+  EXPECT_EQ(ARES_ENODATA, d.stream.statuses[0]);
   EXPECT_EQ((size_t)0, ares_queue_active_queries(chan));
   ares_destroy(chan);
 }

@@ -44,6 +44,15 @@
 #include <fcntl.h>
 #include <limits.h>
 
+/* Bound work performed for one readable connection so a peer that keeps a
+ * nonblocking socket readable cannot monopolize the event loop. */
+#define ARES_PROCESS_READ_MAX_CALLS 64
+#define ARES_PROCESS_READ_MAX_BYTES ((size_t)256 * 1024)
+
+/* A complete TCP DNS frame is at most 65537 bytes including its length.  This
+ * leaves room for several frames while bounding pre-parse connection memory. */
+#define ARES_PROCESS_READ_MAX_BUFFER ((size_t)256 * 1024)
+
 
 static ares_status_t process_write(ares_channel_t *channel,
                                    ares_socket_t   write_fd);
@@ -592,18 +601,46 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
   ares_bool_t           read_again;
   ares_conn_err_t       err;
   const ares_channel_t *channel = conn->server->channel;
+  size_t                read_calls = 0;
+  size_t                read_bytes = 0;
 
   if (conn_error == NULL) {
     return ARES_EFORMERR;
   }
 
   *conn_error = ARES_FALSE;
+  err         = ARES_CONN_ERR_WOULDBLOCK;
 
   do {
-    size_t         count;
-    size_t         len = 65535;
+    size_t         count = 0;
+    size_t         len;
+    size_t         max_read;
     unsigned char *ptr;
     size_t         start_len = ares_buf_len(conn->in_buf);
+
+    if (read_calls >= ARES_PROCESS_READ_MAX_CALLS ||
+        read_bytes >= ARES_PROCESS_READ_MAX_BYTES ||
+        start_len >= ARES_PROCESS_READ_MAX_BUFFER) {
+      break;
+    }
+
+    max_read = ARES_PROCESS_READ_MAX_BUFFER - start_len;
+
+    /* The UDP framing prefix is retained in the connection buffer, so reserve
+     * it before choosing how many peer-controlled bytes may be appended. */
+    if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+      if (max_read <= 2) {
+        break;
+      }
+      max_read -= 2;
+    }
+
+    if (max_read > 65535) {
+      max_read = 65535;
+    }
+    if (max_read > ARES_PROCESS_READ_MAX_BYTES - read_bytes) {
+      max_read = ARES_PROCESS_READ_MAX_BYTES - read_bytes;
+    }
 
     /* If UDP, lets write out a placeholder for the length indicator */
     if (!(conn->flags & ARES_CONN_FLAG_TCP) &&
@@ -614,12 +651,20 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     }
 
     /* Get a buffer of sufficient size */
+    len = max_read;
     ptr = ares_buf_append_start(conn->in_buf, &len);
 
     if (ptr == NULL) {
       handle_conn_error(conn, ARES_FALSE /* not critical to connection */,
                         ARES_SUCCESS);
       return ARES_ENOMEM;
+    }
+
+    /* ares_buf_append_start() returns all available capacity, which can exceed
+     * the requested amount after geometric allocation.  Do not offer that
+     * excess to the peer. */
+    if (len > max_read) {
+      len = max_read;
     }
 
     /* Read from socket */
@@ -635,6 +680,8 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
 
     /* Record amount of data read */
     ares_buf_append_finish(conn->in_buf, count);
+    read_calls++;
+    read_bytes += count;
 
     /* Only loop if sockets support non-blocking operation, and are using UDP
      * or are using TCP and read the maximum buffer size */
@@ -654,6 +701,12 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
           ARES_SUCCESS) {
       ares_buf_truncate(conn->in_buf, start_len);
       break;
+    }
+
+    if (read_calls >= ARES_PROCESS_READ_MAX_CALLS ||
+        read_bytes >= ARES_PROCESS_READ_MAX_BYTES ||
+        ares_buf_len(conn->in_buf) >= ARES_PROCESS_READ_MAX_BUFFER) {
+      read_again = ARES_FALSE;
     }
 
     /* Try to read again only if *we* set up the socket, otherwise it may be
