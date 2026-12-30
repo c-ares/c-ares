@@ -54,6 +54,8 @@ extern "C" {
 #  include <sstream>
 #  include <vector>
 
+using testing::_;
+
 namespace ares {
 namespace test {
 
@@ -204,6 +206,272 @@ private:
   std::vector<std::unique_ptr<DNSPacket>> rsps_;
   struct ares_options                     opts_;
 };
+
+/* One DoT server and one plaintext server.  The plaintext one comes first in
+ * the configuration, and both answer unless a test says otherwise. */
+class MockDoTMixedTest : public MockDoTServerTest {
+public:
+  MockDoTMixedTest(TlsCertKind kind = kTlsCertValid, int flags = 0)
+    : MockDoTServerTest(kind, true, "strict", kMockDoTHostname, kDoTTimeoutMs,
+                        ARES_FLAG_EDNS | flags)
+  {
+    servers_.push_back(
+      std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+    plain_ = servers_.back().get();
+  }
+
+  void SetUp() override
+  {
+    MockDoTServerTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+
+    char *dot = ares_get_servers_csv(channel_);
+    dot_csv_  = dot;
+    ares_free_string(dot);
+    SetServers(PlainCsv() + "," + dot_csv_);
+    ReplyA("www.example.com");
+    Reply(plain_, "www.example.com", NOERROR, 5);
+  }
+
+  void SetServers(const std::string &csv)
+  {
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  }
+
+  std::string PlainCsv() const
+  {
+    std::stringstream ss;
+    ss << "dns://127.0.0.1:" << plain_->udpport()
+       << "?tcpport=" << plain_->tcpport();
+    return ss.str();
+  }
+
+  /* Configure the plaintext server, the DoT server, and one more DoT server
+   * with the given parameters, which is returned */
+  NiceMockServer *AddDoTServer(
+    const std::string &params = std::string("?hostname=") + kMockDoTHostname)
+  {
+    servers_.push_back(
+      std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+    NiceMockServer *server = servers_.back().get();
+    server->SetTLSCtx(tls_ctx_);
+
+    std::stringstream ss;
+    ss << PlainCsv() << "," << dot_csv_
+       << ",dns+tls://127.0.0.1:" << server->tcpport() << params;
+    SetServers(ss.str());
+    return server;
+  }
+
+  /* Answer A queries for name with the given rcode, and 1.2.3.last if it is
+   * NOERROR */
+  void Reply(NiceMockServer *server, const char *name, int rcode, byte last = 0)
+  {
+    std::unique_ptr<DNSPacket> rsp(new DNSPacket());
+    rsp->set_response().set_aa().set_rcode(rcode).add_question(
+      new DNSQuestion(name, T_A));
+    if (rcode == NOERROR) {
+      rsp->add_answer(new DNSARR(name, 100, { 1, 2, 3, last }));
+    }
+    ON_CALL(*server, OnRequest(name, T_A))
+      .WillByDefault(SetReply(server, rsp.get()));
+    mixed_rsps_.push_back(std::move(rsp));
+  }
+
+  /* Look up www.example.com.  addr is the expected address, if any. */
+  void Lookup(int status, const char *addr = nullptr)
+  {
+    HostResult result;
+    Query(&result, "www.example.com");
+    EXPECT_EQ(status, result.status_);
+    if (addr != nullptr) {
+      ASSERT_EQ((size_t)1, result.host_.addrs_.size());
+      EXPECT_EQ(addr, result.host_.addrs_[0]);
+    }
+  }
+
+  NiceMockServer *plain_;
+  std::string     dot_csv_;
+
+private:
+  std::vector<std::unique_ptr<DNSPacket>> mixed_rsps_;
+};
+
+/* The certificate is expired, so no DoT connection can be established */
+class MockDoTMixedDownTest : public MockDoTMixedTest {
+public:
+  MockDoTMixedDownTest(int flags = 0) : MockDoTMixedTest(kTlsCertExpired, flags)
+  {
+  }
+};
+
+class MockDoTMixedDowngradeTest : public MockDoTMixedDownTest {
+public:
+  MockDoTMixedDowngradeTest()
+    : MockDoTMixedDownTest(ARES_FLAG_DNS_ALLOW_DOWNGRADE)
+  {
+  }
+};
+
+TEST_F(MockDoTMixedTest, PrefersDoT)
+{
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_SUCCESS, "1.2.3.4");
+  Lookup(ARES_SUCCESS, "1.2.3.4");
+}
+
+/* Failures of the DoT server don't make the plaintext one more attractive */
+TEST_F(MockDoTMixedTest, FailuresKeepDoT)
+{
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  /* An answer from the DoT server is reported as it is */
+  Reply(&server_, "www.example.com", SERVFAIL);
+  Lookup(ARES_ESERVFAIL);
+  Reply(&server_, "www.example.com", NOERROR, 4);
+  Lookup(ARES_SUCCESS, "1.2.3.4");
+}
+
+/* A random server is only picked among the DoT servers */
+TEST_F(MockDoTMixedTest, Rotate)
+{
+  channel_->rotate = ARES_TRUE;
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  for (int i = 0; i < 20; i++) {
+    Lookup(ARES_SUCCESS, "1.2.3.4");
+  }
+}
+
+/* A probe has the question of the query, so it must not reach a plaintext
+ * server that failed before the DoT servers were configured */
+TEST_F(MockDoTMixedTest, NoPlaintextProbe)
+{
+  channel_->server_retry_chance = 1;
+  channel_->server_retry_delay  = 0;
+
+  SetServers(PlainCsv());
+  Reply(plain_, "www.example.com", SERVFAIL);
+  Lookup(ARES_ESERVFAIL);
+
+  /* The first query makes one DoT server fail, which is then not probed
+   * because of the long delay */
+  channel_->server_retry_delay = 60 * 1000;
+  NiceMockServer *second       = AddDoTServer();
+  Reply(&server_, "www.example.com", SERVFAIL);
+  Reply(second, "www.example.com", NOERROR, 6);
+
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A)).Times(1);
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+}
+
+/* A failed DoT server is still probed, though the plaintext server behind it
+ * has no failures */
+TEST_F(MockDoTMixedTest, ProbesDoT)
+{
+  channel_->server_retry_chance = 1;
+  channel_->server_retry_delay  = 0;
+
+  NiceMockServer *second = AddDoTServer();
+  Reply(&server_, "www.example.com", SERVFAIL);
+  Reply(second, "www.example.com", NOERROR, 6);
+
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A)).Times(2);
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+}
+
+/* A query that the DoT server never answers times out */
+TEST_F(MockDoTMixedTest, NoAnswer)
+{
+  HostResult result;
+
+  channel_->timeout = 200;
+  Reply(plain_, "silent.example.com", NOERROR, 5);
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Query(&result, "silent.example.com");
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+}
+
+/* The query ends with the status of the failed DoT connection */
+TEST_F(MockDoTMixedDownTest, NoDowngrade)
+{
+  int failures = 0;
+  ares_set_server_state_callback(
+    channel_,
+    [](const char *, ares_bool_t success, int, void *data) {
+      EXPECT_FALSE(success);
+      (*static_cast<int *>(data))++;
+    },
+    &failures);
+  EXPECT_CALL(server_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_ECONNREFUSED);
+  /* Two tries for the one DoT server, none for the plaintext one */
+  EXPECT_EQ(2, failures);
+  Lookup(ARES_ECONNREFUSED);
+}
+
+/* Opportunistic mode accepts the expired certificate, so the query would be
+ * answered if it could move on from the strict server */
+TEST_F(MockDoTMixedDownTest, StrictToOpportunistic)
+{
+  for (const char *params : { "", "?verify=opportunistic" }) {
+    NiceMockServer *opportunistic = AddDoTServer(params);
+    Reply(opportunistic, "www.example.com", NOERROR, 6);
+    EXPECT_CALL(*opportunistic, OnRequest(_, _)).Times(0);
+    EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+    Lookup(ARES_ECONNREFUSED);
+    Lookup(ARES_ECONNREFUSED);
+  }
+}
+
+/* The plaintext server is used once it is the only one configured */
+TEST_F(MockDoTMixedDownTest, PlaintextOnly)
+{
+  Lookup(ARES_ECONNREFUSED);
+  SetServers(PlainCsv());
+  Lookup(ARES_SUCCESS, "1.2.3.5");
+}
+
+TEST_F(MockDoTMixedDowngradeTest, DowngradeAllowed)
+{
+  EXPECT_CALL(server_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_SUCCESS, "1.2.3.5");
+  Lookup(ARES_SUCCESS, "1.2.3.5");
+}
+
+/* The opportunistic server is the next best one */
+TEST_F(MockDoTMixedDowngradeTest, DowngradeToOpportunistic)
+{
+  NiceMockServer *opportunistic = AddDoTServer("?verify=opportunistic");
+  Reply(opportunistic, "www.example.com", NOERROR, 6);
+  EXPECT_CALL(server_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+}
+
+/* Allowing a downgrade doesn't change which server is preferred */
+class MockDoTMixedAllowedTest : public MockDoTMixedTest {
+public:
+  MockDoTMixedAllowedTest()
+    : MockDoTMixedTest(kTlsCertValid, ARES_FLAG_DNS_ALLOW_DOWNGRADE)
+  {
+  }
+};
+
+TEST_F(MockDoTMixedAllowedTest, PrefersDoT)
+{
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  channel_->rotate = ARES_TRUE;
+  for (int i = 0; i < 20; i++) {
+    Lookup(ARES_SUCCESS, "1.2.3.4");
+  }
+}
 
 /* Verification modes against certificates that chain to the test CA */
 struct DoTVerifyCase {

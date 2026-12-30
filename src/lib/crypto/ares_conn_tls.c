@@ -45,6 +45,19 @@ const char *ares_tls_auth_name(const ares_tls_config_t *cfg)
   return cfg->hostname[0] != 0 ? cfg->hostname : NULL;
 }
 
+ares_tls_tier_t ares_tls_tier(const ares_tls_config_t *cfg)
+{
+  if (!cfg->use_tls) {
+    return ARES_TLS_TIER_PLAINTEXT;
+  }
+  if (ares_tls_verify_resolve_default(cfg->verify,
+                                      ares_tls_auth_name(cfg) != NULL) ==
+      ARES_TLS_VERIFY_STRICT) {
+    return ARES_TLS_TIER_AUTHENTICATED;
+  }
+  return ARES_TLS_TIER_UNAUTHENTICATED;
+}
+
 ares_bool_t ares_tls_config_match(const ares_tls_config_t *a,
                                   const ares_tls_config_t *b)
 {

@@ -133,6 +133,14 @@ implemented and will result in an error if used.  The \fIdomain\fP parameter
 for domain-specific servers is likewise not yet implemented; it is currently
 parsed but silently ignored rather than erroring.
 
+Queries are only sent to the servers with the best protection in the list,
+whatever their order is: \fIdns+tls://\fP servers with verification
+(\fIstrict\fP, or \fIdefault\fP with a \fIhostname\fP), otherwise
+\fIdns+tls://\fP servers without it, otherwise \fIdns://\fP servers.  If none
+of them answers, the query fails like it does without the other servers in the
+list.  Set \fIARES_FLAG_DNS_ALLOW_DOWNGRADE\fP (see \fIares_init_options(3)\fP)
+to use the other servers while the better ones are failing.
+
 On some systems, once many channels using DNS over TLS exist at the same
 time, the DNS over TLS queries of further channels can end with
 \fIARES_ENOMEM\fP (see the DNS over TLS limitations in FEATURES.md).
