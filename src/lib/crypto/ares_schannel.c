@@ -342,6 +342,8 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
   static WCHAR    alg_dh[]   = BCRYPT_DH_ALGORITHM;
   static WCHAR    alg_aes[]  = BCRYPT_AES_ALGORITHM;
   static WCHAR    mode_cbc[] = BCRYPT_CHAIN_MODE_CBC;
+  /* AcquireCredentialsHandleA() takes a non-const package name */
+  static SEC_CHAR package[] = UNISP_NAME_A;
   SCH_CREDENTIALS creds;
   TLS_PARAMETERS  tls_params;
   CRYPTO_SETTINGS disabled[3];
@@ -375,9 +377,8 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
   creds.cTlsParameters           = 1;
   creds.pTlsParameters           = &tls_params;
 
-  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
-                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
-                                   NULL, &ctx->cred, &expiry);
+  return AcquireCredentialsHandleA(NULL, package, SECPKG_CRED_OUTBOUND, NULL,
+                                   &creds, NULL, NULL, &ctx->cred, &expiry);
 }
 #  endif
 
@@ -388,6 +389,8 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
 static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
 {
   static ALG_ID algs[] = { CALG_ECDH_EPHEM };
+  /* AcquireCredentialsHandleA() takes a non-const package name */
+  static SEC_CHAR package[] = UNISP_NAME_A;
   SCHANNEL_CRED creds;
   TimeStamp     expiry;
 
@@ -398,9 +401,8 @@ static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
   creds.cSupportedAlgs        = sizeof(algs) / sizeof(*algs);
   creds.palgSupportedAlgs     = algs;
 
-  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
-                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
-                                   NULL, &ctx->cred, &expiry);
+  return AcquireCredentialsHandleA(NULL, package, SECPKG_CRED_OUTBOUND, NULL,
+                                   &creds, NULL, NULL, &ctx->cred, &expiry);
 }
 
 static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
@@ -564,14 +566,16 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
   CERT_CHAIN_POLICY_PARA           polpara;
   CERT_CHAIN_POLICY_STATUS         polstatus;
   SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslpara;
-  LPCSTR                           usage = szOID_PKIX_KP_SERVER_AUTH;
+  /* rgpszUsageIdentifier is an array of non-const strings */
+  static CHAR                      server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+  LPSTR                            usage         = server_auth;
   ares_bool_t                      ok    = ARES_FALSE;
 
   memset(&chainpara, 0, sizeof(chainpara));
   chainpara.cbSize                                    = sizeof(chainpara);
   chainpara.RequestedUsage.dwType                     = USAGE_MATCH_TYPE_AND;
   chainpara.RequestedUsage.Usage.cUsageIdentifier     = 1;
-  chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)&usage;
+  chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
 
   /* Verification never does network I/O: CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
    * keeps chain building from fetching missing intermediates (AIA) or roots
