@@ -35,11 +35,18 @@ static int ares_parse_txt_reply_int(const unsigned char *abuf, size_t alen,
   struct ares_txt_ext *txt_last = NULL;
   struct ares_txt_ext *txt_curr;
   ares_dns_record_t   *dnsrec = NULL;
+  ares_dns_class_t     qclass;
+  ares_bool_t          have_qclass = ARES_FALSE;
   size_t               i;
 
   status = ares_dns_parse(abuf, alen, 0, &dnsrec);
   if (status != ARES_SUCCESS) {
     goto done;
+  }
+
+  if (ares_dns_record_query_get(dnsrec, 0, NULL, NULL, &qclass) ==
+      ARES_SUCCESS) {
+    have_qclass = ARES_TRUE;
   }
 
   if (ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER) == 0) {
@@ -52,6 +59,7 @@ static int ares_parse_txt_reply_int(const unsigned char *abuf, size_t alen,
       ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
     size_t j;
     size_t cnt;
+    ares_dns_class_t rrclass;
 
 
     if (rr == NULL) {
@@ -60,10 +68,18 @@ static int ares_parse_txt_reply_int(const unsigned char *abuf, size_t alen,
       goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
-    /* XXX: Why Chaos? */
-    if ((ares_dns_rr_get_class(rr) != ARES_CLASS_IN &&
-         ares_dns_rr_get_class(rr) != ARES_CLASS_CHAOS) ||
-        ares_dns_rr_get_type(rr) != ARES_REC_TYPE_TXT) {
+    /* RFC 1034 4.3.1: an RR answers only a question of the same class.  CHAOS
+     * TXT remains supported, but only when the question was itself CHAOS
+     * (issue #300); a CHAOS answer to an IN question is not an answer. */
+    rrclass = ares_dns_rr_get_class(rr);
+    if (have_qclass && rrclass != qclass) {
+      continue;
+    }
+    if (!have_qclass && rrclass != ARES_CLASS_IN &&
+        rrclass != ARES_CLASS_CHAOS) {
+      continue;
+    }
+    if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_TXT) {
       continue;
     }
 

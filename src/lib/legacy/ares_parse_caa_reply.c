@@ -36,6 +36,8 @@ int ares_parse_caa_reply(const unsigned char *abuf, int alen_int,
   struct ares_caa_reply *caa_last = NULL;
   struct ares_caa_reply *caa_curr;
   ares_dns_record_t     *dnsrec = NULL;
+  ares_dns_class_t       qclass;
+  ares_bool_t            have_qclass = ARES_FALSE;
   size_t                 i;
 
   *caa_out = NULL;
@@ -51,6 +53,11 @@ int ares_parse_caa_reply(const unsigned char *abuf, int alen_int,
     goto done;
   }
 
+  if (ares_dns_record_query_get(dnsrec, 0, NULL, NULL, &qclass) ==
+      ARES_SUCCESS) {
+    have_qclass = ARES_TRUE;
+  }
+
   if (ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER) == 0) {
     status = ARES_ENODATA;
     goto done;
@@ -59,6 +66,7 @@ int ares_parse_caa_reply(const unsigned char *abuf, int alen_int,
   for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER); i++) {
     const unsigned char *ptr;
     size_t               ptr_len;
+    ares_dns_class_t     rrclass;
     const ares_dns_rr_t *rr =
       ares_dns_record_rr_get(dnsrec, ARES_SECTION_ANSWER, i);
 
@@ -68,9 +76,14 @@ int ares_parse_caa_reply(const unsigned char *abuf, int alen_int,
       goto done;              /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
-    /* XXX: Why do we allow Chaos class? */
-    if (ares_dns_rr_get_class(rr) != ARES_CLASS_IN &&
-        ares_dns_rr_get_class(rr) != ARES_CLASS_CHAOS) {
+    /* RFC 1034 4.3.1: an RR answers only a question of the same class.  CHAOS
+     * CAA remains supported, but only when the question was itself CHAOS. */
+    rrclass = ares_dns_rr_get_class(rr);
+    if (have_qclass && rrclass != qclass) {
+      continue;
+    }
+    if (!have_qclass && rrclass != ARES_CLASS_IN &&
+        rrclass != ARES_CLASS_CHAOS) {
       continue;
     }
 

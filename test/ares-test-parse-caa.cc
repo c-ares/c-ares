@@ -212,5 +212,144 @@ TEST_F(LibraryTest, ParseCaaReplyNoData) {
   EXPECT_EQ(nullptr, caa);
 }
 
+// RFC 1034 4.3.1: a CAA RR answers only a question of the same class.  A CHAOS
+// answer to an IN question must not be returned, since CAA carries issuance
+// policy for the IN-class name.
+TEST_F(LibraryTest, ParseCaaReplyIgnoringOtherClass)
+{
+  std::vector<byte> data = {
+    0x27,
+    0x86,  // qid
+    0x84,
+    0x00,  // response + AA
+    0x00,
+    0x01,  // num questions
+    0x00,
+    0x01,  // num answer RRs
+    0x00,
+    0x00,  // num authority RRs
+    0x00,
+    0x00,  // num additional RRs
+    // Question
+    0x02,
+    'c',
+    'a',
+    0x04,
+    't',
+    'e',
+    's',
+    't',
+    0x00,
+    0x01,
+    0x01,  // type CAA
+    0x00,
+    0x01,  // class IN
+    // Answer 1, in the CHAOS class
+    0xC0,
+    0x0C,  // compressed name
+    0x01,
+    0x01,  // type CAA
+    0x00,
+    0x03,  // class CHAOS
+    0x00,
+    0x00,
+    0x00,
+    0x3C,  // TTL
+    0x00,
+    0x0E,  // rdata length
+    0x00,
+    0x05,
+    'i',
+    's',
+    's',
+    'u',
+    'e',
+    'c',
+    'a',
+    '.',
+    't',
+    'e',
+    's',
+    't',
+  };
+
+  struct ares_caa_reply *caa = nullptr;
+  EXPECT_EQ(ARES_ENODATA,
+            ares_parse_caa_reply(data.data(), (int)data.size(), &caa));
+  EXPECT_EQ(nullptr, caa);
+}
+
+// The same answer is returned when the question was asked in the CHAOS class.
+TEST_F(LibraryTest, ParseCaaReplyChaosQuestion)
+{
+  std::vector<byte> data = {
+    0x27,
+    0x86,  // qid
+    0x84,
+    0x00,  // response + AA
+    0x00,
+    0x01,  // num questions
+    0x00,
+    0x01,  // num answer RRs
+    0x00,
+    0x00,  // num authority RRs
+    0x00,
+    0x00,  // num additional RRs
+    // Question
+    0x02,
+    'c',
+    'a',
+    0x04,
+    't',
+    'e',
+    's',
+    't',
+    0x00,
+    0x01,
+    0x01,  // type CAA
+    0x00,
+    0x03,  // class CHAOS
+    // Answer 1, matching the question class
+    0xC0,
+    0x0C,  // compressed name
+    0x01,
+    0x01,  // type CAA
+    0x00,
+    0x03,  // class CHAOS
+    0x00,
+    0x00,
+    0x00,
+    0x3C,  // TTL
+    0x00,
+    0x0E,  // rdata length
+    0x00,
+    0x05,
+    'i',
+    's',
+    's',
+    'u',
+    'e',
+    'c',
+    'a',
+    '.',
+    't',
+    'e',
+    's',
+    't',
+  };
+
+  struct ares_caa_reply *caa = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_parse_caa_reply(data.data(), (int)data.size(), &caa));
+  ASSERT_NE(nullptr, caa);
+  EXPECT_EQ(0, caa->critical);
+  EXPECT_EQ(std::string("issue"),
+            std::string((char *)caa->property, caa->plength));
+  EXPECT_EQ(std::string("ca.test"),
+            std::string((char *)caa->value, caa->length));
+  EXPECT_EQ(nullptr, caa->next);
+  ares_free_data(caa);
+}
+
 }  // namespace test
 }  // namespace ares

@@ -340,5 +340,128 @@ TEST_F(LibraryTest, ParseTxtReplyNoData) {
   EXPECT_EQ(nullptr, txt);
 }
 
+// RFC 1034 4.3.1: an RR answers only a question of the same class.  A CHAOS
+// TXT answer to an IN question is not an answer to it, and must not be
+// returned as one.
+TEST_F(LibraryTest, ParseTxtReplyIgnoringOtherClass)
+{
+  std::vector<byte> data = {
+    0x12,
+    0x34,  // qid
+    0x84,
+    0x00,  // response + AA
+    0x00,
+    0x01,  // num questions
+    0x00,
+    0x01,  // num answer RRs
+    0x00,
+    0x00,  // num authority RRs
+    0x00,
+    0x00,  // num additional RRs
+    // Question
+    0x07,
+    'e',
+    'x',
+    'a',
+    'm',
+    'p',
+    'l',
+    'e',
+    0x03,
+    'c',
+    'o',
+    'm',
+    0x00,
+    0x00,
+    0x10,  // type TXT
+    0x00,
+    0x01,  // class IN
+    // Answer 1, in the CHAOS class
+    0xC0,
+    0x0C,  // compressed name
+    0x00,
+    0x10,  // type TXT
+    0x00,
+    0x03,  // class CHAOS
+    0x00,
+    0x00,
+    0x00,
+    0x3C,  // TTL
+    0x00,
+    0x03,  // rdata length
+    0x02,
+    'h',
+    'i',  // "\2hi"
+  };
+
+  struct ares_txt_reply *txt = nullptr;
+  EXPECT_EQ(ARES_ENODATA,
+            ares_parse_txt_reply(data.data(), (int)data.size(), &txt));
+  EXPECT_EQ(nullptr, txt);
+}
+
+// The CHAOS TXT support added for "version.bind" (issue #300) must keep
+// working when the question was itself asked in the CHAOS class.
+TEST_F(LibraryTest, ParseTxtReplyChaosQuestion)
+{
+  std::vector<byte> data = {
+    0x12,
+    0x34,  // qid
+    0x84,
+    0x00,  // response + AA
+    0x00,
+    0x01,  // num questions
+    0x00,
+    0x01,  // num answer RRs
+    0x00,
+    0x00,  // num authority RRs
+    0x00,
+    0x00,  // num additional RRs
+    // Question
+    0x07,
+    'e',
+    'x',
+    'a',
+    'm',
+    'p',
+    'l',
+    'e',
+    0x03,
+    'c',
+    'o',
+    'm',
+    0x00,
+    0x00,
+    0x10,  // type TXT
+    0x00,
+    0x03,  // class CHAOS
+    // Answer 1, matching the question class
+    0xC0,
+    0x0C,  // compressed name
+    0x00,
+    0x10,  // type TXT
+    0x00,
+    0x03,  // class CHAOS
+    0x00,
+    0x00,
+    0x00,
+    0x3C,  // TTL
+    0x00,
+    0x03,  // rdata length
+    0x02,
+    'h',
+    'i',  // "\2hi"
+  };
+
+  struct ares_txt_reply *txt = nullptr;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_parse_txt_reply(data.data(), (int)data.size(), &txt));
+  ASSERT_NE(nullptr, txt);
+  EXPECT_EQ(std::vector<byte>({ 'h', 'i' }),
+            std::vector<byte>(txt->txt, txt->txt + txt->length));
+  EXPECT_EQ(nullptr, txt->next);
+  ares_free_data(txt);
+}
+
 }  // namespace test
 }  // namespace ares
