@@ -252,6 +252,7 @@ std::vector<int> families = both_families;
 std::vector<std::pair<int, bool>> families_modes = both_families_both_modes;
 
 unsigned long long LibraryTest::fails_ = 0;
+unsigned long long                LibraryTest::alloc_calls_ = 0;
 std::map<size_t, int> LibraryTest::size_fails_;
 std::mutex            LibraryTest::lock_;
 bool LibraryTest::failsend_ = false;
@@ -400,10 +401,19 @@ void LibraryTest::ClearFails() {
   lock_.unlock();
 }
 
+// static
+unsigned long long LibraryTest::AllocCalls()
+{
+  lock_.lock();
+  unsigned long long calls = alloc_calls_;
+  lock_.unlock();
+  return calls;
+}
 
 // static
 bool LibraryTest::ShouldAllocFail(size_t size) {
   lock_.lock();
+  alloc_calls_++;
   bool fail = (fails_ & 0x01);
   fails_ >>= 1;
   if (size_fails_[size] > 0) {

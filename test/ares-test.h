@@ -153,6 +153,8 @@ public:
   static bool AllocSizeFailPending(size_t size);
   // Remove any pending alloc failures.
   static void  ClearFails();
+  // Number of malloc and realloc requests from the library so far.
+  static unsigned long long AllocCalls();
 
   static void *amalloc(size_t size);
   static void *arealloc(void *ptr, size_t size);
@@ -166,6 +168,7 @@ public:
 private:
   static bool                  ShouldAllocFail(size_t size);
   static unsigned long long    fails_;
+  static unsigned long long    alloc_calls_;
   static std::map<size_t, int> size_fails_;
   static std::mutex            lock_;
   static bool                  failsend_;

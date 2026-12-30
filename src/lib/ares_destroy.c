@@ -132,6 +132,9 @@ void ares_destroy(ares_channel_t *channel)
   channel->sock_state_queue = NULL;
   ares_array_destroy(channel->server_state_queue);
   channel->server_state_queue = NULL;
+  /* Kept allocated across deliveries by design, so always freed here. */
+  ares_array_destroy(channel->query_end_queue);
+  channel->query_end_queue = NULL;
 
 #ifndef NDEBUG
   assert(channel->pending_servers == NULL);

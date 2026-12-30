@@ -10280,5 +10280,126 @@ TEST_F(LibraryTest, SubnetMatch)
 }
 #endif /* !CARES_SYMBOL_HIDING */
 
+#ifndef CARES_SYMBOL_HIDING
+struct SendEndResult {
+  int           calls  = 0;
+  ares_status_t status = ARES_SUCCESS;
+};
+
+static void SendEndCallback(void *arg, ares_status_t status, size_t timeouts,
+                            const ares_dns_record_t *dnsrec)
+{
+  SendEndResult *result = (SendEndResult *)arg;
+  (void)timeouts;
+  (void)dnsrec;
+  result->calls++;
+  result->status = status;
+}
+
+/* A channel with one server, the query cache off and the given flags */
+static ares_channel_t *SendEndChannel(int flags, const char *servers)
+{
+  ares_channel_t     *channel = NULL;
+  struct ares_options opts;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.flags          = ARES_FLAG_NOSEARCH | flags;
+  opts.qcache_max_ttl = 0;
+  if (ares_init_options(&channel, &opts,
+                        ARES_OPT_FLAGS | ARES_OPT_QUERY_CACHE) !=
+      ARES_SUCCESS) {
+    return NULL;
+  }
+  if (ares_set_servers_csv(channel, servers) != ARES_SUCCESS) {
+    ares_destroy(channel);
+    return NULL;
+  }
+  return channel;
+}
+
+/* A request ares_send_nolock() ends itself is reported to its callback from
+ * the outermost deferred-callback region, not from inside the call, where the
+ * caller may still be using its own lookup state. */
+TEST_F(LibraryTest, SendNolockDefersNoServerCallback)
+{
+  ares_channel_t    *channel = SendEndChannel(0, "");
+  ares_dns_record_t *dnsrec  = NULL;
+  SendEndResult      result;
+  unsigned short     qid = 0;
+
+  ASSERT_NE(nullptr, channel);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create_query(&dnsrec, "example.com", ARES_CLASS_IN,
+                                         ARES_REC_TYPE_A, 0, ARES_FLAG_RD, 0));
+
+  ares_channel_lock_notify(channel);
+  EXPECT_EQ(ARES_ENOSERVER,
+            ares_send_nolock(channel, NULL, (ares_send_flags_t)0, dnsrec,
+                             SendEndCallback, &result, &qid));
+  EXPECT_EQ(0, result.calls);
+  ares_channel_unlock_notify(channel);
+
+  EXPECT_EQ(1, result.calls);
+  EXPECT_EQ(ARES_ENOSERVER, result.status);
+  EXPECT_EQ(0, qid);
+
+  ares_dns_record_destroy(dnsrec);
+  ares_destroy(channel);
+}
+
+/* Same for a failure applying DNS 0x20 to the query name, which today only
+ * running out of memory causes.  With the query cache off, ares_send_nolock()
+ * allocates the query, then duplicates the request, then rewrites the name:
+ * count the allocations a duplicate takes and fail the one after them. */
+TEST_F(LibraryTest, SendNolockDefersDNS0x20Failure)
+{
+  ares_channel_t    *channel = SendEndChannel(ARES_FLAG_DNS0x20, "127.0.0.1:1");
+  ares_dns_record_t *dnsrec  = NULL;
+  ares_dns_record_t *copy    = NULL;
+  SendEndResult      result;
+  unsigned long long start;
+  int                nth;
+
+  ASSERT_NE(nullptr, channel);
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
+                            &dnsrec, "www.example.com", ARES_CLASS_IN,
+                            ARES_REC_TYPE_A, 0, ARES_FLAG_RD, 0));
+
+  start = AllocCalls();
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_duplicate_ex(&copy, dnsrec));
+  nth = 1 + (int)(AllocCalls() - start) + 1;
+  ares_dns_record_destroy(copy);
+
+  ares_channel_lock_notify(channel);
+  SetAllocFail(nth);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_send_nolock(channel, NULL, (ares_send_flags_t)0, dnsrec,
+                             SendEndCallback, &result, NULL));
+  ClearFails();
+  EXPECT_EQ(0, result.calls);
+  ares_channel_unlock_notify(channel);
+
+  EXPECT_EQ(1, result.calls);
+  EXPECT_EQ(ARES_ENOMEM, result.status);
+  /* It was never sent: nothing is left for the channel to end */
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(channel));
+
+  /* Without the failure the same request is sent, so the failure above was
+   * the rewrite rather than an earlier step */
+  ares_channel_lock_notify(channel);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_nolock(channel, NULL, (ares_send_flags_t)0, dnsrec,
+                             SendEndCallback, &result, NULL));
+  ares_channel_unlock_notify(channel);
+  EXPECT_EQ(1, result.calls);
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(channel));
+
+  ares_dns_record_destroy(dnsrec);
+  ares_destroy(channel);
+  EXPECT_EQ(2, result.calls);
+  EXPECT_EQ(ARES_EDESTRUCTION, result.status);
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
 }  // namespace test
 }  // namespace ares

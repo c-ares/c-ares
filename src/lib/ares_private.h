@@ -365,6 +365,14 @@ struct ares_channeldata {
    *  library is no longer holding pointers a reentrant callback could free.
    *  See ares_deferred_cb_leave(). */
   ares_array_t                       *server_state_queue;
+  /*! Query callbacks for requests ares_send_nolock() ended before they became
+   *  a query the channel tracks: a refusal, a failure while preparing the
+   *  query, or an answer from the query cache.  Delivered by the same
+   *  outermost ares_deferred_cb_leave() as the queues above, so the callback
+   *  never runs while the caller of ares_send_nolock() is still using its own
+   *  lookup state.  Kept allocated once created, so a cache hit does not
+   *  allocate the queue again on every call.  See ares_query_end_dispatch(). */
+  ares_array_t                       *query_end_queue;
 
   /* TRUE if a reinit is pending.  Reinit spawns a thread to read the system
    * configuration and then apply the configuration since configuration
@@ -386,9 +394,10 @@ struct ares_channeldata {
    * sure we don't take action. */
   ares_bool_t                         sys_up;
 
-  /*! Set while ares_send_nolock() is running the refusal notification for a
-   *  channel being destroyed.  Bounds the recursion at one frame when the
-   *  application's callback responds by starting another lookup. */
+  /*! Set while the refusal notification for a request on a channel being
+   *  destroyed is being delivered.  A request started from within that
+   *  callback is then refused silently, so an application that answers every
+   *  refusal with another lookup cannot keep the delivery loop running. */
   ares_bool_t                         in_shutdown_refusal;
 };
 
@@ -799,8 +808,30 @@ typedef enum {
   ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
 } ares_send_flags_t;
 
-/* Similar to ares_send_dnsrec() except does not take a channel lock, allows
- * specifying a particular server to use, and also flags controlling behavior.
+/*! Similar to ares_send_dnsrec() except does not take a channel lock, allows
+ *  specifying a particular server to use, and also flags controlling behavior.
+ *
+ *  Must be called inside a deferred-callback region (see
+ *  ares_deferred_cb_enter()).  When the request ends here rather than being
+ *  handed to ares_send_query() -- it is refused, preparing the query fails,
+ *  or the query cache answers it -- the callback is queued and runs from the
+ *  outermost ares_deferred_cb_leave(), never before this returns.  A query
+ *  that is handed on ends the way every query does, through the requeue
+ *  drain.  Either way the callback runs exactly once, except when
+ *  ares_channel_refuses_silently() is true.
+ *
+ *  \param[in]  channel   Initialized ares channel, lock held.
+ *  \param[in]  server    Server to send to, or NULL to choose one.
+ *  \param[in]  flags     Flags controlling behavior.
+ *  \param[in]  dnsrec    Request to send; duplicated, not retained.
+ *  \param[in]  callback  Callback to deliver the result to.
+ *  \param[in]  arg       Argument for the callback.
+ *  \param[out] qid       Optional.  Set to the query id when the query is
+ *                        sent or answered from the cache, left untouched
+ *                        otherwise.
+ *  \return ARES_SUCCESS when the query was sent or answered from the cache,
+ *          otherwise an error code.  The callback, not this, reports the
+ *          outcome.
  */
 ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_send_flags_t        flags,
@@ -1031,6 +1062,14 @@ void ares_channel_lock_notify(ares_channel_t *channel);
  *  \param[in] channel  Initialized ares channel, must not be NULL.
  */
 void ares_channel_unlock_notify(ares_channel_t *channel);
+
+/*! Deliver every query callback ares_send_nolock() queued for a request it
+ *  ended itself (see ares_channel_t::query_end_queue).  Called only from the
+ *  shared deferred-callback flush.
+ *
+ *  \param[in] channel  Initialized ares channel.
+ */
+void ares_query_end_dispatch(ares_channel_t *channel);
 
 /*! Deliver every server-state notification the channel has queued.  Called
  *  only from the shared deferred-callback flush.

@@ -865,9 +865,9 @@ static ares_bool_t next_dns_lookup(struct host_query *hquery)
       break;
     case AF_UNSPEC:
       hquery->remaining += 2;
-      /* AAAA first, as RFC 8305 section 3 recommends.  It also matters here:
-       * an A answer from the query cache is delivered inline, and
-       * terminate_retries() can only stop an AAAA query that already exists */
+      /* AAAA first, as RFC 8305 section 3 recommends.  An answer from the
+       * query cache is delivered only once this call has unwound, so
+       * terminate_retries() finds the sibling query whichever is cached. */
       ares_query_nolock(hquery->channel, name, ARES_CLASS_IN,
                         ARES_REC_TYPE_AAAA, host_callback, hquery,
                         &hquery->qid_aaaa);
