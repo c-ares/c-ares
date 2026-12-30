@@ -1,40 +1,46 @@
 # Copyright (C) The c-ares project and its contributors
 # SPDX-License-Identifier: MIT
-name: DJGPP
+name: DOS
 # Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
   workflow_call:
 
+# The DJGPP and OpenWatcom builds share one Windows runner, in sequence.
+# DJGPP runs first, in the workspace root with its own cross toolchain (djgpp\)
+# and Watt-32 (watt-32\).  OpenWatcom runs second because setup-watcom changes
+# PATH and INCLUDE for the rest of the job, and builds a separate c-ares
+# checkout in openwatcom\.  Its steps run even when the DJGPP build failed, so
+# that failure does not hide an OpenWatcom one (the job still fails).
 jobs:
   build:
     runs-on: windows-latest
-    name: DJGPP
+    name: DOS (DJGPP, OpenWatcom)
     steps:
-      - name: Install GNU Make
+      - name: "DJGPP: Install GNU Make"
         run: |
           choco install --yes make
-      - name: Checkout c-ares
+      - name: "DJGPP: Checkout c-ares"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Checkout Watt-32
+      - name: "DJGPP: Checkout Watt-32"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gvanem/Watt-32
           path: watt-32
-      - name: Fetch DJGPP
+      - name: "DJGPP: Fetch DJGPP"
         run: |
           Invoke-WebRequest https://github.com/andrewwutw/build-djgpp/releases/download/v3.4/djgpp-mingw-gcc1220-standalone.zip -OutFile djgpp-mingw-gcc1220-standalone.zip
           Expand-Archive -Path djgpp-mingw-gcc1220-standalone.zip -DestinationPath .
-      - name: Set DJGPP_PATH environment variable
+      - name: "DJGPP: Set DJGPP_PATH environment variable"
         run: |
           $PWD=Get-Location
           $DJGPP_PATH="$PWD/djgpp".Replace('\', '/')
           Add-Content -Path $Env:GITHUB_ENV -Value "DJGPP_PATH=$DJGPP_PATH"
-      - name: Set WATT_ROOT Environment variable
+      - name: "DJGPP: Set WATT_ROOT Environment variable"
         run: |
           $PWD=Get-Location
           $WATT_ROOT="$PWD/watt-32".Replace('\', '/')
           Add-Content -Path $Env:GITHUB_ENV -Value "WATT_ROOT=$WATT_ROOT"
-      - name: Build Watt-32
+      - name: "DJGPP: Build Watt-32"
         run: |
           cd watt-32\src
           & .\configur.bat djgpp
@@ -53,12 +59,38 @@ jobs:
           W32_NASM: ..\util\win32\nasm.exe
           W32_NASM_: ../util/win32/nasm.exe
           DJ_ERR: ..\util\win32\dj_err.exe
-      - name: Build c-ares
+      - name: "DJGPP: Build c-ares"
         run: |
           Copy-Item "include\ares_build.h.dist" -Destination "include\ares_build.h"
           make -f Makefile.dj
         env:
           DJ_PREFIX: "${{ env.DJGPP_PATH }}/bin/i586-pc-msdosdjgpp-"
 
-
-
+      # OpenWatcom (also the C89 declaration-order check)
+      - name: "OpenWatcom: setup"
+        id: watcom-setup
+        if: ${{ !cancelled() }}
+        uses: open-watcom/setup-watcom@f0c24a936512429598af01e37fb4a96e8faece74 # v1
+      - name: "OpenWatcom: checkout c-ares"
+        id: watcom-checkout
+        if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: openwatcom
+      - name: "OpenWatcom: configure"
+        id: watcom-configure
+        if: ${{ !cancelled() && steps.watcom-setup.outcome == 'success' && steps.watcom-checkout.outcome == 'success' }}
+        working-directory: openwatcom
+        run: buildconf.bat
+        shell: cmd
+      - name: "OpenWatcom: build c-ares"
+        id: watcom-build
+        if: ${{ !cancelled() && steps.watcom-configure.outcome == 'success' }}
+        working-directory: openwatcom
+        run: |
+          wmake -u -f Makefile.Watcom
+      - name: "OpenWatcom: distclean"
+        if: ${{ !cancelled() && steps.watcom-build.outcome == 'success' }}
+        working-directory: openwatcom
+        run: |
+          wmake -u -f Makefile.Watcom clean
