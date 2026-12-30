@@ -94,9 +94,12 @@ static ares_bool_t ares_evsys_epoll_event_add(ares_event_t *event)
 
   memset(&epev, 0, sizeof(epev));
   epev.data.fd = event->fd;
-  epev.events  = EPOLLRDHUP | EPOLLERR | EPOLLHUP;
+  epev.events  = EPOLLERR | EPOLLHUP;
   if (event->flags & ARES_EVENT_FLAG_READ) {
-    epev.events |= EPOLLIN;
+    /* EPOLLRDHUP is reported as readable, so it is only of use together with
+     * EPOLLIN.  Alone it would end every wait at once when the peer closed its
+     * sending side while DNS over TLS is blocked on a write. */
+    epev.events |= EPOLLIN | EPOLLRDHUP;
   }
   if (event->flags & ARES_EVENT_FLAG_WRITE) {
     epev.events |= EPOLLOUT;
@@ -127,9 +130,10 @@ static void ares_evsys_epoll_event_mod(ares_event_t      *event,
 
   memset(&epev, 0, sizeof(epev));
   epev.data.fd = event->fd;
-  epev.events  = EPOLLRDHUP | EPOLLERR | EPOLLHUP;
+  epev.events  = EPOLLERR | EPOLLHUP;
   if (new_flags & ARES_EVENT_FLAG_READ) {
-    epev.events |= EPOLLIN;
+    /* See ares_evsys_epoll_event_add() */
+    epev.events |= EPOLLIN | EPOLLRDHUP;
   }
   if (new_flags & ARES_EVENT_FLAG_WRITE) {
     epev.events |= EPOLLOUT;
