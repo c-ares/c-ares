@@ -263,7 +263,10 @@ ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
   return ARES_CONN_ERR_SUCCESS;
 }
 
-ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
+/*! Whether the write event is needed.  Decided from the TLS layer's state
+ *  rather than from queued data alone, which would busy-spin a level-triggered
+ *  event loop while TLS waits to read. */
+static ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
 {
   ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
 
@@ -283,9 +286,31 @@ ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
   return ARES_FALSE;
 }
 
+ares_conn_state_flags_t ares_conn_tls_wait_flags(const ares_conn_t *conn)
+{
+  ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
+
+  /* While a read is blocked until the socket is writable (the reply to a
+   * KeyUpdate, or a handshake flight, didn't fit in the send buffer), a read
+   * event is of no use and is dropped by ares_conn_tls_interpret_event().
+   * Waiting for it too would busy-spin a level-triggered loop for as long as
+   * there is unread data in the socket. */
+  if (sf & ARES_TLS_SF_READ_WANTWRITE &&
+      !(sf & (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD))) {
+    return ARES_CONN_STATE_WRITE;
+  }
+
+  if (ares_conn_tls_want_write(conn)) {
+    return ARES_CONN_STATE_READ | ARES_CONN_STATE_WRITE;
+  }
+  return ARES_CONN_STATE_READ;
+}
+
 ares_status_t ares_conn_tls_flush_after_read(ares_conn_t *conn)
 {
   if (ares_buf_len(conn->out_buf) == 0) {
+    /* The read may have changed what the TLS layer waits for */
+    ares_conn_sock_state_cb_update(conn, ares_conn_tls_wait_flags(conn));
     return ARES_SUCCESS;
   }
   return ares_conn_flush(conn);
