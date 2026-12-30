@@ -88,6 +88,10 @@ struct ares_conn {
    *  until the handshake confirms the server accepted them */
   size_t                  tls_earlydata_sent;
 
+  /*! Length of an early data write that returned WOULDBLOCK.  The retry must
+   *  offer exactly this much, see ares_conn_tls_write(). */
+  size_t                  tls_earlydata_blocked;
+
   /*! Outbound buffered data that is not yet sent.  Exists as one contiguous
    *  stream in TCP format (big endian 16bit length prefix followed by DNS
    *  wire-format message).  For TCP this can be sent as-is, UDP this must

@@ -75,6 +75,8 @@ struct ares_tls {
   ares_tls_state_t          state;
   ares_tls_stateflag_t      flags;
   ares_conn_err_t           last_io_error;
+  /* Records without application data in a row, see ares_tlsimp_read() */
+  size_t                    nonapp_records;
   ares_tls_verify_t         verify; /* Resolved verification mode */
 
   SecPkgContext_StreamSizes sizes;
@@ -1088,6 +1090,15 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       SecBuffer      *pextra;
       ares_conn_err_t herr;
 
+      /* Read on past records without application data, as the socket is always
+       * drained, but give up on a server that sends nothing else: nothing on
+       * the channel, including timeouts, is processed until this returns.
+       * Counted across calls, so sending them slowly does not help. */
+      if (tls->nonapp_records > ARES_TLS_MAX_NONAPP_RECORDS) {
+        tls->state = ARES_TLS_STATE_ERROR;
+        return ARES_CONN_ERR_CONNRESET;
+      }
+
       if (tls->enc_in_len == 0) {
         ares_conn_err_t rerr = schan_read_fill(tls);
         if (rerr != ARES_CONN_ERR_SUCCESS) {
@@ -1133,6 +1144,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
         pextra = schan_find_secbuf(&bufs[1], 3, SECBUFFER_EXTRA);
         schan_enc_in_keep_tail(tls,
                                pextra != NULL ? (size_t)pextra->cbBuffer : 0);
+        tls->nonapp_records++;
         herr = schan_post_handshake(tls);
         if (herr != ARES_CONN_ERR_SUCCESS) {
           return herr;
@@ -1162,9 +1174,11 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                              pextra != NULL ? (size_t)pextra->cbBuffer : 0);
 
       if (ares_buf_len(tls->dec_in) > 0) {
+        tls->nonapp_records = 0;
         break; /* have plaintext to return */
       }
       /* Zero-length app record (e.g. a lone ticket already consumed); loop */
+      tls->nonapp_records++;
     }
   }
 

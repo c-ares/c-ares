@@ -47,6 +47,9 @@
  *     [nrr 1]{ [namelen 1][name][type 1][class 1][ttl 4]
  *              [key values, consumed per datatype of each key] }*
  * Where key values are consumed per datatype of each key of the RR type.
+ * Counts and enums are reduced modulo their range: nqueries means
+ * (value % 4) + 1 queries, so 0 is one query; nrr means value % 4 RRs;
+ * type, class and opcode index the valid_* tables below.
  */
 #include <stdio.h>
 #include <stdlib.h>

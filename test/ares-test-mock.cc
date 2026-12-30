@@ -450,18 +450,43 @@ TEST_P(MockUDPChannelTest, DNS0x20BadReply) {
     0x01, 0x02, 0x03, 0x04
   };
 
-  ON_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
-    .WillByDefault(SetReplyData(&server_, reply));
+  /* The UDP reply will be thrown out due to mismatched case for DNS 0x20 in the
+   * response, and the query is sent to the server over TCP, where the case
+   * doesn't matter.  Its technically possible that there is only one request if
+   * somehow the PRNG returns all lowercase domain name so we need to make this
+   * domain fairly long to make sure those odds are very very very low */
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReplyData(&server_, reply));
 
-  /* Reply will be thrown out due to mismatched case for DNS 0x20 in response,
-   * its technically possible this test case may not fail if somehow the
-   * PRNG returns all lowercase domain name so we need to make this domain
-   * fairly long to make sure those odds are very very very low */
+  HostResult result;
+  ares_gethostbyname(channel_, "www.somelongdomainnamebecauseprng.com.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_THAT(ss.str(), testing::HasSubstr("addrs=[1.2.3.4]"));
+}
+
+TEST_P(MockUDPChannelTest, DNS0x20OtherNameReply) {
+  /* A reply for another name is not a reason to use TCP */
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.anotherlongdomainnamebecauseprng.com", T_A))
+    .add_answer(new DNSARR("www.anotherlongdomainnamebecauseprng.com", 100, {1, 2, 3, 4}));
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .Times(3)
+    .WillRepeatedly(SetReplyData(&server_, reply.data()));
+
   HostResult result;
   ares_gethostbyname(channel_, "www.somelongdomainnamebecauseprng.com.", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+  EXPECT_EQ(3, result.timeouts_);
 }
 
 TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {
@@ -3599,6 +3624,26 @@ TEST_P(MockChannelTest, GetHostByAddrIPv6)
   EXPECT_EQ("host.example", result.host_.name_);
 }
 
+TEST_P(MockChannelTest, GetHostByAddrInvalidHostname)
+{
+  const char *name = "1.2.0.192.in-addr.arpa";
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion(name, T_PTR))
+    .add_answer(new DNSPtrRR(name, 60, "bad host"));
+  EXPECT_CALL(server_, OnRequest(name, T_PTR))
+    .WillOnce(SetReply(&server_, &reply));
+
+  byte       addr[4] = { 192, 0, 2, 1 };
+  HostResult result;
+  ares_gethostbyaddr(channel_, addr, sizeof(addr), AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+}
+
 TEST_P(MockChannelTest, GetNameInfoNumericAndService)
 {
   struct sockaddr_in  sa4;
@@ -4813,6 +4858,109 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreDefersPendingWriteFailure
 }
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSingleTryStayOpenTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+class MockTCPStayOpenTwoServersTest
+  : public MockChannelOptsTest,
+    public ::testing::WithParamInterface<int> {
+public:
+  MockTCPStayOpenTwoServersTest()
+    : MockChannelOptsTest(2, GetParam(), true, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS | ARES_OPT_NOROTATE)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(*opts));
+    /* ARES_OPT_FLAGS replaces the defaults, which include EDNS. */
+    opts->flags = ARES_FLAG_STAYOPEN | ARES_FLAG_EDNS;
+    return opts;
+  }
+
+  // Let the library act on what its connections have waiting, without queries
+  // to wait for, until it has no connection left
+  void ProcessIdle()
+  {
+    for (int i = 0; i < 50; i++) {
+      fd_set         readers;
+      fd_set         writers;
+      struct timeval tv;
+      int            nfds;
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      if (nfds == 0) {
+        return;
+      }
+      tv.tv_sec  = 0;
+      tv.tv_usec = 100 * 1000;
+      if (select(nfds, &readers, &writers, nullptr, &tv) > 0) {
+        ares_process(channel_, &readers, &writers);
+      }
+    }
+    ADD_FAILURE() << "the connection is still open";
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+static void CountServerFailures(const char *server_string, ares_bool_t success,
+                                int flags, void *data)
+{
+  (void)server_string;
+  (void)flags;
+  if (!success) {
+    (*static_cast<int *>(data))++;
+  }
+}
+
+// A server closing a TCP connection that has no queries on it is normal
+// connection management, RFC 7766 section 6.2.4, not a failure of the server:
+// the next query must still go to it, not to the next server in the list.
+TEST_P(MockTCPStayOpenTwoServersTest, IdleCloseIsNotAServerFailure)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(servers_[0].get(), &rsp));
+  ON_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(servers_[1].get(), &rsp));
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A)).Times(2);
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A)).Times(0);
+
+  int failures = 0;
+  ares_set_server_state_callback(channel_, CountServerFailures, &failures);
+
+  QueryResult result1;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result1, NULL));
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+
+  servers_[0]->Disconnect();
+  ProcessIdle();
+  EXPECT_EQ(0, failures);
+
+  QueryResult result2;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result2, NULL));
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, failures);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPStayOpenTwoServersTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);
 

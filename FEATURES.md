@@ -201,6 +201,27 @@ parameter selects the verification mode:
 Secure connections are established over TLS 1.2 or later, and session
 resumption is used to avoid a full handshake on reconnect.
 
+### No silent downgrade
+
+The servers of a channel are divided into three tiers:
+
+1. `dns+tls://` with verification (`strict`, or `default` with a `hostname`)
+2. `dns+tls://` without verification (`opportunistic`, or `default` without a
+   `hostname`)
+3. plaintext (`dns://`)
+
+Queries are only sent to the servers of the best tier in the list, whatever
+their order is.  Otherwise an attacker who blocks port 853 could make a query
+move on to a connection that they can intercept
+([RFC8310 section 5.1](https://datatracker.ietf.org/doc/html/rfc8310#section-5.1)).
+When none of these servers answers, a query fails with the status of the last
+attempt, such as `ARES_ECONNREFUSED` or `ARES_ETIMEOUT`.
+
+Applications that prefer an answer over privacy can set
+`ARES_FLAG_DNS_ALLOW_DOWNGRADE`.  Queries are then sent to a server of a lower
+tier while every server of the better ones is failing.  Failed servers are tried
+again as described in [Failed Server Isolation](#failed-server-isolation).
+
 ### Crypto backends
 
 The TLS implementation is provided by a pluggable crypto backend selected at
@@ -212,11 +233,14 @@ backend on Windows (so DoT works with no external dependency) and
 Certificates are verified against the system trust anchors: the system
 certificate store on Windows and macOS.  Elsewhere the OpenSSL backend first
 uses OpenSSL's own defaults (honoring the `SSL_CERT_FILE` and `SSL_CERT_DIR`
-environment variables), then the first well-known CA bundle file that holds
-certificates (e.g. `/etc/ssl/certs/ca-certificates.crt`,
-`/etc/pki/tls/certs/ca-bundle.crt`), and only if there is none, the files of a
-certificate directory (`/etc/ssl/certs`, or the Android system CA
-directories).
+environment variables, unless the channel has `ARES_FLAG_NOENV`), then the
+first well-known CA bundle file that holds certificates (e.g.
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`), and
+only if there is none, the files of a certificate directory (`/etc/ssl/certs`,
+or the Android system CA directories).  If the environment is honored and
+`SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only OpenSSL's own defaults are used
+and the well-known locations are not searched.  OpenSSL keeps its built-in
+default for the one that is not set, so set both to replace the system's CAs.
 
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
@@ -229,7 +253,8 @@ enumerate them.  Only certificates found through OpenSSL's defaults (for
 example a bundle the application ships and points `SSL_CERT_FILE` at) are
 trusted, and c-ares has no API yet for supplying CA certificates, so without
 such a bundle `strict` verification always fails and only `opportunistic`
-DoT works there.
+DoT works there.  A channel with `ARES_FLAG_NOENV` ignores `SSL_CERT_FILE`, so
+there `strict` verification always fails.
 
 TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
 query without an extra round trip, is available **only with the OpenSSL
@@ -254,11 +279,6 @@ with everything queued behind it.
 - **No EDNS(0) padding yet** (RFC 7830 / RFC 8467).  The connection is
   encrypted, but query and response *sizes* remain observable to a passive
   on-path observer, which can leak information about the names being resolved.
-- **Strict Privacy requires an all-DoT server list.**  If a channel mixes
-  plaintext (`dns://`) and `dns+tls://?verify=strict` servers, a strict query
-  can currently fail over to a plaintext server.  For Strict Privacy
-  (RFC 8310), configure only `dns+tls://` servers.  A no-silent-downgrade
-  server tier is planned.
 - **`verify=opportunistic` cannot be combined with a `hostname`.**  The
   combination is rejected at configuration time (`ARES_EBADSTR`): an
   authentication name that is never checked provides no security, so the intent

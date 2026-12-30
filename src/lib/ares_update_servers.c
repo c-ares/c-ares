@@ -325,6 +325,12 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ARES_UNSAFE_BUFFERS(ll_scope++);
+    /* Refuse a name that does not fit, as parse_nameserver() does.  A shortened
+     * copy could name some other interface. */
+    if (ares_strlen(ll_scope) >= sizeof(sconfig->ll_iface)) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
     ares_strcpy(sconfig->ll_iface, ll_scope, sizeof(sconfig->ll_iface));
   }
 
@@ -1262,7 +1268,9 @@ static ares_bool_t ares_server_use_uri(const ares_server_t *server)
 static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
                                               ares_buf_t          *buf)
 {
-  ares_uri_t   *uri = NULL;
+  ares_uri_t   *uri      = NULL;
+  ares_buf_t   *host_buf = NULL;
+  char         *host     = NULL;
   ares_status_t status;
   char          addr[INET6_ADDRSTRLEN];
 
@@ -1279,10 +1287,34 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
   ares_inet_ntop(server->addr.family, &server->addr.addr, addr, sizeof(addr));
 
   if (ares_strlen(server->ll_iface)) {
-    char addr_iface[256];
+    /* IPv6 link-local address with a zone: addr%iface (RFC 6874 section 2),
+     * ares_uri_set_host() parses off and validates the zone. */
+    host_buf = ares_buf_create();
+    if (host_buf == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
 
-    snprintf(addr_iface, sizeof(addr_iface), "%s%%%s", addr, server->ll_iface);
-    status = ares_uri_set_host(uri, addr_iface);
+    status = ares_buf_append_str(host_buf, addr);
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_append_byte(host_buf, '%');
+    }
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_append_str(host_buf, server->ll_iface);
+    }
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    host = ares_buf_finish_str(host_buf, NULL);
+    if (host == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    /* ares_buf_finish_str() freed host_buf, host now owns its data */
+    host_buf = NULL;
+
+    status = ares_uri_set_host(uri, host);
   } else {
     status = ares_uri_set_host(uri, addr);
   }
@@ -1331,6 +1363,8 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
   }
 
 done:
+  ares_buf_destroy(host_buf);
+  ares_free(host);
   ares_uri_destroy(uri);
   return status;
 }

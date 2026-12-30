@@ -67,6 +67,8 @@ struct ares_tls {
   ares_cryptoimp_ctx_t *ctx;
   SSL                  *ssl;
   ares_conn_err_t       last_io_error;
+  /* Records without application data in a row, see ares_tlsimp_read() */
+  size_t                nonapp_records;
   ares_tls_state_t      state;
   ares_tls_stateflag_t  flags;
 };
@@ -254,7 +256,8 @@ static ares_bool_t ares_ossl_store_add_der(X509_STORE          *store,
 #  endif
 
 #  if defined(ARES_OSSL_APPLE_ANCHORS)
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
+                                            ares_bool_t ignore_env)
 {
   CFArrayRef  anchors;
   OSStatus    ret;
@@ -262,6 +265,8 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   CFIndex     num;
   size_t      count = 0;
   X509_STORE *store;
+
+  (void)ignore_env; /* The system store does not depend on it */
 
   ret = SecTrustCopyAnchorCertificates(&anchors);
   if (ret != errSecSuccess) {
@@ -303,12 +308,15 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 
 #  elif defined(_WIN32)
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
+                                            ares_bool_t ignore_env)
 {
   HCERTSTORE     hStore;
   PCCERT_CONTEXT pContext = NULL;
   X509_STORE    *store;
   size_t         count = 0;
+
+  (void)ignore_env; /* The system store does not depend on it */
 
   hStore = CertOpenSystemStoreA(0, "ROOT");
   if (hStore == NULL) {
@@ -357,7 +365,8 @@ static size_t ares_ossl_store_count(X509_STORE *store)
   return cnt > 0 ? (size_t)cnt : 0;
 }
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
+                                            ares_bool_t ignore_env)
 {
   /* CA bundles, tried in order; the first one that yields certificates
    * wins.  A bundle is a single file with the complete set, so it is far
@@ -383,14 +392,30 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   X509_STORE *store = SSL_CTX_get_cert_store(ctx);
   size_t      before;
 
-  /* OpenSSL's own defaults first (SSL_CERT_FILE, SSL_CERT_DIR, OPENSSLDIR).
+  /* OpenSSL's own defaults first (SSL_CERT_FILE and SSL_CERT_DIR, which
+   * ARES_FLAG_NOENV turns off, and OPENSSLDIR).
    * This always reports success and the directory part is a lazy lookup, so
    * judge it by whether any certificate was actually loaded. */
   before = ares_ossl_store_count(store);
-  (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
+  if (ignore_env) {
+    /* The same built-in locations, without the variables that override them */
+    (void)ares_ossl_load_cafile(store, libctx, X509_get_default_cert_file());
+    (void)X509_STORE_load_path(store, X509_get_default_cert_dir());
+  } else {
+    (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
+  }
   ERR_clear_error();
   if (ares_ossl_store_count(store) > before) {
     return ARES_SUCCESS;
+  }
+
+  /* The search below is for an OpenSSL whose built-in locations don't match
+   * the system.  It must not add to trust anchors chosen through the
+   * environment: nothing being loaded yet can also mean a directory, which is
+   * only read on lookup, or an unusable file. */
+  if (!ignore_env && (ares_getenv(X509_get_default_cert_file_env()) != NULL ||
+                      ares_getenv(X509_get_default_cert_dir_env()) != NULL)) {
+    return ARES_ENOTFOUND;
   }
 
   return ares_ossl_load_ca_paths(store, libctx, cafiles, cadirs);
@@ -603,7 +628,8 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   /* Missing trust anchors are not fatal (minimal containers often have none):
    * a connection that needs verification fails at connect time instead */
-  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->libctx);
+  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->libctx,
+                               ares_crypto_ctx_get_ignore_env(crypto));
 
   SSL_CTX_set_app_data((*ctx)->sslctx, *ctx);
   SSL_CTX_set_min_proto_version((*ctx)->sslctx, TLS1_2_VERSION);
@@ -616,8 +642,11 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
    * rejects the RSA-2048 certificates common on public resolvers. */
   SSL_CTX_set_security_level((*ctx)->sslctx, 2);
   SSL_CTX_set_mode((*ctx)->sslctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
-                                     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
-                                     SSL_MODE_AUTO_RETRY);
+                                     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  /* On by default.  With it SSL_read_ex() only returns for application data or
+   * a drained socket, so a server that keeps sending session tickets would
+   * keep it from returning; ares_tlsimp_read() retries, with a limit. */
+  SSL_CTX_clear_mode((*ctx)->sslctx, SSL_MODE_AUTO_RETRY);
   /* A DoT client never needs TLS 1.2 renegotiation (also a DoS vector) */
   SSL_CTX_set_options((*ctx)->sslctx, SSL_OP_NO_RENEGOTIATION);
   SSL_CTX_set_verify((*ctx)->sslctx, SSL_VERIFY_PEER, NULL);
@@ -889,18 +918,41 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len)
 {
-  int rv;
-  int err;
+  size_t want = *buf_len;
+  int    err;
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
 
-  ERR_clear_error();
-  rv = SSL_read_ex(tls->ssl, buf, *buf_len, buf_len);
-  if (rv == 1) {
-    return ARES_CONN_ERR_SUCCESS;
+  while (1) {
+    int rv;
+
+    ERR_clear_error();
+    tls->last_io_error = ARES_CONN_ERR_SUCCESS;
+    rv                 = SSL_read_ex(tls->ssl, buf, want, buf_len);
+    if (rv == 1) {
+      tls->nonapp_records = 0;
+      return ARES_CONN_ERR_SUCCESS;
+    }
+
+    err = SSL_get_error(tls->ssl, rv);
+    if (err != SSL_ERROR_WANT_READ ||
+        tls->last_io_error != ARES_CONN_ERR_SUCCESS) {
+      break;
+    }
+
+    /* Not blocked: OpenSSL processed a record without application data.  Read
+     * on, as the socket is always drained, but give up on a server that sends
+     * nothing else: nothing on the channel, including timeouts, is processed
+     * until this returns.  Counted across calls, so sending them slowly does
+     * not help. */
+    tls->nonapp_records++;
+    if (tls->nonapp_records > ARES_TLS_MAX_NONAPP_RECORDS) {
+      ERR_clear_error();
+      tls->state = ARES_TLS_STATE_ERROR;
+      return ARES_CONN_ERR_CONNRESET;
+    }
   }
 
-  err = SSL_get_error(tls->ssl, rv);
   if (err == SSL_ERROR_ZERO_RETURN) {
     /* close_notify: a DoT server closing an idle connection.  Answer with our
      * own (RFC 8446 section 6.1): OpenSSL marks the session of an SSL freed

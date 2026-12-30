@@ -53,11 +53,85 @@ extern "C" {
 #  include <netinet/in.h>
 #  include <fcntl.h>
 #  include <unistd.h>
+#  include <fstream>
 #  include <vector>
 #endif
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 namespace ares {
 namespace test {
+
+/* Splits str on sep; an empty str gives one empty element */
+static std::vector<std::string> SplitString(const std::string &str, char sep)
+{
+  std::vector<std::string> out;
+  std::string              rest  = str + sep;
+  size_t                   start = 0;
+
+  while (start < rest.size()) {
+    size_t end = rest.find(sep, start);
+    out.push_back(rest.substr(start, end - start));
+    start = end + 1;
+  }
+  return out;
+}
+
+/* Returns a servers CSV string with each entry's URI query parameters sorted.
+ * The order of query parameters carries no meaning (RFC 3986 section 3.4) and
+ * ares_get_servers_csv() does not guarantee one, so compare CSV strings in
+ * this form.  Everything else (the servers and their order, each server's
+ * scheme, address and port, and every key=value pair) must still match. */
+static std::string ServersCsvSortQuery(const std::string &csv)
+{
+  std::vector<std::string> entries = SplitString(csv, ',');
+  std::string              out;
+
+  for (size_t i = 0; i < entries.size(); i++) {
+    size_t q = entries[i].find('?');
+
+    if (i != 0) {
+      out += ",";
+    }
+    out += entries[i].substr(0, q);
+    if (q == std::string::npos) {
+      continue;
+    }
+
+    std::vector<std::string> params =
+      SplitString(entries[i].substr(q + 1), '&');
+    std::sort(params.begin(), params.end());
+    for (size_t j = 0; j < params.size(); j++) {
+      out += (j == 0) ? "?" : "&";
+      out += params[j];
+    }
+  }
+  return out;
+}
+
+TEST_F(LibraryTest, TLSServersCsvSortQuery)
+{
+  /* Only the order of the query parameters is ignored */
+  EXPECT_EQ(ServersCsvSortQuery(
+              "dns+tls://1.2.3.4:853?verify=strict&hostname=one.example,"
+              "5.6.7.8:53"),
+            ServersCsvSortQuery(
+              "dns+tls://1.2.3.4:853?hostname=one.example&verify=strict,"
+              "5.6.7.8:53"));
+  EXPECT_NE(ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=one.example&"
+                                "verify=strict"),
+            ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=two.example&"
+                                "verify=strict"));
+  EXPECT_NE(ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=one.example&"
+                                "verify=strict"),
+            ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=one.example"));
+  EXPECT_NE(ServersCsvSortQuery("dns+tls://1.2.3.4:853?verify=strict"),
+            ServersCsvSortQuery("dns+tls://1.2.3.4:8853?verify=strict"));
+  EXPECT_NE(ServersCsvSortQuery("1.2.3.4:53,5.6.7.8:53"),
+            ServersCsvSortQuery("5.6.7.8:53,1.2.3.4:53"));
+}
 
 /* dns+tls:// server configuration, public API only (all platforms) */
 TEST_F(LibraryTest, TLSServerConfigCSV)
@@ -78,11 +152,13 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   EXPECT_NE(nullptr, strstr(csv1, "verify=strict"));
   EXPECT_NE(nullptr, strstr(csv1, "5.6.7.8"));
 
-  /* Emitted form re-parses to the identical canonical form */
+  /* Emitted form re-parses to the identical canonical form, apart from the
+   * order of the query parameters */
   EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv1));
   char *csv2 = ares_get_servers_csv(channel);
   ASSERT_NE(nullptr, csv2);
-  EXPECT_STREQ(csv1, csv2);
+  EXPECT_EQ(ServersCsvSortQuery(csv1), ServersCsvSortQuery(csv2))
+    << csv1 << " vs " << csv2;
   ares_free_string(csv1);
   ares_free_string(csv2);
 
@@ -509,12 +585,29 @@ public:
 
   /* trust_ca == false leaves the generated CA out of the client store, so
    * certificate verification must fail.  max_early > 0 makes the server
-   * advertise TLSv1.3 early data support in its session tickets. */
+   * advertise TLSv1.3 early data support in its session tickets.  ca_path
+   * names a file to write the CA to before the client loads its trust
+   * anchors.  flags are the ARES_FLAG_* of the channel, 0 for the defaults.
+   * kind selects the names in the server certificate. */
   bool Init(bool trust_ca, unsigned int max_early = 0,
+            const char *ca_path = nullptr, int flags = 0,
             TlsCertKind kind = kTlsCertValid)
   {
-    if (!pki_.Init(kind) || ares_init(&channel_) != ARES_SUCCESS) {
+    struct ares_options opts = {};
+    opts.flags               = flags;
+    if (!pki_.Init(kind) ||
+        ares_init_options(&channel_, &opts, flags != 0 ? ARES_OPT_FLAGS : 0) !=
+          ARES_SUCCESS) {
       return false;
+    }
+
+    if (ca_path != nullptr) {
+      std::ofstream ca(ca_path);
+      ca << pki_.CaPEM();
+      ca.close();
+      if (!ca) {
+        return false;
+      }
     }
 
     /* The fake conn is driven directly rather than through a library entry
@@ -718,6 +811,18 @@ public:
       }
     }
     return false;
+  }
+
+  /* Have the server send count additional session tickets, one per record */
+  bool ServerSendTickets(size_t count)
+  {
+    size_t i;
+    for (i = 0; i < count; i++) {
+      if (SSL_new_session_ticket(sssl_) != 1 || SSL_do_handshake(sssl_) != 1) {
+        return false;
+      }
+    }
+    return true;
   }
 
   ares_conn_err_t ClientRead(unsigned char *buf, size_t *len)
@@ -1223,7 +1328,7 @@ TEST_F(LibraryTest, CryptoTLSIPStrictNoSNI)
 {
   {
     TLSHarness h;
-    ASSERT_TRUE(h.Init(true, 0, kTlsCertIPv4));
+    ASSERT_TRUE(h.Init(true, 0, nullptr, 0, kTlsCertIPv4));
     h.server_.tls.hostname[0] = '\0';
     ASSERT_TRUE(h.Reconnect(false));
     ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
@@ -1239,7 +1344,7 @@ TEST_F(LibraryTest, CryptoTLSIPStrictNoSNI)
 
   {
     TLSHarness h;
-    ASSERT_TRUE(h.Init(true, 0, kTlsCertValid));
+    ASSERT_TRUE(h.Init(true, 0, nullptr, 0, kTlsCertValid));
     ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
     const char *sni = SSL_get_servername(h.sssl_, TLSEXT_NAMETYPE_host_name);
     ASSERT_NE(nullptr, sni);
@@ -1520,6 +1625,83 @@ TEST_F(LibraryTest, CryptoTLSPeerCloseKeepsSession)
   EXPECT_EQ(1, SSL_session_reused(h.sssl_));
 }
 
+/* A few session tickets ahead of the data are read through in one call, but a
+ * server that only sends tickets is given up on: reading must not go on for as
+ * long as the server keeps sending, as no timeout is processed meanwhile. */
+TEST_F(LibraryTest, CryptoTLSTicketFlood)
+{
+  unsigned char msg[] = { 'o', 'k' };
+  unsigned char buf[16];
+  size_t        n;
+
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    ASSERT_TRUE(h.ServerSendTickets(8));
+    ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+    n = sizeof(buf);
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+    ASSERT_EQ(sizeof(msg), n);
+    EXPECT_EQ(0, memcmp(msg, buf, n));
+    n = sizeof(buf);
+    EXPECT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_read(h.tls_, buf, &n));
+  }
+
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    /* Room for every ticket: the default AF_UNIX buffer (8 KiB on macOS)
+     * holds fewer than the limit */
+    int sndbuf = 256 * 1024;
+    ASSERT_EQ(
+      0, setsockopt(h.sv_[1], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)));
+    ASSERT_TRUE(h.ServerSendTickets(64));
+    n = sizeof(buf);
+    EXPECT_EQ(ARES_CONN_ERR_CONNRESET, ares_tlsimp_read(h.tls_, buf, &n));
+    EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+  }
+}
+
+/* The limit holds for the connection, not for one read call: a server sending
+ * one ticket at a time, with the socket drained in between, is given up on as
+ * well.  Application data starts the count again. */
+TEST_F(LibraryTest, CryptoTLSTicketDrip)
+{
+  unsigned char msg[] = { 'o', 'k' };
+  unsigned char buf[16];
+  size_t        n;
+  TLSHarness    h;
+  ASSERT_TRUE(h.Init(true));
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  /* PumpHandshake() may leave the tickets of the handshake unread */
+  ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+  n = sizeof(buf);
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+
+  for (size_t round = 0; round < 2; round++) {
+    for (size_t i = 0; i < ARES_TLS_MAX_NONAPP_RECORDS; i++) {
+      ASSERT_TRUE(h.ServerSendTickets(1));
+      n = sizeof(buf);
+      ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_read(h.tls_, buf, &n))
+        << "round " << round << " ticket " << i;
+    }
+    if (round == 0) {
+      ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+      n = sizeof(buf);
+      ASSERT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+      ASSERT_EQ(sizeof(msg), n);
+    }
+  }
+
+  ASSERT_TRUE(h.ServerSendTickets(1));
+  n = sizeof(buf);
+  EXPECT_EQ(ARES_CONN_ERR_CONNRESET, ares_tlsimp_read(h.tls_, buf, &n));
+  EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+}
+
 TEST_F(LibraryTest, CryptoTLSReadPending)
 {
   TLSHarness h;
@@ -1615,6 +1797,62 @@ TEST_F(LibraryTest, CryptoCARootPaths)
             ares_tls_load_ca_paths(ctx, nofiles.c_str(), dirs.c_str()));
   ares_crypto_ctx_destroy(ctx);
 }
+
+#  ifdef HAVE_CONTAINER
+/* The test CA takes the place of the system bundle, which must not add to the
+ * trust anchors selected through the environment */
+static const char      kSystemBundle[] = "/etc/ssl/certs/ca-certificates.crt";
+static NameContentList systemca        = {
+  { kSystemBundle,         ""                    },
+  { "/etc/private/README", "not a certificate\n" }
+};
+
+CONTAINED_TEST_F(LibraryTest, ContainerCASystemBundle, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  /* Inherited variables would select other trust anchors */
+  if (getenv("SSL_CERT_FILE") != nullptr || getenv("SSL_CERT_DIR") != nullptr) {
+    return 0;
+  }
+  TLSHarness h;
+  EXPECT_TRUE(h.Init(false, 0, kSystemBundle));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  return HasFailure();
+}
+
+CONTAINED_TEST_F(LibraryTest, ContainerCAEnvDir, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  EnvValue   env("SSL_CERT_DIR", "/etc/private");
+  TLSHarness h;
+  EXPECT_TRUE(h.Init(false, 0, kSystemBundle));
+  EXPECT_EQ(ARES_CONN_ERR_SECURITY, h.PumpHandshake());
+  return HasFailure();
+}
+
+CONTAINED_TEST_F(LibraryTest, ContainerCAEnvDirNoEnv, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  /* ARES_FLAG_NOENV: the variable must not turn off the system bundle either */
+  EnvValue   env("SSL_CERT_DIR", "/etc/private");
+  TLSHarness h;
+  EXPECT_TRUE(
+    h.Init(false, 0, kSystemBundle, ARES_FLAG_EDNS | ARES_FLAG_NOENV));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  return HasFailure();
+}
+
+CONTAINED_TEST_F(LibraryTest, ContainerCAEnvFileUnusable, "myhostname",
+                 "mydomainname.org", systemca)
+{
+  EnvValue   envfile("SSL_CERT_FILE", "/etc/private/README");
+  EnvValue   envdir("SSL_CERT_DIR", "/etc/private");
+  TLSHarness h;
+  EXPECT_TRUE(h.Init(false, 0, kSystemBundle));
+  EXPECT_EQ(ARES_CONN_ERR_SECURITY, h.PumpHandshake());
+  return HasFailure();
+}
+#  endif
 
 #endif /* CARES_TEST_TLS_HARNESS */
 
