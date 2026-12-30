@@ -188,6 +188,15 @@ size_t ares_htable_dict_num_keys(const ares_htable_dict_t *htable)
   return ares_htable_num_keys(htable->hash);
 }
 
+static int ares_htable_dict_key_cmp(const void *data1, const void *data2)
+{
+  const char * const *key1 = data1;
+  const char * const *key2 = data2;
+
+  /* Keys are unique case-insensitively, so this is a total order */
+  return ares_strcasecmp(*key1, *key2);
+}
+
 ares_array_t *ares_htable_dict_keys_array(const ares_htable_dict_t *htable)
 {
   const void  **buckets = NULL;
@@ -220,6 +229,10 @@ ares_array_t *ares_htable_dict_keys_array(const ares_htable_dict_t *htable)
       goto fail;      /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
+
+  /* Hash order depends on the per-table random seed, sort so the same keys are
+   * always listed (and serialized by callers) in the same order */
+  ares_array_sort(out, ares_htable_dict_key_cmp);
 
   ares_free(buckets);
   return out;

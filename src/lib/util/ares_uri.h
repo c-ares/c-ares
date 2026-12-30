@@ -154,10 +154,10 @@ ares_status_t ares_uri_set_path(ares_uri_t *uri, const char *path);
  */
 const char *ares_uri_get_path(const ares_uri_t *uri);
 
-/*! Set a new query key/value pair.  There is no set order for query keys
- *  when output in the URI, they will be emitted in a random order.  Keys are
- *  case-insensitive. Query keys and values will be automatically URI-encoded
- *  when written.
+/*! Set a new query key/value pair.  Insertion order is not kept: query keys
+ *  are emitted in case-insensitive sorted order when the URI is written, so
+ *  the same URI always serializes identically.  Keys are case-insensitive.
+ *  Query keys and values will be automatically URI-encoded when written.
  *
  *  \param[in] uri  Initialized URI object
  *  \param[in] key  Query key to use, must be non-zero length.
@@ -185,7 +185,7 @@ ares_status_t ares_uri_del_query_key(ares_uri_t *uri, const char *key);
  */
 const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key);
 
-/*! Retrieve a complete list of query keys.
+/*! Retrieve a complete list of query keys, in case-insensitive sorted order.
  *
  *  \param[in]  uri Initialized URI object
  *  \param[out] num Number of keys.

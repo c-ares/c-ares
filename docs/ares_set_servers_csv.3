@@ -27,7 +27,8 @@ servers and make an inoperable channel, this may be advantageous for test
 simulation but unlikely to be useful in production.
 
 The \fBares_get_servers_csv\fP retrieves the list of servers in comma delimited
-format.
+format.  Any \fIURI\fP query parameters are written in sorted order
+(case-insensitive), so the output is stable.
 
 The input and output format is a comma separated list of servers.  Two formats
 are available, the typical \fBresolv.conf(5)\fP \fInameserver\fP format, as

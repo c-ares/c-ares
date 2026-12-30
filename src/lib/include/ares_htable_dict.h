@@ -109,7 +109,8 @@ CARES_EXTERN ares_bool_t ares_htable_dict_remove(ares_htable_dict_t *htable,
  */
 CARES_EXTERN size_t ares_htable_dict_num_keys(const ares_htable_dict_t *htable);
 
-/*! Retrieve an array of keys from the hashtable.
+/*! Retrieve an array of keys from the hashtable, sorted case-insensitively
+ *  (ASCII only, independent of locale) so the order is stable.
  *
  *  \param[in]  htable   Initialized hashtable
  *  \param[out] num      Count of returned keys
@@ -119,7 +120,9 @@ CARES_EXTERN size_t ares_htable_dict_num_keys(const ares_htable_dict_t *htable);
 CARES_EXTERN char **ares_htable_dict_keys(const ares_htable_dict_t *htable,
                                           size_t                   *num);
 
-/*! Retrieve an ares_array_t of duplicated string keys from the hashtable.
+/*! Retrieve an ares_array_t of duplicated string keys from the hashtable,
+ *  sorted case-insensitively (ASCII only, independent of locale) so the order
+ *  is stable.
  *
  *  \param[in] htable  Initialized hashtable
  *  \return Array of char * keys in the hashtable, or NULL if empty or on

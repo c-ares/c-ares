@@ -83,6 +83,11 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   char *csv2 = ares_get_servers_csv(channel);
   ASSERT_NE(nullptr, csv2);
   EXPECT_STREQ(csv1, csv2);
+  /* Query parameters are emitted in sorted key order, so the output is the
+   * same on every call and for every channel */
+  EXPECT_STREQ(
+    "dns+tls://1.2.3.4:853?hostname=one.example&verify=strict,5.6.7.8:53",
+    csv1);
   ares_free_string(csv1);
   ares_free_string(csv2);
 

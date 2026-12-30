@@ -1263,6 +1263,43 @@ TEST_F(LibraryTest, URIQueryPlusRoundTrip)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URIQueryKeysWrittenSorted)
+{
+  /* Query keys are stored in a hash table whose seed differs per table, so
+   * the writer must not emit them in hash order or the same URI would be
+   * written differently from one object to the next.  Keep every URI object
+   * alive so each table gets a distinct seed, and require the keys to come
+   * out in sorted order regardless of insertion order. */
+  ares_uri_t *uris[64];
+  size_t      i;
+
+  for (i = 0; i < sizeof(uris) / sizeof(*uris); i++) {
+    char *out = nullptr;
+
+    uris[i] = ares_uri_create();
+    ASSERT_NE(nullptr, uris[i]);
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uris[i], "dns+tls"));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uris[i], "192.0.2.1"));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_uri_set_query_key(uris[i], "verify", "strict"));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_query_key(uris[i], "tcpport", "853"));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_uri_set_query_key(uris[i], "hostname", "a.example"));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_uri_set_query_key(uris[i], "domain", "b.example"));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_query_key(uris[i], "flag", nullptr));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uris[i]));
+    EXPECT_STREQ("dns+tls://192.0.2.1?domain=b.example&flag&hostname=a.example"
+                 "&tcpport=853&verify=strict",
+                 out);
+    ares_free(out);
+  }
+
+  for (i = 0; i < sizeof(uris) / sizeof(*uris); i++) {
+    ares_uri_destroy(uris[i]);
+  }
+}
+
 TEST_F(LibraryTest, URINumQueryKeys)
 {
   ares_uri_t *uri = nullptr;
@@ -9064,6 +9101,25 @@ TEST_F(LibraryTest, HtableDictKeysArray)
   }
   ares_array_destroy(keys);
   keys = nullptr;
+
+  /* Keys come back sorted case-insensitively, whatever the hash order */
+  EXPECT_TRUE(ares_htable_dict_insert(h, "delta", "4"));
+  EXPECT_TRUE(ares_htable_dict_insert(h, "BRAVO", "5"));
+  keys = ares_htable_dict_keys_array(h);
+  ASSERT_NE(nullptr, keys);
+  ASSERT_EQ((size_t)5, ares_array_len(keys));
+  {
+    const char *sorted[] = { "Alpha", "Beta", "BRAVO", "delta", "Gamma" };
+    for (i = 0; i < ares_array_len(keys); i++) {
+      const char **keyptr = static_cast<const char **>(ares_array_at(keys, i));
+      ASSERT_NE(nullptr, keyptr);
+      EXPECT_STREQ(sorted[i], *keyptr);
+    }
+  }
+  ares_array_destroy(keys);
+  keys = nullptr;
+  EXPECT_TRUE(ares_htable_dict_remove(h, "delta"));
+  EXPECT_TRUE(ares_htable_dict_remove(h, "BRAVO"));
 
   /* Allocation failure handling */
   for (int fail = 1; fail <= 16; fail++) {
