@@ -1371,6 +1371,33 @@ TEST_F(LibraryTest, URINumQueryKeys)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URIGetQueryKeyWithoutValue)
+{
+  static const struct {
+    const char *uri;
+    const char *val; /* Expected value of the key "a" */
+    const char *out; /* Expected written form */
+  } tests[] = {
+    { "dns://1.2.3.4?a=b", "b",     "dns://1.2.3.4?a=b" },
+    { "dns://1.2.3.4?a=",  "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?a",   "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?c=d", nullptr, "dns://1.2.3.4?c=d" },
+    { "dns://1.2.3.4",     nullptr, "dns://1.2.3.4"     }
+  };
+
+  for (const auto &test : tests) {
+    ares_uri_t *uri = nullptr;
+    char       *out = nullptr;
+
+    ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, test.uri)) << test.uri;
+    EXPECT_STREQ(test.val, ares_uri_get_query_key(uri, "a")) << test.uri;
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri)) << test.uri;
+    EXPECT_STREQ(test.out, out);
+    ares_free(out);
+    ares_uri_destroy(uri);
+  }
+}
+
 TEST_F(LibraryTest, URI) {
   struct {
     ares_bool_t success;
