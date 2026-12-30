@@ -5,6 +5,9 @@ name: Ubuntu (latest)
 on:
   workflow_call:
 
+# sudo resets the environment, so every "sudo ... ./ci/test.sh" below passes
+# the variables ci/test.sh reads explicitly; without that it silently runs
+# with its defaults (-4 only, no debugger, no TEST_WRAP).
 env:
   TEST_FILTER: "--gtest_filter=-*LiveSearchTXT*:*LiveSearchANY*"
   CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -G Ninja"
@@ -31,7 +34,21 @@ jobs:
           TEST_DEBUGGER: gdb
         run: |
           ./ci/build.sh
-          sudo ./ci/test.sh
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
+      # Reuses the build above (the next step replaces cmakebld) rather than
+      # building the same configuration a second time.
+      - name: "CMake: test c-ares (no TCP FastOpen)"
+        env:
+          BUILD_TYPE: CMAKE
+          TEST_DEBUGGER: gdb
+        run: |
+          sudo sysctl -w net.ipv4.tcp_fastopen=0
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
+          sudo sysctl -w net.ipv4.tcp_fastopen=3
       - name: "CMake: (crypto/DoT) build and test c-ares"
         env:
           BUILD_TYPE: CMAKE
@@ -40,7 +57,9 @@ jobs:
           TEST_DEBUGGER: gdb
         run: |
           ./ci/build.sh
-          sudo ./ci/test.sh
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
       - name: "Autotools: (crypto/DoT) build and test c-ares"
         env:
           BUILD_TYPE: autotools
@@ -74,7 +93,9 @@ jobs:
           TEST_DEBUGGER: gdb
         run: |
           ./ci/build.sh
-          sudo ./ci/test.sh
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
       - name: "CMake: (hide symbols) build and test c-ares"
         env:
           BUILD_TYPE: CMAKE
@@ -83,7 +104,9 @@ jobs:
           TEST_DEBUGGER: gdb
         run: |
           ./ci/build.sh
-          sudo ./ci/test.sh
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
       - name: "CMake: (optimized) build and test c-ares"
         # Clang, because the GCC of Ubuntu already sets _FORTIFY_SOURCE itself.
         env:
@@ -96,7 +119,9 @@ jobs:
         run: |
           ./ci/build.sh
           nm -D cmakebld/lib/libcares.so | grep '_chk@'
-          sudo ./ci/test.sh
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
       - name: "CMake: UBSAN: build and test c-ares"
         env:
           BUILD_TYPE: "ubsan"
@@ -117,7 +142,9 @@ jobs:
           grep -x '#define CARES_FORTIFY_SOURCE_LEVEL 3' cmakebld/ares_config.h
           readelf -n cmakebld/lib/libcares.so | grep 'IBT, SHSTK'
           readelf -d cmakebld/lib/libcares.so | grep BIND_NOW
-          sudo ./ci/test.sh
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
       - name: "CMake: ASAN (crypto/DoT): build and test c-ares"
         env:
           BUILD_TYPE: "asan"
@@ -132,7 +159,9 @@ jobs:
           TEST_DEBUGGER: "none"
         run: |
           ./ci/build.sh
-          sudo ./ci/test.sh
+          sudo env BUILD_TYPE="$BUILD_TYPE" DIST="$DIST" TEST_FILTER="$TEST_FILTER" \
+            TEST_WRAP="$TEST_WRAP" TEST_DEBUGGER="$TEST_DEBUGGER" \
+            TEST_SHARDS="$TEST_SHARDS" ./ci/test.sh
       - name: "CMake: Static Analyzer: build c-ares"
         env:
           BUILD_TYPE: "analyze"
@@ -151,7 +180,7 @@ jobs:
           BUILD_TYPE: "valgrind"
           # Enable crypto so the DoT tests run under valgrind
           CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -G Ninja"
-          TEST_WRAP: "valgrind --leak-check=full"
+          TEST_WRAP: "valgrind --leak-check=full --error-exitcode=99"
           TEST_FILTER: "--gtest_filter=-*Container*:*LiveSearchANY*:*LiveSearchTXT*"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON -DCARES_AUTO_VAR_INIT=OFF"
           TEST_DEBUGGER: none
@@ -159,12 +188,3 @@ jobs:
           sudo sysctl -w net.ipv4.tcp_fastopen=0
           ./ci/build.sh
           ./ci/test.sh
-      - name: "CMake: No TCP FastOpen"
-        env:
-          BUILD_TYPE: CMAKE
-          CMAKE_TEST_FLAGS: "-DCARES_BUILD_CONTAINER_TESTS=ON"
-          TEST_DEBUGGER: gdb
-        run: |
-          sudo sysctl -w net.ipv4.tcp_fastopen=0
-          ./ci/build.sh
-          sudo ./ci/test.sh
