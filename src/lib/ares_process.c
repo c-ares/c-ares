@@ -63,9 +63,10 @@ static ares_bool_t uses_dns0x20(const ares_query_t *query);
 static ares_bool_t same_questions(const ares_query_t      *query,
                                   const ares_dns_record_t *arec,
                                   ares_bool_t              match_case);
-static void end_query(ares_channel_t *channel, ares_server_t *server,
-                      ares_query_t *query, ares_status_t status,
-                      ares_dns_record_t *dnsrec, ares_array_t **requeue);
+static ares_status_t end_query(ares_channel_t *channel, ares_server_t *server,
+                               ares_query_t *query, ares_status_t status,
+                               ares_dns_record_t *dnsrec,
+                               ares_array_t     **requeue);
 static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
                                          ares_query_t         *query,
                                          const ares_timeval_t *now,
@@ -1449,10 +1450,10 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_qcache_insert(channel, now, query, rdnsrec);
 
   server_set_good(server, query->using_tcp);
-  end_query(channel, server, query, ARES_SUCCESS, rdnsrec, requeue);
-  rdnsrec = NULL; /* Free'd by the requeue */
-
-  status = ARES_SUCCESS;
+  /* On failure the query is still on this connection, which our caller then
+   * closes, requeueing the query */
+  status  = end_query(channel, server, query, ARES_SUCCESS, rdnsrec, requeue);
+  rdnsrec = NULL; /* Free'd by end_query() or the requeue */
 
 cleanup:
   /* Don't cleanup the cached pointer to the dns response */
@@ -1536,8 +1537,6 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
     server = query->conn->server;
   }
 
-  ares_query_remove_from_conn(query);
-
   if (status != ARES_SUCCESS) {
     query->error_status = status;
   }
@@ -1547,6 +1546,7 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
   }
 
   if (query->try_count < max_tries && !query->no_retries) {
+    ares_query_remove_from_conn(query);
     ares_dns_record_destroy(dnsrec);
     if (requeue != NULL) {
       return ares_append_requeue(requeue, query, NULL);
@@ -1559,7 +1559,13 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
     query->error_status = ARES_ETIMEOUT;
   }
 
-  end_query(channel, server, query, query->error_status, dnsrec, requeue);
+  /* The query is detached only once it is queued to end.  Should that fail,
+   * it stays on any connection and timeout list it is on, to time out again or
+   * be requeued when that connection is closed, rather than being lost. */
+  if (end_query(channel, server, query, query->error_status, dnsrec, requeue) !=
+      ARES_SUCCESS) {
+    return ARES_ENOMEM;
+  }
   return ARES_ETIMEOUT;
 }
 
@@ -2179,16 +2185,39 @@ static void ares_detach_query(ares_query_t *query)
   query->node_all_queries = NULL;
 }
 
-static void end_query(ares_channel_t *channel, ares_server_t *server,
-                      ares_query_t *query, ares_status_t status,
-                      ares_dns_record_t *dnsrec, ares_array_t **requeue)
+/*! End a query with the given status and optional reply.
+ *
+ *  With \a requeue, the callback is deferred: the query is queued to end and
+ *  detached when \a requeue is flushed.  Otherwise it is ended now.
+ *
+ *  \param[in] channel  channel
+ *  \param[in] server   server the query was last sent to, or NULL
+ *  \param[in] query    query to end
+ *  \param[in] status   status to end the query with
+ *  \param[in] dnsrec   reply to pass to the callback, or NULL.  Taken over
+ *                      with \a requeue: freed after the callback, or now if
+ *                      queueing fails.
+ *  \param[in] requeue  list to defer the callback to, or NULL to end now
+ *  \return ARES_SUCCESS, or ARES_ENOMEM if the query could not be queued to
+ *          end.  The query is then left as it was, neither ended nor detached.
+ */
+static ares_status_t end_query(ares_channel_t *channel, ares_server_t *server,
+                               ares_query_t *query, ares_status_t status,
+                               ares_dns_record_t *dnsrec,
+                               ares_array_t     **requeue)
 {
+  ares_status_t rv = ARES_SUCCESS;
+
   ares_metrics_record(query, server, status, dnsrec);
 
   /* Delay calling the query callback */
   if (requeue != NULL) {
-    ares_append_endqueue(requeue, query, status, dnsrec);
-    return;
+    rv = ares_append_endqueue(requeue, query, status, dnsrec);
+    if (rv != ARES_SUCCESS) {
+      /* The entry was to own the reply */
+      ares_dns_record_destroy(dnsrec);
+    }
+    goto done;
   }
 
   /* Synchronous paths reach here with a NULL requeue: connection teardown via
@@ -2203,6 +2232,9 @@ static void end_query(ares_channel_t *channel, ares_server_t *server,
    *     point it is no longer tracked.
    */
   ares_queue_notify_empty(channel);
+
+done:
+  return rv;
 }
 
 void ares_finish_query(ares_query_t *query, ares_status_t status,

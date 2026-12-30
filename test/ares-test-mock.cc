@@ -630,6 +630,46 @@ static bool ServeOneRequest(MockServer &server, const int &served)
   return served != start;
 }
 
+/* Answer the channel's queries and run it until the query behind result has
+ * ended, timeouts included.  ares_process() alone would return as soon as the
+ * channel has no sockets, before any timeout.  Returns false if the query was
+ * lost: the channel has nothing left to wait for, but it has not ended. */
+static bool RunUntilDone(MockServer &server, ares_channel_t *channel,
+                         const HostResult *result)
+{
+  for (int ii = 0; ii < 100 && !result->done_; ii++) {
+    std::set<ares_socket_t> sfds = server.fds();
+    fd_set                  readers;
+    fd_set                  writers;
+    struct timeval          tv;
+    struct timeval         *tvp = ares_timeout(channel, NULL, &tv);
+    int                     nfds;
+
+    if (tvp == NULL) {
+      return false;
+    }
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds = ares_fds(channel, &readers, &writers);
+    for (ares_socket_t fd : sfds) {
+      FD_SET(fd, &readers);
+      if (fd >= (ares_socket_t)nfds) {
+        nfds = (int)fd + 1;
+      }
+    }
+    if (select(nfds, &readers, &writers, nullptr, tvp) < 0) {
+      continue;
+    }
+    for (ares_socket_t fd : sfds) {
+      if (FD_ISSET(fd, &readers)) {
+        server.ProcessFD(fd);
+      }
+    }
+    ares_process(channel, &readers, &writers);
+  }
+  return true;
+}
+
 // A truncated UDP answer moves the query to TCP (RFC 2181 section 9).  Fail
 // each allocation made while that answer is handled: the query must still
 // end.  It must neither be lost, nor be left pointing at its UDP connection
@@ -652,7 +692,6 @@ TEST_P(MockUDPChannelTest, TruncationRetryAllocFail)
     HostResult *result = &results[ii - 1];
     fd_set      readers;
     fd_set      writers;
-    bool        lost = false;
 
     ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
                        result);
@@ -668,36 +707,8 @@ TEST_P(MockUDPChannelTest, TruncationRetryAllocFail)
     ares_process(channel_, &readers, &writers);
     ClearFails();
 
-    // Run the query to completion, timeouts included.  Process() would
-    // return as soon as the channel has no sockets, before any timeout.
-    for (int jj = 0; jj < 100 && !result->done_; jj++) {
-      std::set<ares_socket_t> sfds = server_.fds();
-      struct timeval         *tvp  = ares_timeout(channel_, NULL, &tv);
-
-      if (tvp == NULL) {
-        lost = true;
-        break;
-      }
-      FD_ZERO(&readers);
-      FD_ZERO(&writers);
-      nfds = ares_fds(channel_, &readers, &writers);
-      for (ares_socket_t fd : sfds) {
-        FD_SET(fd, &readers);
-        if (fd >= (ares_socket_t)nfds) {
-          nfds = (int)fd + 1;
-        }
-      }
-      if (select(nfds, &readers, &writers, nullptr, tvp) < 0) {
-        continue;
-      }
-      for (ares_socket_t fd : sfds) {
-        if (FD_ISSET(fd, &readers)) {
-          server_.ProcessFD(fd);
-        }
-      }
-      ares_process(channel_, &readers, &writers);
-    }
-    EXPECT_FALSE(lost) << "query lost, failed alloc #" << ii;
+    EXPECT_TRUE(RunUntilDone(server_, channel_, result))
+      << "query lost, failed alloc #" << ii;
     EXPECT_TRUE(result->done_) << "failed alloc #" << ii;
     if (!result->done_) {
       break;
@@ -707,6 +718,79 @@ TEST_P(MockUDPChannelTest, TruncationRetryAllocFail)
   // Destroy the channel while the results are still in scope, as a lost query
   // is only ended here.
   ares_destroy(channel_);
+  channel_ = nullptr;
+}
+
+/* Send a lookup the server answers with reply on every try, and fail each
+ * allocation, in turn, made while the answer the query ends with is handled,
+ * the one to the last of ntries tries.  The query must still end, from a
+ * retry, and the reply must not leak (checked by LeakSanitizer). */
+static void EndQueryAllocFail(MockServer &server, ares_channel_t *channel,
+                              DNSPacket *reply, int ntries)
+{
+  int served = 0;
+  ON_CALL(server, OnRequest("www.google.com", T_A))
+    .WillByDefault(
+      testing::DoAll(SetReply(&server, reply),
+                     testing::InvokeWithoutArgs([&served]() { served++; })));
+
+  const int  kCount = 64;
+  HostResult results[kCount];
+  for (int ii = 1; ii <= kCount; ii++) {
+    HostResult *result = &results[ii - 1];
+
+    ares_gethostbyname(channel, "www.google.com.", AF_INET, HostCallback,
+                       result);
+    for (int jj = 1; jj <= ntries; jj++) {
+      fd_set readers;
+      fd_set writers;
+
+      ASSERT_TRUE(ServeOneRequest(server, served));
+      // Wait for the answer to reach the channel's socket
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      int            nfds = ares_fds(channel, &readers, &writers);
+      struct timeval tv   = { 2, 0 };
+      ASSERT_LT(0, select(nfds, &readers, &writers, nullptr, &tv));
+      if (jj == ntries) {
+        LibraryTest::SetAllocFail(ii);
+      }
+      ares_process(channel, &readers, &writers);
+      LibraryTest::ClearFails();
+      ASSERT_FALSE(result->done_ && jj < ntries);
+    }
+
+    EXPECT_TRUE(RunUntilDone(server, channel, result))
+      << "query lost, failed alloc #" << ii;
+    EXPECT_TRUE(result->done_) << "failed alloc #" << ii;
+    if (!result->done_) {
+      break;
+    }
+  }
+
+  // Destroy the channel while the results are still in scope, as a lost query
+  // is only ended here.
+  ares_destroy(channel);
+}
+
+TEST_P(MockUDPChannelTest, AnswerAllocFail)
+{
+  DNSPacket reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
+  EndQueryAllocFail(server_, channel_, &reply, 1);
+  channel_ = nullptr;
+}
+
+// SERVFAIL is retried (3 tries here) and the last one ends the query
+TEST_P(MockUDPChannelTest, ServFailAllocFail)
+{
+  DNSPacket reply;
+  reply.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.google.com", T_A));
+  EndQueryAllocFail(server_, channel_, &reply, 3);
   channel_ = nullptr;
 }
 
