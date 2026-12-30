@@ -60,7 +60,9 @@ typedef enum {
    *  ares_close_connection() on a dead connection does nothing. */
   ARES_CONN_FLAG_DEAD = 1 << 4,
   /*! Connection uses TLS */
-  ARES_CONN_FLAG_TLS = 1 << 5
+  ARES_CONN_FLAG_TLS = 1 << 5,
+  /*! Verified discovery (RFC 9462 section 4.2), using the resolver's IP. */
+  ARES_CONN_FLAG_DESIGNATED = 1 << 6
 } ares_conn_flags_t;
 
 typedef enum {
@@ -216,9 +218,20 @@ void ares_close_sockets(ares_server_t *server);
 void ares_check_cleanup_conns(const ares_channel_t *channel);
 
 void ares_destroy_servers_state(ares_channel_t *channel);
+
+/*! Open a connection to a server.
+ *  \param[out] conn_out  New connection, or NULL on failure
+ *  \param[in] channel  Owning channel
+ *  \param[in] server  Configured server
+ *  \param[in] is_tcp  Use TCP for a configured server
+ *  \param[in] designated_port  Designated DoT port in host byte order,
+ *                              or zero to use the configured transport
+ *  \return ARES_SUCCESS or an error opening the connection
+ */
 ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
-                                   ares_server_t *server, ares_bool_t is_tcp);
+                                   ares_server_t *server, ares_bool_t is_tcp,
+                                   unsigned short designated_port);
 
 /*! Write data to a connection, through the TLS layer when the connection
  *  uses TLS.

@@ -621,7 +621,8 @@ static ares_status_t ares_conn_connect(ares_conn_t           *conn,
 
 ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
-                                   ares_server_t *server, ares_bool_t is_tcp)
+                                   ares_server_t *server, ares_bool_t is_tcp,
+                                   unsigned short designated_port)
 {
   ares_status_t           status;
   struct sockaddr_storage sa_storage;
@@ -629,10 +630,14 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   struct sockaddr        *sa    = (struct sockaddr *)&sa_storage;
   ares_conn_t            *conn;
   ares_llist_node_t      *node  = NULL;
-  int                     stype = is_tcp ? SOCK_STREAM : SOCK_DGRAM;
+  int                     stype;
   ares_conn_state_flags_t state_flags;
 
   *conn_out = NULL;
+  if (designated_port != 0) {
+    is_tcp = ARES_TRUE;
+  }
+  stype = is_tcp ? SOCK_STREAM : SOCK_DGRAM;
 
   conn = ares_malloc(sizeof(*conn));
   if (conn == NULL) {
@@ -642,9 +647,14 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   memset(conn, 0, sizeof(*conn));
   conn->fd              = ARES_SOCKET_BAD;
   conn->server          = server;
-  conn->port            = is_tcp ? server->tcp_port : server->udp_port;
   conn->queries_to_conn = ares_llist_create(NULL);
   conn->flags           = is_tcp ? ARES_CONN_FLAG_TCP : ARES_CONN_FLAG_NONE;
+  if (designated_port != 0) {
+    conn->flags |= ARES_CONN_FLAG_DESIGNATED;
+    conn->port   = designated_port;
+  } else {
+    conn->port = is_tcp ? server->tcp_port : server->udp_port;
+  }
   conn->out_buf         = ares_buf_create();
   conn->in_buf          = ares_buf_create();
 
@@ -657,7 +667,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   }
 
   /* is_tcp is always set for a TLS server: ares_send_query_int() forces TCP */
-  if (server->tls.use_tls) {
+  if (server->tls.use_tls || designated_port != 0) {
     status = ares_conn_tls_create(conn);
     if (status != ARES_SUCCESS) {
       goto done;
@@ -789,7 +799,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
     ares_conn_sock_state_cb_update(conn, state_flags);
   }
 
-  if (is_tcp) {
+  if (is_tcp && designated_port == 0) {
     server->tcp_conn = conn;
   }
 

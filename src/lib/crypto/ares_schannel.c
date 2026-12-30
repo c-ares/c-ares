@@ -49,6 +49,11 @@
 #  include <sspi.h>
 #  include <schannel.h>
 
+#  if defined(SECBUFFER_APPLICATION_PROTOCOLS) && \
+    defined(SECPKG_ATTR_APPLICATION_PROTOCOL)
+#    define ARES_SCHAN_ALPN
+#  endif
+
 /* Flags for InitializeSecurityContext.  MANUAL_CRED_VALIDATION lets us run
  * our own chain/name verification so the default/strict/opportunistic modes
  * behave identically to the OpenSSL backend. */
@@ -267,7 +272,7 @@ static SecBuffer *schan_find_secbuf(SecBuffer *bufs, size_t cnt,
 
 static SEC_CHAR *schan_target_name(const ares_tls_t *tls, char *buf)
 {
-  const char *name = ares_tls_auth_name(&tls->conn->server->tls);
+  const char *name = ares_tls_conn_auth_name(tls->conn);
 
   if (name == NULL) {
     return NULL;
@@ -285,6 +290,9 @@ static ares_conn_err_t schan_map_error(ares_tls_t *tls, SECURITY_STATUS ss)
     case SEC_E_CERT_UNKNOWN:
     case SEC_E_ILLEGAL_MESSAGE:
     case SEC_E_ALGORITHM_MISMATCH:
+#  ifdef SEC_E_APPLICATION_PROTOCOL_MISMATCH
+    case SEC_E_APPLICATION_PROTOCOL_MISMATCH:
+#  endif
     case SEC_E_UNSUPPORTED_FUNCTION:
     case SEC_E_NO_CREDENTIALS:
     /* Tampered / undecryptable records and bad tokens are security failures,
@@ -658,7 +666,7 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
   HCERTCHAINENGINE engine    = NULL;
   LPWSTR           wname     = NULL;
   ares_conn_err_t  rv        = ARES_CONN_ERR_SECURITY;
-  const char      *auth_name = ares_tls_auth_name(&tls->conn->server->tls);
+  const char      *auth_name = ares_tls_conn_auth_name(tls->conn);
 
   ss =
     QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
@@ -831,6 +839,23 @@ static ares_conn_err_t schan_finish_handshake(ares_tls_t *tls)
     }
   }
 
+#  ifdef ARES_SCHAN_ALPN
+  if (tls->conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+    SecPkgContext_ApplicationProtocol proto;
+    if (QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_APPLICATION_PROTOCOL,
+                               &proto) != SEC_E_OK ||
+        (proto.ProtoNegoStatus !=
+           SecApplicationProtocolNegotiationStatus_None &&
+         (proto.ProtoNegoStatus !=
+            SecApplicationProtocolNegotiationStatus_Success ||
+          proto.ProtoNegoExt != SecApplicationProtocolNegotiationExt_ALPN ||
+          proto.ProtocolIdSize == 0 ||
+          !ares_tls_alpn_valid(proto.ProtocolId, proto.ProtocolIdSize)))) {
+      tls->state = ARES_TLS_STATE_ERROR;
+      return ARES_CONN_ERR_SECURITY;
+    }
+  }
+#  endif
   tls->state       = ARES_TLS_STATE_ESTABLISHED;
   tls->hs_complete = ARES_FALSE;
   return ARES_CONN_ERR_SUCCESS;
@@ -894,6 +919,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
   for (;;) {
     SecBuffer       inbuf[2];
     SecBufferDesc   indesc;
+    SecBufferDesc  *input = NULL;
     SecBuffer       outbuf[2];
     SecBufferDesc   outdesc;
     SECURITY_STATUS ss;
@@ -902,6 +928,23 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     char            target[ARES_SCHAN_TARGET_LEN];
     ares_conn_err_t ferr;
     ares_conn_err_t rerr;
+#  ifdef ARES_SCHAN_ALPN
+    /* SEC_APPLICATION_PROTOCOLS with one list. Exclude trailing padding
+     * and the string terminator from both lengths. */
+    struct {
+      /*! Size of the list header and its protocol bytes. */
+      ULONG                                    lists_size;
+      /*! Negotiation mechanism. */
+      SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT extension;
+      /*! Size of the length-prefixed protocols. */
+      USHORT                                   list_size;
+      /*! ProtocolNameList for DNS over TLS. */
+      unsigned char                            list[sizeof(ARES_TLS_ALPN_LIST)];
+    } alpn = { offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList) +
+                 sizeof(ARES_TLS_ALPN_LIST) - 1,
+               SecApplicationProtocolNegotiationExt_ALPN,
+               sizeof(ARES_TLS_ALPN_LIST) - 1, ARES_TLS_ALPN_LIST };
+#  endif
 
     /* Flush any pending output before generating more */
     ferr = schan_hs_flush(tls);
@@ -925,8 +968,20 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       inbuf[1].BufferType = SECBUFFER_EMPTY;
       inbuf[1].pvBuffer   = NULL;
       inbuf[1].cbBuffer   = 0;
-      indesc.ulVersion    = SECBUFFER_VERSION;
       indesc.cBuffers     = 2;
+      input               = &indesc;
+    }
+#  ifdef ARES_SCHAN_ALPN
+    else if (tls->conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+      inbuf[0].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+      inbuf[0].pvBuffer   = &alpn;
+      inbuf[0].cbBuffer   = (ULONG)sizeof(alpn.lists_size) + alpn.lists_size;
+      indesc.cBuffers     = 1;
+      input               = &indesc;
+    }
+#  endif
+    if (input != NULL) {
+      indesc.ulVersion    = SECBUFFER_VERSION;
       indesc.pBuffers     = inbuf;
     }
 
@@ -948,8 +1003,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       schan_target_name(tls, target),
       ARES_SCHAN_ISC_FLAGS |
         (tls->use_supplied_creds ? ISC_REQ_USE_SUPPLIED_CREDS : 0),
-      0, 0, initial ? NULL : &indesc, 0, initial ? &tls->ctxt : NULL, &outdesc,
-      &ret_flags, NULL);
+      0, 0, input, 0, initial ? &tls->ctxt : NULL, &outdesc, &ret_flags, NULL);
 
     /* A hard error on the initial call leaves the context handle invalid, so
      * it must not reach DeleteSecurityContext() */
@@ -1038,6 +1092,13 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_conn_t          *conn)
 {
   ares_tls_t *state;
+
+#  ifndef ARES_SCHAN_ALPN
+  /* An older SDK cannot offer and check the designated protocol. */
+  if (conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+    return ARES_ENOTIMP;
+  }
+#  endif
 
   state = ares_malloc_zero(sizeof(*state));
   if (state == NULL) {

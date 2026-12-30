@@ -10165,6 +10165,264 @@ TEST_F(LibraryTest, TlsSessionKeyPort)
   EXPECT_STREQ("1;dns.example@[192.0.2.1]:8853", key);
   ares_free(key);
 }
+
+TEST_F(LibraryTest, DesignatedSessionKey)
+{
+  ares_server_t server = {};
+  ares_conn_t   conn   = {};
+  server.addr          = TestAddr("192.0.2.1");
+  server.tcp_port      = 853;
+  server.tls.use_tls   = ARES_TRUE;
+  ares_strcpy(server.tls.hostname, "dns.example", sizeof(server.tls.hostname));
+  conn.server = &server;
+  conn.port   = server.tcp_port;
+  conn.flags  = ARES_CONN_FLAG_DESIGNATED;
+  char *key   = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;@[192.0.2.1]:853", key);
+  ares_free(key);
+
+  server.tls.hostname[0] = 0;
+  server.tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  key                    = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;@[192.0.2.1]:853", key);
+  ares_free(key);
+  conn.flags = ARES_CONN_FLAG_TLS;
+  key        = ares_tls_session_key(&conn);
+  EXPECT_STREQ("2;@[192.0.2.1]:853", key);
+  ares_free(key);
+}
+
+/* Both backends may reject an unsolicited selection before it reaches
+ * the post-handshake check. Exercise that check separately too. */
+TEST_F(LibraryTest, DesignatedAlpn)
+{
+  const unsigned char dot[] = "dot";
+  const unsigned char doq[] = "doq";
+  EXPECT_TRUE(ares_tls_alpn_valid(nullptr, 0));
+  EXPECT_TRUE(ares_tls_alpn_valid(dot, 3));
+  EXPECT_FALSE(ares_tls_alpn_valid(doq, 3));
+  EXPECT_FALSE(ares_tls_alpn_valid(dot, 2));
+}
+
+/* Inspect the actual ClientHello, including when the server ignores ALPN.
+ * The mock receives a single-record ClientHello (RFC 8446 sections 4.1.2,
+ * 4.2 and 5.1), possibly spread over several socket reads. */
+static void CheckClientHello(const std::vector<unsigned char> &data,
+                             bool                              designated)
+{
+  std::unique_ptr<ares_buf_t, decltype(&ares_buf_destroy)> holder(
+    ares_buf_create_const(data.data(), data.size()), ares_buf_destroy);
+  auto buf = holder.get();
+  ASSERT_NE(nullptr, buf);
+  unsigned char  n;
+  unsigned short len;
+  bool           sni  = false;
+  bool           alpn = false;
+  // Record and handshake headers, legacy_version and random.
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 5 + 4 + 2 + 32));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(buf, &n, 1));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, n));    // session ID
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &len));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, len));  // cipher suites
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(buf, &n, 1));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, n));    // compression methods
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &len));
+  ASSERT_LE(len, ares_buf_len(buf));
+  const size_t remaining = ares_buf_len(buf) - len;
+  while (ares_buf_len(buf) > remaining) {
+    unsigned short type;
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &type));
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &len));
+    if (type == 0) {
+      sni = true;
+    } else if (type == 16) {
+      const unsigned char protocols[] = { 0, 4, 3, 'd', 'o', 't' };
+      alpn                            = true;
+      EXPECT_EQ(sizeof(protocols), len);
+      EXPECT_TRUE(ares_buf_begins_with(buf, protocols, sizeof(protocols)));
+    }
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, len));
+  }
+  EXPECT_EQ(remaining, ares_buf_len(buf));
+  EXPECT_EQ(designated, alpn);
+  EXPECT_EQ(!designated, sni);
+}
+
+class DesignatedTest : public MockChannelOptsTest {
+public:
+  explicit DesignatedTest(TlsCertKind kind = kTlsCertIPv4)
+    : MockChannelOptsTest(1, AF_INET, true, false, nullptr, 0,
+                          MockTLSConfig(TlsServerCtx::Create(kind), true,
+                                        "strict", kMockDoTHostname))
+  {
+  }
+
+  void SetUp() override
+  {
+    if (tls_ctx_ == nullptr) {
+      GTEST_SKIP() << "no mock TLS server";
+    }
+    channel_->tries             = 1;
+    channel_->timeout           = 5000;
+    tls_ctx_->capture_handshake = true;
+    if (tls_ctx_->alpn == TlsServerCtx::Unavailable) {
+      auto server =
+        static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+      ares_conn_t *conn = nullptr;
+      ares_deferred_cb_enter(channel_);
+      auto status = ares_open_connection(&conn, channel_, server, ARES_TRUE,
+                                         server_.tcpport());
+      ares_deferred_cb_leave(channel_);
+      ASSERT_EQ(ARES_ENOTIMP, status);
+      ASSERT_EQ(nullptr, conn);
+      GTEST_SKIP() << "no ALPN support in the SDK";
+    }
+  }
+
+  void Open()
+  {
+    auto server =
+      static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+    // Only the designated port reaches the mock. Neither the configured
+    // hostname nor opportunistic verification may apply to this connection.
+    server->tcp_port    = 0;
+    server->tls.use_tls = ARES_FALSE;
+    server->tls.verify  = ARES_TLS_VERIFY_OPPORTUNISTIC;
+    ares_conn_t *conn   = nullptr;
+    ares_deferred_cb_enter(channel_);
+    auto status = ares_open_connection(&conn, channel_, server, ARES_FALSE,
+                                       server_.tcpport());
+    ares_deferred_cb_leave(channel_);
+    ASSERT_EQ(ARES_SUCCESS, status);
+    ASSERT_NE(nullptr, conn);
+    EXPECT_EQ(nullptr, server->tcp_conn);
+    EXPECT_EQ(server_.tcpport(), conn->port);
+    EXPECT_TRUE(conn->flags & ARES_CONN_FLAG_TCP);
+    EXPECT_TRUE(conn->flags & ARES_CONN_FLAG_TLS);
+    EXPECT_TRUE(conn->flags & ARES_CONN_FLAG_DESIGNATED);
+    // Route one test query through the normal TCP send and receive loop.
+    server->tcp_conn = conn;
+  }
+
+  void Query(bool success)
+  {
+    DNSPacket rsp;
+    rsp.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(kMockDoTHostname, T_A))
+      .add_answer(new DNSARR(kMockDoTHostname, 60, { 1, 2, 3, 4 }));
+    if (success) {
+      EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A))
+        .WillOnce(SetReply(&server_, &rsp));
+    } else {
+      EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+    }
+    QueryResult result;
+    ASSERT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, kMockDoTHostname,
+                                              ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                              QueryCallback, &result, nullptr));
+    Process();
+    ASSERT_TRUE(result.done_);
+    EXPECT_EQ(success ? ARES_SUCCESS : ARES_ECONNREFUSED, result.status_);
+    EXPECT_EQ((size_t)0, result.timeouts_);
+  }
+};
+
+TEST_F(DesignatedTest, SelectDot)
+{
+  tls_ctx_->alpn = TlsServerCtx::Dot;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  CheckClientHello(tls_ctx_->handshake, true);
+  EXPECT_TRUE(tls_ctx_->negotiated_dot);
+}
+
+TEST_F(DesignatedTest, NoSelection)
+{
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  CheckClientHello(tls_ctx_->handshake, true);
+}
+
+TEST_F(DesignatedTest, WrongProtocol)
+{
+  tls_ctx_->alpn = TlsServerCtx::Other;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(false);
+  CheckClientHello(tls_ctx_->handshake, true);
+}
+
+class DnsNameOnlyTest : public DesignatedTest {
+public:
+  DnsNameOnlyTest() : DesignatedTest(kTlsCertValid)
+  {
+  }
+};
+
+TEST_F(DnsNameOnlyTest, RejectMissingIP)
+{
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(false);
+  CheckClientHello(tls_ctx_->handshake, true);
+}
+
+TEST_F(DnsNameOnlyTest, ConfiguredServer)
+{
+  Query(true);
+  CheckClientHello(tls_ctx_->handshake, false);
+}
+
+TEST_F(DesignatedTest, ResumeWithoutEarlyData)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data";
+  }
+  tls_ctx_->alpn = TlsServerCtx::Dot;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  ares_conn_t lookup = {};
+  lookup.server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  lookup.port  = server_.tcpport();
+  lookup.flags = ARES_CONN_FLAG_DESIGNATED;
+  EXPECT_NE(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  lookup.port ^= 1;
+  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  lookup.port               = server_.tcpport();
+  lookup.flags              = ARES_CONN_FLAG_TLS;
+  lookup.server->tls.verify = ARES_TLS_VERIFY_STRICT;
+  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  lookup.server->tls.hostname[0] = 0;
+  lookup.server->tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+}
+#  else
+class NoCryptoEndpointTest : public MockChannelOptsTest {
+public:
+  NoCryptoEndpointTest()
+    : MockChannelOptsTest(1, AF_INET, true, false, nullptr, 0)
+  {
+  }
+};
+
+TEST_F(NoCryptoEndpointTest, NeverPlaintext)
+{
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  ares_conn_t *conn = nullptr;
+  ares_deferred_cb_enter(channel_);
+  auto status =
+    ares_open_connection(&conn, channel_, server, ARES_TRUE, server_.tcpport());
+  ares_deferred_cb_leave(channel_);
+  EXPECT_EQ(ARES_ENOTIMP, status);
+  EXPECT_EQ(nullptr, conn);
+  EXPECT_EQ(nullptr, server->tcp_conn);
+}
 #  endif
 
 /* Return base with one bit inverted, bit 0 being the most significant */

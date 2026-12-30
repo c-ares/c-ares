@@ -101,10 +101,30 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
  * context lifecycle and ares_tls_create() are needed, for linking */
 #ifdef CARES_USE_CRYPTO
 
+ares_bool_t ares_tls_alpn_valid(const unsigned char *protocol, size_t len)
+{
+  return len == 0 || (len == sizeof(ARES_TLS_ALPN_DOT) - 1 &&
+                      ares_memeq(protocol,
+                                 (const unsigned char *)ARES_TLS_ALPN_DOT, len))
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+const char *ares_tls_conn_auth_name(const ares_conn_t *conn)
+{
+  /* RFC 9462 sections 4.2 and 6.3: authenticate the original IP, no SNI. */
+  return conn->flags & ARES_CONN_FLAG_DESIGNATED
+           ? NULL
+           : ares_tls_auth_name(&conn->server->tls);
+}
+
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
 {
   const ares_tls_config_t *cfg = &conn->server->tls;
 
+  if (conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+    return ARES_TLS_VERIFY_STRICT;
+  }
   return ares_tls_verify_resolve_default(cfg->verify,
                                          ares_tls_auth_name(cfg) != NULL);
 }
@@ -129,7 +149,7 @@ char *ares_tls_session_key(const ares_conn_t *conn)
   if (ares_buf_append_num_dec(buf, (size_t)ares_tls_effective_verify(conn),
                               0) != ARES_SUCCESS ||
       ares_buf_append_byte(buf, ';') != ARES_SUCCESS ||
-      ares_buf_append_str(buf, conn->server->tls.hostname) != ARES_SUCCESS ||
+      ares_buf_append_str(buf, ares_tls_conn_auth_name(conn)) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "@[") != ARES_SUCCESS ||
       ares_buf_append_str(buf, addr) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "]:") != ARES_SUCCESS ||

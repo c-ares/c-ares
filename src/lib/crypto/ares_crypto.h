@@ -156,11 +156,27 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 
 #ifdef CARES_USE_CRYPTO
 
-/*! Return a connection's effective verification mode: its server's
- *  configured mode passed through ares_tls_verify_resolve_default().  Only
- *  built with crypto support.
+/* RFC 9460 section 7.1.2: offer the supported protocol for this transport. */
+#  define ARES_TLS_ALPN_DOT  "dot"
+#  define ARES_TLS_ALPN_LIST "\003" ARES_TLS_ALPN_DOT
+
+/*! Check the negotiated protocol for a designated DoT connection.
+ *  \param[in] protocol  Selected protocol, or NULL if none
+ *  \param[in] len  Protocol length, zero if none
+ *  \return ARES_TRUE if the server selected dot or did not negotiate ALPN
+ */
+ares_bool_t ares_tls_alpn_valid(const unsigned char *protocol, size_t len);
+
+/*! Return the name to use for SNI and certificate verification.
+ *  \param[in] conn  TLS connection
+ *  \return Authentication name or NULL for an unnamed or designated server
+ */
+const char *ares_tls_conn_auth_name(const struct ares_conn *conn);
+
+/*! Return a connection's effective verification mode. Designated resolvers
+ *  always use strict verification.
  *
- *  \param[in] conn  Connection to a dns+tls:// server
+ *  \param[in] conn  TLS connection
  *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
  */
 ares_tls_verify_t ares_tls_effective_verify(const struct ares_conn *conn);

@@ -736,12 +736,19 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SSL object owns the bio (both directions) from here on */
   SSL_set_bio(state->ssl, bio, bio);
 
+  if ((conn->flags & ARES_CONN_FLAG_DESIGNATED) &&
+      SSL_set_alpn_protos(state->ssl, (const unsigned char *)ARES_TLS_ALPN_LIST,
+                          sizeof(ARES_TLS_ALPN_LIST) - 1) != 0) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   /* SNI and peer identity verification.  When an authentication name is
    * configured it is sent as SNI and matched against SAN dNSName entries;
    * otherwise strict mode matches the server's IP against SAN iPAddress
    * entries (RFC 9525 section 6.4) without sending SNI, which can only carry
    * names (RFC 9525 section 7.4, RFC 6066 section 3). */
-  auth_name = ares_tls_auth_name(&conn->server->tls);
+  auth_name = ares_tls_conn_auth_name(conn);
   if (auth_name != NULL) {
     /* Match SAN dNSName entries only, never the CN (RFC 6125, RFC 8310), and
      * no partial wildcards such as "d*.example.com" (RFC 9525 section 6.3) */
@@ -850,6 +857,15 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   ERR_clear_error();
   rv = SSL_connect(tls->ssl);
   if (rv == 1) {
+    if (tls->conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+      const unsigned char *protocol;
+      unsigned int         len;
+      SSL_get0_alpn_selected(tls->ssl, &protocol, &len);
+      if (!ares_tls_alpn_valid(protocol, len)) {
+        tls->state = ARES_TLS_STATE_ERROR;
+        return ARES_CONN_ERR_SECURITY;
+      }
+    }
     tls->state = ARES_TLS_STATE_ESTABLISHED;
     return ARES_CONN_ERR_SUCCESS;
   }
