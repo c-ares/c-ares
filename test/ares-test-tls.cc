@@ -778,15 +778,19 @@ public:
   }
 
   /* Send count TLS 1.2 HelloRequest messages to the client, one per record.
-   * They are not encrypted during the handshake, so any peer can send them. */
-  bool ServerSendHelloRequests(size_t count)
+   * They are not encrypted during the handshake, so any peer can send them.
+   * Returns the number of bytes sent, 0 on failure. */
+  size_t ServerSendHelloRequests(size_t count)
   {
     static const unsigned char rec[] = { 22, 3, 3, 0, 4, 0, 0, 0, 0 };
     std::vector<unsigned char> data;
     for (size_t i = 0; i < count; i++) {
       data.insert(data.end(), rec, rec + sizeof(rec));
     }
-    return send(sv_[1], data.data(), data.size(), 0) == (ssize_t)data.size();
+    if (send(sv_[1], data.data(), data.size(), 0) != (ssize_t)data.size()) {
+      return 0;
+    }
+    return data.size();
   }
 
   /* Have the server send count additional session tickets, one per record */
@@ -1637,17 +1641,28 @@ TEST_F(LibraryTest, CryptoTLSTicketFlood)
   }
 }
 
-/* OpenSSL skips HelloRequest messages during the handshake (RFC 5246 section
+/* OpenSSL 3 skips HelloRequest messages during the handshake (RFC 5246 section
  * 7.4.1.1), without a limit.  A few do no harm, but a server that sends nothing
  * else is given up on: it isn't authenticated yet, and no timeout is processed
- * while the handshake reads on. */
+ * while the handshake reads on.  OpenSSL 4 fails the handshake on the first
+ * one instead. */
 TEST_F(LibraryTest, CryptoTLSHandshakeFlood)
 {
+#  if OPENSSL_VERSION_MAJOR >= 4
   {
     TLSHarness h;
     ASSERT_TRUE(h.Init(true));
     ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
-    ASSERT_TRUE(h.ServerSendHelloRequests(16));
+    ASSERT_NE((size_t)0, h.ServerSendHelloRequests(1));
+    EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
+    EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+  }
+#  else
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
+    ASSERT_NE((size_t)0, h.ServerSendHelloRequests(16));
     ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
     EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
   }
@@ -1660,14 +1675,16 @@ TEST_F(LibraryTest, CryptoTLSHandshakeFlood)
     err = ares_tlsimp_connect(h.tls_);
     while (err == ARES_CONN_ERR_WOULDBLOCK &&
            sent < 4 * ARES_TLS_MAX_HANDSHAKE_BYTES) {
-      ASSERT_TRUE(h.ServerSendHelloRequests(256));
-      sent += 256 * 9;
+      size_t n = h.ServerSendHelloRequests(256);
+      ASSERT_NE((size_t)0, n);
+      sent  += n;
       err   = ares_tlsimp_connect(h.tls_);
     }
     EXPECT_EQ(ARES_CONN_ERR_CONNRESET, err);
     EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
     EXPECT_GE(sent, (size_t)ARES_TLS_MAX_HANDSHAKE_BYTES);
   }
+#  endif
 }
 
 /* The limit holds for the connection, not for one read call: a server sending

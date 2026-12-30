@@ -203,7 +203,8 @@ static ares_conn_err_t schan_hs_fill(ares_tls_t *tls)
   size_t          before = tls->enc_in_len;
   ares_conn_err_t err;
 
-  /* A post-handshake flight has its own limit, see ares_tlsimp_read() */
+  /* Only the initial handshake is limited here: a post-handshake flight is
+   * limited by ares_tlsimp_read() */
   if (tls->state != ARES_TLS_STATE_ESTABLISHED &&
       tls->handshake_bytes >= ARES_TLS_MAX_HANDSHAKE_BYTES) {
     tls->state = ARES_TLS_STATE_ERROR;
