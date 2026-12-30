@@ -93,6 +93,13 @@ public:
    * DrainCipher(). */
   virtual bool WritePlain(const unsigned char *data, size_t len) = 0;
 
+  /* Send a TLS 1.3 KeyUpdate that requests one in return (RFC 8446 section
+   * 4.6.3).  Returns false if the backend or the connection can't. */
+  virtual bool RequestKeyUpdate()
+  {
+    return false;
+  }
+
   /* Whether this connection's handshake resumed a prior TLS session (rather
    * than performing a full handshake).  Only meaningful once established. */
   virtual bool WasResumed() = 0;
