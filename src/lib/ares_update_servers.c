@@ -60,6 +60,10 @@
 static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
                                    const struct ares_addr *addr2)
 {
+  const unsigned char *bytes1;
+  const unsigned char *bytes2;
+  size_t               len;
+
   if (addr1 == NULL && addr2 == NULL) {
     return ARES_TRUE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
@@ -72,18 +76,14 @@ static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
     return ARES_FALSE;
   }
 
-  if (addr1->family == AF_INET && memcmp(&addr1->addr.addr4, &addr2->addr.addr4,
-                                         sizeof(addr1->addr.addr4)) == 0) {
-    return ARES_TRUE;
+  /* Same family, so the same length */
+  bytes1 = ares_addr_bytes(addr1, &len);
+  bytes2 = ares_addr_bytes(addr2, &len);
+  if (bytes1 == NULL || bytes2 == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  if (addr1->family == AF_INET6 &&
-      memcmp(&addr1->addr.addr6._S6_un._S6_u8, &addr2->addr.addr6._S6_un._S6_u8,
-             sizeof(addr1->addr.addr6._S6_un._S6_u8)) == 0) {
-    return ARES_TRUE;
-  }
-
-  return ARES_FALSE;
+  return memcmp(bytes1, bytes2, len) == 0 ? ARES_TRUE : ARES_FALSE;
 }
 
 /* Fetch an IPv4 address as a host byte order value. */
@@ -136,6 +136,31 @@ static size_t ares_word_common_prefix_len(unsigned int a, unsigned int b)
     x <<= 1;
   }
   return i;
+}
+
+const unsigned char *ares_addr_bytes(const struct ares_addr *addr, size_t *len)
+{
+  *len = 0;
+
+  if (addr == NULL) {
+    return NULL;
+  }
+
+  /* This structure is weird, and due to padding SonarCloud complains if you
+   * don't punch all the way down.  At some point we should rework this
+   * structure */
+  switch (addr->family) {
+    case AF_INET:
+      *len = sizeof(addr->addr.addr4);
+      return (const unsigned char *)&addr->addr.addr4;
+    case AF_INET6:
+      *len = sizeof(addr->addr.addr6._S6_un._S6_u8);
+      return addr->addr.addr6._S6_un._S6_u8;
+    default:
+      break;
+  }
+
+  return NULL;
 }
 
 size_t ares_addr_common_prefix_len(const struct ares_addr *a,
@@ -372,8 +397,9 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
         goto done;
       }
 
-      /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and only
-       * dNSName SANs are matched, so strict verification could never pass */
+      /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and
+       * hostname= only matches dNSName SANs (omit hostname= to authenticate
+       * the server by its IP address instead) */
       if (ares_dns_pton(sconfig->tls.hostname, &ip, &addrlen) != NULL) {
         status = ARES_EBADSTR;
         goto done;
@@ -401,13 +427,9 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       goto done;
     }
 
-    /* Strict needs an authentication name (RFC 8310 sections 6.6 and 8.1),
-     * or it would silently be chain-only */
-    if (sconfig->tls.verify == ARES_TLS_VERIFY_STRICT &&
-        ares_tls_auth_name(&sconfig->tls) == NULL) {
-      status = ARES_EBADSTR;
-      goto done;
-    }
+    /* verify=strict without a hostname authenticates the server by its IP
+     * address against certificate SAN iPAddress entries (RFC 9525 sections 6.4
+     * and 7.4) */
   }
 
 done:

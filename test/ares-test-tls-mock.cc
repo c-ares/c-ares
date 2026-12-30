@@ -92,9 +92,9 @@ public:
                     const char  *verify     = "strict",
                     const char  *hostname   = kMockDoTHostname,
                     unsigned int timeout_ms = kDoTTimeoutMs,
-                    int          flags      = ARES_FLAG_EDNS)
+                    int flags = ARES_FLAG_EDNS, int family = AF_INET)
     : MockChannelOptsTest(
-        1, AF_INET, false, false, DoTOptions(&opts_, timeout_ms, flags),
+        1, family, false, false, DoTOptions(&opts_, timeout_ms, flags),
         kDoTOptMask,
         MockTLSConfig(TlsServerCtx::Create(kind), trust, verify, hostname))
   {
@@ -1483,6 +1483,174 @@ INSTANTIATE_TEST_SUITE_P(EventBackends, MockDoTEventThreadTest,
                          ::testing::ValuesIn(ares::test::evsys_families),
                          PrintEvsysFamily);
 #  endif /* CARES_THREADS */
+
+/* Strict IP-in-SAN verification matrix across IPv4 (127.0.0.1) and IPv6
+ * ([::1]), parameterized over ares::test::families so -4 skips IPv6.
+ * RFC 9525 section 6.4. */
+struct DoTIPVerifyCase {
+  const char *name;
+  TlsCertKind cert_v4;
+  TlsCertKind cert_v6;
+  bool        trust;
+  const char *verify;
+  const char *hostname;
+  bool        succeeds;
+};
+
+static TlsCertKind SelectIPCert(int family, const DoTIPVerifyCase &c)
+{
+  return family == AF_INET ? c.cert_v4 : c.cert_v6;
+}
+
+class MockDoTIPVerifyTest
+  : public MockDoTServerTest,
+    public ::testing::WithParamInterface<std::tuple<int, DoTIPVerifyCase>> {
+public:
+  MockDoTIPVerifyTest()
+    : MockDoTServerTest(
+        SelectIPCert(std::get<0>(GetParam()), std::get<1>(GetParam())),
+        std::get<1>(GetParam()).trust, std::get<1>(GetParam()).verify,
+        std::get<1>(GetParam()).hostname, kDoTTimeoutMs, ARES_FLAG_EDNS,
+        std::get<0>(GetParam()))
+  {
+  }
+};
+
+TEST_P(MockDoTIPVerifyTest, Query)
+{
+  const DoTIPVerifyCase &c = std::get<1>(GetParam());
+  HostResult             result;
+
+  if (c.succeeds) {
+    ReplyA(kMockDoTHostname);
+  } else {
+    EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  }
+
+  Query(&result);
+  if (c.succeeds) {
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ("{'dot.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  } else {
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  }
+}
+
+/* clang-format off */
+static const DoTIPVerifyCase kDoTIPVerifyCases[] = {
+  /* Matching SAN iPAddress succeeds */
+  { "StrictIPMatch",                kTlsCertIPv4,             kTlsCertIPv6,             true,  "strict",        nullptr,          true  },
+  /* Matching IP is last among multiple SANs */
+  { "StrictIPMultiSANLast",         kTlsCertMultiSANLastIPv4, kTlsCertMultiSANLastIPv6, true,  "strict",        nullptr,          true  },
+  /* Mismatched IP in SAN */
+  { "StrictIPWrong",                kTlsCertIPv4Wrong,        kTlsCertIPv6Wrong,        true,  "strict",        nullptr,          false },
+  /* Certificate carries only dNSName SAN, no iPAddress */
+  { "StrictDNSOnly",                kTlsCertValid,            kTlsCertValid,            true,  "strict",        nullptr,          false },
+  /* Certificate carries no SAN extension */
+  { "StrictNoSAN",                  kTlsCertNoSAN,            kTlsCertNoSAN,            true,  "strict",        nullptr,          false },
+  /* IP written in subject CN only */
+  { "StrictIPInCN",                 kTlsCertIPv4InCN,         kTlsCertIPv6InCN,         true,  "strict",        nullptr,          false },
+  /* IP written as text in SAN dNSName */
+  { "StrictIPInDNS",                kTlsCertIPv4InDNS,        kTlsCertIPv6InDNS,        true,  "strict",        nullptr,          false },
+  /* IPv4-mapped IPv6 SAN (::ffff:127.0.0.1) matches neither IPv4 nor ::1 */
+  { "StrictIPv4Mapped",             kTlsCertIPv4Mapped,       kTlsCertIPv4Mapped,       true,  "strict",        nullptr,          false },
+  /* Wrong byte length (16-byte SAN with matching 4-byte prefix for IPv4;
+   * 4-byte IPv4 SAN for IPv6) must be rejected */
+  { "StrictIPWrongLen",             kTlsCertIPv6PrefixIPv4,   kTlsCertIPv4,             true,  "strict",        nullptr,          false },
+  /* Matching SAN iPAddress but untrusted CA must still fail */
+  { "StrictIPUntrustedCA",          kTlsCertIPv4,             kTlsCertIPv6,             false, "strict",        nullptr,          false },
+  /* With hostname= set, only dNSName is checked (matching IP SAN does not
+   * satisfy hostname verification) */
+  { "StrictHostnameWithIPOnlyCert", kTlsCertIPv4,             kTlsCertIPv6,             true,  "strict",        kMockDoTHostname, false },
+  /* Omitting verify= on an IP-only server stays opportunistic (encrypt-only) */
+  { "OmittedVerifyIPMismatch",      kTlsCertIPv4Wrong,        kTlsCertIPv6Wrong,        false, nullptr,         nullptr,          true  },
+  /* Explicit opportunistic on IP-only server with mismatched cert succeeds */
+  { "OpportunisticIPMismatch",      kTlsCertIPv4Wrong,        kTlsCertIPv6Wrong,        false, "opportunistic", nullptr,          true  },
+};
+/* clang-format on */
+
+INSTANTIATE_TEST_SUITE_P(
+  IPSan, MockDoTIPVerifyTest,
+  ::testing::Combine(::testing::ValuesIn(ares::test::families),
+                     ::testing::ValuesIn(kDoTIPVerifyCases)),
+  [](const testing::TestParamInfo<std::tuple<int, DoTIPVerifyCase>> &info) {
+    return std::string(af_tostr(std::get<0>(info.param))) + "_" +
+           std::get<1>(info.param).name;
+  });
+
+/* Switching from opportunistic to verify=strict on an IP-only server must
+ * never let an unauthenticated session bypass strict verification. */
+struct DoTIPSessionCase {
+  const char *name;
+  TlsCertKind cert;
+  bool        trust;
+  bool        strict_succeeds;
+};
+
+class MockDoTIPSessionTest
+  : public MockDoTServerTest,
+    public ::testing::WithParamInterface<DoTIPSessionCase> {
+public:
+  MockDoTIPSessionTest()
+    : MockDoTServerTest(GetParam().cert, GetParam().trust, "opportunistic",
+                        nullptr)
+  {
+  }
+};
+
+TEST_P(MockDoTIPSessionTest, OpportunisticToStrict)
+{
+  const DoTIPSessionCase &c = GetParam();
+  ReplyA(kMockDoTHostname);
+
+  server_.DisconnectAfterReply();
+  HostResult r1;
+  Query(&r1);
+  ASSERT_EQ(ARES_SUCCESS, r1.status_);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+
+  std::stringstream strict_csv;
+  strict_csv << "dns+tls://127.0.0.1:" << server_.tcpport() << "?verify=strict";
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, strict_csv.str().c_str()));
+
+  if (!c.strict_succeeds) {
+    EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  }
+  HostResult r2;
+  Query(&r2);
+  if (c.strict_succeeds) {
+    ASSERT_EQ(ARES_SUCCESS, r2.status_);
+#  ifdef CARES_CRYPTO_OPENSSL
+    /* OpenSSL caches sessions in ares_tls_session_key(), which includes the
+     * effective verify mode, so strict never resumes an opportunistic
+     * session. */
+    EXPECT_EQ(2, server_.TLSFullHandshakes());
+    EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  else
+    /* Schannel shares one CredHandle per channel and re-verifies on every
+     * strict handshake completion (covered by the failure cases below). */
+    EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+#  endif
+  } else {
+    EXPECT_EQ(ARES_ECONNREFUSED, r2.status_);
+  }
+}
+
+static const DoTIPSessionCase kDoTIPSessionCases[] = {
+  { "Valid",     kTlsCertIPv4,      true,  true  },
+  { "Mismatch",  kTlsCertIPv4Wrong, true,  false },
+  { "Untrusted", kTlsCertIPv4,      false, false },
+};
+
+INSTANTIATE_TEST_SUITE_P(
+  IPSession, MockDoTIPSessionTest, ::testing::ValuesIn(kDoTIPSessionCases),
+  [](const testing::TestParamInfo<DoTIPSessionCase> &info) {
+    return std::string(info.param.name);
+  });
 
 }  // namespace test
 }  // namespace ares

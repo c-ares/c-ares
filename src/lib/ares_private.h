@@ -1043,6 +1043,14 @@ void ares_server_state_dispatch(ares_channel_t *channel);
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
 
+/*! The raw bytes of an IPv4 or IPv6 address, in network byte order.
+ *
+ *  \param[in]  addr  Address
+ *  \param[out] len   Set to 4 for IPv4 or 16 for IPv6, otherwise to 0
+ *  \return Pointer into addr, or NULL if addr is NULL or of any other family
+ */
+const unsigned char *ares_addr_bytes(const struct ares_addr *addr, size_t *len);
+
 /*! Return the number of leading bits two addresses of the same family have
  *  in common.
  *

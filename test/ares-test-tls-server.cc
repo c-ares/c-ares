@@ -28,6 +28,97 @@
 
 #ifdef CARES_USE_CRYPTO
 
+#  include <cstring>
+
+namespace ares {
+namespace test {
+
+namespace {
+
+struct CertSpec {
+  std::string              cn;
+  std::vector<std::string> dns_sans;
+  std::vector<std::string> ip_sans;
+  long                     not_before = -60;
+  long                     not_after  = 60L * 60L;
+};
+
+CertSpec GetCertSpec(TlsCertKind kind)
+{
+  CertSpec spec;
+  spec.cn = "c-ares test server";
+
+  switch (kind) {
+    case kTlsCertValid:
+      spec.dns_sans.push_back(kMockDoTHostname);
+      break;
+    case kTlsCertExpired:
+      spec.dns_sans.push_back(kMockDoTHostname);
+      spec.not_before = -2L * 60L * 60L;
+      spec.not_after  = -60L * 60L;
+      break;
+    case kTlsCertNotYetValid:
+      spec.dns_sans.push_back(kMockDoTHostname);
+      spec.not_before = 60L * 60L;
+      spec.not_after  = 2L * 60L * 60L;
+      break;
+    case kTlsCertCNOnly:
+      spec.cn = kMockDoTHostname;
+      break;
+    case kTlsCertPartialWildcard:
+      spec.dns_sans.push_back("*ot.example.com");
+      break;
+    case kTlsCertIPv4:
+      spec.ip_sans.push_back("127.0.0.1");
+      break;
+    case kTlsCertIPv6:
+      spec.ip_sans.push_back("::1");
+      break;
+    case kTlsCertIPv4Wrong:
+      spec.ip_sans.push_back("127.0.0.2");
+      break;
+    case kTlsCertIPv6Wrong:
+      spec.ip_sans.push_back("::2");
+      break;
+    case kTlsCertNoSAN:
+      break;
+    case kTlsCertIPv4InCN:
+      spec.cn = "127.0.0.1";
+      break;
+    case kTlsCertIPv6InCN:
+      spec.cn = "::1";
+      break;
+    case kTlsCertIPv4InDNS:
+      spec.dns_sans.push_back("127.0.0.1");
+      break;
+    case kTlsCertIPv6InDNS:
+      spec.dns_sans.push_back("::1");
+      break;
+    case kTlsCertIPv4Mapped:
+      spec.ip_sans.push_back("::ffff:127.0.0.1");
+      break;
+    case kTlsCertIPv6PrefixIPv4:
+      spec.ip_sans.push_back("7f00:1::");
+      break;
+    case kTlsCertMultiSANLastIPv4:
+      spec.dns_sans.push_back("other.example");
+      spec.ip_sans.push_back("192.0.2.1");
+      spec.ip_sans.push_back("127.0.0.1");
+      break;
+    case kTlsCertMultiSANLastIPv6:
+      spec.dns_sans.push_back("other.example");
+      spec.ip_sans.push_back("2001:db8::1");
+      spec.ip_sans.push_back("::1");
+      break;
+  }
+  return spec;
+}
+
+}  // namespace
+
+}  // namespace test
+}  // namespace ares
+
 /* ========================================================================= *
  * OpenSSL server-side TLS backend (memory-BIO driven, non-blocking)
  * ========================================================================= */
@@ -52,33 +143,27 @@ X509 *MkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer, long serial,
   X509_NAME      *name;
   X509_EXTENSION *ext;
   X509V3_CTX      v3ctx;
-  long            not_before = -60;
-  long            not_after  = 60L * 60L;
-  std::string     cn         = is_ca ? "c-ares test CA" : "c-ares test server";
-  std::string     san        = std::string("DNS:") + kMockDoTHostname;
+  CertSpec        spec       = GetCertSpec(kind);
+  long            not_before = is_ca ? -60 : spec.not_before;
+  long            not_after  = is_ca ? (60L * 60L) : spec.not_after;
+  std::string     cn         = is_ca ? "c-ares test CA" : spec.cn;
+  std::string     san;
 
   if (x == NULL) {
     return NULL;
   }
   if (!is_ca) {
-    switch (kind) {
-      case kTlsCertValid:
-        break;
-      case kTlsCertExpired:
-        not_before = -2L * 60L * 60L;
-        not_after  = -60L * 60L;
-        break;
-      case kTlsCertNotYetValid:
-        not_before = 60L * 60L;
-        not_after  = 2L * 60L * 60L;
-        break;
-      case kTlsCertCNOnly:
-        cn = kMockDoTHostname;
-        san.clear();
-        break;
-      case kTlsCertPartialWildcard:
-        san = "DNS:*ot.example.com";
-        break;
+    for (size_t i = 0; i < spec.dns_sans.size(); i++) {
+      if (!san.empty()) {
+        san += ",";
+      }
+      san += "DNS:" + spec.dns_sans[i];
+    }
+    for (size_t i = 0; i < spec.ip_sans.size(); i++) {
+      if (!san.empty()) {
+        san += ",";
+      }
+      san += "IP:" + spec.ip_sans[i];
     }
   }
   X509_set_version(x, 2);
@@ -467,54 +552,96 @@ std::string DerToPem(const unsigned char *der, size_t len)
 
 /* Self-signed server certificate with an associated private key so Schannel
  * can present it to the client. */
-PCCERT_CONTEXT MakeSelfSignedCert()
+PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
 {
-  BYTE                name_buf[256];
-  CERT_NAME_BLOB      subject;
-  CERT_ALT_NAME_ENTRY alt_entry;
-  CERT_ALT_NAME_INFO  alt_info;
-  CERT_EXTENSION      ext;
-  CERT_EXTENSIONS     exts;
-  BYTE               *alt_enc = NULL;
-  DWORD               alt_len = 0;
-  PCCERT_CONTEXT      cert;
-  /* Wide form of kMockDoTHostname for the subjectAltName */
-  static const WCHAR  kSanW[] = L"dot.example.com";
+  CertSpec                         spec = GetCertSpec(kind);
+  BYTE                             name_buf[256];
+  CERT_NAME_BLOB                   subject;
+  std::vector<std::wstring>        dns_w;
+  std::vector<CERT_ALT_NAME_ENTRY> alt_entries;
+  CERT_ALT_NAME_INFO               alt_info;
+  CERT_EXTENSION                   ext;
+  CERT_EXTENSIONS                  exts;
+  CERT_EXTENSIONS                 *pexts   = NULL;
+  BYTE                            *alt_enc = NULL;
+  DWORD                            alt_len = 0;
+  PCCERT_CONTEXT                   cert;
+  std::string                      x500 = std::string("CN=") + spec.cn;
 
   subject.pbData = name_buf;
   subject.cbData = sizeof(name_buf);
-  if (!CertStrToNameA(X509_ASN_ENCODING, "CN=c-ares test server",
-                      CERT_X500_NAME_STR, NULL, name_buf, &subject.cbData,
-                      NULL)) {
+  if (!CertStrToNameA(X509_ASN_ENCODING, x500.c_str(), CERT_X500_NAME_STR, NULL,
+                      name_buf, &subject.cbData, NULL)) {
     return NULL;
   }
 
-  /* subjectAltName = DNS:dot.example.com, so strict verification against a
-   * configured authentication name is actually exercised. */
-  memset(&alt_entry, 0, sizeof(alt_entry));
-  alt_entry.dwAltNameChoice = CERT_ALT_NAME_DNS_NAME;
-  alt_entry.pwszDNSName     = (LPWSTR)kSanW;
-  alt_info.cAltEntry        = 1;
-  alt_info.rgAltEntry       = &alt_entry;
-  if (!CryptEncodeObjectEx(X509_ASN_ENCODING, szOID_SUBJECT_ALT_NAME2,
-                           &alt_info, CRYPT_ENCODE_ALLOC_FLAG, NULL, &alt_enc,
-                           &alt_len)) {
-    return NULL;
+  dns_w.reserve(spec.dns_sans.size());
+  for (size_t i = 0; i < spec.dns_sans.size(); i++) {
+    dns_w.emplace_back(spec.dns_sans[i].begin(), spec.dns_sans[i].end());
   }
-  memset(&ext, 0, sizeof(ext));
-  ext.pszObjId     = (LPSTR)szOID_SUBJECT_ALT_NAME2;
-  ext.fCritical    = FALSE;
-  ext.Value.cbData = alt_len;
-  ext.Value.pbData = alt_enc;
-  exts.cExtension  = 1;
-  exts.rgExtension = &ext;
+  for (size_t i = 0; i < dns_w.size(); i++) {
+    CERT_ALT_NAME_ENTRY e;
+    memset(&e, 0, sizeof(e));
+    e.dwAltNameChoice = CERT_ALT_NAME_DNS_NAME;
+    e.pwszDNSName     = &dns_w[i][0];
+    alt_entries.push_back(e);
+  }
+
+  struct RawIp {
+    BYTE  bytes[16];
+    DWORD len;
+  };
+
+  std::vector<RawIp> ip_raw;
+  ip_raw.reserve(spec.ip_sans.size());
+  for (size_t i = 0; i < spec.ip_sans.size(); i++) {
+    RawIp raw;
+    memset(&raw, 0, sizeof(raw));
+    if (ares_inet_pton(AF_INET, spec.ip_sans[i].c_str(), raw.bytes) == 1) {
+      raw.len = 4;
+    } else if (ares_inet_pton(AF_INET6, spec.ip_sans[i].c_str(), raw.bytes) ==
+               1) {
+      raw.len = 16;
+    } else {
+      return NULL;
+    }
+    ip_raw.push_back(raw);
+  }
+  for (size_t i = 0; i < ip_raw.size(); i++) {
+    CERT_ALT_NAME_ENTRY e;
+    memset(&e, 0, sizeof(e));
+    e.dwAltNameChoice  = CERT_ALT_NAME_IP_ADDRESS;
+    e.IPAddress.cbData = ip_raw[i].len;
+    e.IPAddress.pbData = ip_raw[i].bytes;
+    alt_entries.push_back(e);
+  }
+
+  if (!alt_entries.empty()) {
+    alt_info.cAltEntry  = (DWORD)alt_entries.size();
+    alt_info.rgAltEntry = alt_entries.data();
+    if (!CryptEncodeObjectEx(X509_ASN_ENCODING, szOID_SUBJECT_ALT_NAME2,
+                             &alt_info, CRYPT_ENCODE_ALLOC_FLAG, NULL, &alt_enc,
+                             &alt_len)) {
+      return NULL;
+    }
+    memset(&ext, 0, sizeof(ext));
+    ext.pszObjId     = (LPSTR)szOID_SUBJECT_ALT_NAME2;
+    ext.fCritical    = FALSE;
+    ext.Value.cbData = alt_len;
+    ext.Value.pbData = alt_enc;
+    exts.cExtension  = 1;
+    exts.rgExtension = &ext;
+    pexts            = &exts;
+  }
 
   /* NULL key handle + NULL key-prov-info: create/persist a key and associate
    * it with the cert so the Schannel server credential can use it. */
   cert =
     CertCreateSelfSignCertificate((HCRYPTPROV_OR_NCRYPT_KEY_HANDLE)NULL,
-                                  &subject, 0, NULL, NULL, NULL, NULL, &exts);
-  LocalFree(alt_enc);
+                                  &subject, 0, NULL, NULL, NULL, NULL, pexts);
+  if (alt_enc != NULL) {
+    LocalFree(alt_enc);
+  }
   return cert;
 }
 
@@ -806,13 +933,13 @@ public:
     }
   }
 
-  bool Init()
+  bool Init(TlsCertKind kind)
   {
     SCH_CREDENTIALS creds;
     SECURITY_STATUS ss;
     TimeStamp       ts;
 
-    cert_ = MakeSelfSignedCert();
+    cert_ = MakeSelfSignedCert(kind);
     if (cert_ == NULL) {
       return false;
     }
@@ -858,12 +985,13 @@ std::unique_ptr<TlsServerCtx> TlsServerCtx::Create(TlsCertKind kind)
 {
   std::unique_ptr<SchannelServerCtx> ctx(new SchannelServerCtx());
   /* The Schannel server presents a self-signed certificate generated by
-   * CertCreateSelfSignCertificate(); only the valid kind is implemented, so
-   * the negative-certificate tests skip on this backend. */
-  if (kind != kTlsCertValid) {
+   * CertCreateSelfSignCertificate(); time-window, CN-only and wildcard
+   * negative kinds stay unimplemented here so those existing tests skip. */
+  if (kind == kTlsCertExpired || kind == kTlsCertNotYetValid ||
+      kind == kTlsCertCNOnly || kind == kTlsCertPartialWildcard) {
     return nullptr;
   }
-  if (!ctx->Init()) {
+  if (!ctx->Init(kind)) {
     return nullptr;
   }
   return std::unique_ptr<TlsServerCtx>(ctx.release());

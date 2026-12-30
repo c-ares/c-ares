@@ -10188,6 +10188,94 @@ static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
   return ARES_TRUE;
 }
 
+TEST_F(LibraryTest, AddrBytes)
+{
+  struct ares_addr     v4           = TestAddr("192.0.2.129");
+  struct ares_addr     v6           = TestAddr("2001:db8::ff01");
+  const unsigned char  v4_bytes[4]  = { 192, 0, 2, 129 };
+  const unsigned char  v6_bytes[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0,    0,
+                                        0,    0,    0,    0,    0, 0, 0xff, 1 };
+  const unsigned char *bytes;
+  size_t               len = 99;
+
+  bytes = ares_addr_bytes(&v4, &len);
+  ASSERT_EQ((const unsigned char *)&v4.addr.addr4, bytes);
+  ASSERT_EQ(sizeof(v4_bytes), len);
+  EXPECT_EQ(0, memcmp(v4_bytes, bytes, len));
+
+  bytes = ares_addr_bytes(&v6, &len);
+  ASSERT_EQ((const unsigned char *)&v6.addr.addr6, bytes);
+  ASSERT_EQ(sizeof(v6_bytes), len);
+  EXPECT_EQ(0, memcmp(v6_bytes, bytes, len));
+
+  /* Callers fail closed on NULL, so nothing may be reported for an address
+   * that isn't IPv4 or IPv6 */
+  struct ares_addr unknown = v4;
+  unknown.family           = AF_UNSPEC;
+  EXPECT_EQ(nullptr, ares_addr_bytes(&unknown, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  len = 99;
+  EXPECT_EQ(nullptr, ares_addr_bytes(NULL, &len));
+  EXPECT_EQ((size_t)0, len);
+}
+
+/* A client cookie is only for the source address it was generated for: a new
+ * address gets a new one and drops the server cookie, the same one keeps both
+ */
+TEST_F(DefaultChannelTest, CookieClientIPChange)
+{
+  const char *ips[][2] = {
+    { "192.0.2.1",   "192.0.2.2"   },
+    { "2001:db8::1", "2001:db8::2" },
+    { "192.0.2.1",   "2001:db8::1" }
+  };
+  ares_timeval_t now;
+
+  ares_tvnow(&now);
+
+  for (const auto &ip : ips) {
+    ares_server_t      server;
+    ares_conn_t        conn;
+    ares_dns_record_t *dnsrec = nullptr;
+    ares_dns_rr_t     *rr     = nullptr;
+    unsigned char      value[16];
+
+    SCOPED_TRACE(ip[1]);
+    memset(&server, 0, sizeof(server));
+    memset(&conn, 0, sizeof(conn));
+    server.channel = channel_;
+    conn.server    = &server;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_record_create(&dnsrec, 0, 0, ARES_OPCODE_QUERY,
+                                     ARES_RCODE_NOERROR));
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ADDITIONAL, "",
+                                     ARES_REC_TYPE_OPT, ARES_CLASS_IN, 0));
+
+    conn.self_ip = TestAddr(ip[0]);
+    EXPECT_EQ(ARES_SUCCESS, ares_cookie_apply(dnsrec, &conn, &now));
+    ASSERT_EQ((size_t)8, server.cookie.value_len);
+
+    /* As if the server had replied with its cookie */
+    memset(server.cookie.value + 8, 0xab, 8);
+    server.cookie.value_len = 16;
+    server.cookie.state     = ARES_COOKIE_SUPPORTED;
+    memcpy(value, server.cookie.value, sizeof(value));
+
+    EXPECT_EQ(ARES_SUCCESS, ares_cookie_apply(dnsrec, &conn, &now));
+    ASSERT_EQ(sizeof(value), server.cookie.value_len);
+    EXPECT_EQ(0, memcmp(value, server.cookie.value, sizeof(value)));
+
+    conn.self_ip = TestAddr(ip[1]);
+    EXPECT_EQ(ARES_SUCCESS, ares_cookie_apply(dnsrec, &conn, &now));
+    EXPECT_EQ((size_t)8, server.cookie.value_len);
+    EXPECT_NE(0, memcmp(value, server.cookie.value, 8));
+
+    ares_dns_record_destroy(dnsrec);
+  }
+}
+
 TEST_F(LibraryTest, AddrCommonPrefixLen)
 {
   const char *bases[] = {

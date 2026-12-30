@@ -185,10 +185,15 @@ The `hostname` query parameter supplies the authentication name used for SNI
 and certificate name verification.  It must be a hostname of at least two
 labels (letters, digits and hyphens, RFC 1123; no wildcards or IP literals); an
 invalid name is rejected when the servers are configured.  The `verify`
-parameter selects the verification mode (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310)):
+parameter selects the verification mode:
 
-- `strict` — verify the certificate chain and the authentication name
-  (`hostname` is required); fail the connection otherwise.
+- `strict` — verify the certificate chain and the authentication name given by
+  `hostname` (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310));
+  or, when `hostname` is omitted, verify the chain and require the server's IP
+  address in a certificate SAN `iPAddress` entry (per
+  [RFC9525 section 6.4](https://datatracker.ietf.org/doc/html/rfc9525#section-6.4)).
+  No SNI is sent then, so the server must present that certificate without one.
+  Fail the connection otherwise.
 - `opportunistic` — encrypt but perform no certificate verification.
 - `default` (the default) — `strict` when an authentication name is
   configured, `opportunistic` otherwise.
