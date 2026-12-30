@@ -51,6 +51,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          persist-credentials: false
           # Depth 2 so the PR merge commit's first parent (the current base
           # branch tip) is available as the diff base.
           fetch-depth: 2
@@ -76,6 +77,9 @@ jobs:
             clang_format=true
             codespell=true
           else
+            # Capture first: a failing command in '< <(...)' would not trip
+            # errexit, leaving every output false (skipped jobs pass).
+            files=$(git diff --name-only --no-color "${base}" HEAD)
             while IFS= read -r f; do
               case "${f}" in
                 *.c|*.h|.clang-format|.github/workflows/clang-format.yml|.github/workflows/ci.yml)
@@ -87,7 +91,7 @@ jobs:
                 .github/workflows/codespell.yml|.github/workflows/ci.yml)
                   [ "${EVENT}" = "pull_request" ] && codespell=true ;;
               esac
-            done < <(git diff --name-only --no-color "${base}" HEAD)
+            done <<<"${files}"
           fi
           echo "clang-format=${clang_format}" | tee -a "${GITHUB_OUTPUT}"
           echo "codespell=${codespell}" | tee -a "${GITHUB_OUTPUT}"
@@ -100,6 +104,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          persist-credentials: false
           sparse-checkout: .github
       - name: Check every PR check is gated by All Checks
         run: .github/scripts/check-workflows.sh
