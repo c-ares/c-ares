@@ -153,32 +153,9 @@ static ares_status_t ares_init_sysconfig_riscos(const ares_channel_t *channel,
      system variable Inet$Resolvers, space separated. */
   line = ares_getenv("Inet$Resolvers");
   if (line) {
-    char *resolvers = ares_strdup(line);
-    char *pos;
-    char *space;
-
-    if (!resolvers) {
-      return ARES_ENOMEM;
-    }
-
-    pos = resolvers;
-    do {
-      space = strchr(pos, ' ');
-      if (space) {
-        *space = '\0';
-      }
-      status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, pos,
-                                           ARES_TRUE);
-      if (status != ARES_SUCCESS) {
-        break;
-      }
-      if (space != NULL) {
-        /* Past the terminator written over the space */
-        pos = ARES_UNSAFE_BUFFERS(space + 1);
-      }
-    } while (space);
-
-    ares_free(resolvers);
+    /* Splits on spaces (and commas), skipping entries it can't parse */
+    status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, line,
+                                         ARES_TRUE);
   }
 
   return status;
