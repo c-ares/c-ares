@@ -83,6 +83,17 @@ CARES_EXTERN void ares_str_trim(char *str);
 CARES_EXTERN void ares_str_lower(char *str);
 
 CARES_EXTERN unsigned char ares_tolower(unsigned char c);
+
+/*! Get the value of a hexadecimal digit.  This does not depend on the locale
+ *  and accepts both upper and lower case.
+ *
+ *  \param[in]  c    character to convert
+ *  \param[out] val  value of the digit, 0 to 15.  Not touched if c is not a
+ *                   hexadecimal digit.
+ *  \return ARES_TRUE if c is a hexadecimal digit, ARES_FALSE otherwise (or
+ *          if val is NULL)
+ */
+CARES_EXTERN ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val);
 CARES_EXTERN unsigned char *ares_memmem(const unsigned char *big,
                                         size_t               big_len,
                                         const unsigned char *little,

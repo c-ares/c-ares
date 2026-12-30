@@ -279,6 +279,24 @@ unsigned char ares_tolower(unsigned char c)
   return ares_tolower_lookup[c];
 }
 
+ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val)
+{
+  if (val == NULL) {
+    return ARES_FALSE;
+  }
+
+  if (ares_isdigit(c)) {
+    *val = (unsigned int)(c - '0');
+  } else if (c >= 'a' && c <= 'f') {
+    *val = (unsigned int)(c - 'a') + 10;
+  } else if (c >= 'A' && c <= 'F') {
+    *val = (unsigned int)(c - 'A') + 10;
+  } else {
+    return ARES_FALSE;
+  }
+  return ARES_TRUE;
+}
+
 void ares_str_lower(char *str)
 {
   size_t i;
