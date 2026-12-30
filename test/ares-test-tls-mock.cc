@@ -486,6 +486,109 @@ TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
   EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
+/* A connect that fails, on a system where that makes the socket readable only
+ * (kqueue reports it as an end of file, for example) */
+static int DoTRefusedConnect(ares_socket_t s, const struct sockaddr *addr,
+                             ares_socklen_t addr_len, unsigned int flags,
+                             void *user_data)
+{
+  (void)s;
+  (void)addr;
+  (void)addr_len;
+  (void)flags;
+  (void)user_data;
+#  ifdef USE_WINSOCK
+  WSASetLastError(WSAEWOULDBLOCK);
+#  else
+  errno = EINPROGRESS;
+#  endif
+  return -1;
+}
+
+static void DoTSetConnRefused(void)
+{
+#  ifdef USE_WINSOCK
+  WSASetLastError(WSAECONNREFUSED);
+#  else
+  errno = ECONNREFUSED;
+#  endif
+}
+
+static ares_ssize_t DoTRefusedSendto(ares_socket_t s, const void *buf,
+                                     size_t len, int flags,
+                                     const struct sockaddr *addr,
+                                     ares_socklen_t addr_len, void *user_data)
+{
+  (void)s;
+  (void)buf;
+  (void)len;
+  (void)flags;
+  (void)addr;
+  (void)addr_len;
+  (void)user_data;
+  DoTSetConnRefused();
+  return -1;
+}
+
+static ares_ssize_t DoTRefusedRecvfrom(ares_socket_t s, void *buf, size_t len,
+                                       int flags, struct sockaddr *addr,
+                                       ares_socklen_t *addr_len,
+                                       void           *user_data)
+{
+  (void)s;
+  (void)buf;
+  (void)len;
+  (void)flags;
+  (void)addr;
+  (void)addr_len;
+  (void)user_data;
+  DoTSetConnRefused();
+  return -1;
+}
+
+static int DoTNoTfoSetsockopt(ares_socket_t s, ares_socket_opt_t opt,
+                              const void *val, ares_socklen_t val_size,
+                              void *user_data)
+{
+  (void)s;
+  (void)val;
+  (void)val_size;
+  (void)user_data;
+  return opt == ARES_SOCKET_OPT_TCP_FASTOPEN ? -1 : 0;
+}
+
+/* A failed connect must be noticed when it is reported as a read event alone.
+ * Otherwise the event is dropped and stays pending, so an event loop spins
+ * until the query times out. */
+TEST_F(MockDoTServerTest, FailedConnectReportedAsReadable)
+{
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  funcs.aconnect                        = DoTRefusedConnect;
+  funcs.asendto                         = DoTRefusedSendto;
+  funcs.arecvfrom                       = DoTRefusedRecvfrom;
+  funcs.asetsockopt                     = DoTNoTfoSetsockopt;
+  funcs.agetsockname                    = nullptr; /* Never connected */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, nullptr));
+
+  HostResult result;
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+
+  /* One event for each of the two tries */
+  for (int i = 0; i < 2; i++) {
+    ares_socket_t fds[ARES_GETSOCK_MAXNUM];
+    EXPECT_FALSE(result.done_);
+    ASSERT_NE(0, ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM));
+    ares_process_fd(channel_, fds[0], ARES_SOCKET_BAD);
+  }
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+
+  /* Don't leave a query behind that refers to the result above */
+  ares_cancel(channel_);
+}
+
 /* The channel's receive function before DoTRecvWouldBlock() replaced it (the
  * default one, which ignores its user data), and how many more calls to
  * report as would-block without reading */
