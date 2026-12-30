@@ -760,6 +760,18 @@ public:
     return false;
   }
 
+  /* Have the server send count additional session tickets, one per record */
+  bool ServerSendTickets(size_t count)
+  {
+    size_t i;
+    for (i = 0; i < count; i++) {
+      if (SSL_new_session_ticket(sssl_) != 1 || SSL_do_handshake(sssl_) != 1) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   ares_conn_err_t ClientRead(unsigned char *buf, size_t *len)
   {
     size_t          want = *len;
@@ -1509,6 +1521,83 @@ TEST_F(LibraryTest, CryptoTLSPeerCloseKeepsSession)
   EXPECT_EQ((size_t)16384, ares_tlsimp_get_earlydata_size(h.tls_));
   EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
   EXPECT_EQ(1, SSL_session_reused(h.sssl_));
+}
+
+/* A few session tickets ahead of the data are read through in one call, but a
+ * server that only sends tickets is given up on: reading must not go on for as
+ * long as the server keeps sending, as no timeout is processed meanwhile. */
+TEST_F(LibraryTest, CryptoTLSTicketFlood)
+{
+  unsigned char msg[] = { 'o', 'k' };
+  unsigned char buf[16];
+  size_t        n;
+
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    ASSERT_TRUE(h.ServerSendTickets(8));
+    ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+    n = sizeof(buf);
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+    ASSERT_EQ(sizeof(msg), n);
+    EXPECT_EQ(0, memcmp(msg, buf, n));
+    n = sizeof(buf);
+    EXPECT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_read(h.tls_, buf, &n));
+  }
+
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    /* Room for every ticket: the default AF_UNIX buffer (8 KiB on macOS)
+     * holds fewer than the limit */
+    int sndbuf = 256 * 1024;
+    ASSERT_EQ(
+      0, setsockopt(h.sv_[1], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)));
+    ASSERT_TRUE(h.ServerSendTickets(64));
+    n = sizeof(buf);
+    EXPECT_EQ(ARES_CONN_ERR_CONNRESET, ares_tlsimp_read(h.tls_, buf, &n));
+    EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+  }
+}
+
+/* The limit holds for the connection, not for one read call: a server sending
+ * one ticket at a time, with the socket drained in between, is given up on as
+ * well.  Application data starts the count again. */
+TEST_F(LibraryTest, CryptoTLSTicketDrip)
+{
+  unsigned char msg[] = { 'o', 'k' };
+  unsigned char buf[16];
+  size_t        n;
+  TLSHarness    h;
+  ASSERT_TRUE(h.Init(true));
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+
+  /* PumpHandshake() may leave the tickets of the handshake unread */
+  ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+  n = sizeof(buf);
+  ASSERT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+
+  for (size_t round = 0; round < 2; round++) {
+    for (size_t i = 0; i < ARES_TLS_MAX_NONAPP_RECORDS; i++) {
+      ASSERT_TRUE(h.ServerSendTickets(1));
+      n = sizeof(buf);
+      ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_read(h.tls_, buf, &n))
+        << "round " << round << " ticket " << i;
+    }
+    if (round == 0) {
+      ASSERT_TRUE(h.ServerWrite(msg, sizeof(msg)));
+      n = sizeof(buf);
+      ASSERT_EQ(ARES_CONN_ERR_SUCCESS, ares_tlsimp_read(h.tls_, buf, &n));
+      ASSERT_EQ(sizeof(msg), n);
+    }
+  }
+
+  ASSERT_TRUE(h.ServerSendTickets(1));
+  n = sizeof(buf);
+  EXPECT_EQ(ARES_CONN_ERR_CONNRESET, ares_tlsimp_read(h.tls_, buf, &n));
+  EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
 }
 
 TEST_F(LibraryTest, CryptoTLSReadPending)
