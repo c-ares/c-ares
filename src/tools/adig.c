@@ -1220,7 +1220,9 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
       }
 
       if (dig_options[opt].separator != 0) {
-        const char *ptr = strchr(nameptr, dig_options[opt].separator);
+        const char *ptr = (const char *)ares_memmem(
+          (const unsigned char *)nameptr, ares_strlen(nameptr),
+          (const unsigned char *)&dig_options[opt].separator, 1);
         if (ptr == NULL) {
           namelen = ares_strlen(nameptr);
         } else {

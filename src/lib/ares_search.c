@@ -627,7 +627,8 @@ ares_status_t ares_lookup_hostaliases(const ares_channel_t *channel,
   }
 
   /* If a domain has a '.', its not allowed to perform an alias lookup */
-  if (strchr(name, '.') != NULL) {
+  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
+                  (const unsigned char *)".", 1) != NULL) {
     return ARES_ENOTFOUND;
   }
 

@@ -182,7 +182,9 @@ ares_status_t ares_init_domains_by_default(ares_channel_t *channel)
   }
   ARES_UNSAFE_BUFFERS(hostname[len - 1]) = '\0';
 
-  dot = strchr(hostname, '.');
+  dot = (const char *)ares_memmem((const unsigned char *)hostname,
+                                  ares_strlen(hostname),
+                                  (const unsigned char *)".", 1);
   if (dot) {
     rc = ares_array_append_str(&channel->domains, ARES_UNSAFE_BUFFERS(dot + 1));
   }
