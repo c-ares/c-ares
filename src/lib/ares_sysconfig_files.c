@@ -309,6 +309,8 @@ static ares_status_t config_search(ares_sysconfig_t *sysconfig, const char *str,
     sysconfig->ndomains = max_domains;
   }
 
+  sysconfig->domains_set = ARES_TRUE;
+
   return ARES_SUCCESS;
 }
 
