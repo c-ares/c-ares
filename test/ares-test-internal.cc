@@ -10305,6 +10305,8 @@ TEST_F(SvcbTest, AddressHints)
     EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v4, &found));
     EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v6, &found));
   }
+  v4.family = AF_UNSPEC;
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_svcb_hint(rr, &v4, &found));
 }
 
 TEST_F(SvcbTest, Mandatory)
