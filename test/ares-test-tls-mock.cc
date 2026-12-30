@@ -1230,6 +1230,7 @@ TEST_P(MockDoTIPVerifyTest, Query)
   }
 }
 
+/* clang-format off */
 static const DoTIPVerifyCase kDoTIPVerifyCases[] = {
   /* Matching SAN iPAddress succeeds */
   { "StrictIPMatch",                kTlsCertIPv4,             kTlsCertIPv6,             true,  "strict",        nullptr,          true  },
@@ -1260,6 +1261,7 @@ static const DoTIPVerifyCase kDoTIPVerifyCases[] = {
   /* Explicit opportunistic on IP-only server with mismatched cert succeeds */
   { "OpportunisticIPMismatch",      kTlsCertIPv4Wrong,        kTlsCertIPv6Wrong,        false, "opportunistic", nullptr,          true  },
 };
+/* clang-format on */
 
 INSTANTIATE_TEST_SUITE_P(
   IPSan, MockDoTIPVerifyTest,

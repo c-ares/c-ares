@@ -580,10 +580,12 @@ PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
     e.pwszDNSName     = &dns_w[i][0];
     alt_entries.push_back(e);
   }
+
   struct RawIp {
     BYTE  bytes[16];
     DWORD len;
   };
+
   std::vector<RawIp> ip_raw;
   ip_raw.reserve(spec.ip_sans.size());
   for (size_t i = 0; i < spec.ip_sans.size(); i++) {

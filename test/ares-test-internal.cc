@@ -10060,10 +10060,10 @@ static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
 
 TEST_F(LibraryTest, AddrBytes)
 {
-  struct ares_addr     v4 = TestAddr("192.0.2.129");
-  struct ares_addr     v6 = TestAddr("2001:db8::ff01");
+  struct ares_addr     v4           = TestAddr("192.0.2.129");
+  struct ares_addr     v6           = TestAddr("2001:db8::ff01");
   const unsigned char  v4_bytes[4]  = { 192, 0, 2, 129 };
-  const unsigned char  v6_bytes[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+  const unsigned char  v6_bytes[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0,    0,
                                         0,    0,    0,    0,    0, 0, 0xff, 1 };
   const unsigned char *bytes;
   size_t               len = 99;
@@ -10091,7 +10091,8 @@ TEST_F(LibraryTest, AddrBytes)
 }
 
 /* A client cookie is only for the source address it was generated for: a new
- * address gets a new one and drops the server cookie, the same one keeps both */
+ * address gets a new one and drops the server cookie, the same one keeps both
+ */
 TEST_F(DefaultChannelTest, CookieClientIPChange)
 {
   const char *ips[][2] = {
