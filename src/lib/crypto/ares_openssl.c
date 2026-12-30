@@ -69,6 +69,9 @@ struct ares_tls {
   ares_conn_err_t       last_io_error;
   /* Records without application data in a row, see ares_tlsimp_read() */
   size_t                nonapp_records;
+  /* Bytes received before the session was established, see
+   * ARES_TLS_MAX_HANDSHAKE_BYTES */
+  size_t                handshake_bytes;
   ares_tls_state_t      state;
   ares_tls_stateflag_t  flags;
 };
@@ -493,8 +496,20 @@ static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
   ares_tls_t *tls = BIO_get_data(b);
   BIO_clear_retry_flags(b);
 
+  /* SSL_connect() only returns once the handshake needs something it doesn't
+   * have, so a server that keeps sending messages OpenSSL skips would keep it
+   * from returning.  Only failing the read ends it. */
+  if (tls->state != ARES_TLS_STATE_ESTABLISHED &&
+      tls->handshake_bytes >= ARES_TLS_MAX_HANDSHAKE_BYTES) {
+    tls->last_io_error = ARES_CONN_ERR_CONNRESET;
+    return 0;
+  }
+
   tls->last_io_error = ares_conn_read_raw(tls->conn, buf, len, readbytes);
   if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
+    if (tls->state != ARES_TLS_STATE_ESTABLISHED) {
+      tls->handshake_bytes += *readbytes;
+    }
     return 1;
   }
 
