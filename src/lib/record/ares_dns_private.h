@@ -105,6 +105,13 @@ ares_status_t ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
 ares_dns_rr_t *ares_dns_get_opt_rr(ares_dns_record_t *rec);
 const ares_dns_rr_t *ares_dns_get_opt_rr_const(const ares_dns_record_t *rec);
 
+/*! Replace the flags in the header of a DNS message.
+ *
+ *  \param[in,out] dnsrec DNS record object to modify
+ *  \param[in]     flags  One or more ares_dns_flags_t
+ */
+void ares_dns_record_set_flags(ares_dns_record_t *dnsrec, unsigned short flags);
+
 /*! Age a message: reduce the TTL of every resource record, stopping at zero.
  *  OPT records are left alone, as their TTL field does not hold a TTL.
  *

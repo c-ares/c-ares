@@ -2742,6 +2742,220 @@ CONTAINED_TEST_P(ContainedMockChannelSysConfig, SysConfigNdots0,
 }
 #endif
 
+// Asks for a name like an application would, and returns if the AD bit is set
+// in the answer.  The second answer comes from the cache if it is enabled.
+static bool AnswerHasAD(ares_channel_t *channel, const char *name,
+                        const std::function<void()> &process)
+{
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                              QueryCallback, &result, NULL));
+  process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  bool has_ad =
+    (ares_dns_record_get_flags(result.dnsrec_.dnsrec_) & ARES_FLAG_AD) != 0;
+
+  // The message that ares_query() passes on
+  SearchResult raw;
+  ares_query(channel, name, C_IN, T_A, SearchCallback, &raw);
+  process();
+  EXPECT_TRUE(raw.done_);
+  EXPECT_EQ(ARES_SUCCESS, raw.status_);
+  EXPECT_LT((size_t)12, raw.data_.size());
+  if (raw.data_.size() > 12) {
+    EXPECT_EQ(has_ad, (raw.data_[3] & 0x20) != 0);
+  }
+  return has_ad;
+}
+
+// Two servers that set the AD bit, with ARES_FLAG_CLEAR_UNTRUSTED_AD and the
+// query cache
+class MockUntrustedADTest : public MockChannelOptsTest,
+                            public ::testing::WithParamInterface<int> {
+public:
+  MockUntrustedADTest()
+    : MockChannelOptsTest(2, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS | ARES_OPT_NOROTATE |
+                            ARES_OPT_QUERY_CACHE)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(*opts));
+    opts->flags          = ARES_FLAG_EDNS | ARES_FLAG_CLEAR_UNTRUSTED_AD;
+    opts->qcache_max_ttl = 3600;
+    return opts;
+  }
+
+  std::string Server(size_t i, bool trusted)
+  {
+    std::stringstream ss;
+    ss << "dns://" << (GetParam() == AF_INET ? "127.0.0.1" : "[::1]") << ":"
+       << servers_[i]->udpport() << "?tcpport=" << servers_[i]->tcpport()
+       << (trusted ? "&trust-ad=1" : "");
+    return ss.str();
+  }
+
+  bool HasADWith(const std::string &csv, const char *name)
+  {
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+    return AnswerHasAD(channel_, name, [this]() { Process(); });
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+TEST_P(MockUntrustedADTest, ClearPerServer)
+{
+  DNSPacket ok;
+  ok.set_response()
+    .set_ad()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }));
+  DNSPacket ok2;
+  ok2.set_response()
+    .set_ad()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  DNSPacket servfail;
+  servfail.set_response().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+
+  ON_CALL(*servers_[0], OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(servers_[0].get(), &ok));
+  ON_CALL(*servers_[1], OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(servers_[1].get(), &ok));
+  ON_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(servers_[0].get(), &servfail));
+  ON_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(servers_[1].get(), &ok2));
+
+  // The first server answers, only the mark of this one counts.  The same
+  // servers stay in the list, so an answer that was cached before the mark
+  // changed must not be used any more.
+  EXPECT_FALSE(
+    HasADWith(Server(0, false) + "," + Server(1, true), "www.google.com"));
+  EXPECT_TRUE(
+    HasADWith(Server(0, true) + "," + Server(1, false), "www.google.com"));
+  EXPECT_FALSE(
+    HasADWith(Server(0, false) + "," + Server(1, true), "www.google.com"));
+
+  // The second one answers after the first one failed
+  EXPECT_TRUE(
+    HasADWith(Server(0, false) + "," + Server(1, true), "www.example.com"));
+  EXPECT_FALSE(
+    HasADWith(Server(0, true) + "," + Server(1, false), "www.example.com"));
+
+  // A server without a URI can't be marked
+  struct ares_addr_port_node node;
+  memset(&node, 0, sizeof(node));
+  node.family   = GetParam();
+  node.udp_port = servers_[0]->udpport();
+  node.tcp_port = servers_[0]->tcpport();
+  if (node.family == AF_INET) {
+    node.addr.addr4.s_addr = htonl(INADDR_LOOPBACK);
+  } else {
+    node.addr.addr6._S6_un._S6_u8[15] = 1;
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports(channel_, &node));
+  EXPECT_FALSE(
+    AnswerHasAD(channel_, "www.google.com", [this]() { Process(); }));
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUntrustedADTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+#ifndef WIN32
+// Clients that use the mock server through the system configuration
+class MockTrustADTest : public MockUDPChannelTest {
+public:
+  MockTrustADTest()
+    : nameserver_(std::string(GetParam() == AF_INET ? "127.0.0.1" : "[::1]") +
+                  ":" + std::to_string(server_.udpport())),
+      trusted_("dns://" + nameserver_ + "?trust-ad=1")
+  {
+  }
+
+  // csv is for servers that the application sets
+  bool HasADWith(const std::string &config, int flags,
+                 const std::string &csv = "")
+  {
+    TempFile            resolvconf(config);
+    struct ares_options opts;
+    ares_channel_t     *channel = nullptr;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.resolvconf_path = (char *)resolvconf.filename();
+    opts.flags           = ARES_FLAG_EDNS | flags;
+    EXPECT_EQ(
+      ARES_SUCCESS,
+      ares_init_options(&channel, &opts, ARES_OPT_RESOLVCONF | ARES_OPT_FLAGS));
+    if (!csv.empty()) {
+      EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv.c_str()));
+    }
+
+    from_resolvconf_ =
+      GetNameServers(channel).find(nameserver_) != std::string::npos;
+    bool has_ad =
+      from_resolvconf_ && AnswerHasAD(channel, "www.google.com",
+                                      [&]() { ProcessAltChannel(channel); });
+    ares_destroy(channel);
+    return has_ad;
+  }
+
+  const std::string nameserver_;
+  const std::string trusted_;
+  bool              from_resolvconf_ = false;
+};
+
+// With ARES_FLAG_CLEAR_UNTRUSTED_AD, the AD bit is only passed on from servers
+// that the administrator or the application has marked
+TEST_P(MockTrustADTest, ClearUntrusted)
+{
+  const int         clear  = ARES_FLAG_CLEAR_UNTRUSTED_AD;
+  const std::string config = "nameserver " + nameserver_ + "\n";
+  EnvValue          noenv("RES_OPTIONS", "");
+  DNSPacket         rsp;
+  rsp.set_response()
+    .set_rd()
+    .set_ra()
+    .set_ad()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 2, 3, 4, 5 }));
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  bool has_ad = HasADWith(config, 0);
+  if (!from_resolvconf_) {
+    GTEST_SKIP() << "resolv.conf is not used on this platform";
+  }
+  EXPECT_TRUE(has_ad);
+
+  EXPECT_FALSE(HasADWith(config, clear));
+  EXPECT_FALSE(HasADWith(config + "options edns0 rotate\n", clear));
+  EXPECT_TRUE(HasADWith(config + "options edns0 trust-ad\n", clear));
+  EXPECT_TRUE(HasADWith("options trust-ad\n" + config, clear));
+  EXPECT_TRUE(HasADWith("nameserver " + trusted_ + "\n", clear));
+
+  // The option is not for servers that the application sets
+  EXPECT_FALSE(HasADWith("options trust-ad\n", clear, nameserver_));
+  EXPECT_TRUE(HasADWith("", clear, trusted_));
+
+  EnvValue v1("RES_OPTIONS", "trust-ad");
+  EXPECT_TRUE(HasADWith(config, clear));
+  EXPECT_FALSE(HasADWith(config, clear | ARES_FLAG_NOENV));
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTrustADTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+#endif
+
 // Issue #858
 TEST_P(CacheQueriesTest, BlankName) {
   DNSPacket rsp;

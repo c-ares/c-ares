@@ -655,12 +655,35 @@ static void ares_sysconfig_free(ares_sysconfig_t *sysconfig)
   memset(sysconfig, 0, sizeof(*sysconfig));
 }
 
+/* "options trust-ad" is for all servers of the system configuration.  They are
+ * only marked if the channel clears the AD bit of the other ones.  Otherwise
+ * the mark has no effect, but would change what ares_get_servers_csv() returns
+ * on every system with this option, for example those with systemd-resolved. */
+static void ares_sysconfig_trust_servers(const ares_channel_t   *channel,
+                                         const ares_sysconfig_t *sysconfig)
+{
+  ares_llist_node_t *node;
+
+  if (!sysconfig->trust_ad ||
+      !(channel->flags & ARES_FLAG_CLEAR_UNTRUSTED_AD)) {
+    return;
+  }
+
+  for (node = ares_llist_node_first(sysconfig->sconfig); node != NULL;
+       node = ares_llist_node_next(node)) {
+    ares_sconfig_t *sconfig = ares_llist_node_val(node);
+
+    sconfig->trust_ad = ARES_TRUE;
+  }
+}
+
 static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
                                           ares_sysconfig_t *sysconfig)
 {
   ares_status_t status;
 
   if (sysconfig->sconfig && !(channel->optmask & ARES_OPT_SERVERS)) {
+    ares_sysconfig_trust_servers(channel, sysconfig);
     status = ares_servers_update(channel, sysconfig->sconfig, ARES_FALSE);
     if (status != ARES_SUCCESS) {
       return status;

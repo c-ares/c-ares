@@ -114,6 +114,14 @@ unsigned short ares_dns_record_get_flags(const ares_dns_record_t *dnsrec)
   return dnsrec->flags;
 }
 
+void ares_dns_record_set_flags(ares_dns_record_t *dnsrec, unsigned short flags)
+{
+  if (dnsrec == NULL) {
+    return;
+  }
+  dnsrec->flags = flags;
+}
+
 ares_dns_opcode_t ares_dns_record_get_opcode(const ares_dns_record_t *dnsrec)
 {
   if (dnsrec == NULL) {

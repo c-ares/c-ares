@@ -284,6 +284,20 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   EXPECT_NE(nullptr, strstr(csv4, "hostname=one.example"));
   EXPECT_NE(nullptr, strstr(csv4, "verify=strict"));
   ares_free_string(csv4);
+
+  /* trust-ad=1 is also for dns+tls:// */
+  const std::string trusted =
+    "dns+tls://5.6.7.8:853?hostname=one.example&trust-ad=1";
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, trusted.c_str()));
+  char *csv5 = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv5);
+  EXPECT_EQ(trusted, ServersCsvSortQuery(csv5));
+  ares_free_string(csv5);
+  for (const char *param : { "trust-ad", "trust-ad=", "trust-ad=0" }) {
+    const std::string csv =
+      std::string("dns+tls://5.6.7.8?hostname=one.example&") + param;
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv.c_str())) << csv;
+  }
 #else
   /* Without crypto support, TLS server configuration is rejected up front */
   EXPECT_EQ(ARES_ENOTIMP, ares_set_servers_csv(channel, "dns+tls://1.2.3.4"));

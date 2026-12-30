@@ -169,6 +169,24 @@ over TLS servers with verification are the best ones, followed by DNS over TLS
 servers without verification and plaintext servers.  Without this flag only the
 best kind of server that is configured is used, and a query fails if none of
 these servers answers.
+.TP 23
+.B ARES_FLAG_CLEAR_UNTRUSTED_AD
+Clear the AD (Authentic Data) bit in responses from all servers that are not
+marked as trusted.  A server sets this bit if it has validated the data with
+DNSSEC, but anyone who controls the server or the path to it can set it too.
+Use this flag if the application relies on the bit, for example for DNS-based
+Authentication of Named Entities (DANE), which checks TLS certificates against
+TLSA records.
+.IP
+A server is trusted if its URI has the \fItrust-ad=1\fP parameter, see
+\fIares_set_servers_csv(3)\fP.  The \fItrust-ad\fP option in the system
+configuration (for example \fIresolv.conf\fP) or in the \fIRES_OPTIONS\fP
+environment variable marks all servers in the system configuration.  Servers
+that are set with \fIARES_OPT_SERVERS\fP, \fIares_set_servers(3)\fP or
+\fIares_set_servers_ports(3)\fP can't be marked, and neither is the server on
+the local host that is used if no server is configured.
+.IP
+This flag was added in c-ares 1.35.0.
 .RE
 .TP 18
 .B ARES_OPT_TIMEOUT

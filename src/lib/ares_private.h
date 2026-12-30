@@ -546,6 +546,7 @@ typedef struct {
   ares_bool_t      rotate;
   size_t           timeout_ms;
   ares_bool_t      usevc;
+  ares_bool_t      trust_ad;
 } ares_sysconfig_t;
 
 ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,
@@ -775,6 +776,8 @@ typedef struct {
   unsigned int      ll_scope;
 
   ares_tls_config_t tls; /* DNS-over-TLS settings */
+
+  ares_bool_t       trust_ad; /* See ARES_FLAG_CLEAR_UNTRUSTED_AD */
 } ares_sconfig_t;
 
 /*! Append a copy of a server configuration entry to a list.  Entries that

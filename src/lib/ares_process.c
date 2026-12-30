@@ -1151,6 +1151,17 @@ done:
   return status;
 }
 
+/* RFC 4035 section 4.9.3: the AD bit only means something if the server and the
+ * path to it are trusted.  With ARES_FLAG_CLEAR_UNTRUSTED_AD, the application
+ * or the administrator has to say so for each server. */
+static ares_bool_t has_untrusted_ad(const ares_server_t *server)
+{
+  return ((server->channel->flags & ARES_FLAG_CLEAR_UNTRUSTED_AD) &&
+          !server->trust_ad)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
 static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
                                        const ares_dns_record_t *rsp)
 {
@@ -1395,6 +1406,12 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    * something new.  */
   ares_llist_node_destroy(query->node_queries_to_conn);
   query->node_queries_to_conn = NULL;
+
+  if (has_untrusted_ad(server)) {
+    ares_dns_record_set_flags(
+      rdnsrec, (unsigned short)(ares_dns_record_get_flags(rdnsrec) &
+                                ~((unsigned short)ARES_FLAG_AD)));
+  }
 
   /* There are old servers that don't understand EDNS at all, then some servers
    * that have non-compliant implementations.  Lets try to detect this sort
