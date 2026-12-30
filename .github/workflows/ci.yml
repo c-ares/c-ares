@@ -10,9 +10,10 @@ name: CI
 # it gets no runner until every other job has finished (unlike a job polling
 # the checks API, which holds a runner for the whole CI run).
 #
-# Adding a workflow: make it 'on: workflow_call:', add a job here calling it,
-# and add that job to "All Checks" needs.  The "Workflow lint" step of the
-# prechecks job enforces all three (.github/scripts/check-workflows.sh).
+# Adding a workflow: make it 'on: workflow_call:', add a job here calling it
+# with 'needs: prechecks', and add that job to "All Checks" needs.  The
+# "Workflow lint" step of the prechecks job enforces all four
+# (.github/scripts/check-workflows.sh).
 #
 # Workflows that are not PR checks stay standalone (backport, Dependabot
 # auto-merge, coverity, sonarcloud, qnx, package): they have other triggers,
@@ -194,55 +195,76 @@ jobs:
           fi
           echo "All changed lines are clang-format clean"
 
+  # Every build and test job waits for prechecks, so a format, spelling,
+  # REUSE or workflow-lint failure starts no builds.  Those jobs are then
+  # skipped, which "All Checks" counts as passing, but prechecks itself is
+  # in its needs and failed, so "All Checks" still fails.
   alpine-latest:
+    needs: prechecks
     uses: ./.github/workflows/alpine-latest.yml
 
   android:
+    needs: prechecks
     uses: ./.github/workflows/android.yml
 
   centos7:
+    needs: prechecks
     uses: ./.github/workflows/centos7.yml
 
   djgpp:
+    needs: prechecks
     uses: ./.github/workflows/djgpp.yml
 
   fedora-latest:
+    needs: prechecks
     uses: ./.github/workflows/fedora-latest.yml
 
   freebsd:
+    needs: prechecks
     uses: ./.github/workflows/freebsd.yml
 
   macos:
+    needs: prechecks
     uses: ./.github/workflows/macos.yml
 
   msys2:
+    needs: prechecks
     uses: ./.github/workflows/msys2.yml
 
   netbsd:
+    needs: prechecks
     uses: ./.github/workflows/netbsd.yml
 
   openbsd:
+    needs: prechecks
     uses: ./.github/workflows/openbsd.yml
 
   solaris:
+    needs: prechecks
     uses: ./.github/workflows/solaris.yml
 
   ubuntu-2004:
+    needs: prechecks
     uses: ./.github/workflows/ubuntu-2004.yml
 
   ubuntu-latest:
+    needs: prechecks
     uses: ./.github/workflows/ubuntu-latest.yml
 
   uwp:
+    needs: prechecks
     uses: ./.github/workflows/uwp.yml
 
   watcom:
+    needs: prechecks
     uses: ./.github/workflows/watcom.yml
 
   watt32:
+    needs: prechecks
     uses: ./.github/workflows/watt32.yml
 
   windows:
+    needs: prechecks
     uses: ./.github/workflows/windows.yml
 
   # Informational only: coverage uploads flake intermittently, so this is
