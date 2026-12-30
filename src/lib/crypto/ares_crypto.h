@@ -96,6 +96,21 @@ typedef struct ares_crypto_ctx ares_crypto_ctx_t;
  */
 ares_status_t ares_crypto_ctx_init(ares_crypto_ctx_t **ctx);
 
+/*! Do not let environment variables select trust anchors (ARES_FLAG_NOENV).
+ *  Must be called before the first TLS use, which initializes the backend.
+ *
+ *  \param[in] ctx Channel crypto context
+ */
+void ares_crypto_ctx_set_ignore_env(ares_crypto_ctx_t *ctx);
+
+/*! Whether environment variables may not select trust anchors, see
+ *  ares_crypto_ctx_set_ignore_env().
+ *
+ *  \param[in] ctx Channel crypto context
+ *  \return ARES_TRUE if the environment must be ignored, ARES_FALSE otherwise
+ */
+ares_bool_t ares_crypto_ctx_get_ignore_env(const ares_crypto_ctx_t *ctx);
+
 /*! Destroy a crypto context created by ares_crypto_ctx_init(), along with its
  *  session cache and backend.  Every TLS session object created from it must
  *  already be destroyed.

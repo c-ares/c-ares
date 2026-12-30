@@ -35,6 +35,9 @@ struct ares_crypto_ctx {
 
   /*! Reverse lookups for sessions (for removal) */
   ares_htable_vpstr_t  *sess_rev;
+
+  /*! The environment may not select trust anchors (ARES_FLAG_NOENV) */
+  ares_bool_t           ignore_env;
 };
 
 ares_status_t ares_crypto_ctx_init(ares_crypto_ctx_t **ctx)
@@ -46,6 +49,16 @@ ares_status_t ares_crypto_ctx_init(ares_crypto_ctx_t **ctx)
     return ARES_ENOMEM;
   }
   return ARES_SUCCESS;
+}
+
+void ares_crypto_ctx_set_ignore_env(ares_crypto_ctx_t *ctx)
+{
+  ctx->ignore_env = ARES_TRUE;
+}
+
+ares_bool_t ares_crypto_ctx_get_ignore_env(const ares_crypto_ctx_t *ctx)
+{
+  return ctx->ignore_env;
 }
 
 static ares_status_t ares_crypto_ctx_ensure_backend(ares_crypto_ctx_t *ctx)

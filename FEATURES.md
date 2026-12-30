@@ -207,11 +207,11 @@ backend on Windows (so DoT works with no external dependency) and
 Certificates are verified against the system trust anchors: the system
 certificate store on Windows and macOS.  Elsewhere the OpenSSL backend first
 uses OpenSSL's own defaults (honoring the `SSL_CERT_FILE` and `SSL_CERT_DIR`
-environment variables), then the first well-known CA bundle file that holds
-certificates (e.g. `/etc/ssl/certs/ca-certificates.crt`,
-`/etc/pki/tls/certs/ca-bundle.crt`), and only if there is none, the files of a
-certificate directory (`/etc/ssl/certs`, or the Android system CA
-directories).
+environment variables, unless the channel has `ARES_FLAG_NOENV`), then the
+first well-known CA bundle file that holds certificates (e.g.
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`), and
+only if there is none, the files of a certificate directory (`/etc/ssl/certs`,
+or the Android system CA directories).
 
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
@@ -224,7 +224,8 @@ enumerate them.  Only certificates found through OpenSSL's defaults (for
 example a bundle the application ships and points `SSL_CERT_FILE` at) are
 trusted, and c-ares has no API yet for supplying CA certificates, so without
 such a bundle `strict` verification always fails and only `opportunistic`
-DoT works there.
+DoT works there.  A channel with `ARES_FLAG_NOENV` ignores `SSL_CERT_FILE`, so
+there `strict` verification always fails.
 
 TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
 query without an extra round trip, is available **only with the OpenSSL
