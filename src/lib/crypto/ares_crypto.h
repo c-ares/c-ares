@@ -232,6 +232,23 @@ ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
                                      const char *files, const char *dirs);
 #endif
 
+#if defined(CARES_CRYPTO_OPENSSL) && defined(_WIN32)
+/*! Load trust anchors into the channel's certificate store from a Windows
+ *  certificate store, the way they are loaded from the system's.  Those that
+ *  Windows doesn't trust for TLS servers are skipped: roots limited to other
+ *  purposes, and roots that Microsoft disabled.  Exposed so the test suite can
+ *  use a store of its own.
+ *
+ *  \param[in] crypto_ctx Channel crypto context
+ *  \param[in] hstore     HCERTSTORE to read, which stays open.  Its type is
+ *                        spelled out as void * to not need wincrypt.h here.
+ *  \return ARES_SUCCESS if at least one certificate was loaded,
+ *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error
+ */
+ares_status_t ares_tls_load_ca_store(ares_crypto_ctx_t *crypto_ctx,
+                                     void              *hstore);
+#endif
+
 
 /*! \addtogroup ares_crypto_provider Cryptographic Provider Implementation
  *
@@ -301,6 +318,17 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
  */
 ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
                                         const char *files, const char *dirs);
+#endif
+#if defined(CARES_CRYPTO_OPENSSL) && defined(_WIN32)
+/*! OpenSSL backend implementation of ares_tls_load_ca_store().
+ *
+ *  \param[in] ctx    Backend crypto context
+ *  \param[in] hstore HCERTSTORE to read
+ *  \return ARES_SUCCESS if at least one certificate was loaded,
+ *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error
+ */
+ares_status_t ares_tlsimp_load_ca_store(ares_cryptoimp_ctx_t *ctx,
+                                        void                 *hstore);
 #endif
 
 /*! Create a backend TLS session object for a connection, configured for the
