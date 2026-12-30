@@ -194,6 +194,11 @@ struct ares_query {
   size_t        try_count; /* Number of times we tried this query already. */
   size_t        cookie_try_count; /* Attempt count for cookie resends */
   ares_bool_t   using_tcp;
+  ares_bool_t    discovery;
+  unsigned short candidate_port;
+  ares_server_t *waiting;
+  ares_timeval_t deadline;
+  size_t         ddr_retries;
   ares_status_t error_status;
   size_t        timeouts;   /* number of timeouts we saw for this request */
   ares_bool_t   no_retries; /* do not perform any additional retries, this is
@@ -796,7 +801,8 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
 /*! Flags controlling behavior for ares_send_nolock() */
 typedef enum {
   ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
-  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_NORETRY = 1 << 1, /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_DDR = 1 << 2 /*!< Server-specific discovery or confirmation */
 } ares_send_flags_t;
 
 /* Similar to ares_send_dnsrec() except does not take a channel lock, allows
@@ -1042,6 +1048,49 @@ void ares_server_state_dispatch(ares_channel_t *channel);
 #define ARES_CONFIG_CHECK(x)                                              \
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
+
+typedef struct {
+  unsigned short port;
+  unsigned short priority;
+  unsigned char  tie;
+  unsigned int   ttl;
+} ares_ddr_endpoint_t;
+
+typedef struct ares_ddr {
+  ares_server_t      *server;
+  ares_array_t       *endpoints;
+  ares_timeval_t      until;
+  ares_ddr_endpoint_t ep;
+  size_t              aliases;
+  size_t              tries;
+} ares_ddr_t;
+
+ares_bool_t ares_ddr_wait(ares_server_t *s, ares_query_t *q,
+                          const ares_timeval_t *now);
+void ares_ddr_release(ares_server_t *s, ares_bool_t defer);
+void ares_ddr_reset(ares_channel_t *channel, ares_server_t *removed,
+                    ares_bool_t cancel);
+void ares_ddr_failed(ares_server_t *s);
+
+/*! Count a verified connection lost before it answered this query.  Every
+ *  server may have dropped an idle connection, so each accounts for one.
+ *  \param[in] q Query that was on the connection
+ *  \return ARES_TRUE if the endpoint is to be given up */
+ares_bool_t ares_ddr_retry_used(ares_query_t *q);
+void ares_ddr_update(ares_server_t *s, unsigned short port, unsigned int ttl,
+                     const ares_timeval_t *now);
+
+/*! Select same-address DoT endpoints, or borrow an alias from the answer.
+ *  \param[in] rec SVCB reply matched to the question
+ *  \param[in] addr Original resolver address
+ *  \param[in] rand_state Random source for equal priorities
+ *  \param[out] out Empty endpoint array, discard on error
+ *  \param[out] alias AliasMode target or NULL
+ *  \return ARES_SUCCESS, ARES_ENOMEM or ARES_EBADRESP */
+ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
+                              const struct ares_addr  *addr,
+                              ares_rand_state *rand_state, ares_array_t *out,
+                              const char **alias);
 
 /*! The raw bytes of an IPv4 or IPv6 address, in network byte order.
  *

@@ -84,6 +84,9 @@ struct ares_conn {
   ares_conn_flags_t       flags;
   ares_conn_state_flags_t state_flags;
   ares_tls_t             *tls;
+  unsigned short          ddr_port; /* Nonzero only for a discovered endpoint */
+  ares_bool_t             discovery; /* Reserved for DDR control traffic */
+  ares_bool_t tls_ready; /* Distinguish handshake loss from an idle close. */
   /*! Bytes at the head of out_buf sent as TLS 1.3 early data, kept queued
    *  until the handshake confirms the server accepted them */
   size_t                  tls_earlydata_sent;
@@ -191,6 +194,13 @@ struct ares_server {
                                           * server due to prior failures */
   ares_llist_t         *connections;
   ares_conn_t          *tcp_conn;
+  ares_conn_t          *verified;
+  ares_conn_t          *candidate;
+  unsigned short        ddr_port;
+  struct ares_ddr      *pending;
+  ares_array_t         *alternates;
+  ares_timeval_t        expires;
+  unsigned int          ddr_ttl;
 
   /* The next time when we will retry this server if it has hit failures */
   ares_timeval_t        next_retry_time;
@@ -214,9 +224,21 @@ void ares_close_sockets(ares_server_t *server);
 void ares_check_cleanup_conns(const ares_channel_t *channel);
 
 void ares_destroy_servers_state(ares_channel_t *channel);
+/*! Effective transport, without changing the caller's configuration.
+ *  \param[in] server Configured resolver
+ *  \return TLS policy for user queries */
+const ares_tls_config_t *ares_server_tls(const ares_server_t *server);
+
+/*! Port used for both the socket and TLS session identity.
+ *  \param[in] conn Connection to the resolver
+ *  \return Destination port in host byte order */
+unsigned short ares_conn_port(const ares_conn_t *conn);
+
 ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
-                                   ares_server_t *server, ares_bool_t is_tcp);
+                                   ares_server_t *server, ares_bool_t is_tcp,
+                                   unsigned short ddr_port,
+                                   ares_bool_t    discovery);
 
 /*! Write data to a connection, through the TLS layer when the connection
  *  uses TLS.

@@ -831,6 +831,20 @@ static ares_conn_err_t schan_finish_handshake(ares_tls_t *tls)
     }
   }
 
+#  ifdef SECPKG_ATTR_APPLICATION_PROTOCOL
+  if (tls->conn->ddr_port) {
+    SecPkgContext_ApplicationProtocol proto;
+    if (QueryContextAttributes(&tls->ctxt, SECPKG_ATTR_APPLICATION_PROTOCOL,
+                               &proto) != SEC_E_OK ||
+        (proto.ProtoNegoStatus !=
+           SecApplicationProtocolNegotiationStatus_None &&
+         (proto.ProtocolIdSize != 3 ||
+          !ares_memeq(proto.ProtocolId, (const unsigned char *)"dot", 3)))) {
+      tls->state = ARES_TLS_STATE_ERROR;
+      return ARES_CONN_ERR_SECURITY;
+    }
+  }
+#  endif
   tls->state       = ARES_TLS_STATE_ESTABLISHED;
   tls->hs_complete = ARES_FALSE;
   return ARES_CONN_ERR_SUCCESS;
@@ -902,6 +916,8 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     char            target[ARES_SCHAN_TARGET_LEN];
     ares_conn_err_t ferr;
     ares_conn_err_t rerr;
+    /* SEC_APPLICATION_PROTOCOLS with one ALPN list (RFC 9460 section 7.1.2). */
+    unsigned char alpn[] = { 10, 0, 0, 0, 2, 0, 0, 0, 4, 0, 3, 'd', 'o', 't' };
 
     /* Flush any pending output before generating more */
     ferr = schan_hs_flush(tls);
@@ -918,7 +934,21 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       }
     }
 
-    if (!initial) {
+    if (initial && tls->conn->ddr_port) {
+#  if defined(SECBUFFER_APPLICATION_PROTOCOLS) && \
+    defined(SECPKG_ATTR_APPLICATION_PROTOCOL)
+      inbuf[0].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+      inbuf[0].pvBuffer   = alpn;
+      inbuf[0].cbBuffer   = sizeof(alpn);
+      indesc.ulVersion    = SECBUFFER_VERSION;
+      indesc.cBuffers     = 1;
+      indesc.pBuffers     = inbuf;
+#  else
+      (void)alpn;
+      tls->state = ARES_TLS_STATE_ERROR;
+      return ARES_CONN_ERR_SECURITY;
+#  endif
+    } else if (!initial) {
       inbuf[0].BufferType = SECBUFFER_TOKEN;
       inbuf[0].pvBuffer   = tls->enc_in;
       inbuf[0].cbBuffer   = (unsigned long)tls->enc_in_len;
@@ -948,8 +978,8 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       schan_target_name(tls, target),
       ARES_SCHAN_ISC_FLAGS |
         (tls->use_supplied_creds ? ISC_REQ_USE_SUPPLIED_CREDS : 0),
-      0, 0, initial ? NULL : &indesc, 0, initial ? &tls->ctxt : NULL, &outdesc,
-      &ret_flags, NULL);
+      0, 0, initial && !tls->conn->ddr_port ? NULL : &indesc, 0,
+      initial ? &tls->ctxt : NULL, &outdesc, &ret_flags, NULL);
 
     /* A hard error on the initial call leaves the context handle invalid, so
      * it must not reach DeleteSecurityContext() */

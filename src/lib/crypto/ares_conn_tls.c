@@ -104,7 +104,13 @@ static ares_conn_err_t ares_conn_tls_advance_handshake(ares_conn_t *conn)
     case ARES_TLS_STATE_INIT:
     case ARES_TLS_STATE_EARLYDATA:
     case ARES_TLS_STATE_CONNECT:
-      return ares_tlsimp_connect(conn->tls);
+      {
+        ares_conn_err_t err = ares_tlsimp_connect(conn->tls);
+        if (err == ARES_CONN_ERR_SUCCESS) {
+          conn->tls_ready = ARES_TRUE;
+        }
+        return err;
+      }
     case ARES_TLS_STATE_ESTABLISHED:
       return ARES_CONN_ERR_SUCCESS;
     case ARES_TLS_STATE_SHUTDOWN:

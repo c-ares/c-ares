@@ -736,6 +736,14 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SSL object owns the bio (both directions) from here on */
   SSL_set_bio(state->ssl, bio, bio);
 
+  /* RFC 9460 section 7.1.2: offer the supported protocol on this transport. */
+  if (conn->ddr_port &&
+      SSL_set_alpn_protos(state->ssl, (const unsigned char *)"\003dot", 4) !=
+        0) {
+    status = ARES_ENOMEM;
+    goto done;
+  }
+
   /* SNI and peer identity verification.  When an authentication name is
    * configured it is sent as SNI and matched against SAN dNSName entries;
    * otherwise strict mode matches the server's IP against SAN iPAddress
@@ -850,6 +858,16 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   ERR_clear_error();
   rv = SSL_connect(tls->ssl);
   if (rv == 1) {
+    if (tls->conn->ddr_port) {
+      const unsigned char *proto;
+      unsigned int         len;
+      SSL_get0_alpn_selected(tls->ssl, &proto, &len);
+      if (len &&
+          (len != 3 || !ares_memeq(proto, (const unsigned char *)"dot", 3))) {
+        tls->state = ARES_TLS_STATE_ERROR;
+        return ARES_CONN_ERR_SECURITY;
+      }
+    }
     tls->state = ARES_TLS_STATE_ESTABLISHED;
     return ARES_CONN_ERR_SUCCESS;
   }
@@ -1004,7 +1022,7 @@ size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls)
 {
   const SSL_SESSION *sess = SSL_get0_session(tls->ssl);
 
-  if (sess == NULL) {
+  if (tls->conn->ddr_port || sess == NULL) {
     return 0;
   }
 

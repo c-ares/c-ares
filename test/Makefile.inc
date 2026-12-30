@@ -26,6 +26,7 @@ TESTSOURCES = ares-test-main.cc	\
   ares-test-tls.cc			\
   ares-test-tls-server.cc		\
   ares-test-tls-mock.cc			\
+  ares-test-ddr.cc			\
   dns-proto.cc				\
   dns-proto-test.cc
 

@@ -480,6 +480,7 @@ ares_status_t ares_reinit(ares_channel_t *channel)
     return ARES_SUCCESS;
   }
 
+  ares_ddr_reset(channel, NULL, ARES_FALSE);
   /* If a reinit is already in process, don't start another one, but have it
    * read the configuration again as it may have changed since it was read. */
   if (channel->reinit_pending) {
@@ -536,6 +537,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
   ares_channel_lock_notify(channel);
 
   ares_rand_state_reinit(channel->rand_state);
+  ares_ddr_reset(channel, NULL, ARES_FALSE);
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
@@ -552,6 +554,8 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
       conn->flags       |= ARES_CONN_FLAG_NONEW;
     }
     server->tcp_conn = NULL;
+    server->verified  = NULL;
+    server->candidate = NULL;
   }
 
   ares_check_cleanup_conns(channel);

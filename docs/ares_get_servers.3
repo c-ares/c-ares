@@ -52,6 +52,9 @@ turning them into plaintext DNS servers; if every server uses DNS over TLS the
 returned list is empty.  Use \fBares_get_servers_csv(3)\fP to retrieve the
 complete configuration.
 
+.PP
+When ARES_FLAG_DNS_DDR upgrades a plaintext server, both functions still
+report the original configured server, without its discovered TLS endpoint.
 .SH RETURN VALUES
 This function may return any of the following values:
 .TP 15

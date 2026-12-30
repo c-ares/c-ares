@@ -128,6 +128,15 @@ public:
 
 class TlsServerCtx {
 public:
+  enum Alpn {
+    None,
+    Dot,
+    Other
+  };
+
+  Alpn alpn    = None;
+  bool saw_dot = false;
+
   virtual ~TlsServerCtx()
   {
   }

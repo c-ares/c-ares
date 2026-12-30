@@ -9,6 +9,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
   ares_conn.c				\
   ares_cookie.c				\
   ares_data.c				\
+  ares_ddr.c				\
   ares_destroy.c			\
   ares_free_hostent.c			\
   ares_free_string.c			\

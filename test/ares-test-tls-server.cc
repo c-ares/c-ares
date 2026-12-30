@@ -124,6 +124,7 @@ CertSpec GetCertSpec(TlsCertKind kind)
  * ========================================================================= */
 #  ifdef CARES_CRYPTO_OPENSSL
 
+#    include <atomic>
 #    include <openssl/ssl.h>
 #    include <openssl/bio.h>
 #    include <openssl/pem.h>
@@ -146,8 +147,8 @@ X509 *MkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer, long serial,
   CertSpec        spec       = GetCertSpec(kind);
   long            not_before = is_ca ? -60 : spec.not_before;
   long            not_after  = is_ca ? (60L * 60L) : spec.not_after;
-  std::string     cn         = is_ca ? "c-ares test CA" : spec.cn;
-  std::string     san;
+  std::string cn = is_ca ? "c-ares test CA " + std::to_string(serial) : spec.cn;
+  std::string san;
 
   if (x == NULL) {
     return NULL;
@@ -408,6 +409,7 @@ public:
     if (ctx_ == nullptr) {
       return false;
     }
+    SSL_CTX_set_alpn_select_cb(ctx_, Select, this);
     ca_pem_ = pki_.CaPEM();
     return !ca_pem_.empty();
   }
@@ -429,6 +431,20 @@ public:
   }
 
 private:
+  static int Select(SSL *, const unsigned char **out, unsigned char *len,
+                    const unsigned char *in, unsigned int size, void *arg)
+  {
+    auto ctx     = static_cast<OpenSSLServerCtx *>(arg);
+    ctx->saw_dot = size == 4 && memcmp(in, "\003dot", 4) == 0;
+    if (ctx->alpn == None) {
+      return SSL_TLSEXT_ERR_NOACK;
+    }
+    *out =
+      reinterpret_cast<const unsigned char *>(ctx->alpn == Dot ? "dot" : "doq");
+    *len = 3;
+    return SSL_TLSEXT_ERR_OK;
+  }
+
   TlsTestPki  pki_;
   SSL_CTX    *ctx_ = nullptr;
   std::string ca_pem_;
@@ -446,12 +462,14 @@ TlsTestPki::~TlsTestPki()
 
 bool TlsTestPki::Init(TlsCertKind kind)
 {
+  // Distinguish issuers when a channel trusts several mock servers.
+  static std::atomic<long> next_ca_serial{ 3 };
   ca_key  = EVP_EC_gen("P-256");
   srv_key = EVP_EC_gen("P-256");
   if (ca_key == nullptr || srv_key == nullptr) {
     return false;
   }
-  ca_cert = MkCert(ca_key, ca_key, NULL, 1, true, kTlsCertValid);
+  ca_cert = MkCert(ca_key, ca_key, NULL, next_ca_serial++, true, kTlsCertValid);
   if (ca_cert == nullptr) {
     return false;
   }
@@ -647,7 +665,8 @@ PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
 
 class SchannelServerConn : public TlsServerConn {
 public:
-  explicit SchannelServerConn(CredHandle *cred) : cred_(cred)
+  SchannelServerConn(CredHandle *cred, TlsServerCtx *ctx)
+    : cred_(cred), ctx_(ctx)
   {
   }
 
@@ -842,7 +861,7 @@ private:
   {
     *fatal = false;
     for (;;) {
-      SecBuffer       inbuf[2];
+      SecBuffer       inbuf[3];
       SecBuffer       outbuf[1];
       SecBufferDesc   indesc;
       SecBufferDesc   outdesc;
@@ -859,6 +878,16 @@ private:
       indesc.ulVersion    = SECBUFFER_VERSION;
       indesc.cBuffers     = 2;
       indesc.pBuffers     = inbuf;
+      unsigned char protocols[] = { 10, 0, 0, 0, 2,   0,   0,
+                                    0,  4, 0, 3, 'd', 'o', 't' };
+      if (!have_ctxt_ && ctx_->alpn != TlsServerCtx::None) {
+        if (ctx_->alpn == TlsServerCtx::Other) {
+          protocols[13] = 'q';
+        }
+        inbuf[2]        = { sizeof(protocols), SECBUFFER_APPLICATION_PROTOCOLS,
+                            protocols };
+        indesc.cBuffers = 3;
+      }
 
       outbuf[0].BufferType = SECBUFFER_TOKEN;
       outbuf[0].pvBuffer   = NULL;
@@ -870,7 +899,11 @@ private:
       ss = AcceptSecurityContext(cred_, have_ctxt_ ? &ctxt_ : NULL, &indesc,
                                  ARES_SCHAN_ASC_FLAGS, 0, &ctxt_, &outdesc,
                                  &ret_flags, &ts);
-      have_ctxt_ = true;
+      /* A failed first call leaves the handle invalid, so do not reuse or
+       * delete it. */
+      if (ss == SEC_E_OK || ss == SEC_I_CONTINUE_NEEDED) {
+        have_ctxt_ = true;
+      }
 
       if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL) {
         const unsigned char *p = (const unsigned char *)outbuf[0].pvBuffer;
@@ -893,6 +926,13 @@ private:
 
         if (ss == SEC_E_OK) {
           if (!reneg) {
+            SecPkgContext_ApplicationProtocol proto = {};
+            if (ctx_->alpn != TlsServerCtx::None &&
+                QueryContextAttributes(&ctxt_, SECPKG_ATTR_APPLICATION_PROTOCOL,
+                                       &proto) == SEC_E_OK) {
+              ctx_->saw_dot = proto.ProtocolIdSize == 3 &&
+                              memcmp(proto.ProtocolId, "dot", 3) == 0;
+            }
             QueryContextAttributes(&ctxt_, SECPKG_ATTR_STREAM_SIZES, &sizes_);
             have_sizes_  = true;
             established_ = true;
@@ -912,6 +952,7 @@ private:
   }
 
   CredHandle                *cred_;
+  TlsServerCtx              *ctx_;
   CtxtHandle                 ctxt_;
   bool                       have_ctxt_   = false;
   bool                       established_ = false;
@@ -964,7 +1005,7 @@ public:
 
   std::unique_ptr<TlsServerConn> NewConn() override
   {
-    return std::unique_ptr<TlsServerConn>(new SchannelServerConn(&cred_));
+    return std::unique_ptr<TlsServerConn>(new SchannelServerConn(&cred_, this));
   }
 
   std::string CaPEM() const override

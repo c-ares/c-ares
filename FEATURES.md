@@ -317,6 +317,47 @@ with everything queued behind it.
   affected in practice.
 
 
+### Verified Discovery of Designated Resolvers
+
+With TLS support, set `ARES_FLAG_DNS_DDR` to try upgrading plaintext servers
+to DoT ([RFC 9462, Section
+4](https://www.rfc-editor.org/rfc/rfc9462#section-4)). This is off by default.
+On first use, c-ares asks the server for `_dns.resolver.arpa` over plaintext
+UDP, retrying over TCP on truncation or a DNS 0x20 case mismatch. With
+`ARES_FLAG_USEVC` it starts with TCP. Application queries wait for
+discovery for at most two seconds or the server timeout, whichever is shorter.
+They can then use plaintext while discovery continues.
+
+Only endpoints advertising the configured IP address and ALPN `dot` on port
+853 or a port above 1023 are considered. c-ares uses additional addresses or
+hints and does no address lookups. It follows at most four SVCB aliases and
+tries at most four endpoints per discovery. The TLS certificate must chain to
+a trusted root and cover the configured IP address. A DNS reply over that
+connection confirms the endpoint. This protects upgraded queries from passive
+monitoring and rejects impostors. An attacker who drops or modifies packets
+can force plaintext.
+
+The server stays in its configured plaintext [tier](#no-silent-downgrade).
+With a configured DoT server, discovery of plaintext servers requires
+`ARES_FLAG_DNS_ALLOW_DOWNGRADE`. Plaintext discovery omits EDNS. The TLS
+confirmation and subsequent queries use the same [padding](#padding) rules
+as configured DoT servers. Discovered endpoints never use TLS early data,
+even when resuming a session.
+
+Discovery is refreshed on use after the SVCB TTL, bounded to 60–3600 seconds.
+If a refresh times out or returns a server error, c-ares keeps the current
+endpoint. An explicit withdrawal restores plaintext. After either of these, or
+a first discovery without a usable result, c-ares waits an hour before trying
+discovery again. If all candidates fail verification, c-ares falls back to
+plaintext for the bounded TTL.
+
+If an established connection closes before a reply, c-ares retries without
+charging the query's normal retry budget. Each query gets as many extra
+attempts as there are configured servers. A further close or a failed
+handshake allows fallback. Server lists and status callbacks still identify
+the configured server. Reinitializing a channel clears discovery state.
+A duplicate starts fresh.
+
 ## TCP FastOpen (0-RTT)
 
 TCP Fast Open is defined in [RFC7413](https://datatracker.ietf.org/doc/html/rfc7413)

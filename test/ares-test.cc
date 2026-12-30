@@ -576,7 +576,9 @@ MockServer::~MockServer() {
   for (ares_socket_t fd : connfds_) {
     sclose(fd);
   }
-  sclose(tcpfd_);
+  if (tcpfd_ != ARES_SOCKET_BAD) {
+    sclose(tcpfd_);
+  }
   sclose(udpfd_);
   free(tcp_data_);
 }
@@ -668,7 +670,7 @@ void MockServer::ProcessFD(ares_socket_t fd) {
     // Not one of our FDs.
     return;
   }
-  if (fd == tcpfd_) {
+  if (tcpfd_ != ARES_SOCKET_BAD && fd == tcpfd_) {
     ares_socket_t connfd = accept(tcpfd_, NULL, NULL);
     if (connfd == ARES_SOCKET_BAD) {
       std::cerr << "Error accepting connection on fd " << fd << std::endl;
@@ -685,9 +687,11 @@ void MockServer::ProcessFD(ares_socket_t fd) {
       setsockopt(connfd, SOL_SOCKET, SO_SNDBUF, BYTE_CAST &sndbuf,
                  sizeof(sndbuf));
       connfds_.insert(connfd);
+      tcp_accepted_++;
 #ifdef CARES_USE_CRYPTO
-      /* DoT: wrap the connection in server-side TLS */
-      if (tls_ctx_ != nullptr) {
+      /* DoT: wrap the connection in server-side TLS unless silent-accept mode
+       * is active (accept TCP and never respond). */
+      if (tls_ctx_ != nullptr && !tcp_accept_silent_) {
         tls_conns_[connfd] = tls_ctx_->NewConn();
       }
 #endif
@@ -706,6 +710,9 @@ void MockServer::ProcessFD(ares_socket_t fd) {
   if (fd != udpfd_) {
     if (len <= 0) {
       CloseConn(fd);
+      return;
+    }
+    if (tcp_accept_silent_) {
       return;
     }
 
@@ -859,7 +866,9 @@ void MockServer::FlushTLS(ares_socket_t fd, test::TlsServerConn *conn,
 
 std::set<ares_socket_t> MockServer::fds() const {
   std::set<ares_socket_t> result = connfds_;
-  result.insert(tcpfd_);
+  if (tcpfd_ != ARES_SOCKET_BAD) {
+    result.insert(tcpfd_);
+  }
   result.insert(udpfd_);
   return result;
 }
@@ -946,8 +955,26 @@ void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,
   memcpy(&last_addr_, addr, sizeof(last_addr_));
   last_addrlen_ = addrlen;
 
+  if (fd == udpfd_) {
+    udp_queries_++;
+  } else {
+#ifdef CARES_USE_CRYPTO
+    if (tls_conns_.find(fd) != tls_conns_.end()) {
+      tls_queries_++;
+    } else
+#endif
+    {
+      plain_tcp_queries_++;
+    }
+  }
+
   // Before processing, let gMock know the request is happening.
   OnRequest(lower_name, rrtype);
+
+  if (close_on_request_ && fd != udpfd_) {
+    CloseConn(fd);
+    return;
+  }
 
   // If we are expecting a specific request then check it matches here.
   if (expected_request_.length() > 0) {

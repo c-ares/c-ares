@@ -314,6 +314,63 @@ public:
     disconnect_after_reply_ = true;
   }
 
+  // Close the TCP listening socket and any active TCP connections so later
+  // TCP/TLS attempts fail with connection refused while UDP remains open.
+  void StopTCP()
+  {
+    Disconnect();
+    if (tcpfd_ != ARES_SOCKET_BAD) {
+      sclose(tcpfd_);
+      tcpfd_ = ARES_SOCKET_BAD;
+    }
+  }
+
+  // When enabled, accept incoming TCP connections and stay completely silent
+  // (no TLS handshake, no DNS reply) until the peer disconnects.
+  void SetTCPAcceptSilent(bool silent)
+  {
+    tcp_accept_silent_ = silent;
+  }
+
+  // When enabled, close any accepted TCP/TLS connection immediately after
+  // receiving a DNS request without sending a reply.
+  void CloseOnRequestWithoutReply(bool enable)
+  {
+    close_on_request_ = enable;
+  }
+
+  size_t TCPAccepted() const
+  {
+    return tcp_accepted_;
+  }
+
+  size_t UDPQueries() const
+  {
+    return udp_queries_;
+  }
+
+  size_t PlainTCPQueries() const
+  {
+    return plain_tcp_queries_;
+  }
+
+  size_t TLSQueries() const
+  {
+    return tls_queries_;
+  }
+
+  size_t PlaintextQueries() const
+  {
+    return udp_queries_ + plain_tcp_queries_;
+  }
+
+  void ResetQueryCounts()
+  {
+    udp_queries_       = 0;
+    plain_tcp_queries_ = 0;
+    tls_queries_       = 0;
+  }
+
   // Send reply, with the given query ID, to the client of the most recent
   // request this server received, on the socket that request arrived on.  The
   // client did not send this server a request with that query ID: this models
@@ -351,6 +408,14 @@ public:
   {
     return last_fd_ != ARES_SOCKET_BAD && last_fd_ != udpfd_;
   }
+#ifdef CARES_USE_CRYPTO
+  // Whether the most recent request arrived over TLS.
+  bool LastRequestTLS() const
+  {
+    return last_fd_ != ARES_SOCKET_BAD && last_fd_ != udpfd_ &&
+           tls_conns_.find(last_fd_) != tls_conns_.end();
+  }
+#endif
 #ifdef CARES_USE_CRYPTO
   // Terminate TLS on accepted TCP connections using the given (backend-
   // agnostic) server context, turning this into a mock DoT server.  Must be
@@ -480,6 +545,12 @@ private:
   ares_socket_t           last_fd_;
   struct sockaddr_storage last_addr_;
   ares_socklen_t          last_addrlen_;
+  bool                    tcp_accept_silent_ = false;
+  bool                    close_on_request_  = false;
+  size_t                  tcp_accepted_      = 0;
+  size_t                  udp_queries_       = 0;
+  size_t                  plain_tcp_queries_ = 0;
+  size_t                  tls_queries_       = 0;
 #ifdef CARES_USE_CRYPTO
   std::shared_ptr<test::TlsServerCtx>                           tls_ctx_;
   std::map<ares_socket_t, std::unique_ptr<test::TlsServerConn>> tls_conns_;

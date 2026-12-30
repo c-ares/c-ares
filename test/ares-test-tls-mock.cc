@@ -493,6 +493,94 @@ public:
   }
 };
 
+class MockDoTAlpnTest : public MockDoTServerTest {
+public:
+  MockDoTAlpnTest()
+    : MockDoTServerTest(kTlsCertIPv4, true, "opportunistic", nullptr)
+  {
+  }
+
+  void Start(TlsServerCtx::Alpn mode)
+  {
+    tls_ctx_->alpn  = mode;
+    channel_->tries = 1;
+    auto server =
+      static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+    server->tls.use_tls = ARES_FALSE;
+    server->ddr_port    = server->tcp_port;
+    server->tcp_port    = 1;  // Only the discovered port reaches the mock.
+    EXPECT_EQ(ARES_TLS_VERIFY_STRICT, ares_server_tls(server)->verify);
+  }
+};
+
+TEST_F(MockDoTAlpnTest, Dot)
+{
+  Start(TlsServerCtx::Dot);
+  ReplyA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+  EXPECT_TRUE(tls_ctx_->saw_dot);
+}
+
+TEST_F(MockDoTAlpnTest, NoSelection)
+{
+  Start(TlsServerCtx::None);
+  ReplyA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTAlpnTest, ConnectionRoles)
+{
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  server->tls.use_tls = ARES_FALSE;
+  EXPECT_FALSE(ares_server_tls(server)->use_tls);
+  ares_conn_t *plain     = nullptr;
+  ares_conn_t *candidate = nullptr;
+  ares_channel_lock_notify(channel_);
+  auto p =
+    ares_open_connection(&plain, channel_, server, ARES_TRUE, 0, ARES_FALSE);
+  auto c = ares_open_connection(&candidate, channel_, server, ARES_TRUE,
+                                server->tcp_port, ARES_TRUE);
+  ares_channel_unlock_notify(channel_);
+  ASSERT_EQ(ARES_SUCCESS, p);
+  ASSERT_EQ(ARES_SUCCESS, c);
+  ASSERT_EQ(plain, server->tcp_conn);
+  ASSERT_EQ(candidate, server->candidate);
+  EXPECT_EQ(nullptr, plain->tls);
+  EXPECT_EQ(ARES_TLS_VERIFY_STRICT, ares_tls_effective_verify(candidate));
+  Start(TlsServerCtx::Dot);
+  ReplyA(kMockDoTHostname);
+  HostResult result;
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  auto q =
+    static_cast<ares_query_t *>(ares_llist_first_val(channel_->all_queries));
+  ASSERT_NE(nullptr, q);
+  EXPECT_FALSE(q->using_tcp);
+  ASSERT_NE(nullptr, server->verified);
+  EXPECT_EQ(server->verified, q->conn);
+  EXPECT_NE(candidate, q->conn);
+  ares_channel_lock_notify(channel_);
+  ares_close_connection(candidate, ARES_ECONNREFUSED);
+  EXPECT_EQ(nullptr, server->candidate);
+  EXPECT_EQ(plain, server->tcp_conn);
+  ares_close_connection(plain, ARES_ECONNREFUSED);
+  EXPECT_EQ(nullptr, server->tcp_conn);
+  EXPECT_EQ(server->verified, q->conn);
+  ares_channel_unlock_notify(channel_);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_TRUE(tls_ctx_->saw_dot);
+}
+
+TEST_F(MockDoTAlpnTest, Mismatch)
+{
+  Start(TlsServerCtx::Other);
+  EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  ExpectPromptFailure(kDoTTimeoutMs);
+}
+
 TEST_P(MockDoTVerifyTest, Query)
 {
   const DoTVerifyCase &c = GetParam();

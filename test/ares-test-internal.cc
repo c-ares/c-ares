@@ -3388,6 +3388,296 @@ TEST_F(LibraryTest, QcacheKeyEscapedTrailingDot)
   EXPECT_NE(CalcSingleQueryCacheKey("\\."), CalcSingleQueryCacheKey("."));
 }
 
+TEST_F(LibraryTest, DDRExpiry)
+{
+  ares_timeval_t now    = { 100, 500 };
+  ares_server_t  server = {};
+  for (unsigned int ttl : { 0u, 1u, 60u, 61u, 3600u, 0xffffffffu }) {
+    ares_ddr_update(&server, 0, ttl, &now);
+    const unsigned int seconds = ttl < 60 ? 60 : ttl > 3600 ? 3600 : ttl;
+    EXPECT_EQ(now.sec + seconds, server.expires.sec);
+    EXPECT_EQ(now.usec, server.expires.usec);
+    auto before = server.expires;
+    before.usec--;
+    EXPECT_FALSE(ares_timedout(&before, &server.expires));
+    EXPECT_TRUE(ares_timedout(&server.expires, &server.expires));
+  }
+}
+
+#  ifdef CARES_USE_CRYPTO
+TEST_F(LibraryTest, DDRUpdatesOnlySelectedServer)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "127.0.0.1:5301,127.0.0.1:5302"));
+  auto first =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel->servers));
+  auto second =
+    static_cast<ares_server_t *>(ares_slist_last_val(channel->servers));
+  ASSERT_NE(first, second);
+  ares_timeval_t now       = { 100, 500 };
+  ares_conn_t    candidate = {};
+  candidate.discovery      = ARES_TRUE;
+  second->candidate        = &candidate;
+  ares_ddr_update(second, 8853, 120, &now);
+  EXPECT_EQ(0, first->ddr_port);
+  EXPECT_EQ(8853, second->ddr_port);
+  EXPECT_EQ(nullptr, first->verified);
+  EXPECT_EQ(&candidate, second->verified);
+  EXPECT_FALSE(candidate.discovery);
+  EXPECT_EQ(0, first->expires.sec);
+  EXPECT_EQ(220, second->expires.sec);
+  ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, DDRDiscoveryAllocationFailure)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:5301"));
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel->servers));
+  channel->flags     |= ARES_FLAG_DNS_DDR;
+  ares_query_t   q    = {};
+  ares_timeval_t now  = { 100, 500 };
+  for (int failure : { 1, 2 }) {
+    SetAllocFail(failure);
+    EXPECT_FALSE(ares_ddr_wait(server, &q, &now));
+    EXPECT_EQ(nullptr, server->pending);
+    EXPECT_EQ(0, server->ddr_port);
+    EXPECT_EQ(now.sec + 3600, server->expires.sec);
+    now = server->expires;
+  }
+  ares_destroy(channel);
+}
+#  endif
+
+class DDRSelectTest : public LibraryTest {
+protected:
+  void SetUp() override
+  {
+    LibraryTest::SetUp();
+    rand_ = ares_init_rand_state();
+    ASSERT_NE(nullptr, rand_);
+    ip_.family            = AF_INET;
+    ip_.addr.addr4.s_addr = htonl(0xc6336401);
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
+                              &rec_, name_, ARES_CLASS_IN, ARES_REC_TYPE_SVCB,
+                              0, ARES_FLAG_QR, 0));
+  }
+
+  void TearDown() override
+  {
+    ares_destroy_rand_state(rand_);
+    ares_dns_record_destroy(rec_);
+    ares_array_destroy(out_);
+    LibraryTest::TearDown();
+  }
+
+  ares_dns_rr_t *Add(unsigned short priority = 1,
+                     const char    *target   = "dns.example",
+                     const char    *owner    = "_dns.resolver.arpa")
+  {
+    ares_dns_rr_t *rr = nullptr;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, rec_, ARES_SECTION_ANSWER, owner,
+                                     ARES_REC_TYPE_SVCB, ARES_CLASS_IN, 300));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, priority));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_str(rr, ARES_RR_SVCB_TARGET, target));
+    return rr;
+  }
+
+  void Param(ares_dns_rr_t *rr, unsigned short key,
+             std::vector<unsigned char> val)
+  {
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_opt(rr, ARES_RR_SVCB_PARAMS, key,
+                                                val.data(), val.size()));
+  }
+
+  void Dot(ares_dns_rr_t *rr)
+  {
+    Param(rr, 1, { 3, 'd', 'o', 't' });
+    Param(rr, 4, { 198, 51, 100, 1 });
+  }
+
+  size_t Select(ares_status_t expected = ARES_SUCCESS)
+  {
+    ares_array_destroy(out_);
+    out_ = ares_array_create(sizeof(ares_ddr_endpoint_t), nullptr);
+    EXPECT_EQ(expected, ares_ddr_select(rec_, &ip_, rand_, out_, &alias_));
+    return ares_array_len(out_);
+  }
+
+  const char        *name_  = "_DNS.resolver.arpa";
+  const char        *alias_ = nullptr;
+  ares_dns_record_t *rec_   = nullptr;
+  struct ares_addr   ip_    = {};
+  ares_rand_state   *rand_  = nullptr;
+  ares_array_t      *out_   = nullptr;
+};
+
+TEST_F(DDRSelectTest, Address)
+{
+  auto rr = Add();
+  Param(rr, 1, { 3, 'd', 'o', 't' });
+  EXPECT_EQ(0u, Select());
+  Param(rr, 4, { 127, 0, 0, 1 });
+  EXPECT_EQ(0u, Select());
+  Param(rr, 4, { 127, 0, 0, 1, 198, 51, 100, 1 });
+  EXPECT_EQ(1u, Select());
+  ares_dns_rr_t *a;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &a, rec_, ARES_SECTION_ADDITIONAL, "DNS.example",
+                            ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+  struct in_addr wrong = {};
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(a, ARES_RR_A_ADDR, &wrong));
+  EXPECT_EQ(0u, Select());
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_addr(a, ARES_RR_A_ADDR, &ip_.addr.addr4));
+  EXPECT_EQ(1u, Select());
+}
+
+TEST_F(DDRSelectTest, IPv6)
+{
+  auto rr = Add();
+  Dot(rr);
+  ip_.family = AF_INET6;
+  ASSERT_EQ(1, ares_inet_pton(AF_INET6, "::1", &ip_.addr.addr6));
+  EXPECT_EQ(0u, Select());
+  std::vector<unsigned char> hint(16, 0);
+  hint.back() = 1;
+  Param(rr, 6, hint);
+  EXPECT_EQ(1u, Select());
+  ares_dns_rr_t *a;
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &a, rec_, ARES_SECTION_ADDITIONAL, "DNS.example",
+                            ARES_REC_TYPE_AAAA, ARES_CLASS_IN, 300));
+  struct ares_in6_addr wrong = {};
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr6(a, ARES_RR_AAAA_ADDR, &wrong));
+  EXPECT_EQ(0u, Select());
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_addr6(a, ARES_RR_AAAA_ADDR, &ip_.addr.addr6));
+  EXPECT_EQ(1u, Select());
+}
+
+TEST_F(DDRSelectTest, Parameters)
+{
+  auto rr = Add();
+  Param(rr, 4, { 198, 51, 100, 1 });
+  EXPECT_EQ(0u, Select());
+  Param(rr, 1, { 4, 'd', 'o', 't', 'x' });
+  EXPECT_EQ(0u, Select());
+  Param(rr, 1, { 3, 'd', 'o', 'q', 3, 'd', 'o', 't' });
+  Param(rr, 65300, { 1 });
+  EXPECT_EQ(1u, Select());
+  Param(rr, 0, { 255, 20 });
+  EXPECT_EQ(0u, Select());
+  Param(rr, 0, { 0, 1, 0, 3 });
+  EXPECT_EQ(0u, Select());
+  for (unsigned port :
+       { 0u, 25u, 53u, 443u, 853u, 1023u, 1024u, 8530u, 65535u }) {
+    Param(rr, 3, { (unsigned char)(port >> 8), (unsigned char)port });
+    EXPECT_EQ(port == 853 || port >= 1024 ? 1u : 0u, Select());
+  }
+  Param(rr, 2, {});
+  EXPECT_EQ(1u, Select());
+  Param(rr, 2, { 1 });
+  Select(ARES_EBADRESP);
+}
+
+TEST_F(DDRSelectTest, SkipIncompatible)
+{
+  auto first = Add();
+  Dot(first);
+  Param(first, 0, { 0, 5 });
+  Param(first, 5, { 1 });
+  Dot(Add(2));
+  ASSERT_EQ(1u, Select());
+  EXPECT_EQ(
+    2, static_cast<ares_ddr_endpoint_t *>(ares_array_first(out_))->priority);
+}
+
+TEST_F(DDRSelectTest, RootAlias)
+{
+  Dot(Add(1));
+  Add(0, "");
+  EXPECT_EQ(0u, Select());
+  EXPECT_STREQ("", alias_);
+}
+
+TEST_F(DDRSelectTest, Malformed)
+{
+  auto rr = Add();
+  Dot(rr);
+  Param(rr, 1, { 3, 'd', 'o', 't', 2, 'h' });
+  Select(ARES_EBADRESP);
+  Dot(rr);
+  Param(rr, 0, { 0, 0 });
+  Select(ARES_EBADRESP);
+  Param(rr, 0, { 0, 1, 0, 1 });
+  Select(ARES_EBADRESP);
+  Param(rr, 0, { 0 });
+  Select(ARES_EBADRESP);
+  Param(rr, 0, { 0, 1 });
+  Param(rr, 4, { 1 });
+  Select(ARES_EBADRESP);
+  Dot(rr);
+  Param(rr, 3, { 1 });
+  Select(ARES_EBADRESP);
+  Param(rr, 3, {});
+  Select(ARES_EBADRESP);
+  Param(rr, 1, { 0 });
+  Select(ARES_EBADRESP);
+}
+
+TEST_F(DDRSelectTest, PriorityAndAlias)
+{
+  Dot(Add(1, ""));
+  Dot(Add(1, "resolver.arpa"));
+  Dot(Add(1, "x", "other.example"));
+  ASSERT_EQ(0u, Select());
+  Dot(Add(10));
+  Dot(Add(5));
+  Dot(Add(5));
+  ASSERT_EQ(3u, Select());
+  auto first = static_cast<ares_ddr_endpoint_t *>(ares_array_first(out_));
+  EXPECT_EQ(5, first->priority);
+  EXPECT_EQ(853, first->port);
+  EXPECT_EQ(300u, first->ttl);
+  EXPECT_EQ(
+    10, static_cast<ares_ddr_endpoint_t *>(ares_array_last(out_))->priority);
+  Dot(Add(0, "cfg.example"));
+  EXPECT_EQ(0u, Select());
+  EXPECT_STREQ("cfg.example", alias_);
+}
+
+TEST_F(DDRSelectTest, CnameAndRoot)
+{
+  Dot(Add(1, "", "cfg.example"));
+  ares_dns_rr_t *rr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, rec_, ARES_SECTION_ANSWER, name_,
+                                   ARES_REC_TYPE_CNAME, ARES_CLASS_IN, 60));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "CFG.example"));
+  EXPECT_EQ(1u, Select());
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, name_));
+  Select(ARES_EBADRESP);
+}
+
+TEST_F(DDRSelectTest, Limit)
+{
+  for (int i = 0; i < 64; i++) {
+    Dot(Add());
+  }
+  EXPECT_EQ(64u, Select());
+  Dot(Add());
+  Select(ARES_EBADRESP);
+}
+
 /* Cache a response for name holding data_len bytes of TXT data */
 static void QcacheInsertTxt(ares_channel_t *channel, const ares_timeval_t *now,
                             const std::string &name, size_t data_len,

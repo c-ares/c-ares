@@ -145,6 +145,32 @@ case-insensitive.  If a server does not preserve the case of the query name in
 its response, the query is sent to it again over TCP, which does not use this
 feature.
 .TP 23
+.B ARES_FLAG_DNS_DDR
+Enable verified Discovery of Designated Resolvers (RFC 9462 section 4).
+Disabled by default and ineffective without TLS support. On first use,
+c-ares asks each plaintext server for _dns.resolver.arpa SVCB over UDP, or
+over TCP when \fBARES_FLAG_USEVC\fP is set. A truncated UDP reply or a
+case mismatch with \fBARES_FLAG_DNS0x20\fP triggers a retry over TCP.
+User queries wait up to the shorter of two seconds and the server timeout.
+Discovery can continue after this deadline while queries use plaintext.
+Only DNS over TLS endpoints advertising the original IP address on port
+853 or a port above 1023 are eligible. c-ares uses additional address
+records or address hints without making separate address lookups, and tries
+at most four endpoints per discovery.
+It checks the certificate chain and the original IP address and waits for
+a DNS response over TLS before using the connection for application queries.
+Plaintext discovery omits EDNS. TLS confirmation and application queries
+over TLS follow the usual EDNS padding rules. Discovered endpoints never
+use TLS early data.
+The server remains in the plaintext tier. If a DNS over TLS server is
+configured, discovery on plaintext servers requires
+\fBARES_FLAG_DNS_ALLOW_DOWNGRADE\fP. A failed upgrade or
+loss of the endpoint allows plaintext fallback within that tier.
+This protects upgraded queries against passive monitoring and rejects
+impostors. An active attacker can block the upgrade by dropping or modifying
+packets.
+The server list and status callbacks continue to describe configured servers.
+.TP 23
 .B ARES_FLAG_NOENV
 Do not read c-ares or resolver environment variables: \fILOCALDOMAIN\fP
 and \fIRES_OPTIONS\fP are not applied, \fIHOSTALIASES\fP is not honored, and

@@ -154,6 +154,11 @@ are identical.  Prior versions would simply omit ports in \fBares_set_servers_cs
 but due to the addition of link local interface support, this difference was
 removed.
 
+.PP
+With ARES_FLAG_DNS_DDR, ares_get_servers_csv() returns the configured
+addresses and ports. Discovered TLS endpoints are temporary and never
+appear in the returned string. Setting the same server again preserves
+its discovery state. Removing it discards that state.
 .SH REENTRANCY
 These functions may be called from within a c-ares callback. Removing a server
 closes its connections, which ends the lookups that were using it and invokes
