@@ -41,34 +41,63 @@
 # clang-format CI treats the generated formatting as authoritative.
 
 import os
+import re
 import string
 import sys
-import urllib.parse
 import urllib.request
+
+# The data file is only ever downloaded from the Unicode Consortium over TLS;
+# the command line selects the Unicode version, never the host or path.
+UNICODE_URL = "https://www.unicode.org/Public/{version}/idna/IdnaMappingTable.txt"
+VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+LEGACY_URL_RE = re.compile(
+    r"https://www\.unicode\.org/Public/([0-9]+(?:\.[0-9]+)*)/idna/IdnaMappingTable\.txt")
 
 def is_hex(s: str) -> bool:
     return all(c in string.hexdigits for c in s)
 
+def unicode_version(arg: str):
+    """Return the normalized Unicode version an argument names, or None.
+
+    Accepts a bare version ("17.0.0") or, for compatibility with earlier
+    invocations, the full unicode.org IdnaMappingTable.txt URL of a version.
+    The version is rebuilt from integers so nothing else from the argument
+    reaches the URL."""
+    if VERSION_RE.fullmatch(arg):
+        version = arg
+    else:
+        m = LEGACY_URL_RE.fullmatch(arg)
+        if m is None:
+            return None
+        version = m.group(1)
+    return ".".join(str(int(part)) for part in version.split("."))
+
 if len(sys.argv) != 6:
-    print(f"Usage: {sys.argv[0]} url_or_file headers datatype varname out.c")
-    print(f"Example: {sys.argv[0]} https://www.unicode.org/Public/17.0.0/idna/IdnaMappingTable.txt ares_private.h,ares_idnamap.h ares_idnamap_data_t ares_idnamap_data ares_idnamap.c")
+    print(f"Usage: {sys.argv[0]} unicode_version_or_file headers datatype varname out.c")
+    print("  unicode_version_or_file is either a Unicode version such as 17.0.0, which")
+    print(f"  downloads {UNICODE_URL.format(version='<version>')},")
+    print("  or the path to a local copy of IdnaMappingTable.txt")
+    print(f"Example: {sys.argv[0]} 17.0.0 ares_private.h,ares_idnamap.h ares_idnamap_data_t ares_idnamap_data ares_idnamap.c")
     sys.exit(1)
 
-url = sys.argv[1]
+source = sys.argv[1]
 headers = sys.argv[2].split(",")
 datatype = sys.argv[3]
 varname = sys.argv[4]
 outfile = sys.argv[5]
 
-# Only download over TLS; refuse clear-text HTTP rather than silently
-# accepting an unauthenticated data source.
-scheme = urllib.parse.urlparse(url).scheme.lower()
-if scheme == "http":
-    print("Refusing plain HTTP URL; use HTTPS or a local file")
+version = unicode_version(source)
+if version is not None:
+    url = UNICODE_URL.format(version=version)
+elif "://" in source:
+    # Any other URL is refused rather than fetched
+    print(f"Refusing URL {source}; give a Unicode version or a local file")
     sys.exit(1)
+else:
+    url = source
 
 try:
-    if scheme == "https":
+    if version is not None:
         with urllib.request.urlopen(url) as response:
             data = response.read()
             contents = data.decode('utf-8')

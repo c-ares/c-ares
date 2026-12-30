@@ -254,7 +254,8 @@ static ares_bool_t ares_ossl_store_add_der(X509_STORE          *store,
 #  endif
 
 #  if defined(ARES_OSSL_APPLE_ANCHORS)
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
+                                            ares_bool_t ignore_env)
 {
   CFArrayRef  anchors;
   OSStatus    ret;
@@ -262,6 +263,8 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   CFIndex     num;
   size_t      count = 0;
   X509_STORE *store;
+
+  (void)ignore_env; /* The system store does not depend on it */
 
   ret = SecTrustCopyAnchorCertificates(&anchors);
   if (ret != errSecSuccess) {
@@ -303,12 +306,15 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 
 #  elif defined(_WIN32)
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
+                                            ares_bool_t ignore_env)
 {
   HCERTSTORE     hStore;
   PCCERT_CONTEXT pContext = NULL;
   X509_STORE    *store;
   size_t         count = 0;
+
+  (void)ignore_env; /* The system store does not depend on it */
 
   hStore = CertOpenSystemStoreA(0, "ROOT");
   if (hStore == NULL) {
@@ -357,7 +363,8 @@ static size_t ares_ossl_store_count(X509_STORE *store)
   return cnt > 0 ? (size_t)cnt : 0;
 }
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
+                                            ares_bool_t ignore_env)
 {
   /* CA bundles, tried in order; the first one that yields certificates
    * wins.  A bundle is a single file with the complete set, so it is far
@@ -383,11 +390,18 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
   X509_STORE *store = SSL_CTX_get_cert_store(ctx);
   size_t      before;
 
-  /* OpenSSL's own defaults first (SSL_CERT_FILE, SSL_CERT_DIR, OPENSSLDIR).
+  /* OpenSSL's own defaults first (SSL_CERT_FILE and SSL_CERT_DIR, which
+   * ARES_FLAG_NOENV turns off, and OPENSSLDIR).
    * This always reports success and the directory part is a lazy lookup, so
    * judge it by whether any certificate was actually loaded. */
   before = ares_ossl_store_count(store);
-  (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
+  if (ignore_env) {
+    /* The same built-in locations, without the variables that override them */
+    (void)ares_ossl_load_cafile(store, libctx, X509_get_default_cert_file());
+    (void)X509_STORE_load_path(store, X509_get_default_cert_dir());
+  } else {
+    (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
+  }
   ERR_clear_error();
   if (ares_ossl_store_count(store) > before) {
     return ARES_SUCCESS;
@@ -603,7 +617,8 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   /* Missing trust anchors are not fatal (minimal containers often have none):
    * a connection that needs verification fails at connect time instead */
-  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->libctx);
+  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->libctx,
+                               ares_crypto_ctx_get_ignore_env(crypto));
 
   SSL_CTX_set_app_data((*ctx)->sslctx, *ctx);
   SSL_CTX_set_min_proto_version((*ctx)->sslctx, TLS1_2_VERSION);

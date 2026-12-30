@@ -59,8 +59,10 @@ static ares_status_t process_answer(ares_channel_t      *channel,
                                     ares_array_t        **requeue);
 static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
                               ares_status_t failure_status);
+static ares_bool_t uses_dns0x20(const ares_query_t *query);
 static ares_bool_t same_questions(const ares_query_t      *query,
-                                  const ares_dns_record_t *arec);
+                                  const ares_dns_record_t *arec,
+                                  ares_bool_t              match_case);
 static void end_query(ares_channel_t *channel, ares_server_t *server,
                       ares_query_t *query, ares_status_t status,
                       ares_dns_record_t *dnsrec, ares_array_t **requeue);
@@ -567,6 +569,23 @@ done:
   ares_channel_unlock_notify(channel);
 }
 
+/* An error or end of file was read from a connection.  A server may close a
+ * TCP connection that no query is waiting on whenever it likes, and clients
+ * that keep connections open must be robust to that (RFC 7766 section 6.2.4,
+ * RFC 7858 section 3.4), so it is not held against the server: counting it as
+ * a failure would send the next queries to another server. */
+static void handle_conn_read_error(ares_conn_t *conn)
+{
+  ares_bool_t is_failure = ARES_TRUE;
+
+  if (conn->flags & ARES_CONN_FLAG_TCP &&
+      ares_llist_len(conn->queries_to_conn) == 0) {
+    is_failure = ARES_FALSE;
+  }
+
+  handle_conn_error(conn, is_failure, ARES_ECONNREFUSED);
+}
+
 static ares_status_t read_conn_packets(ares_conn_t *conn,
                                        ares_bool_t *conn_error)
 {
@@ -646,7 +665,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
      * immediate connection-failure behavior so retries happen promptly.
      * Only defer if there is buffered data to parse first. */
     if (ares_buf_len(conn->in_buf) == 0) {
-      handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
+      handle_conn_read_error(conn);
       return ARES_ECONNREFUSED;
     }
 
@@ -1049,7 +1068,7 @@ static ares_status_t process_read(ares_channel_t       *channel,
      * re-resolved by descriptor: read_answers() may have run callbacks
      * that reconfigured the channel and recycled the descriptor number
      * for a new connection, which must not be failed for this error. */
-    handle_conn_error(conn, ARES_TRUE, ARES_ECONNREFUSED);
+    handle_conn_read_error(conn);
   }
 
   return ARES_SUCCESS;
@@ -1213,7 +1232,8 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
    * first two checks are only a guard */
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(qrec));
-  if (query == NULL || query->conn != conn || !same_questions(query, qrec) ||
+  if (query == NULL || query->conn != conn ||
+      !same_questions(query, qrec, uses_dns0x20(query)) ||
       ares_cookie_expected(query, conn)) {
     status = ARES_SUCCESS;
     goto done;
@@ -1302,9 +1322,17 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* Both the query id and the questions must be the same. We will drop any
    * replies that aren't for the same query as this is considered invalid. */
-  if (!same_questions(query, rdnsrec)) {
+  if (!same_questions(query, rdnsrec, uses_dns0x20(query))) {
     /* Possible qid conflict due to delayed response, that's ok */
     status = ARES_SUCCESS;
+
+    /* If only the case of the name differs, either the answer is spoofed or the
+     * server doesn't preserve the case.  Such a server would do the same on
+     * every UDP retry, so ask it over TCP, which doesn't need DNS 0x20. */
+    if (query->conn == conn && same_questions(query, rdnsrec, ARES_FALSE)) {
+      query->using_tcp = ARES_TRUE;
+      status           = ares_append_requeue(requeue, query, server);
+    }
     goto cleanup;
   }
 
@@ -1452,6 +1480,37 @@ static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
   ares_close_connection(conn, failure_status);
 }
 
+/*! Number of servers a query may be sent to.  These are always the first ones
+ *  in the sorted server list, see server_sort_cb().
+ *
+ *  Only the servers of the best tier configured are used, unless the
+ *  application set ARES_FLAG_DNS_ALLOW_DOWNGRADE.  Otherwise an attacker who
+ *  blocks the connections to them could read and answer a query that moves on
+ *  to a server that isn't authenticated or not even encrypted (RFC 8310
+ *  section 5.1). */
+static size_t ares_usable_servers(const ares_channel_t *channel)
+{
+  ares_slist_node_t   *node;
+  const ares_server_t *first = ares_slist_first_val(channel->servers);
+  size_t               cnt   = 0;
+
+  if (channel->flags & ARES_FLAG_DNS_ALLOW_DOWNGRADE) {
+    return ares_slist_len(channel->servers);
+  }
+
+  for (node = ares_slist_node_first(channel->servers); node != NULL;
+       node = ares_slist_node_next(node)) {
+    const ares_server_t *server = ares_slist_node_val(node);
+
+    if (ares_tls_tier(&server->tls) != ares_tls_tier(&first->tls)) {
+      break;
+    }
+    cnt++;
+  }
+
+  return cnt;
+}
+
 /* Requeue query will normally call ares_send_query() but in some circumstances
  * this needs to be delayed, so if requeue is not NULL, it will add the query
  * to the queue instead */
@@ -1462,7 +1521,7 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
                                  ares_array_t     **requeue)
 {
   ares_channel_t *channel   = query->channel;
-  size_t          max_tries = ares_slist_len(channel->servers) * channel->tries;
+  size_t          max_tries = ares_usable_servers(channel) * channel->tries;
   ares_server_t  *server    = NULL;
 
   if (query->conn != NULL) {
@@ -1497,25 +1556,24 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 }
 
 /*! Count the number of servers that share the same highest priority (lowest
- *  consecutive failures).  Since they are sorted in priority order, we just
- *  stop when the consecutive failure count changes. Used for random selection
- *  of good servers. */
+ *  consecutive failures and the same tier).  Since they are sorted in priority
+ *  order, we just stop when one of these changes. Used for random selection of
+ *  good servers. */
 static size_t count_highest_prio_servers(const ares_channel_t *channel)
 {
-  ares_slist_node_t *node;
-  size_t             cnt                  = 0;
-  size_t             last_consec_failures = SIZE_MAX;
+  ares_slist_node_t   *node;
+  const ares_server_t *first = ares_slist_first_val(channel->servers);
+  size_t               cnt   = 0;
 
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
-    if (last_consec_failures != SIZE_MAX &&
-        last_consec_failures < server->consec_failures) {
+    if (first->consec_failures != server->consec_failures ||
+        ares_tls_tier(&first->tls) != ares_tls_tier(&server->tls)) {
       break;
     }
 
-    last_consec_failures = server->consec_failures;
     cnt++;
   }
 
@@ -1577,7 +1635,9 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
                                      const ares_server_t *server,
                                      const ares_query_t  *query)
 {
-  const ares_server_t *last_server = ares_slist_last_val(channel->servers);
+  const ares_server_t *last_server = NULL;
+  size_t               usable      = ares_usable_servers(channel);
+  size_t               i;
   unsigned short       r;
   ares_timeval_t       now;
   ares_slist_node_t   *node;
@@ -1585,6 +1645,14 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
 
   if (ares_dns_record_get_opcode(query->query) != ARES_OPCODE_QUERY) {
     return;
+  }
+
+  /* A probe carries the question of the query, so it is limited to the servers
+   * the query itself may be sent to.  The last of them has the most
+   * failures. */
+  for (node = ares_slist_node_first(channel->servers), i = 0;
+       node != NULL && i < usable; node = ares_slist_node_next(node), i++) {
+    last_server = ares_slist_node_val(node);
   }
 
   /* If no servers have failures, or we're not configured with a server retry
@@ -1609,8 +1677,8 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
    * triggering query was just sent to since that query is already exercising
    * it. */
   ares_tvnow(&now);
-  for (node = ares_slist_node_first(channel->servers); node != NULL;
-       node = ares_slist_node_next(node)) {
+  for (node = ares_slist_node_first(channel->servers), i = 0;
+       node != NULL && i < usable; node = ares_slist_node_next(node), i++) {
     ares_server_t *node_val = ares_slist_node_val(node);
     if (node_val != NULL && node_val != server &&
         node_val->consec_failures > 0 && !node_val->probe_pending &&
@@ -1643,7 +1711,7 @@ static size_t ares_calc_query_timeout(const ares_query_t   *query,
   size_t                timeout  = ares_metrics_server_timeout(server, now);
   size_t                timeplus = timeout;
   size_t                rounds;
-  size_t                num_servers = ares_slist_len(channel->servers);
+  size_t                num_servers = ares_usable_servers(channel);
 
   if (num_servers == 0) {
     return 0; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -2012,14 +2080,22 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   return ARES_SUCCESS;
 }
 
+/* Whether the case of the query name was randomized (DNS 0x20) and has to be
+ * the same in the answer */
+static ares_bool_t uses_dns0x20(const ares_query_t *query)
+{
+  return (query->channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
 static ares_bool_t same_questions(const ares_query_t      *query,
-                                  const ares_dns_record_t *arec)
+                                  const ares_dns_record_t *arec,
+                                  ares_bool_t              match_case)
 {
   size_t                   i;
-  ares_bool_t              rv      = ARES_FALSE;
-  const ares_dns_record_t *qrec    = query->query;
-  const ares_channel_t    *channel = query->channel;
-
+  ares_bool_t              rv   = ARES_FALSE;
+  const ares_dns_record_t *qrec = query->query;
 
   if (ares_dns_record_query_cnt(qrec) != ares_dns_record_query_cnt(arec)) {
     goto done;
@@ -2049,7 +2125,7 @@ static ares_bool_t same_questions(const ares_query_t      *query,
       goto done;
     }
 
-    if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
+    if (match_case) {
       /* NOTE: for DNS 0x20, part of the protection is to use a case-sensitive
        *       comparison of the DNS query name.  This expects the upstream DNS
        *       server to preserve the case of the name in the response packet.

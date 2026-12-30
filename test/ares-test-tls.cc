@@ -56,8 +56,81 @@ extern "C" {
 #  include <vector>
 #endif
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 namespace ares {
 namespace test {
+
+/* Splits str on sep; an empty str gives one empty element */
+static std::vector<std::string> SplitString(const std::string &str, char sep)
+{
+  std::vector<std::string> out;
+  std::string              rest  = str + sep;
+  size_t                   start = 0;
+
+  while (start < rest.size()) {
+    size_t end = rest.find(sep, start);
+    out.push_back(rest.substr(start, end - start));
+    start = end + 1;
+  }
+  return out;
+}
+
+/* Returns a servers CSV string with each entry's URI query parameters sorted.
+ * The order of query parameters carries no meaning (RFC 3986 section 3.4) and
+ * ares_get_servers_csv() does not guarantee one, so compare CSV strings in
+ * this form.  Everything else (the servers and their order, each server's
+ * scheme, address and port, and every key=value pair) must still match. */
+static std::string ServersCsvSortQuery(const std::string &csv)
+{
+  std::vector<std::string> entries = SplitString(csv, ',');
+  std::string              out;
+
+  for (size_t i = 0; i < entries.size(); i++) {
+    size_t q = entries[i].find('?');
+
+    if (i != 0) {
+      out += ",";
+    }
+    out += entries[i].substr(0, q);
+    if (q == std::string::npos) {
+      continue;
+    }
+
+    std::vector<std::string> params =
+      SplitString(entries[i].substr(q + 1), '&');
+    std::sort(params.begin(), params.end());
+    for (size_t j = 0; j < params.size(); j++) {
+      out += (j == 0) ? "?" : "&";
+      out += params[j];
+    }
+  }
+  return out;
+}
+
+TEST_F(LibraryTest, TLSServersCsvSortQuery)
+{
+  /* Only the order of the query parameters is ignored */
+  EXPECT_EQ(ServersCsvSortQuery(
+              "dns+tls://1.2.3.4:853?verify=strict&hostname=one.example,"
+              "5.6.7.8:53"),
+            ServersCsvSortQuery(
+              "dns+tls://1.2.3.4:853?hostname=one.example&verify=strict,"
+              "5.6.7.8:53"));
+  EXPECT_NE(ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=one.example&"
+                                "verify=strict"),
+            ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=two.example&"
+                                "verify=strict"));
+  EXPECT_NE(ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=one.example&"
+                                "verify=strict"),
+            ServersCsvSortQuery("dns+tls://1.2.3.4:853?hostname=one.example"));
+  EXPECT_NE(ServersCsvSortQuery("dns+tls://1.2.3.4:853?verify=strict"),
+            ServersCsvSortQuery("dns+tls://1.2.3.4:8853?verify=strict"));
+  EXPECT_NE(ServersCsvSortQuery("1.2.3.4:53,5.6.7.8:53"),
+            ServersCsvSortQuery("5.6.7.8:53,1.2.3.4:53"));
+}
 
 /* dns+tls:// server configuration, public API only (all platforms) */
 TEST_F(LibraryTest, TLSServerConfigCSV)
@@ -78,11 +151,13 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   EXPECT_NE(nullptr, strstr(csv1, "verify=strict"));
   EXPECT_NE(nullptr, strstr(csv1, "5.6.7.8"));
 
-  /* Emitted form re-parses to the identical canonical form */
+  /* Emitted form re-parses to the identical canonical form, apart from the
+   * order of the query parameters */
   EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv1));
   char *csv2 = ares_get_servers_csv(channel);
   ASSERT_NE(nullptr, csv2);
-  EXPECT_STREQ(csv1, csv2);
+  EXPECT_EQ(ServersCsvSortQuery(csv1), ServersCsvSortQuery(csv2))
+    << csv1 << " vs " << csv2;
   ares_free_string(csv1);
   ares_free_string(csv2);
 

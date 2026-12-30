@@ -125,3 +125,34 @@ jobs:
           sudo sysctl net.inet.tcp.fastopen=0
           ./ci/build.sh
           ./ci/test.sh
+      # iOS: cross-compile only (no tests).  Formerly its own workflow; built
+      # here so each PR needs one Apple runner instead of two.  ci/build.sh
+      # recreates cmakebld/atoolsbld on every run, so these don't reuse the
+      # macOS build trees.  DIST=iOS makes ci/build.sh use the iPhoneOS SDK
+      # sysroot for autotools.
+      - name: "iOS CMake: build c-ares"
+        env:
+          DIST: "iOS"
+          BUILD_TYPE: CMAKE
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=10.0 -DCMAKE_OSX_ARCHITECTURES=arm64 -G Ninja"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=OFF"
+        run: |
+          ./ci/build.sh
+      - name: "iOS Autotools: build c-ares"
+        env:
+          DIST: "iOS"
+          BUILD_TYPE: autotools
+          CFLAGS: "-arch arm64 -miphoneos-version-min=10.0"
+          CONFIG_OPTS: "--host=arm-apple-darwin10 --disable-tests"
+        run: |
+          ./ci/build.sh
+      - name: "iOS CMake: Static Analyzer: build c-ares"
+        env:
+          DIST: "iOS"
+          BUILD_TYPE: "analyze"
+          CC: "clang"
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=10.0 -DCMAKE_OSX_ARCHITECTURES=arm64 -G Ninja"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=OFF"
+          SCAN_WRAP: "/opt/homebrew/opt/llvm/bin/scan-build-py -v --status-bugs"
+        run: |
+          ./ci/build.sh

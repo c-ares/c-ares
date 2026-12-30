@@ -93,14 +93,30 @@ static int ares_query_timeout_cmp_cb(const void *arg1, const void *arg2)
 
 static int server_sort_cb(const void *data1, const void *data2)
 {
-  const ares_server_t *s1 = data1;
-  const ares_server_t *s2 = data2;
+  const ares_server_t *s1       = data1;
+  const ares_server_t *s2       = data2;
+  int                  tier_cmp = 0;
+
+  tier_cmp = (int)ares_tls_tier(&s1->tls) - (int)ares_tls_tier(&s2->tls);
+
+  /* Servers of a better tier come first no matter how often they failed, so
+   * that failures can't cause a silent downgrade.  ares_usable_servers()
+   * relies on this order. */
+  if (tier_cmp != 0 && !(s1->channel->flags & ARES_FLAG_DNS_ALLOW_DOWNGRADE)) {
+    return tier_cmp;
+  }
 
   if (s1->consec_failures < s2->consec_failures) {
     return -1;
   }
   if (s1->consec_failures > s2->consec_failures) {
     return 1;
+  }
+
+  /* If the application allows a downgrade, it is only from a server that did
+   * worse than the one of the lower tier */
+  if (tier_cmp != 0) {
+    return tier_cmp;
   }
 
   /* Among servers with the same failure count, prefer the one that failed
@@ -350,6 +366,10 @@ int ares_init_options(ares_channel_t           **channelptr,
     /* If we fail to apply user-specified options, fail the whole init process
      */
     goto done;
+  }
+
+  if (channel->flags & ARES_FLAG_NOENV) {
+    ares_crypto_ctx_set_ignore_env(channel->crypto_ctx);
   }
 
   /* Go ahead and let it initialize the query cache even if the ttl is 0 and

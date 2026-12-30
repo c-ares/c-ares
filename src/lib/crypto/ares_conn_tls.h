@@ -61,6 +61,23 @@ ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
  */
 const char *ares_tls_auth_name(const ares_tls_config_t *cfg);
 
+/*! Protection of the queries sent to a server.  A lower value is better. */
+typedef enum {
+  /*! DNS-over-TLS with an authenticated server: Strict Privacy (RFC 8310) */
+  ARES_TLS_TIER_AUTHENTICATED = 0,
+  /*! DNS-over-TLS without authentication: Opportunistic Privacy */
+  ARES_TLS_TIER_UNAUTHENTICATED = 1,
+  /*! No encryption */
+  ARES_TLS_TIER_PLAINTEXT = 2
+} ares_tls_tier_t;
+
+/*! The protection a server configuration asks for.
+ *
+ *  \param[in] cfg Server TLS configuration
+ *  \return the tier the server belongs to
+ */
+ares_tls_tier_t ares_tls_tier(const ares_tls_config_t *cfg);
+
 /*! Whether two server TLS configurations are the same server identity: the
  *  same ip:port with a different authentication name (compared
  *  case-insensitively) or effective verification mode is a different
