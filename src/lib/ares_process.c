@@ -698,6 +698,7 @@ static ares_status_t
                           ares_status_t status, ares_dns_record_t *dnsrec)
 {
   ares_requeue_t entry;
+  ares_status_t  rv;
 
   if (*requeue == NULL) {
     *requeue = ares_array_create(sizeof(ares_requeue_t), NULL);
@@ -706,15 +707,23 @@ static ares_status_t
     }
   }
 
-  ares_query_remove_from_conn(query);
-
   entry.type   = type;
   entry.qid    = query->qid;
   entry.serial = query->serial;
   entry.server = server;
   entry.status = status;
   entry.dnsrec = dnsrec;
-  return ares_array_insertdata_last(*requeue, &entry);
+
+  /* Detach only once the entry is in the list.  On failure the query stays on
+   * its connection, so the caller closing that connection requeues it rather
+   * than the query being lost. */
+  rv = ares_array_insertdata_last(*requeue, &entry);
+  if (rv != ARES_SUCCESS) {
+    return rv;
+  }
+
+  ares_query_remove_from_conn(query);
+  return ARES_SUCCESS;
 }
 
 ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
@@ -1365,12 +1374,11 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     goto cleanup;
   }
 
-  /* At this point we know we've received an answer for this query, so we should
-   * remove it from the connection's queue so we can possibly invalidate the
-   * connection. Delay cleaning up the connection though as we may enqueue
-   * something new.  */
-  ares_llist_node_destroy(query->node_queries_to_conn);
-  query->node_queries_to_conn = NULL;
+  /* The query stays on its connection until a call below hands it to the
+   * requeue list, which detaches it.  Should that fail for lack of memory, our
+   * caller closes the connection, which requeues the query.  Taking it off the
+   * connection here would leave it pointing at a connection that is freed, to
+   * be read when it times out. */
 
   /* There are old servers that don't understand EDNS at all, then some servers
    * that have non-compliant implementations.  Lets try to detect this sort

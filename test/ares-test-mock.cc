@@ -599,6 +599,117 @@ TEST_P(MockUDPChannelTest, TruncationRetry) {
   EXPECT_EQ("{'www.google.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
 }
 
+/* Run the mock server until it has answered one more request, so the answer
+ * is waiting on the channel's socket for the caller to process. */
+static bool ServeOneRequest(MockServer &server, const int &served)
+{
+  int start = served;
+
+  for (int ii = 0; ii < 100 && served == start; ii++) {
+    std::set<ares_socket_t> sfds = server.fds();
+    fd_set                  readers;
+    int                     nfds = 0;
+    struct timeval          tv   = { 0, 100000 };
+
+    FD_ZERO(&readers);
+    for (ares_socket_t fd : sfds) {
+      FD_SET(fd, &readers);
+      if (fd >= (ares_socket_t)nfds) {
+        nfds = (int)fd + 1;
+      }
+    }
+    if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
+      continue;
+    }
+    for (ares_socket_t fd : sfds) {
+      if (FD_ISSET(fd, &readers)) {
+        server.ProcessFD(fd);
+      }
+    }
+  }
+  return served != start;
+}
+
+// A truncated UDP answer moves the query to TCP (RFC 2181 section 9).  Fail
+// each allocation made while that answer is handled: the query must still
+// end.  It must neither be lost, nor be left pointing at its UDP connection
+// once that is closed and freed, for the timeout handling to read.
+TEST_P(MockUDPChannelTest, TruncationRetryAllocFail)
+{
+  DNSPacket rsptruncated;
+  rsptruncated.set_response().set_aa().set_tc().add_question(
+    new DNSQuestion("www.google.com", T_A));
+  int served = 0;
+  // Over TCP the TC bit is ignored, so this also answers the TCP retry
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(
+      testing::DoAll(SetReply(&server_, &rsptruncated),
+                     testing::InvokeWithoutArgs([&served]() { served++; })));
+
+  const int  kCount = 40;
+  HostResult results[kCount];
+  for (int ii = 1; ii <= kCount; ii++) {
+    HostResult *result = &results[ii - 1];
+    fd_set      readers;
+    fd_set      writers;
+    bool        lost = false;
+
+    ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback,
+                       result);
+    ASSERT_TRUE(ServeOneRequest(server_, served));
+
+    // Wait for the answer to reach the channel's socket
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    int            nfds = ares_fds(channel_, &readers, &writers);
+    struct timeval tv   = { 2, 0 };
+    ASSERT_LT(0, select(nfds, &readers, &writers, nullptr, &tv));
+    SetAllocFail(ii);
+    ares_process(channel_, &readers, &writers);
+    ClearFails();
+
+    // Run the query to completion, timeouts included.  Process() would
+    // return as soon as the channel has no sockets, before any timeout.
+    for (int jj = 0; jj < 100 && !result->done_; jj++) {
+      std::set<ares_socket_t> sfds = server_.fds();
+      struct timeval         *tvp  = ares_timeout(channel_, NULL, &tv);
+
+      if (tvp == NULL) {
+        lost = true;
+        break;
+      }
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      for (ares_socket_t fd : sfds) {
+        FD_SET(fd, &readers);
+        if (fd >= (ares_socket_t)nfds) {
+          nfds = (int)fd + 1;
+        }
+      }
+      if (select(nfds, &readers, &writers, nullptr, tvp) < 0) {
+        continue;
+      }
+      for (ares_socket_t fd : sfds) {
+        if (FD_ISSET(fd, &readers)) {
+          server_.ProcessFD(fd);
+        }
+      }
+      ares_process(channel_, &readers, &writers);
+    }
+    EXPECT_FALSE(lost) << "query lost, failed alloc #" << ii;
+    EXPECT_TRUE(result->done_) << "failed alloc #" << ii;
+    if (!result->done_) {
+      break;
+    }
+  }
+
+  // Destroy the channel while the results are still in scope, as a lost query
+  // is only ended here.
+  ares_destroy(channel_);
+  channel_ = nullptr;
+}
+
 TEST_P(MockUDPChannelTest, UTF8BadName) {
   DNSPacket reply;
   reply.set_response().set_aa()
