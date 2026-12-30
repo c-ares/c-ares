@@ -211,9 +211,9 @@ jobs:
     needs: prechecks
     uses: ./.github/workflows/centos7.yml
 
-  djgpp:
+  dos:
     needs: prechecks
-    uses: ./.github/workflows/djgpp.yml
+    uses: ./.github/workflows/dos.yml
 
   fedora-latest:
     needs: prechecks
@@ -255,10 +255,6 @@ jobs:
     needs: prechecks
     uses: ./.github/workflows/uwp.yml
 
-  watcom:
-    needs: prechecks
-    uses: ./.github/workflows/watcom.yml
-
   watt32:
     needs: prechecks
     uses: ./.github/workflows/watt32.yml
@@ -282,7 +278,7 @@ jobs:
       - alpine-latest
       - android
       - centos7
-      - djgpp
+      - dos
       - fedora-latest
       - freebsd
       - macos
@@ -293,7 +289,6 @@ jobs:
       - ubuntu-2004
       - ubuntu-latest
       - uwp
-      - watcom
       - watt32
       - windows
     runs-on: ubuntu-slim
