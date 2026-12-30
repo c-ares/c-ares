@@ -1,0 +1,223 @@
+# Copyright (C) The c-ares project and its contributors
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+# Single entry point for every pull request / push check.  Each build, test
+# and lint workflow is a reusable ('on: workflow_call:') workflow called from
+# here, and the final "All Checks" job needs all of them: it is the one status
+# the "PR required" ruleset requires.  Because it is an ordinary 'needs' job,
+# it gets no runner until every other job has finished (unlike a job polling
+# the checks API, which holds a runner for the whole CI run).
+#
+# Adding a workflow: make it 'on: workflow_call:', add a job here calling it,
+# and add that job to "All Checks" needs.  The workflow-lint job enforces all
+# three (.github/scripts/check-workflows.sh).
+#
+# Workflows that are not PR checks stay standalone (coverity, sonarcloud,
+# qnx, package): they have other triggers, need secrets that fork PRs do not
+# get, or need write permissions.
+
+on:
+  push:
+    branches:
+      - main
+      - 'v*'
+  pull_request:
+
+# One run per PR (or branch, for pushes); a new push cancels the old run.  The
+# called workflows have no concurrency groups of their own: inside a called
+# workflow github.workflow is this workflow's name, so a matching group there
+# would cancel this run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Called workflows inherit this and can only lower it.  None needs more.
+permissions:
+  contents: read
+
+jobs:
+  # Path filters for the workflows that had them ('paths:' is not available on
+  # workflow_call).  Same patterns as their former triggers, plus ci.yml.
+  changes:
+    name: Changed files
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      clang-format: ${{ steps.filter.outputs.clang-format }}
+      codespell: ${{ steps.filter.outputs.codespell }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          # Depth 2 so the PR merge commit's first parent (the current base
+          # branch tip) is available as the diff base.
+          fetch-depth: 2
+      - name: Filter
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "${EVENT}" = "pull_request" ]; then
+            base="HEAD^1"
+          elif [ -n "${BEFORE}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] &&
+               git fetch -q --depth=1 origin "${BEFORE}"; then
+            base="${BEFORE}"
+          fi
+
+          clang_format=false
+          codespell=false
+          if [ -z "${base}" ]; then
+            # New branch or unreachable "before": run everything.
+            clang_format=true
+            codespell=true
+          else
+            # Capture first: a failing command in '< <(...)' would not trip
+            # errexit, leaving every output false (skipped jobs pass).
+            files=$(git diff --name-only --no-color "${base}" HEAD)
+            while IFS= read -r f; do
+              case "${f}" in
+                *.c|*.h|.clang-format|.github/workflows/clang-format.yml|.github/workflows/ci.yml)
+                  clang_format=true ;;
+              esac
+              case "${f}" in
+                src/*|include/*)
+                  codespell=true ;;
+                .github/workflows/codespell.yml|.github/workflows/ci.yml)
+                  [ "${EVENT}" = "pull_request" ] && codespell=true ;;
+              esac
+            done <<<"${files}"
+          fi
+          echo "clang-format=${clang_format}" | tee -a "${GITHUB_OUTPUT}"
+          echo "codespell=${codespell}" | tee -a "${GITHUB_OUTPUT}"
+
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Check every PR check is gated by All Checks
+        run: .github/scripts/check-workflows.sh
+
+  clang-format:
+    needs: changes
+    # Checks the lines the PR changes (diffs the PR merge commit), so PR only.
+    if: github.event_name == 'pull_request' && needs.changes.outputs.clang-format == 'true'
+    uses: ./.github/workflows/clang-format.yml
+
+  codespell:
+    needs: changes
+    if: needs.changes.outputs.codespell == 'true'
+    uses: ./.github/workflows/codespell.yml
+
+  reuse:
+    uses: ./.github/workflows/reuse.yml
+
+  alpine-latest:
+    uses: ./.github/workflows/alpine-latest.yml
+
+  android:
+    uses: ./.github/workflows/android.yml
+
+  centos7:
+    uses: ./.github/workflows/centos7.yml
+
+  djgpp:
+    uses: ./.github/workflows/djgpp.yml
+
+  fedora-latest:
+    uses: ./.github/workflows/fedora-latest.yml
+
+  freebsd:
+    uses: ./.github/workflows/freebsd.yml
+
+  macos:
+    uses: ./.github/workflows/macos.yml
+
+  msys2:
+    uses: ./.github/workflows/msys2.yml
+
+  netbsd:
+    uses: ./.github/workflows/netbsd.yml
+
+  openbsd:
+    uses: ./.github/workflows/openbsd.yml
+
+  solaris:
+    uses: ./.github/workflows/solaris.yml
+
+  ubuntu-2004:
+    uses: ./.github/workflows/ubuntu-2004.yml
+
+  ubuntu-latest:
+    uses: ./.github/workflows/ubuntu-latest.yml
+
+  uwp:
+    uses: ./.github/workflows/uwp.yml
+
+  watcom:
+    uses: ./.github/workflows/watcom.yml
+
+  watt32:
+    uses: ./.github/workflows/watt32.yml
+
+  windows:
+    uses: ./.github/workflows/windows.yml
+
+  # Informational only: coverage uploads flake intermittently, so this is
+  # deliberately not in "All Checks" needs.
+  coveralls:
+    uses: ./.github/workflows/coveralls.yml
+
+  all-checks:
+    name: All Checks
+    # always(), not !cancelled(): a skipped required check counts as passing,
+    # so this must run (and fail) even when the run is cancelled.
+    if: always()
+    needs:
+      - changes
+      - workflow-lint
+      - clang-format
+      - codespell
+      - reuse
+      - alpine-latest
+      - android
+      - centos7
+      - djgpp
+      - fedora-latest
+      - freebsd
+      - macos
+      - msys2
+      - netbsd
+      - openbsd
+      - solaris
+      - ubuntu-2004
+      - ubuntu-latest
+      - uwp
+      - watcom
+      - watt32
+      - windows
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have succeeded or been skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"${NEEDS}"
+          bad=$(jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key) (\(.value.result))"] | join(", ")' <<<"${NEEDS}")
+          if [ -n "${bad}" ]; then
+            echo "::error::Not passed: ${bad}"
+            exit 1
+          fi

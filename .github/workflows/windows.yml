@@ -1,16 +1,9 @@
 # Copyright (C) The c-ares project and its contributors
 # SPDX-License-Identifier: MIT
 name: Windows (MSVC)
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.ref }}-windows-msvc
-  cancel-in-progress: true
+  workflow_call:
 
 env:
   # Live tests need real network/DNS and are excluded, matching the other CIs.
