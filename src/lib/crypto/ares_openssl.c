@@ -376,8 +376,9 @@ static ares_bool_t ares_ossl_is_tls_server_root(PCCERT_CONTEXT cert)
   DWORD               len        = 0;
   ares_bool_t         trusted    = ARES_FALSE;
 
-  /* Microsoft disables a root by giving it a date.  Only signatures that were
-   * time stamped before it stay valid, so nothing in TLS does. */
+  /* Microsoft disables a root by giving it a date (the "Disable" mechanism in
+   * the Trusted Root Program's Deprecation Definitions).  Only signatures that
+   * were time stamped before it stay valid, so nothing in TLS does. */
   if (CertGetCertificateContextProperty(cert, CERT_DISALLOWED_FILETIME_PROP_ID,
                                         NULL, &len) &&
       len != 0) {
@@ -390,7 +391,8 @@ static ares_bool_t ares_ossl_is_tls_server_root(PCCERT_CONTEXT cert)
 
   if (allowed == NULL ||
       ares_ossl_has_purpose(allowed, NID_anyExtendedKeyUsage)) {
-    /* Good for every purpose.  Windows ignores the second list then. */
+    /* Good for every purpose.  Windows then ignores the second list, as
+     * observed with CertGetCertificateChain(); it is not documented. */
     trusted = ARES_TRUE;
   } else if (ares_ossl_has_purpose(allowed, NID_server_auth) &&
              ares_ossl_read_purposes(cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
