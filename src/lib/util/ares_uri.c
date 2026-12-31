@@ -439,6 +439,31 @@ const char *ares_uri_get_password(const ares_uri_t *uri)
   return uri->password;
 }
 
+/* Whether the buffer only holds unreserved characters and percent-encoded
+ * bytes.  Doesn't consume anything. */
+static ares_bool_t ares_uri_zone_isvalid(ares_buf_t *buf)
+{
+  size_t        orig_pos = ares_buf_get_position(buf);
+  unsigned char b;
+  ares_bool_t   valid = ARES_TRUE;
+
+  while (valid && ares_buf_fetch_bytes(buf, &b, 1) == ARES_SUCCESS) {
+    unsigned char hex[2];
+
+    if (b == '%') {
+      valid = ares_buf_fetch_bytes(buf, hex, sizeof(hex)) == ARES_SUCCESS &&
+                  ares_isxdigit((char)hex[0]) && ares_isxdigit((char)hex[1])
+                ? ARES_TRUE
+                : ARES_FALSE;
+    } else {
+      valid = ares_uri_chis_unreserved((char)b);
+    }
+  }
+
+  ares_buf_set_position(buf, orig_pos);
+  return valid;
+}
+
 ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
 {
   struct ares_addr addr;
@@ -476,9 +501,9 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
     ares_buf_consume(hostbuf, 1);
 
     /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
-     * made of unreserved characters (letters, digits, '-', '.', '_', '~'). */
-    if (ares_buf_len(hostbuf) == 0 ||
-        !ares_uri_buf_isvalid(hostbuf, ares_uri_chis_unreserved)) {
+     * made of unreserved characters (letters, digits, '-', '.', '_', '~') and
+     * percent-encoded bytes. */
+    if (ares_buf_len(hostbuf) == 0 || !ares_uri_zone_isvalid(hostbuf)) {
       status = ARES_EBADNAME;
       goto done;
     }
@@ -1207,6 +1232,30 @@ static ares_status_t ares_uri_decode_buf(ares_buf_t *src, ares_bool_t is_query,
 
 done:
   ares_buf_destroy(dst);
+  return status;
+}
+
+ares_status_t ares_uri_encode_zone(ares_buf_t *buf, const char *zone)
+{
+  return ares_uri_encode_buf(buf, zone, ares_uri_chis_unreserved);
+}
+
+ares_status_t ares_uri_decode_zone(const char *zone, char **out)
+{
+  ares_buf_t   *buf;
+  ares_status_t status;
+
+  if (ares_strlen(zone) == 0 || out == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)zone, ares_strlen(zone));
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_uri_decode_buf(buf, ARES_FALSE, ARES_TRUE, out);
+  ares_buf_destroy(buf);
   return status;
 }
 

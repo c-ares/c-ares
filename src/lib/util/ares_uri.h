@@ -114,12 +114,30 @@ const char *ares_uri_get_password(const ares_uri_t *uri);
 ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host);
 
 /*! Retrieve the currently configured host (or ip address).  IPv6 addresses
- *  May include a link-local scope (e.g. fe80::b542:84df:1719:65e3%en0).
+ *  May include a link-local scope (e.g. fe80::b542:84df:1719:65e3%en0), which
+ *  is percent-encoded; see ares_uri_decode_zone().
  *
  *  \param[in] uri    Initialized URI object
  *  \return string containing host, maybe NULL if not set.
  */
 const char *ares_uri_get_host(const ares_uri_t *uri);
+
+/*! Append the zone identifier (interface name) of an IPv6 address to a buffer,
+ *  percent-encoded as RFC 6874 section 2 requires within a URI host.
+ *
+ *  \param[in,out] buf   Buffer to append to
+ *  \param[in]     zone  Zone identifier, without the leading '%'
+ *  \return ARES_SUCCESS on success
+ */
+ares_status_t ares_uri_encode_zone(ares_buf_t *buf, const char *zone);
+
+/*! Decode a zone identifier taken from ares_uri_get_host().
+ *
+ *  \param[in]  zone  Percent-encoded zone identifier, without the leading '%'
+ *  \param[out] out   Decoded zone identifier, free with ares_free()
+ *  \return ARES_SUCCESS on success, ARES_EBADSTR if not printable
+ */
+ares_status_t ares_uri_decode_zone(const char *zone, char **out);
 
 /*! Set the port to use in the URI object.  A port value of 0 will omit
  *  the port from the URI when written, thus using the scheme's default.

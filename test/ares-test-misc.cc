@@ -1532,6 +1532,98 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
   ares_destroy(channel);
 }
 
+// The server list also accepts "\\:{}" in an interface name.  RFC 6874 section
+// 2 has a URI carry those percent-encoded, so that is how the URI form writes
+// and reads them.
+TEST_F(LibraryTest, SetServersCsvLinkLocalInterfacePercentEncoded)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+  struct ares_options             opts;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.udp_port = 5353;
+  opts.tcp_port = 53;
+  ASSERT_EQ(
+    ARES_SUCCESS,
+    ares_init_options(&channel, &opts, ARES_OPT_UDP_PORT | ARES_OPT_TCP_PORT));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  static const struct {
+    const char *iface;
+    const char *encoded;
+  } names[] = {
+    { "eth0:1", "eth0%3A1"     },
+    { "{A-B}",  "%7BA-B%7D"    },
+    { "net\\1", "net%5C1"      },
+    { ":\\{}",  "%3A%5C%7B%7D" }
+  };
+
+  for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+    SCOPED_TRACE(names[i].iface);
+    std::string plain = std::string("[fe80::1]:53%") + names[i].iface;
+    std::string expected =
+      std::string("dns://[fe80::1%") + names[i].encoded + "]:5353?tcpport=53";
+
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_servers_ports_csv(
+                channel, (std::string("[fe80::1]%") + names[i].iface).c_str()));
+    char *csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+
+    /* The written form parses back into the same server */
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, csv));
+    ares_free_string(csv);
+    csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(expected, std::string(csv));
+    ares_free_string(csv);
+
+    /* and the channel can be duplicated */
+    ares_channel_t *dup = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_dup(&dup, channel));
+    ASSERT_NE(nullptr, dup);
+    ares_destroy(dup);
+
+    /* The name is decoded, not kept as written in the URI */
+    EXPECT_EQ(
+      ARES_SUCCESS,
+      ares_set_servers_ports_csv(
+        channel,
+        (std::string("dns://[fe80::1%") + names[i].encoded + "]:53").c_str()));
+    csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(plain, std::string(csv));
+    ares_free_string(csv);
+  }
+
+  /* Encoding a character doesn't make it valid: these are refused in the plain
+   * syntax and could not be written back in it.  Nor is a broken escape. */
+  static const char *bad[] = { "a%2Cb",   "a%20b", "a%25b", "a%5Db", "a%00b",
+                               "a%C3%A9", "a%",    "a%3",   "a%3G" };
+  for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+    SCOPED_TRACE(bad[i]);
+    EXPECT_NE(
+      ARES_SUCCESS,
+      ares_set_servers_ports_csv(
+        channel, (std::string("dns://[fe80::1%") + bad[i] + "]:53").c_str()));
+  }
+
+  ares_destroy(channel);
+}
+
 // Both server syntaxes must accept or refuse the same interface name, and must
 // never cut an accepted name short, as the shortened name could be some other
 // interface.
