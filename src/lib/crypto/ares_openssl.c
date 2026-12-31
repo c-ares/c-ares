@@ -497,7 +497,7 @@ static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
   BIO_clear_retry_flags(b);
 
   /* SSL_connect() only returns once the handshake needs something it doesn't
-   * have, so a server that keeps sending messages OpenSSL 3 skips would keep it
+   * have, so a server that keeps sending messages OpenSSL skips would keep it
    * from returning.  Only failing the read ends it. */
   if (tls->state != ARES_TLS_STATE_ESTABLISHED &&
       tls->handshake_bytes >= ARES_TLS_MAX_HANDSHAKE_BYTES) {

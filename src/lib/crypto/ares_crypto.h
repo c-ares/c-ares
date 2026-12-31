@@ -380,8 +380,8 @@ ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
 /*! Most bytes accepted from the server before the handshake completes.  Until
  *  then it is not authenticated, and TLS 1.2 lets it send HelloRequest messages
  *  at any time, which are ignored during a handshake (RFC 5246 section 7.4.1.1)
- *  and not limited in number.  OpenSSL 3 skips them this way; OpenSSL 4 fails
- *  the handshake on the first one.  Certificate chains are a few KiB, and
+ *  and not limited in number.  OpenSSL skips them this way, as of 4.1 only once
+ *  the ServerHello has selected TLS 1.2.  Certificate chains are a few KiB, and
  *  OpenSSL accepts at most 100 KiB. */
 #define ARES_TLS_MAX_HANDSHAKE_BYTES (256 * 1024)
 

@@ -1641,28 +1641,28 @@ TEST_F(LibraryTest, CryptoTLSTicketFlood)
   }
 }
 
-/* OpenSSL 3 skips HelloRequest messages during the handshake (RFC 5246 section
- * 7.4.1.1), without a limit.  A few do no harm, but a server that sends nothing
- * else is given up on: it isn't authenticated yet, and no timeout is processed
- * while the handshake reads on.  OpenSSL 4 fails the handshake on the first
- * one instead. */
+/* A server may send HelloRequest messages during the handshake, which are
+ * ignored (RFC 5246 section 7.4.1.1).  Some OpenSSL versions skip them without
+ * a limit, others fail the handshake on the first one, and which one doesn't
+ * follow the major version, so find out at run time.  If they are skipped, a
+ * few do no harm, but a server that sends nothing else is given up on: it
+ * isn't authenticated yet, and no timeout is processed while the handshake
+ * reads on. */
 TEST_F(LibraryTest, CryptoTLSHandshakeFlood)
 {
-#  if OPENSSL_VERSION_MAJOR >= 4
   {
-    TLSHarness h;
+    TLSHarness      h;
+    ares_conn_err_t err;
     ASSERT_TRUE(h.Init(true));
     ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
     ASSERT_NE((size_t)0, h.ServerSendHelloRequests(1));
-    EXPECT_NE(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
-    EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
-  }
-#  else
-  {
-    TLSHarness h;
-    ASSERT_TRUE(h.Init(true));
-    ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
-    ASSERT_NE((size_t)0, h.ServerSendHelloRequests(16));
+    err = ares_tlsimp_connect(h.tls_);
+    if (err != ARES_CONN_ERR_WOULDBLOCK) {
+      /* This OpenSSL doesn't accept them before the ServerHello */
+      EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+      return;
+    }
+    ASSERT_NE((size_t)0, h.ServerSendHelloRequests(15));
     ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
     EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
   }
@@ -1684,7 +1684,6 @@ TEST_F(LibraryTest, CryptoTLSHandshakeFlood)
     EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
     EXPECT_GE(sent, (size_t)ARES_TLS_MAX_HANDSHAKE_BYTES);
   }
-#  endif
 }
 
 /* The limit holds for the connection, not for one read call: a server sending
