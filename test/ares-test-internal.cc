@@ -4882,7 +4882,7 @@ TEST_F(LibraryTest, PtonCallerAllocFailLookup)
 
   for (int flags : { 0, ARES_AI_NUMERICHOST }) {
     hints.ai_flags = flags | ARES_AI_NOSORT | ARES_AI_NUMERICSERV;
-    for (const char *name : { "1.2.3.4", "2001:db8::1" }) {
+    for (const char *name : { "1.2.3.4", "2001:db8::1", "fe80::1" }) {
       PtonCallerAllocFail(name, [&]() {
         AddrInfoResult result;
         ares_getaddrinfo(channel, name, "80", &hints, AddrInfoCallback,
@@ -9120,6 +9120,19 @@ TEST_F(LibraryTest, BufFetchNumHex)
             ares_buf_fetch_num_hex(buf, sizeof(size_t) * 2 + 1, &num));
   EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_hex(nullptr, 4, nullptr));
   EXPECT_EQ((size_t)1, ares_buf_len(buf));
+  ares_buf_destroy(buf);
+
+  // The full width of size_t, and one digit more
+  const size_t      width = sizeof(size_t) * 2;
+  const std::string full(width, 'f');
+  buf = ares_buf_create();
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, full.c_str()));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_fetch_num_hex(buf, width, &num));
+  EXPECT_EQ((size_t)-1, num);
+  EXPECT_EQ((size_t)0, ares_buf_len(buf));
+  EXPECT_EQ(ARES_SUCCESS, ares_buf_append_str(buf, (full + "f").c_str()));
+  EXPECT_EQ(ARES_EBADSTR, ares_buf_fetch_num_hex(buf, width, &num));
+  EXPECT_EQ(width + 1, ares_buf_len(buf));
   ares_buf_destroy(buf);
 }
 

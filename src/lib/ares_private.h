@@ -101,7 +101,7 @@
  *  does not warn about, up to the matching ARES_UNSAFE_BUFFERS_END.  Only for
  *  the implementations of the raw buffer primitives that the rest of the
  *  library uses instead of raw buffers (ares_buf, ares_str, the data
- *  structures in dsa/, ares_rand, the legacy inet_* code) and for code that
+ *  structures in dsa/, ares_rand, the legacy inet_ntop()) and for code that
  *  can not be written as an expression for ARES_UNSAFE_BUFFERS(), such as a
  *  statement-like system macro.  Always put a comment next to it that says
  *  why the region needs raw buffer access.  Everywhere else, mark each access
@@ -814,7 +814,9 @@ ares_status_t ares_hosts_search_host(ares_channel_t *channel,
  *  \param[in,out] addr    Must set "family" member to one of AF_UNSPEC,
  *                         AF_INET, AF_INET6 on input.
  *  \return ARES_SUCCESS, ARES_EBADSTR if ipaddr is not an address of the
- *          requested family, or ARES_ENOMEM
+ *          requested family or the family is not supported, or ARES_ENOMEM.
+ *          On failure SOCKERRNO is set as by ares_inet_pton(), which
+ *          ares_dns_pton() relies on.
  */
 ares_status_t ares_addr_pton(const char *ipaddr, struct ares_addr *addr);
 

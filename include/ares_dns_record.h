@@ -648,7 +648,9 @@ CARES_EXTERN const char *ares_dns_rcode_tostr(ares_dns_rcode_t rcode);
  *  \param[out]    out_len Length of binary form address
  *  \return Pointer to start of binary address or NULL on error.  On error,
  *          errno is ENOMEM (on Windows, WSAGetLastError() is
- *          WSA_NOT_ENOUGH_MEMORY) if, and only if, it was out of memory.
+ *          WSA_NOT_ENOUGH_MEMORY) if, and only if, it was out of memory.  It is
+ *          EINVAL for a NULL argument and EAFNOSUPPORT for an unsupported
+ *          family (WSAEINVAL and WSAEAFNOSUPPORT on Windows).
  */
 CARES_EXTERN const void *ares_dns_pton(const char       *ipaddr,
                                        struct ares_addr *addr, size_t *out_len);
