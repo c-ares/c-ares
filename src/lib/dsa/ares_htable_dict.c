@@ -210,7 +210,8 @@ ares_array_t *ares_htable_dict_keys_array(const ares_htable_dict_t *htable)
   }
 
   for (i = 0; i < cnt; i++) {
-    const ares_htable_dict_bucket_t *bucket = buckets[i];
+    /* buckets has cnt entries */
+    const ares_htable_dict_bucket_t *bucket = ARES_UNSAFE_BUFFERS(buckets[i]);
     char                            *key    = ares_strdup(bucket->key);
     if (key == NULL) {
       goto fail;
