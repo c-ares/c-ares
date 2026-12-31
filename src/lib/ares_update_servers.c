@@ -295,46 +295,24 @@ static const unsigned char ares_iface_charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                                   "abcdefghijklmnopqrstuvwxyz"
                                                   "0123456789.-_~\\:{}";
 
-/* Decode the zone identifier of a URI host into the interface name */
-static ares_status_t parse_uri_iface(const char *zone, ares_sconfig_t *sconfig)
+/* Whether the name only has characters parse_nameserver() accepts, so that it
+ * can be written back in that format */
+static ares_bool_t ares_iface_isvalid(const char *iface)
 {
-  char         *iface = NULL;
-  ares_buf_t   *buf   = NULL;
-  size_t        len;
-  ares_status_t status;
+  size_t      len = ares_strlen(iface);
+  ares_buf_t *buf = ares_buf_create_const((const unsigned char *)iface, len);
+  ares_bool_t valid;
 
-  status = ares_uri_decode_zone(zone, &iface);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
-
-  /* Refuse a name that does not fit, as parse_nameserver() does.  A shortened
-   * copy could name some other interface. */
-  len = ares_strlen(iface);
-  if (len == 0 || len >= sizeof(sconfig->ll_iface)) {
-    status = ARES_EBADSTR;
-    goto done;
-  }
-
-  /* Percent-encoding must not let in what parse_nameserver() refuses, as such a
-   * name could not be written back in that format. */
-  buf = ares_buf_create_const((const unsigned char *)iface, len);
   if (buf == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-  if (ares_buf_consume_charset(buf, ares_iface_charset,
-                               sizeof(ares_iface_charset) - 1) != len) {
-    status = ARES_EBADSTR;
-    goto done;
+    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  ares_strcpy(sconfig->ll_iface, iface, sizeof(sconfig->ll_iface));
-
-done:
+  valid = ares_buf_consume_charset(buf, ares_iface_charset,
+                                   sizeof(ares_iface_charset) - 1) == len
+            ? ARES_TRUE
+            : ARES_FALSE;
   ares_buf_destroy(buf);
-  ares_free(iface);
-  return status;
+  return valid;
 }
 
 static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
@@ -372,10 +350,14 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ARES_UNSAFE_BUFFERS(ll_scope++);
-    status = parse_uri_iface(ll_scope, sconfig);
-    if (status != ARES_SUCCESS) {
+    /* Refuse a name that does not fit, as parse_nameserver() does.  A shortened
+     * copy could name some other interface. */
+    if (ares_strlen(ll_scope) >= sizeof(sconfig->ll_iface) ||
+        !ares_iface_isvalid(ll_scope)) {
+      status = ARES_EBADSTR;
       goto done;
     }
+    ares_strcpy(sconfig->ll_iface, ll_scope, sizeof(sconfig->ll_iface));
   }
 
   /* Convert ip address from string to network byte order */
@@ -1341,7 +1323,7 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
       status = ares_buf_append_byte(host_buf, '%');
     }
     if (status == ARES_SUCCESS) {
-      status = ares_uri_encode_zone(host_buf, server->ll_iface);
+      status = ares_buf_append_str(host_buf, server->ll_iface);
     }
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: OutOfMemory */

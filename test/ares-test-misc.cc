@@ -1646,29 +1646,44 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceTooLong)
   ASSERT_EQ(ARES_SUCCESS,
             ares_set_socket_functions_ex(channel, &funcs, nullptr));
 
-  for (size_t len = 1; len <= 100; len++) {
-    std::string iface(len, 'a');
-    std::string plain = "[fe80::1]:53%" + iface;
-    std::string uri   = "dns://[fe80::1%" + iface + "]:53";
-    SCOPED_TRACE(len);
+  /* The limit applies to the name itself, not to its percent-encoded form */
+  static const struct {
+    const char *plain;
+    const char *uri;
+  } chars[] = {
+    { "a", "a"   },
+    { ":", "%3A" }
+  };
 
-    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
-    bool plain_ok =
-      ares_set_servers_ports_csv(channel, plain.c_str()) == ARES_SUCCESS;
-    char *csv = ares_get_servers_csv(channel);
-    ASSERT_NE(nullptr, csv);
-    EXPECT_EQ(plain_ok ? plain : "1.2.3.4:53", std::string(csv));
-    ares_free_string(csv);
+  for (size_t i = 0; i < sizeof(chars) / sizeof(*chars); i++) {
+    std::string plain = "[fe80::1]:53%";
+    std::string iface;
 
-    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
-    bool uri_ok =
-      ares_set_servers_ports_csv(channel, uri.c_str()) == ARES_SUCCESS;
-    csv = ares_get_servers_csv(channel);
-    ASSERT_NE(nullptr, csv);
-    EXPECT_EQ(uri_ok ? plain : "1.2.3.4:53", std::string(csv));
-    ares_free_string(csv);
+    for (size_t len = 1; len <= 100; len++) {
+      plain           += chars[i].plain;
+      iface           += chars[i].uri;
+      std::string uri  = "dns://[fe80::1%" + iface + "]:53";
+      SCOPED_TRACE(uri);
 
-    EXPECT_EQ(plain_ok, uri_ok);
+      ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
+      bool plain_ok =
+        ares_set_servers_ports_csv(channel, plain.c_str()) == ARES_SUCCESS;
+      char *csv = ares_get_servers_csv(channel);
+      ASSERT_NE(nullptr, csv);
+      EXPECT_EQ(plain_ok ? plain : "1.2.3.4:53", std::string(csv));
+      ares_free_string(csv);
+
+      ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
+      bool uri_ok =
+        ares_set_servers_ports_csv(channel, uri.c_str()) == ARES_SUCCESS;
+      csv = ares_get_servers_csv(channel);
+      ASSERT_NE(nullptr, csv);
+      EXPECT_EQ(uri_ok ? plain : "1.2.3.4:53", std::string(csv));
+      ares_free_string(csv);
+
+      EXPECT_EQ(len <= 63, plain_ok);
+      EXPECT_EQ(plain_ok, uri_ok);
+    }
   }
 
   ares_destroy(channel);

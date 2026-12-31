@@ -116,9 +116,11 @@ For \fIdns+tls://\fP, any query parameter other than \fIhostname\fP,
 rejected with \fIARES_EBADSTR\fP rather than ignored, so a misspelled
 parameter cannot silently weaken certificate verification.
 
-In a URI, any character of a link-local interface name other than letters,
-digits, \fI-\fP, \fI.\fP, \fI_\fP and \fI~\fP must be percent-encoded (RFC 6874
-section 2), so \fIeth0:1\fP is written as \fIeth0%3A1\fP.
+In a URI, the interface name follows a single \fI%\fP after the address, and
+any character of it other than letters, digits, \fI-\fP, \fI.\fP, \fI_\fP and
+\fI~\fP must be percent-encoded as RFC 6874 section 2 describes, so
+\fIeth0:1\fP is written as \fIeth0%3A1\fP, e.g.
+\fIdns://[fe80::1%eth0%3A1]:5353?tcpport=53\fP.
 
 \fIURI\fP format Examples:
 .nf
