@@ -283,6 +283,45 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_destroy(channel);
 }
 
+/* A TLS parameter on a dns:// server asks for a protection that plaintext DNS
+ * can't provide, so it is an error on every build, and the servers that were
+ * set before are kept */
+TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://5.6.7.8?tcpport=5353"));
+
+  static const char * const bad[] = {
+    "dns://1.2.3.4?hostname=one.example&verify=strict",
+    "dns://1.2.3.4?hostname=one.example",
+    "dns://1.2.3.4?verify=strict",
+    "dns://1.2.3.4?Verify=strict",
+    "dns://1.2.3.4?verify",
+    "dns://1.2.3.4?hostname=",
+    "dns://1.2.3.4?verify=strict&verify=",
+    "dns://1.2.3.4?tcpport=5353&verify=strict",
+    "dns://[2001:db8::1]:853?hostname=one.example",
+    "9.9.9.9,dns://1.2.3.4?verify=strict"
+  };
+  for (const char *csv : bad) {
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv)) << csv;
+    char *out = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, out);
+    EXPECT_STREQ("dns://5.6.7.8:53?tcpport=5353", out) << csv;
+    ares_free_string(out);
+  }
+
+  /* Other parameters of dns:// are not affected */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://1.2.3.4?domain=example"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://1.2.3.4?tcpport"));
+
+  ares_destroy(channel);
+}
+
 #ifdef CARES_USE_CRYPTO
 /* hostname= must be an LDH hostname of at least two labels.  OpenSSL 4 would
  * reject the other names when the session is created, so they are rejected
