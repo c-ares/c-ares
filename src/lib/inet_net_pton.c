@@ -79,9 +79,8 @@ const struct ares_in6_addr ares_in6addr_any = { { { 0, 0, 0, 0, 0, 0, 0, 0, 0,
 static int ares_inet_net_pton_ipv4(const char *src, unsigned char *dst,
                                    size_t size, ares_bool_t allow_cidr)
 {
-  static const char    xdigits[] = "0123456789abcdef";
-  static const char    digits[]  = "0123456789";
   int                  n;
+  unsigned int         xval;
   int                  ch;
   int                  tmp = 0;
   int                  dirty;
@@ -98,11 +97,8 @@ static int ares_inet_net_pton_ipv4(const char *src, unsigned char *dst,
     }
     dirty = 0;
     src++; /* skip x or X. */
-    while ((ch = *src++) != '\0' && ares_isascii(ch) && ares_isxdigit(ch)) {
-      if (ares_isupper(ch)) {
-        ch = ares_tolower((unsigned char)ch);
-      }
-      n = (int)(strchr(xdigits, ch) - xdigits);
+    while ((ch = *src++) != '\0' && ares_xdigit_val((unsigned char)ch, &xval)) {
+      n = (int)xval;
       if (dirty == 0) {
         tmp = n;
       } else {
@@ -127,7 +123,7 @@ static int ares_inet_net_pton_ipv4(const char *src, unsigned char *dst,
     for (;;) {
       tmp = 0;
       do {
-        n    = (int)(strchr(digits, ch) - digits);
+        n    = ch - '0';
         tmp *= 10;
         tmp += n;
         if (tmp > 255) {
@@ -160,7 +156,7 @@ static int ares_inet_net_pton_ipv4(const char *src, unsigned char *dst,
     ch   = *src++; /* Skip over the /. */
     bits = 0;
     do {
-      n     = (int)(strchr(digits, ch) - digits);
+      n     = ch - '0';
       bits *= 10;
       bits += n;
       if (bits > 32) {
@@ -226,23 +222,19 @@ emsgsize:
 
 static int getbits(const char *src, size_t *bitsp)
 {
-  static const char digits[] = "0123456789";
-  size_t            n;
-  size_t            val;
-  char              ch;
+  size_t n;
+  size_t val;
+  char   ch;
 
   val = 0;
   n   = 0;
   while ((ch = *src++) != '\0') {
-    const char *pch;
-
-    pch = strchr(digits, ch);
-    if (pch != NULL) {
+    if (ares_isdigit(ch)) {
       if (n++ != 0 && val == 0) { /* no leading zeros */
         return 0;
       }
       val *= 10;
-      val += (size_t)(pch - digits);
+      val += (size_t)(ch - '0');
       if (val > 128) { /* range */
         return 0;
       }
@@ -259,18 +251,16 @@ static int getbits(const char *src, size_t *bitsp)
 
 static int ares_inet_pton6(const char *src, unsigned char *dst)
 {
-  static const char xdigits_l[] = "0123456789abcdef";
-  static const char xdigits_u[] = "0123456789ABCDEF";
-  unsigned char     tmp[NS_IN6ADDRSZ];
-  unsigned char    *tp;
-  unsigned char    *endp;
-  unsigned char    *colonp;
-  const char       *xdigits;
-  const char       *curtok;
-  int               ch;
-  int               saw_xdigit;
-  int               count_xdigit;
-  unsigned int      val;
+  unsigned char  tmp[NS_IN6ADDRSZ];
+  unsigned char *tp;
+  unsigned char *endp;
+  unsigned char *colonp;
+  const char    *curtok;
+  int            ch;
+  int            saw_xdigit;
+  int            count_xdigit;
+  unsigned int   val;
+  unsigned int   xval;
 
   memset((tp = tmp), '\0', NS_IN6ADDRSZ);
   endp   = tp + NS_IN6ADDRSZ;
@@ -285,17 +275,12 @@ static int ares_inet_pton6(const char *src, unsigned char *dst)
   saw_xdigit = count_xdigit = 0;
   val                       = 0;
   while ((ch = *src++) != '\0') {
-    const char *pch;
-
-    if ((pch = strchr((xdigits = xdigits_l), ch)) == NULL) {
-      pch = strchr((xdigits = xdigits_u), ch);
-    }
-    if (pch != NULL) {
+    if (ares_xdigit_val((unsigned char)ch, &xval)) {
       if (count_xdigit >= 4) {
         goto enoent;
       }
       val <<= 4;
-      val  |= (unsigned int)(pch - xdigits);
+      val  |= xval;
       if (val > 0xffff) {
         goto enoent;
       }
@@ -384,7 +369,7 @@ static int ares_inet_net_pton_ipv6(const char *src, unsigned char *dst,
   }
   ares_strcpy(buf, src, sizeof buf);
 
-  sep = strchr(buf, '/');
+  sep = ares_strchr_mut(buf, '/');
   if (sep != NULL) {
     *sep++ = '\0';
   }

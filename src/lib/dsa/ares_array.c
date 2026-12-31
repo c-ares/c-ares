@@ -101,6 +101,37 @@ ares_status_t ares_array_sort(ares_array_t *arr, ares_array_cmp_t cmp)
   return ARES_SUCCESS;
 }
 
+const void *ares_bsearch(const void *key, const void *base, size_t nmemb,
+                         size_t size, ares_bsearch_cmp_t cmp)
+{
+  const unsigned char *members = base;
+  size_t               lo      = 0;
+  size_t               hi      = nmemb;
+
+  if (key == NULL || base == NULL || size == 0 || cmp == NULL) {
+    return NULL;
+  }
+
+  /* Search [lo, hi).  mid < nmemb, so mid * size is within the array and
+   * can't overflow. */
+  while (lo < hi) {
+    size_t               mid    = lo + (hi - lo) / 2;
+    const unsigned char *member = members + (mid * size);
+    int                  rv     = cmp(key, member);
+
+    if (rv == 0) {
+      return member;
+    }
+    if (rv < 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  return NULL;
+}
+
 void ares_array_destroy(ares_array_t *arr)
 {
   size_t i;
