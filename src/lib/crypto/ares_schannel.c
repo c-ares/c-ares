@@ -1374,10 +1374,25 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
 
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)
 {
-  return (ares_buf_len(tls->dec_in) > 0 || tls->enc_in_len > 0 ||
-          tls->in_post_handshake)
-           ? ARES_TRUE
-           : ARES_FALSE;
+  ares_buf_t    *rec;
+  unsigned short len     = 0;
+  ares_bool_t    pending = ARES_FALSE;
+
+  if (ares_buf_len(tls->dec_in) > 0) {
+    return ARES_TRUE;
+  }
+
+  /* Only a complete record counts, the rest of an incomplete one has to come
+   * from the socket.  A record starts with a type (1 byte), a version (2
+   * bytes) and the length of what follows (RFC 8446 section 5.1). */
+  rec = ares_buf_create_const(tls->enc_in, tls->enc_in_len);
+  if (ares_buf_consume(rec, 3) == ARES_SUCCESS &&
+      ares_buf_fetch_be16(rec, &len) == ARES_SUCCESS &&
+      ares_buf_len(rec) >= len) {
+    pending = ARES_TRUE;
+  }
+  ares_buf_destroy(rec);
+  return pending;
 }
 
 /* Schannel has no client-side early data (0-RTT) primitive.  A zero size makes
