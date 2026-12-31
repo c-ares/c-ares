@@ -44,27 +44,52 @@ typedef struct {
   size_t      idx;
 } ares_nameoffset_t;
 
-/* Array member destructor: frees the member's data, not the member itself */
-static void ares_nameoffset_free(void *arg)
+/* Hash table callbacks.  A stored name is keyed on its wire form, so a suffix
+ * being written can be matched against prior names with a lookup instead of a
+ * scan of every stored name.  The key passed to ares_htable_get() is the wire
+ * buffer positioned at the suffix; both it and a stored key are read from their
+ * current position, so a suffix matches a whole prior name when their bytes are
+ * equal.  The comparison is case-sensitive for the reason
+ * ares_nameoffset_find() gives. */
+static unsigned int ares_nameoffset_hash(const void *key, unsigned int seed)
 {
-  ares_nameoffset_t *off = arg;
+  const ares_buf_t    *wire = key;
+  size_t               len  = 0;
+  const unsigned char *ptr  = ares_buf_peek(wire, &len);
+  return ares_htable_hash_FNV1a(ptr, len, seed);
+}
+
+static const void *ares_nameoffset_bucket_key(const void *bucket)
+{
+  const ares_nameoffset_t *off = bucket;
+  return off->wire;
+}
+
+static void ares_nameoffset_bucket_free(void *bucket)
+{
+  ares_nameoffset_t *off = bucket;
   if (off == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
   ares_buf_destroy(off->wire);
+  ares_free(off);
+}
+
+static ares_bool_t ares_nameoffset_key_eq(const void *key1, const void *key2)
+{
+  return ares_buf_peek_equal(key1, key2);
 }
 
 /* Record the name whose wire form is in *wire, written at message offset idx,
- * as a compression target in the array *list (created on first use).  If it
- * is recorded, ownership of the buffer moves to the array and *wire is set to
+ * as a compression target in the hash table *ht (created on first use).  If it
+ * is recorded, ownership of the buffer moves to the table and *wire is set to
  * NULL; otherwise the caller still owns it. */
-static ares_status_t ares_nameoffset_create(ares_array_t **list,
+static ares_status_t ares_nameoffset_create(ares_htable_t **ht,
                                             ares_buf_t **wire, size_t idx)
 {
-  ares_nameoffset_t off;
-  ares_status_t     status;
+  ares_nameoffset_t *off;
 
-  if (list == NULL || wire == NULL || ares_buf_len(*wire) == 0) {
+  if (ht == NULL || wire == NULL || ares_buf_len(*wire) == 0) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
@@ -76,20 +101,28 @@ static ares_status_t ares_nameoffset_create(ares_array_t **list,
     return ARES_SUCCESS;
   }
 
-  if (*list == NULL) {
-    *list = ares_array_create(sizeof(ares_nameoffset_t), ares_nameoffset_free);
+  if (*ht == NULL) {
+    *ht =
+      ares_htable_create(ares_nameoffset_hash, ares_nameoffset_bucket_key,
+                         ares_nameoffset_bucket_free, ares_nameoffset_key_eq);
   }
-  if (*list == NULL) {
+  if (*ht == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  off.wire = *wire;
-  off.idx  = idx;
+  off = ares_malloc_zero(sizeof(*off));
+  if (off == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  off->wire = *wire;
+  off->idx  = idx;
 
-  /* On failure nothing was inserted, so the caller still owns *wire */
-  status = ares_array_insertdata_last(*list, &off);
-  if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  /* On failure nothing was inserted, so the caller still owns *wire.  A whole
+   * name is only ever recorded once per message (an exact repeat is written as
+   * a pointer and never reaches here), so this never replaces a prior entry. */
+  if (!ares_htable_insert(*ht, off)) {
+    ares_free(off);     /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   *wire = NULL;
@@ -328,37 +361,29 @@ done:
  * inadvertently mangle them: the byte comparison is case-sensitive.  This may
  * result in slightly larger DNS queries overall.
  */
-static ares_status_t ares_nameoffset_find(const ares_array_t       *list,
-                                          ares_buf_t               *wire,
-                                          const ares_nameoffset_t **match)
+static const ares_nameoffset_t *ares_nameoffset_find(const ares_htable_t *ht,
+                                                     ares_buf_t          *wire)
 {
-  *match = NULL;
-
+  /* Longest suffix first: the whole name, then with each leading label
+   * dropped.  The first stored name a suffix equals is the longest match, so
+   * on return `wire` is positioned at the start of the matched suffix, or at
+   * its end (fully consumed) if nothing matched. */
   while (ares_buf_len(wire) > 0) {
-    size_t        i;
-    unsigned char label_len;
-    ares_status_t status;
+    unsigned char            label_len;
+    const ares_nameoffset_t *off = ares_htable_get(ht, wire);
 
-    for (i = 0; i < ares_array_len(list); i++) {
-      const ares_nameoffset_t *val = ares_array_at_const(list, i);
-
-      if (ares_buf_peek_equal(wire, val->wire)) {
-        *match = val;
-        return ARES_SUCCESS;
-      }
+    if (off != NULL) {
+      return off;
     }
 
-    /* Skip past this label's length octet and data */
-    status = ares_buf_fetch_bytes(wire, &label_len, 1);
-    if (status == ARES_SUCCESS) {
-      status = ares_buf_consume(wire, label_len);
-    }
-    if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    /* Skip past this label's length octet and data to try the next suffix */
+    if (ares_buf_fetch_bytes(wire, &label_len, 1) != ARES_SUCCESS ||
+        ares_buf_consume(wire, label_len) != ARES_SUCCESS) {
+      break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
   }
 
-  return ARES_SUCCESS;
+  return NULL;
 }
 
 ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
@@ -400,14 +425,14 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
   /* Find longest match.  Afterwards the labels before the match (all of them
    * if none) lie between the tag at the start of `wire` and its position. */
   ares_buf_tag(wire);
-  if (ctx != NULL && ares_array_len(ctx->namelist) > 0) {
-    status = ares_nameoffset_find(ctx->namelist, wire, &off);
+  if (ctx != NULL && ctx->namelist != NULL) {
+    off = ares_nameoffset_find(ctx->namelist, wire);
   } else {
     /* Nothing to match against: the whole name is written out */
     status = ares_buf_consume(wire, ares_buf_len(wire));
-  }
-  if (status != ARES_SUCCESS) {
-    goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
   }
   prefix_len = ares_buf_tag_length(wire);
 

@@ -1491,7 +1491,7 @@ static ares_status_t ares_dns_write_buf_int(const ares_dns_record_t *dnsrec,
   }
 
 done:
-  ares_array_destroy(ctx.namelist);
+  ares_htable_destroy(ctx.namelist);
   if (status != ARES_SUCCESS) {
     ares_buf_truncate(buf, orig_len);
   }

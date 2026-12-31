@@ -26,6 +26,8 @@
 #ifndef __ARES_DNS_PRIVATE_H
 #define __ARES_DNS_PRIVATE_H
 
+#include "dsa/ares_htable.h"
+
 /* RFC 1035 3.1 limits a name to 255 octets.  We track presentation length
  * (label octets plus one separator before each label after the first), which is
  * up to ~2 octets looser than the strict wire limit and so never rejects a
@@ -111,16 +113,16 @@ ares_status_t ares_dns_parse_question(const unsigned char *buf, size_t buf_len,
 
 /*! State shared by the DNS message writers while serializing one message. */
 typedef struct {
-  /*! Array of previously written names (ares_nameoffset_t, private to
-   *  ares_dns_name.c) and their offsets, used for name compression.  Created
-   *  on first use, destroyed by ares_dns_write_buf(). */
-  ares_array_t *namelist;
+  /*! Hash table of previously written names, keyed on their wire form
+   * (ares_nameoffset_t, ares_dns_name.c) and their offsets, used for name
+   * compression.  Created on first use, destroyed by ares_dns_write_buf(). */
+  ares_htable_t *namelist;
   /*! Length of the output buffer when the message began.  Name compression
    *  offsets are relative to the start of the DNS message (RFC 1035 4.1.4),
    *  so this is subtracted from buffer positions. */
-  size_t        msg_start;
+  size_t         msg_start;
   /*! Pad the message, see ares_dns_write_buf_tcp_padded() */
-  ares_bool_t   pad;
+  ares_bool_t    pad;
 } ares_dns_write_ctx_t;
 
 /* Same as ares_dns_write() but appends to an existing buffer object.  The

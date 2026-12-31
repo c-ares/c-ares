@@ -808,6 +808,86 @@ TEST_F(LibraryTest, SvcbParamsKeptSorted)
   ares_dns_record_destroy(dnsrec);
 }
 
+// Writing an answer with many names must compress them against the names
+// written before and round-trip unchanged.  The compression target lookup is
+// by a hash of each name's wire form, so this also exercises that a shared
+// suffix still matches and an exact repeat is emitted as a single pointer.
+TEST_F(LibraryTest, DnsWriteManyNamesCompressed)
+{
+  ares_dns_record_t *dnsrec   = NULL;
+  unsigned char     *wire     = NULL;
+  size_t             wire_len = 0;
+  const size_t       cnt      = 256;
+  size_t             i;
+
+  size_t             uncompressed = 12; /* header */
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "zone.example", ARES_REC_TYPE_NS,
+                                      ARES_CLASS_IN));
+
+  // Each NS record owns a distinct name under a shared parent and points at a
+  // distinct target under a second shared parent; both parents compress.
+  for (i = 0; i < cnt; i++) {
+    ares_dns_rr_t *rr   = NULL;
+    std::string    name = "h" + std::to_string(i) + ".zone.example.";
+    std::string    tgt  = "ns" + std::to_string(i) + ".infra.example.";
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                              &rr, dnsrec, ARES_SECTION_ANSWER, name.c_str(),
+                              ARES_REC_TYPE_NS, ARES_CLASS_IN, 300));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME, tgt.c_str()));
+    /* owner + fixed RR header (type,class,ttl,rdlength) + wire-form target */
+    uncompressed += (name.size() + 1) + 10 + (tgt.size() + 1);
+  }
+
+  // One more record whose target repeats the very first target exactly: it
+  // must be written as a pointer, not stored again.
+  {
+    ares_dns_rr_t *rr = NULL;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER,
+                                     "dup.zone.example.", ARES_REC_TYPE_NS,
+                                     ARES_CLASS_IN, 300));
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_NS_NSDNAME,
+                                                "ns0.infra.example."));
+  }
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &wire, &wire_len));
+
+  // The shared ".zone.example" and ".infra.example" suffixes must have been
+  // compressed, so the message is well under the size the same names would
+  // take uncompressed.
+  EXPECT_LT(wire_len, uncompressed);
+
+  // Round-trips with every owner and target name intact.
+  {
+    ares_dns_record_t *parsed = NULL;
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(wire, wire_len, 0, &parsed));
+    ASSERT_EQ(cnt + 1, ares_dns_record_rr_cnt(parsed, ARES_SECTION_ANSWER));
+    for (i = 0; i < cnt; i++) {
+      const ares_dns_rr_t *rr =
+        ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, i);
+      std::string name = "h" + std::to_string(i) + ".zone.example";
+      std::string tgt  = "ns" + std::to_string(i) + ".infra.example";
+      ASSERT_NE(nullptr, rr);
+      EXPECT_EQ(name, std::string(ares_dns_rr_get_name(rr)));
+      EXPECT_EQ(tgt, std::string(ares_dns_rr_get_str(rr, ARES_RR_NS_NSDNAME)));
+    }
+    EXPECT_EQ(std::string("ns0.infra.example"),
+              std::string(ares_dns_rr_get_str(
+                ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, cnt),
+                ARES_RR_NS_NSDNAME)));
+    ares_dns_record_destroy(parsed);
+  }
+
+  ares_free_string(wire);
+  ares_dns_record_destroy(dnsrec);
+}
+
 // Out-of-order SvcParamKeys received from the wire are accepted, not rejected
 // (RFC 9460 section 4.3 lets recursive resolvers pass SvcParams through even
 // when invalid), and are stored and written back sorted by key.
