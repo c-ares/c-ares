@@ -30,6 +30,12 @@
 #  include <stdint.h>
 #endif
 
+/* ares_buf is the bounds-checked buffer primitive that the rest of the library
+ * uses instead of raw buffers, so its implementation is where the raw buffer
+ * access lives.  Every access is checked against the lengths and offsets the
+ * ares_buf_t itself keeps. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 struct ares_buf {
   const unsigned char *data;          /*!< pointer to start of data buffer */
   size_t               data_len;      /*!< total size of data in buffer */
@@ -1964,3 +1970,5 @@ done:
   }
   return status;
 }
+
+ARES_UNSAFE_BUFFERS_END

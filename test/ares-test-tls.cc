@@ -283,6 +283,45 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_destroy(channel);
 }
 
+/* A TLS parameter on a dns:// server asks for a protection that plaintext DNS
+ * can't provide, so it is an error on every build, and the servers that were
+ * set before are kept */
+TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://5.6.7.8?tcpport=5353"));
+
+  static const char * const bad[] = {
+    "dns://1.2.3.4?hostname=one.example&verify=strict",
+    "dns://1.2.3.4?hostname=one.example",
+    "dns://1.2.3.4?verify=strict",
+    "dns://1.2.3.4?Verify=strict",
+    "dns://1.2.3.4?verify",
+    "dns://1.2.3.4?hostname=",
+    "dns://1.2.3.4?verify=strict&verify=",
+    "dns://1.2.3.4?tcpport=5353&verify=strict",
+    "dns://[2001:db8::1]:853?hostname=one.example",
+    "9.9.9.9,dns://1.2.3.4?verify=strict"
+  };
+  for (const char *csv : bad) {
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv)) << csv;
+    char *out = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, out);
+    EXPECT_STREQ("dns://5.6.7.8:53?tcpport=5353", out) << csv;
+    ares_free_string(out);
+  }
+
+  /* Other parameters of dns:// are not affected */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://1.2.3.4?domain=example"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://1.2.3.4?tcpport"));
+
+  ares_destroy(channel);
+}
+
 #ifdef CARES_USE_CRYPTO
 /* hostname= must be an LDH hostname of at least two labels.  OpenSSL 4 would
  * reject the other names when the session is created, so they are rejected
@@ -812,6 +851,22 @@ public:
       }
     }
     return false;
+  }
+
+  /* Send count TLS 1.2 HelloRequest messages to the client, one per record.
+   * They are not encrypted during the handshake, so any peer can send them.
+   * Returns the number of bytes sent, 0 on failure. */
+  size_t ServerSendHelloRequests(size_t count)
+  {
+    static const unsigned char rec[] = { 22, 3, 3, 0, 4, 0, 0, 0, 0 };
+    std::vector<unsigned char> data;
+    for (size_t i = 0; i < count; i++) {
+      data.insert(data.end(), rec, rec + sizeof(rec));
+    }
+    if (send(sv_[1], data.data(), data.size(), 0) != (ssize_t)data.size()) {
+      return 0;
+    }
+    return data.size();
   }
 
   /* Have the server send count additional session tickets, one per record */
@@ -1708,6 +1763,51 @@ TEST_F(LibraryTest, CryptoTLSTicketFlood)
     n = sizeof(buf);
     EXPECT_EQ(ARES_CONN_ERR_CONNRESET, ares_tlsimp_read(h.tls_, buf, &n));
     EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+  }
+}
+
+/* A server may send HelloRequest messages during the handshake, which are
+ * ignored (RFC 5246 section 7.4.1.1).  Some OpenSSL versions skip them without
+ * a limit, others fail the handshake on the first one, and which one doesn't
+ * follow the major version, so find out at run time.  If they are skipped, a
+ * few do no harm, but a server that sends nothing else is given up on: it
+ * isn't authenticated yet, and no timeout is processed while the handshake
+ * reads on. */
+TEST_F(LibraryTest, CryptoTLSHandshakeFlood)
+{
+  {
+    TLSHarness      h;
+    ares_conn_err_t err;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
+    ASSERT_NE((size_t)0, h.ServerSendHelloRequests(1));
+    err = ares_tlsimp_connect(h.tls_);
+    if (err != ARES_CONN_ERR_WOULDBLOCK) {
+      /* This OpenSSL doesn't accept them before the ServerHello */
+      EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+      return;
+    }
+    ASSERT_NE((size_t)0, h.ServerSendHelloRequests(15));
+    ASSERT_EQ(ARES_CONN_ERR_WOULDBLOCK, ares_tlsimp_connect(h.tls_));
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  }
+
+  {
+    TLSHarness      h;
+    size_t          sent = 0;
+    ares_conn_err_t err;
+    ASSERT_TRUE(h.Init(true));
+    err = ares_tlsimp_connect(h.tls_);
+    while (err == ARES_CONN_ERR_WOULDBLOCK &&
+           sent < 4 * ARES_TLS_MAX_HANDSHAKE_BYTES) {
+      size_t n = h.ServerSendHelloRequests(256);
+      ASSERT_NE((size_t)0, n);
+      sent += n;
+      err   = ares_tlsimp_connect(h.tls_);
+    }
+    EXPECT_EQ(ARES_CONN_ERR_CONNRESET, err);
+    EXPECT_EQ(ARES_TLS_STATE_ERROR, ares_tlsimp_get_state(h.tls_));
+    EXPECT_GE(sent, (size_t)ARES_TLS_MAX_HANDSHAKE_BYTES);
   }
 }
 

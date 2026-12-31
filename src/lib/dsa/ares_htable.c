@@ -27,6 +27,11 @@
 #include "ares_llist.h"
 #include "ares_htable.h"
 
+/* ares_htable is the hash table primitive behind the typed ares_htable_*
+ * wrappers.  Its implementation indexes its bucket array with hashes masked to
+ * the table size and hashes raw keys of a length passed with them. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 #define ARES__HTABLE_MAX_BUCKETS    (1U << 24)
 #define ARES__HTABLE_MIN_BUCKETS    (1U << 4)
 #define ARES__HTABLE_EXPAND_PERCENT 75
@@ -450,3 +455,5 @@ unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
 
   return hv;
 }
+
+ARES_UNSAFE_BUFFERS_END

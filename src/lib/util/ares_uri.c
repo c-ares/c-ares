@@ -741,12 +741,19 @@ ares_status_t ares_uri_del_query_key(ares_uri_t *uri, const char *key)
 
 const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key)
 {
+  const char *val = NULL;
+
   if (uri == NULL || key == NULL || *key == 0 ||
       !ares_str_isprint(key, ares_strlen(key))) {
     return NULL;
   }
 
-  return ares_htable_dict_get_direct(uri->query, key);
+  if (!ares_htable_dict_get(uri->query, key, &val)) {
+    return NULL;
+  }
+
+  /* A key without a value is stored as NULL */
+  return val != NULL ? val : "";
 }
 
 char **ares_uri_get_query_keys(const ares_uri_t *uri, size_t *num)
@@ -1020,7 +1027,8 @@ static ares_status_t ares_uri_write_query(const ares_uri_t *uri,
       goto done;
     }
 
-    val = ares_uri_get_query_key(uri, key);
+    /* NULL if the key has no value, unlike ares_uri_get_query_key() */
+    val = ares_htable_dict_get_direct(uri->query, key);
     if (val != NULL) {
       status = ares_buf_append_byte(buf, '=');
       if (status != ARES_SUCCESS) {

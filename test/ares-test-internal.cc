@@ -1371,6 +1371,33 @@ TEST_F(LibraryTest, URINumQueryKeys)
   ares_uri_destroy(uri);
 }
 
+TEST_F(LibraryTest, URIGetQueryKeyWithoutValue)
+{
+  static const struct {
+    const char *uri;
+    const char *val; /* Expected value of the key "a" */
+    const char *out; /* Expected written form */
+  } tests[] = {
+    { "dns://1.2.3.4?a=b", "b",     "dns://1.2.3.4?a=b" },
+    { "dns://1.2.3.4?a=",  "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?a",   "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?c=d", nullptr, "dns://1.2.3.4?c=d" },
+    { "dns://1.2.3.4",     nullptr, "dns://1.2.3.4"     }
+  };
+
+  for (const auto &test : tests) {
+    ares_uri_t *uri = nullptr;
+    char       *out = nullptr;
+
+    ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, test.uri)) << test.uri;
+    EXPECT_STREQ(test.val, ares_uri_get_query_key(uri, "a")) << test.uri;
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri)) << test.uri;
+    EXPECT_STREQ(test.out, out);
+    ares_free(out);
+    ares_uri_destroy(uri);
+  }
+}
+
 TEST_F(LibraryTest, URI) {
   struct {
     ares_bool_t success;
@@ -3507,80 +3534,139 @@ TEST_F(LibraryTest, QcacheMemoryLimit)
 }
 
 #if !defined(_WIN32) && defined(HAVE_UNISTD_H)
+/* Read or write all of len bytes on a pipe.  A signal can interrupt the call
+ * (EINTR) and a pipe may move fewer bytes than asked for, so loop on both.
+ * Returns false on an error, with errno set, or at end of file. */
+static bool PipeReadAll(int fd, unsigned char *buf, size_t len)
+{
+  size_t done = 0;
+
+  while (done < len) {
+    ssize_t rv = read(fd, buf + done, len - done);
+    if (rv < 0 && errno == EINTR) {
+      continue;
+    }
+    if (rv <= 0) {
+      return false;
+    }
+    done += (size_t)rv;
+  }
+  return true;
+}
+
+static bool PipeWriteAll(int fd, const unsigned char *buf, size_t len)
+{
+  size_t done = 0;
+
+  while (done < len) {
+    ssize_t rv = write(fd, buf + done, len - done);
+    if (rv < 0 && errno == EINTR) {
+      continue;
+    }
+    if (rv <= 0) {
+      return false;
+    }
+    done += (size_t)rv;
+  }
+  return true;
+}
+
+/* Fork a child that draws 16 bytes from state, optionally after reinit_cb,
+ * while the parent draws 16 from its own copy.  Returns whether the two
+ * differ, or -1 if the bytes could not be exchanged. */
+static int RandDiffersInChild(ares_rand_state      *state,
+                              std::function<bool()> reinit_cb)
+{
+  unsigned char mine[16];
+  unsigned char theirs[16];
+  int           fds[2];
+  pid_t         pid;
+  int           wstatus = 0;
+  bool          got;
+
+  if (pipe(fds) != 0) {
+    ADD_FAILURE() << "pipe: " << strerror(errno);
+    return -1;
+  }
+  pid = fork();
+  if (pid == 0) {
+    close(fds[0]);
+    if (reinit_cb && !reinit_cb()) {
+      _exit(1);
+    }
+    ares_rand_bytes(state, theirs, sizeof(theirs));
+    _exit(PipeWriteAll(fds[1], theirs, sizeof(theirs)) ? 0 : 2);
+  }
+  /* Close our copy of the write end, so a child that exits early gives end of
+   * file rather than leaving the read below blocked */
+  close(fds[1]);
+  if (pid < 0) {
+    ADD_FAILURE() << "fork: " << strerror(errno);
+    close(fds[0]);
+    return -1;
+  }
+  ares_rand_bytes(state, mine, sizeof(mine));
+  errno = 0;
+  got   = PipeReadAll(fds[0], theirs, sizeof(theirs));
+  EXPECT_TRUE(got) << "read: " << (errno ? strerror(errno) : "end of file");
+  close(fds[0]);
+  while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+  }
+  EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0)
+    << "child status " << wstatus;
+  if (!got) {
+    return -1;
+  }
+  return memcmp(mine, theirs, sizeof(mine)) != 0 ? 1 : 0;
+}
+
 /* A child created by fork() holds a copy of the parent's random byte cache,
  * exactly like a process restored from a snapshot.  Without a reinit, both
  * draw the same bytes; ares_rand_state_reinit() must make them differ. */
-static bool RandDiffersAfterFork(bool reinit_in_child)
+static int RandDiffersAfterFork(bool reinit_in_child)
 {
   ares_rand_state *state = ares_init_rand_state();
   unsigned char    warm[2];
-  unsigned char    mine[16];
-  unsigned char    theirs[16];
-  int              fds[2];
-  pid_t            pid;
-  bool             differs;
+  int              differs;
 
   ares_rand_bytes(state, warm, sizeof(warm)); /* fill the cache */
-  EXPECT_EQ(0, pipe(fds));
-  pid = fork();
-  if (pid == 0) {
+  differs = RandDiffersInChild(state, [state, reinit_in_child]() {
     if (reinit_in_child) {
       ares_rand_state_reinit(state);
     }
-    ares_rand_bytes(state, theirs, sizeof(theirs));
-    ssize_t rv = write(fds[1], theirs, sizeof(theirs));
-    _exit(rv == (ssize_t)sizeof(theirs) ? 0 : 1);
-  }
-  ares_rand_bytes(state, mine, sizeof(mine));
-  EXPECT_EQ((ssize_t)sizeof(theirs), read(fds[0], theirs, sizeof(theirs)));
-  waitpid(pid, NULL, 0);
-  close(fds[0]);
-  close(fds[1]);
-  differs = memcmp(mine, theirs, sizeof(mine)) != 0;
+    return true;
+  });
   ares_destroy_rand_state(state);
   return differs;
 }
 
 TEST_F(LibraryTest, RandStateReinitAfterClone) {
-  EXPECT_FALSE(RandDiffersAfterFork(false));
-  EXPECT_TRUE(RandDiffersAfterFork(true));
+  EXPECT_EQ(0, RandDiffersAfterFork(false));
+  EXPECT_EQ(1, RandDiffersAfterFork(true));
 }
 
 /* The same through the public call: a forked child that calls
  * ares_reinit_after_restore() must draw different bytes from the channel. */
-static bool ChannelRandDiffersAfterFork(bool reinit_in_child)
+static int ChannelRandDiffersAfterFork(bool reinit_in_child)
 {
   ares_channel_t *channel = NULL;
   unsigned char   warm[2];
-  unsigned char   mine[16];
-  unsigned char   theirs[16];
-  int             fds[2];
-  pid_t           pid;
+  int             differs;
 
   EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
   ares_rand_bytes(channel->rand_state, warm, sizeof(warm)); /* fill the cache */
-  EXPECT_EQ(0, pipe(fds));
-  pid = fork();
-  if (pid == 0) {
-    if (reinit_in_child && ares_reinit_after_restore(channel) != ARES_SUCCESS) {
-      _exit(1);
-    }
-    ares_rand_bytes(channel->rand_state, theirs, sizeof(theirs));
-    ssize_t rv = write(fds[1], theirs, sizeof(theirs));
-    _exit(rv == (ssize_t)sizeof(theirs) ? 0 : 1);
-  }
-  ares_rand_bytes(channel->rand_state, mine, sizeof(mine));
-  EXPECT_EQ((ssize_t)sizeof(theirs), read(fds[0], theirs, sizeof(theirs)));
-  waitpid(pid, NULL, 0);
-  close(fds[0]);
-  close(fds[1]);
+  differs =
+    RandDiffersInChild(channel->rand_state, [channel, reinit_in_child]() {
+      return !reinit_in_child ||
+             ares_reinit_after_restore(channel) == ARES_SUCCESS;
+    });
   ares_destroy(channel);
-  return memcmp(mine, theirs, sizeof(mine)) != 0;
+  return differs;
 }
 
 TEST_F(LibraryTest, ReinitAfterRestoreReseedsAfterClone) {
-  EXPECT_FALSE(ChannelRandDiffersAfterFork(false));
-  EXPECT_TRUE(ChannelRandDiffersAfterFork(true));
+  EXPECT_EQ(0, ChannelRandDiffersAfterFork(false));
+  EXPECT_EQ(1, ChannelRandDiffersAfterFork(true));
 }
 
 #  if defined(CARES_TEST_HAVE_SECCOMP_HEADERS) && defined(__NR_getrandom) && \

@@ -937,10 +937,12 @@ static BOOL
   (*ulNumEntriesRemoved) = 0;
 
   for (i = 0; i < ulCount; i++) {
-    BOOL success = GetQueuedCompletionStatus(
-      CompletionPort, &lpCompletionPortEntries[i].dwNumberOfBytesTransferred,
-      &lpCompletionPortEntries[i].lpCompletionKey,
-      &lpCompletionPortEntries[i].lpOverlapped, (i == 0) ? dwMilliseconds : 0);
+    /* lpCompletionPortEntries has ulCount entries */
+    OVERLAPPED_ENTRY *entry = ARES_UNSAFE_BUFFERS(&lpCompletionPortEntries[i]);
+    BOOL              success = GetQueuedCompletionStatus(
+      CompletionPort, &entry->dwNumberOfBytesTransferred,
+      &entry->lpCompletionKey, &entry->lpOverlapped,
+      (i == 0) ? dwMilliseconds : 0);
 
     /* GetQueuedCompletionStatus() returns FALSE in two very different
      * situations that we must distinguish, otherwise we silently lose events:
@@ -954,7 +956,7 @@ static BOOL
      *      never delivered again and any query waiting on it hangs forever.
      * GetQueuedCompletionStatusEx() returns these failed-I/O entries in its
      * output array, so emulate that behavior here rather than dropping them. */
-    if (!success && lpCompletionPortEntries[i].lpOverlapped == NULL) {
+    if (!success && entry->lpOverlapped == NULL) {
       break;
     }
 
@@ -1000,18 +1002,21 @@ static size_t ares_evsys_win32_wait(ares_event_thread_t *e,
     CARES_DEBUG_LOG("\t** GetQueuedCompletionStatusEx returned %lu entries\n",
                     (unsigned long)nentries);
     for (i = 0; i < (size_t)nentries; i++) {
-      ares_evsys_win32_eventdata_t *ed = NULL;
+      /* GetQueuedCompletionStatusEx() returns at most maxentries entries,
+       * the size of the entries array */
+      const OVERLAPPED_ENTRY       *entry = ARES_UNSAFE_BUFFERS(&entries[i]);
+      ares_evsys_win32_eventdata_t *ed    = NULL;
       ares_bool_t                   rc;
 
       /* For things triggered via PostQueuedCompletionStatus() we have an
        * lpCompletionKey we can just use.  Otherwise we need to dereference the
        * pointer returned in lpOverlapped to determine the referenced
        * socket */
-      if (entries[i].lpCompletionKey) {
-        ed = (ares_evsys_win32_eventdata_t *)entries[i].lpCompletionKey;
+      if (entry->lpCompletionKey) {
+        ed = (ares_evsys_win32_eventdata_t *)entry->lpCompletionKey;
         rc = ares_evsys_win32_process_other_event(ew, ed, i);
       } else {
-        ed = ares_htable_vpvp_get_direct(ew->sockets, entries[i].lpOverlapped);
+        ed = ares_htable_vpvp_get_direct(ew->sockets, entry->lpOverlapped);
         rc = ares_evsys_win32_process_socket_event(ew, ed, i);
       }
 

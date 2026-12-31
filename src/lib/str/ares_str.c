@@ -35,6 +35,12 @@
 #  include <stdint.h>
 #endif
 
+/* ares_str implements the string and character primitives that the rest of the
+ * library uses instead of walking raw strings, so it walks them itself: up to
+ * the terminator, a length passed with the string, or within fixed lookup
+ * tables. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 size_t ares_strnlen(const char *str, size_t maxlen)
 {
   const char *p = NULL;
@@ -216,26 +222,25 @@ void ares_str_rtrim(char *str)
 
 void ares_str_ltrim(char *str)
 {
-  size_t i;
-  size_t len;
+  const char *start = str;
+  size_t      len;
 
   if (str == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; str[i] != 0 && ares_isspace(str[i]); i++) {
-    /* Do nothing */
+  /* ares_isspace() is false for the terminator */
+  while (ares_isspace(*start)) {
+    start++;
   }
 
-  if (i == 0) {
+  if (start == str) {
     return;
   }
 
-  len = ares_strlen(str);
-  if (i != len) {
-    memmove(str, str + i, len - i);
-  }
-  str[len - i] = 0;
+  /* Move the terminator too */
+  len = ares_strlen(start);
+  memmove(str, start, len + 1);
 }
 
 void ares_str_trim(char *str)
@@ -606,3 +611,5 @@ void ares_free_str_member(void *member)
   char **str = member;
   ares_free(*str);
 }
+
+ARES_UNSAFE_BUFFERS_END
