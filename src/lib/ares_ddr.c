@@ -146,90 +146,153 @@ static ares_status_t ddr_params(const ares_dns_rr_t    *rr,
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
-                              const struct ares_addr *addr, ares_bool_t *usable,
-                              unsigned int *ttl, const char **alias)
+/* The response holds a single IN SVCB question, whose name is the first owner,
+ * and no more records than are worth looking at. */
+static ares_status_t ddr_question(const ares_dns_record_t *rec,
+                                  const char             **owner)
 {
-  size_t              i;
-  size_t              hops = 0;
-  size_t              n    = ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER);
-  const char         *owner;
   ares_dns_rec_type_t type;
   ares_dns_class_t    cls;
-  ares_bool_t         found   = ARES_FALSE;
-  unsigned int        minimum = 0xFFFFFFFF;
 
-  *usable = ARES_FALSE;
-  *ttl    = 0;
-  *alias  = NULL;
-  if (ares_dns_record_query_cnt(rec) != 1 || n > DDR_MAX_RECORDS ||
+  if (ares_dns_record_query_cnt(rec) != 1 ||
+      ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER) > DDR_MAX_RECORDS ||
       ares_dns_record_rr_cnt(rec, ARES_SECTION_ADDITIONAL) > DDR_MAX_RECORDS ||
-      ares_dns_record_query_get(rec, 0, &owner, &type, &cls) != ARES_SUCCESS ||
+      ares_dns_record_query_get(rec, 0, owner, &type, &cls) != ARES_SUCCESS ||
       type != ARES_REC_TYPE_SVCB || cls != ARES_CLASS_IN) {
     return ARES_EBADRESP;
   }
+  return ARES_SUCCESS;
+}
 
-  /* RFC 9460 section 3: resolve CNAMEs before consulting SVCB records. */
+static void ddr_min_ttl(const ares_dns_rr_t *rr, unsigned int *minimum)
+{
+  if (ares_dns_rr_get_ttl(rr) < *minimum) {
+    *minimum = ares_dns_rr_get_ttl(rr);
+  }
+}
+
+/* RFC 9460 section 3: resolve CNAMEs before consulting SVCB records. */
+static ares_status_t ddr_follow_cnames(const ares_dns_record_t *rec,
+                                       const char             **owner,
+                                       unsigned int            *minimum)
+{
+  size_t i;
+  size_t hops = 0;
+  size_t n    = ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER);
+
   do {
     for (i = 0; i < n; i++) {
       const ares_dns_rr_t *rr =
         ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
-      if (ddr_match(rr, ARES_REC_TYPE_CNAME, owner)) {
+      if (ddr_match(rr, ARES_REC_TYPE_CNAME, *owner)) {
         if (++hops > n) {
           return ARES_EBADRESP;
         }
-        owner = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
-        if (ares_dns_rr_get_ttl(rr) < minimum) {
-          minimum = ares_dns_rr_get_ttl(rr);
-        }
+        *owner = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
+        ddr_min_ttl(rr, minimum);
         break;
       }
     }
   } while (i < n);
+  return ARES_SUCCESS;
+}
 
-  /* RFC 9460 sections 2.4.1 and 2.4.2: AliasMode overrides every ServiceMode
-   * record in the set, and its own parameters are ignored. */
-  for (i = 0; i < n; i++) {
+/* RFC 9460 sections 2.4.1 and 2.4.2: AliasMode overrides every ServiceMode
+ * record in the set, and its own parameters are ignored. */
+static const ares_dns_rr_t *ddr_alias(const ares_dns_record_t *rec,
+                                      const char              *owner)
+{
+  size_t i;
+
+  for (i = 0; i < ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER); i++) {
     const ares_dns_rr_t *rr =
       ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
     if (ddr_match(rr, ARES_REC_TYPE_SVCB, owner) &&
         ares_dns_rr_get_u16(rr, ARES_RR_SVCB_PRIORITY) == 0) {
-      if (ares_dns_rr_get_ttl(rr) < minimum) {
-        minimum = ares_dns_rr_get_ttl(rr);
-      }
-      *alias = ddr_target(rr, NULL);
-      *ttl   = minimum;
-      return ARES_SUCCESS;
+      return rr;
     }
   }
+  return NULL;
+}
 
-  for (i = 0; i < n; i++) {
-    const ares_dns_rr_t *rr =
-      ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
-    const char   *target;
-    ares_bool_t   hint;
-    ares_bool_t   compatible;
-    ares_status_t status;
+/* Whether one ServiceMode record designates the resolver at this address. */
+static ares_status_t ddr_service(const ares_dns_record_t *rec,
+                                 const ares_dns_rr_t     *rr,
+                                 const struct ares_addr  *addr,
+                                 const char *owner, ares_bool_t *usable)
+{
+  const char   *target = ddr_target(rr, owner);
+  ares_bool_t   compatible;
+  ares_bool_t   hint;
+  ares_status_t status;
+
+  *usable = ARES_FALSE;
+  status  = ddr_params(rr, addr, &compatible, &hint);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+  /* RFC 9462 section 4: resolver.arpa is reserved for discovery. */
+  if (compatible && !ares_strcaseeq(target, "resolver.arpa") &&
+      !ares_str_caseendswith(target, ".resolver.arpa")) {
+    *usable = ddr_address(rec, target, addr, hint);
+  }
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
+                              const struct ares_addr *addr, ares_bool_t *usable,
+                              unsigned int *ttl, const char **alias)
+{
+  const ares_dns_rr_t *rr;
+  const char          *owner    = NULL;
+  const char          *target   = NULL;
+  ares_bool_t          found    = ARES_FALSE;
+  unsigned int         minimum  = 0xFFFFFFFF;
+  unsigned int         lifetime = 0;
+  ares_status_t        status;
+  size_t               i;
+
+  status = ddr_question(rec, &owner);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+  status = ddr_follow_cnames(rec, &owner, &minimum);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  rr = ddr_alias(rec, owner);
+  if (rr != NULL) {
+    ddr_min_ttl(rr, &minimum);
+    lifetime = minimum;
+    target   = ddr_target(rr, NULL);
+    goto done;
+  }
+
+  for (i = 0; i < ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER); i++) {
+    ares_bool_t service;
+    rr = ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
     if (!ddr_match(rr, ARES_REC_TYPE_SVCB, owner)) {
       continue;
     }
-    status = ddr_params(rr, addr, &compatible, &hint);
+    status = ddr_service(rec, rr, addr, owner, &service);
     if (status != ARES_SUCCESS) {
-      return status;
+      /* One malformed record rejects the whole set. */
+      found = ARES_FALSE;
+      goto done;
     }
-    target = ddr_target(rr, owner);
-    /* RFC 9462 section 4: resolver.arpa is reserved for discovery. */
-    if (!compatible || ares_strcaseeq(target, "resolver.arpa") ||
-        ares_str_caseendswith(target, ".resolver.arpa") ||
-        !ddr_address(rec, target, addr, hint)) {
-      continue;
+    if (service) {
+      ddr_min_ttl(rr, &minimum);
+      found = ARES_TRUE;
     }
-    if (ares_dns_rr_get_ttl(rr) < minimum) {
-      minimum = ares_dns_rr_get_ttl(rr);
-    }
-    found = ARES_TRUE;
   }
+  if (found) {
+    lifetime = minimum;
+  }
+
+done:
   *usable = found;
-  *ttl    = found ? minimum : 0;
-  return ARES_SUCCESS;
+  *ttl    = lifetime;
+  *alias  = target;
+  return status;
 }
