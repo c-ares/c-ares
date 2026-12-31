@@ -74,10 +74,15 @@ int ares_fds(const ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
 #endif
 
       /* Always wait on read, unless TLS is blocked on a write and couldn't use
-       * the event */
+       * the event.  On Windows, FD_SET() is a statement, which can't go in
+       * ARES_UNSAFE_BUFFERS(), that indexes the array of the fd_set.  It
+       * checks the count against FD_SETSIZE first, and above we check the
+       * descriptor against it on the other systems. */
       if ((conn->state_flags & ARES_CONN_STATE_CBFLAGS) !=
           ARES_CONN_STATE_WRITE) {
+        ARES_UNSAFE_BUFFERS_BEGIN
         FD_SET(conn->fd, read_fds);
+        ARES_UNSAFE_BUFFERS_END
       }
 
       if (conn->fd >= nfds) {
@@ -86,7 +91,10 @@ int ares_fds(const ares_channel_t *channel, fd_set *read_fds, fd_set *write_fds)
 
       /* TCP only wait on write if we have the flag set */
       if (conn->state_flags & ARES_CONN_STATE_WRITE) {
+        /* See FD_SET() on read_fds above */
+        ARES_UNSAFE_BUFFERS_BEGIN
         FD_SET(conn->fd, write_fds);
+        ARES_UNSAFE_BUFFERS_END
       }
     }
   }

@@ -164,18 +164,30 @@ static void sort_addresses(const struct hostent  *host,
    * coming last.  There is no particular order amongst IPs that tie
    * in this sorting scheme.
    */
-  for (i1 = 0; host->h_addr_list[i1]; i1++) {
-    memcpy(&a1, host->h_addr_list[i1], sizeof(struct in_addr));
+  for (i1 = 0;; i1++) {
+    /* h_addr_list is NULL-terminated, and i1 is at most the index of the NULL
+     * entry */
+    char **slot = ARES_UNSAFE_BUFFERS(&host->h_addr_list[i1]);
+    char **dst  = slot; /* Where a1 goes: entry i2 + 1 */
+
+    if (*slot == NULL) {
+      break;
+    }
+    memcpy(&a1, *slot, sizeof(struct in_addr));
     ind1 = get_address_index(&a1, sortlist, nsort);
     for (i2 = i1 - 1; i2 >= 0; i2--) {
-      memcpy(&a2, host->h_addr_list[i2], sizeof(struct in_addr));
+      /* 0 <= i2 < i1, so entry i2 is an address */
+      char **src = ARES_UNSAFE_BUFFERS(&host->h_addr_list[i2]);
+
+      memcpy(&a2, *src, sizeof(struct in_addr));
       ind2 = get_address_index(&a2, sortlist, nsort);
       if (ind2 <= ind1) {
         break;
       }
-      memcpy(host->h_addr_list[i2 + 1], &a2, sizeof(struct in_addr));
+      memcpy(*dst, &a2, sizeof(struct in_addr));
+      dst = src;
     }
-    memcpy(host->h_addr_list[i2 + 1], &a1, sizeof(struct in_addr));
+    memcpy(*dst, &a1, sizeof(struct in_addr));
   }
 }
 
@@ -193,11 +205,14 @@ static size_t get_address_index(const struct in_addr  *addr,
   memcpy(&aaddr.addr.addr4, addr, 4);
 
   for (i = 0; i < nsort; i++) {
-    if (sortlist[i].addr.family != AF_INET) {
+    /* sortlist has nsort entries */
+    const struct apattern *pat = ARES_UNSAFE_BUFFERS(&sortlist[i]);
+
+    if (pat->addr.family != AF_INET) {
       continue;
     }
 
-    if (ares_subnet_match(&aaddr, &sortlist[i].addr, sortlist[i].mask)) {
+    if (ares_subnet_match(&aaddr, &pat->addr, pat->mask)) {
       break;
     }
   }
@@ -225,18 +240,30 @@ static void sort6_addresses(const struct hostent  *host,
    * coming last.  There is no particular order amongst IPs that tie
    * in this sorting scheme.
    */
-  for (i1 = 0; host->h_addr_list[i1]; i1++) {
-    memcpy(&a1, host->h_addr_list[i1], sizeof(struct ares_in6_addr));
+  for (i1 = 0;; i1++) {
+    /* h_addr_list is NULL-terminated, and i1 is at most the index of the NULL
+     * entry */
+    char **slot = ARES_UNSAFE_BUFFERS(&host->h_addr_list[i1]);
+    char **dst  = slot; /* Where a1 goes: entry i2 + 1 */
+
+    if (*slot == NULL) {
+      break;
+    }
+    memcpy(&a1, *slot, sizeof(struct ares_in6_addr));
     ind1 = get6_address_index(&a1, sortlist, nsort);
     for (i2 = i1 - 1; i2 >= 0; i2--) {
-      memcpy(&a2, host->h_addr_list[i2], sizeof(struct ares_in6_addr));
+      /* 0 <= i2 < i1, so entry i2 is an address */
+      char **src = ARES_UNSAFE_BUFFERS(&host->h_addr_list[i2]);
+
+      memcpy(&a2, *src, sizeof(struct ares_in6_addr));
       ind2 = get6_address_index(&a2, sortlist, nsort);
       if (ind2 <= ind1) {
         break;
       }
-      memcpy(host->h_addr_list[i2 + 1], &a2, sizeof(struct ares_in6_addr));
+      memcpy(*dst, &a2, sizeof(struct ares_in6_addr));
+      dst = src;
     }
-    memcpy(host->h_addr_list[i2 + 1], &a1, sizeof(struct ares_in6_addr));
+    memcpy(*dst, &a1, sizeof(struct ares_in6_addr));
   }
 }
 
@@ -254,11 +281,14 @@ static size_t get6_address_index(const struct ares_in6_addr *addr,
   memcpy(&aaddr.addr.addr6, addr, 16);
 
   for (i = 0; i < nsort; i++) {
-    if (sortlist[i].addr.family != AF_INET6) {
+    /* sortlist has nsort entries */
+    const struct apattern *pat = ARES_UNSAFE_BUFFERS(&sortlist[i]);
+
+    if (pat->addr.family != AF_INET6) {
       continue;
     }
 
-    if (ares_subnet_match(&aaddr, &sortlist[i].addr, sortlist[i].mask)) {
+    if (ares_subnet_match(&aaddr, &pat->addr, pat->mask)) {
       break;
     }
   }

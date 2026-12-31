@@ -78,6 +78,9 @@ struct ares_tls {
   ares_conn_err_t           last_io_error;
   /* Records without application data in a row, see ares_tlsimp_read() */
   size_t                    nonapp_records;
+  /* Bytes received before the session was established, see
+   * ARES_TLS_MAX_HANDSHAKE_BYTES */
+  size_t                    handshake_bytes;
   ares_tls_verify_t         verify; /* Resolved verification mode */
 
   SecPkgContext_StreamSizes sizes;
@@ -166,7 +169,10 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
     tls->enc_in_alloc = newalloc;
   }
 
-  err = ares_conn_read_raw(tls->conn, tls->enc_in + tls->enc_in_len,
+  /* enc_in is a raw buffer because DecryptMessage() decrypts it in place (see
+   * struct ares_tls).  enc_in_len is at most enc_in_alloc. */
+  err = ares_conn_read_raw(tls->conn,
+                           ARES_UNSAFE_BUFFERS(tls->enc_in + tls->enc_in_len),
                            tls->enc_in_alloc - tls->enc_in_len, &got);
   if (err != ARES_CONN_ERR_SUCCESS) {
     if (err != ARES_CONN_ERR_WOULDBLOCK) {
@@ -197,9 +203,24 @@ static ares_conn_err_t schan_hs_flush(ares_tls_t *tls)
 
 static ares_conn_err_t schan_hs_fill(ares_tls_t *tls)
 {
-  ares_conn_err_t err = schan_fill(tls);
+  size_t          before = tls->enc_in_len;
+  ares_conn_err_t err;
+
+  /* Only the initial handshake is limited here: a post-handshake flight is
+   * limited by ares_tlsimp_read() */
+  if (tls->state != ARES_TLS_STATE_ESTABLISHED &&
+      tls->handshake_bytes >= ARES_TLS_MAX_HANDSHAKE_BYTES) {
+    tls->state = ARES_TLS_STATE_ERROR;
+    return ARES_CONN_ERR_CONNRESET;
+  }
+
+  err = schan_fill(tls);
   if (err == ARES_CONN_ERR_WOULDBLOCK) {
     tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
+  }
+  if (err == ARES_CONN_ERR_SUCCESS &&
+      tls->state != ARES_TLS_STATE_ESTABLISHED) {
+    tls->handshake_bytes += tls->enc_in_len - before;
   }
   return err;
 }
@@ -238,7 +259,11 @@ static ares_bool_t schan_queue_output(ares_tls_t *tls, const SecBuffer *sb)
 static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
 {
   if (extra < tls->enc_in_len) {
-    memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
+    /* enc_in is a raw buffer because DecryptMessage() decrypts it in place
+     * (see struct ares_tls).  The tail starts within the enc_in_len bytes. */
+    memmove(tls->enc_in,
+            ARES_UNSAFE_BUFFERS(tls->enc_in + (tls->enc_in_len - extra)),
+            extra);
     tls->enc_in_len = extra;
   }
 }
@@ -250,8 +275,10 @@ static SecBuffer *schan_find_secbuf(SecBuffer *bufs, size_t cnt,
   size_t i;
 
   for (i = 0; i < cnt; i++) {
-    if (bufs[i].BufferType == type) {
-      return &bufs[i];
+    /* bufs has cnt entries */
+    SecBuffer *sb = ARES_UNSAFE_BUFFERS(&bufs[i]);
+    if (sb->BufferType == type) {
+      return sb;
     }
   }
   return NULL;
@@ -333,6 +360,8 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
   static WCHAR    alg_dh[]   = BCRYPT_DH_ALGORITHM;
   static WCHAR    alg_aes[]  = BCRYPT_AES_ALGORITHM;
   static WCHAR    mode_cbc[] = BCRYPT_CHAIN_MODE_CBC;
+  /* AcquireCredentialsHandleA() takes a non-const package name */
+  static SEC_CHAR package[] = UNISP_NAME_A;
   SCH_CREDENTIALS creds;
   TLS_PARAMETERS  tls_params;
   CRYPTO_SETTINGS disabled[3];
@@ -366,9 +395,8 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
   creds.cTlsParameters           = 1;
   creds.pTlsParameters           = &tls_params;
 
-  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
-                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
-                                   NULL, &ctx->cred, &expiry);
+  return AcquireCredentialsHandleA(NULL, package, SECPKG_CRED_OUTBOUND, NULL,
+                                   &creds, NULL, NULL, &ctx->cred, &expiry);
 }
 #  endif
 
@@ -379,6 +407,8 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
 static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
 {
   static ALG_ID algs[] = { CALG_ECDH_EPHEM };
+  /* AcquireCredentialsHandleA() takes a non-const package name */
+  static SEC_CHAR package[] = UNISP_NAME_A;
   SCHANNEL_CRED creds;
   TimeStamp     expiry;
 
@@ -389,9 +419,8 @@ static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
   creds.cSupportedAlgs        = sizeof(algs) / sizeof(*algs);
   creds.palgSupportedAlgs     = algs;
 
-  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
-                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
-                                   NULL, &ctx->cred, &expiry);
+  return AcquireCredentialsHandleA(NULL, package, SECPKG_CRED_OUTBOUND, NULL,
+                                   &creds, NULL, NULL, &ctx->cred, &expiry);
 }
 
 static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
@@ -555,14 +584,16 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
   CERT_CHAIN_POLICY_PARA           polpara;
   CERT_CHAIN_POLICY_STATUS         polstatus;
   SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslpara;
-  LPCSTR                           usage = szOID_PKIX_KP_SERVER_AUTH;
+  /* rgpszUsageIdentifier is an array of non-const strings */
+  static CHAR                      server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+  LPSTR                            usage         = server_auth;
   ares_bool_t                      ok    = ARES_FALSE;
 
   memset(&chainpara, 0, sizeof(chainpara));
   chainpara.cbSize                                    = sizeof(chainpara);
   chainpara.RequestedUsage.dwType                     = USAGE_MATCH_TYPE_AND;
   chainpara.RequestedUsage.Usage.cUsageIdentifier     = 1;
-  chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)&usage;
+  chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
 
   /* Verification never does network I/O: CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
    * keeps chain building from fetching missing intermediates (AIA) or roots
@@ -1144,9 +1175,11 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       bufs[0].pvBuffer   = tls->enc_in;
       bufs[0].cbBuffer   = (unsigned long)tls->enc_in_len;
       for (i = 1; i < 4; i++) {
-        bufs[i].BufferType = SECBUFFER_EMPTY;
-        bufs[i].pvBuffer   = NULL;
-        bufs[i].cbBuffer   = 0;
+        /* bufs has 4 entries */
+        SecBuffer *sb  = ARES_UNSAFE_BUFFERS(&bufs[i]);
+        sb->BufferType = SECBUFFER_EMPTY;
+        sb->pvBuffer   = NULL;
+        sb->cbBuffer   = 0;
       }
       desc.ulVersion = SECBUFFER_VERSION;
       desc.cBuffers  = 4;
@@ -1271,16 +1304,19 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
     if (rec == NULL) {
       return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    memcpy(rec + tls->sizes.cbHeader, buf + consumed, chunk);
+    /* rec has room for avail bytes, and consumed + chunk is at most *buf_len,
+     * the length of buf */
+    memcpy(ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader),
+           ARES_UNSAFE_BUFFERS(buf + consumed), chunk);
 
     bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
     bufs[0].pvBuffer   = rec;
     bufs[0].cbBuffer   = tls->sizes.cbHeader;
     bufs[1].BufferType = SECBUFFER_DATA;
-    bufs[1].pvBuffer   = rec + tls->sizes.cbHeader;
+    bufs[1].pvBuffer   = ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader);
     bufs[1].cbBuffer   = (unsigned long)chunk;
     bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
-    bufs[2].pvBuffer   = rec + tls->sizes.cbHeader + chunk;
+    bufs[2].pvBuffer   = ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader + chunk);
     bufs[2].cbBuffer   = tls->sizes.cbTrailer;
     bufs[3].BufferType = SECBUFFER_EMPTY;
     bufs[3].pvBuffer   = NULL;

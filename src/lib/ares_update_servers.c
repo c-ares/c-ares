@@ -283,14 +283,14 @@ static ares_status_t ares_sconfig_tls_query_keys_known(const ares_uri_t *uri)
 {
   size_t known = 0;
 
-  if (ares_uri_get_query_key(uri, "hostname") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "hostname")) != 0) {
     known++;
   }
-  if (ares_uri_get_query_key(uri, "verify") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "verify")) != 0) {
     known++;
   }
   /* Documented as accepted and ignored until domain-specific servers exist */
-  if (ares_uri_get_query_key(uri, "domain") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "domain")) != 0) {
     known++;
   }
 
@@ -351,7 +351,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   sconfig->udp_port = ares_uri_get_port(uri);
   sconfig->tcp_port = sconfig->udp_port;
   port              = ares_uri_get_query_key(uri, "tcpport");
-  if (port != NULL) {
+  if (ares_strlen(port) != 0) {
     /* Meaningless for DoT, which only uses TCP on the authority port */
     if (sconfig->tls.use_tls) {
       status = ARES_EBADSTR;
@@ -437,6 +437,12 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     /* verify=strict without a hostname authenticates the server by its IP
      * address against certificate SAN iPAddress entries (RFC 9525 sections 6.4
      * and 7.4) */
+  } else if (ares_uri_get_query_key(uri, "hostname") != NULL ||
+             ares_uri_get_query_key(uri, "verify") != NULL) {
+    /* Meaningless without TLS.  Ignoring them would send the queries in
+     * plaintext although a verified server was asked for. */
+    status = ARES_EBADSTR;
+    goto done;
   }
 
 done:
