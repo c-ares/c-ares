@@ -171,29 +171,39 @@ static void ddr_min_ttl(const ares_dns_rr_t *rr, unsigned int *minimum)
   }
 }
 
+/* Return the first answer of the given type owned by owner, or NULL. */
+static const ares_dns_rr_t *ddr_find(const ares_dns_record_t *rec,
+                                     ares_dns_rec_type_t      type,
+                                     const char              *owner)
+{
+  size_t i;
+
+  for (i = 0; i < ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER); i++) {
+    const ares_dns_rr_t *rr =
+      ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
+    if (ddr_match(rr, type, owner)) {
+      return rr;
+    }
+  }
+  return NULL;
+}
+
 /* RFC 9460 section 3: resolve CNAMEs before consulting SVCB records. */
 static ares_status_t ddr_follow_cnames(const ares_dns_record_t *rec,
                                        const char             **owner,
                                        unsigned int            *minimum)
 {
-  size_t i;
-  size_t hops = 0;
-  size_t n    = ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER);
+  const ares_dns_rr_t *rr;
+  size_t               hops = 0;
+  size_t               n    = ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER);
 
-  do {
-    for (i = 0; i < n; i++) {
-      const ares_dns_rr_t *rr =
-        ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
-      if (ddr_match(rr, ARES_REC_TYPE_CNAME, *owner)) {
-        if (++hops > n) {
-          return ARES_EBADRESP;
-        }
-        *owner = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
-        ddr_min_ttl(rr, minimum);
-        break;
-      }
+  while ((rr = ddr_find(rec, ARES_REC_TYPE_CNAME, *owner)) != NULL) {
+    if (++hops > n) {
+      return ARES_EBADRESP;
     }
-  } while (i < n);
+    *owner = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
+    ddr_min_ttl(rr, minimum);
+  }
   return ARES_SUCCESS;
 }
 
