@@ -151,9 +151,9 @@ and \fIRES_OPTIONS\fP are not applied, \fIHOSTALIASES\fP is not honored, and
 \fICARES_HOSTS\fP is ignored even when \fIARES_AI_ENVHOSTS\fP is requested.
 For DNS over TLS, \fISSL_CERT_FILE\fP and \fISSL_CERT_DIR\fP do not select the
 trusted CA certificates.  On iOS, tvOS, watchOS, visionOS and Mac Catalyst,
-where OpenSSL has no access to the system trust anchors and these variables
-are the only way to supply CA certificates, strict DNS over TLS verification
-then always fails.
+where OpenSSL has no access to the system trust anchors, strict DNS over TLS
+verification then only works with certificates set by
+\fIares_set_tls_cadata(3)\fP.
 Useful for applications that want their resolver configuration to come only
 from system configuration and explicitly set options.  Regardless of this
 flag, these environment variables are always ignored when the system

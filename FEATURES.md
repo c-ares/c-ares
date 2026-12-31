@@ -267,6 +267,12 @@ example roots that are only distrusted for certificates issued after a certain
 date, and the *Untrusted Certificates* store.  With Schannel, Windows applies
 all of these itself.
 
+`ares_set_tls_cadata()` and `ares_set_tls_cafile()` set further CA certificates
+for a channel from memory or from a PEM file, for example the private CA of an
+organization that runs its own DoT servers.  They are trusted in addition to the
+system trust anchors or, with `ARES_TLS_CADATA_EXCLUSIVE`, instead of them.  Then
+no other CA can issue a certificate that the channel accepts.
+
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
 (AIA) or roots (automatic root update): the server must send its full
@@ -274,12 +280,11 @@ certificate chain, and the root must already be in the system store.
 
 On iOS, tvOS, watchOS, visionOS and Mac Catalyst, the OpenSSL backend has no
 access to the system trust anchors: those platforms don't let applications
-enumerate them.  Only certificates found through OpenSSL's defaults (for
-example a bundle the application ships and points `SSL_CERT_FILE` at) are
-trusted, and c-ares has no API yet for supplying CA certificates, so without
-such a bundle `strict` verification always fails and only `opportunistic`
-DoT works there.  A channel with `ARES_FLAG_NOENV` ignores `SSL_CERT_FILE`, so
-there `strict` verification always fails.
+enumerate them.  Only certificates set with `ares_set_tls_cadata()` or
+`ares_set_tls_cafile()`, or found through OpenSSL's defaults (for example a
+bundle the application ships and points `SSL_CERT_FILE` at) are trusted.
+Without them `strict` verification always fails and only `opportunistic` DoT
+works there.
 
 TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
 query without an extra round trip, is available **only with the OpenSSL
