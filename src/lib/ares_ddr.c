@@ -83,20 +83,34 @@ static const char *ddr_target(const ares_dns_rr_t *rr, const char *root)
   return ares_strlen(target) == 0 || ares_streq(target, ".") ? root : target;
 }
 
+/* Keys that may be mandatory: this file handles all of them. */
+static ares_bool_t ddr_key_supported(unsigned short key)
+{
+  switch (key) {
+    case ARES_SVCB_PARAM_ALPN:
+    case ARES_SVCB_PARAM_NO_DEFAULT_ALPN:
+    case ARES_SVCB_PARAM_PORT:
+    case ARES_SVCB_PARAM_IPV4HINT:
+    case ARES_SVCB_PARAM_IPV6HINT:
+      return ARES_TRUE;
+    default:
+      break;
+  }
+  return ARES_FALSE;
+}
+
 /* RFC 9460 sections 2.2 and 7.1: validate even incompatible records. */
 static ares_status_t ddr_params(const ares_dns_rr_t    *rr,
                                 const struct ares_addr *addr,
                                 ares_bool_t *compatible, ares_bool_t *hint)
 {
-  static const unsigned short keys[] = {
-    ARES_SVCB_PARAM_ALPN, ARES_SVCB_PARAM_NO_DEFAULT_ALPN, ARES_SVCB_PARAM_PORT,
-    ARES_SVCB_PARAM_IPV4HINT, ARES_SVCB_PARAM_IPV6HINT
-  };
-  unsigned short port = DDR_DOT_PORT;
-  ares_bool_t    dot;
-  ares_bool_t    supported;
-  ares_status_t  status;
-  size_t         len;
+  struct ares_addr other;
+  unsigned short   port = DDR_DOT_PORT;
+  ares_bool_t      dot;
+  ares_bool_t      supported;
+  ares_bool_t      ignored;
+  ares_status_t    status;
+  size_t           len;
 
   if (ares_dns_rr_get_opt_byid(rr, ARES_RR_SVCB_PARAMS,
                                ARES_SVCB_PARAM_NO_DEFAULT_ALPN, NULL, &len) &&
@@ -115,8 +129,14 @@ static ares_status_t ddr_params(const ares_dns_rr_t    *rr,
   if (status != ARES_SUCCESS && status != ARES_ENODATA) {
     return status;
   }
-  status =
-    ares_dns_svcb_mandatory(rr, keys, sizeof(keys) / sizeof(*keys), &supported);
+  /* Only validates the hint of the other family, any address does. */
+  memset(&other, 0, sizeof(other));
+  other.family = addr->family == AF_INET ? AF_INET6 : AF_INET;
+  status       = ares_dns_svcb_hint(rr, &other, &ignored);
+  if (status != ARES_SUCCESS && status != ARES_ENODATA) {
+    return status;
+  }
+  status = ares_dns_svcb_mandatory(rr, ddr_key_supported, &supported);
   if (status != ARES_SUCCESS && status != ARES_ENODATA) {
     return status;
   }
@@ -174,7 +194,11 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
       ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, i);
     if (ddr_match(rr, ARES_REC_TYPE_SVCB, owner) &&
         ares_dns_rr_get_u16(rr, ARES_RR_SVCB_PRIORITY) == 0) {
+      if (ares_dns_rr_get_ttl(rr) < minimum) {
+        minimum = ares_dns_rr_get_ttl(rr);
+      }
       *alias = ddr_target(rr, NULL);
+      *ttl   = minimum;
       return ARES_SUCCESS;
     }
   }

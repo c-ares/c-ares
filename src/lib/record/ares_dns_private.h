@@ -82,7 +82,8 @@ ares_status_t ares_dns_svcb_alpn(const ares_dns_rr_t *rr, const char *protocol,
  */
 ares_status_t ares_dns_svcb_port(const ares_dns_rr_t *rr, unsigned short *port);
 
-/*! Validate both address hints of an SVCB or HTTPS record.
+/*! Validate and search the address hint of an SVCB or HTTPS record for the
+ *  family of an address.
  *  \param[in] rr Record to inspect
  *  \param[in] addr IPv4 or IPv6 address to match
  *  \param[out] found True for a match, false if absent
@@ -96,15 +97,15 @@ ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
 
 /*! Check the mandatory keys of an SVCB or HTTPS record.
  *  \param[in] rr Record to inspect
- *  \param[in] keys Supported keys
- *  \param[in] nkeys Number of supported keys
+ *  \param[in] is_supported Whether the caller supports a key
  *  \param[out] supported False if any mandatory key is unsupported
  *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
  *          data or ARES_ENOMEM on allocation failure.
  */
-ares_status_t ares_dns_svcb_mandatory(const ares_dns_rr_t  *rr,
-                                      const unsigned short *keys, size_t nkeys,
-                                      ares_bool_t *supported);
+ares_status_t
+  ares_dns_svcb_mandatory(const ares_dns_rr_t *rr,
+                          ares_bool_t (*is_supported)(unsigned short key),
+                          ares_bool_t *supported);
 
 ares_status_t ares_dns_rr_set_str_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, char *val);

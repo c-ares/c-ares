@@ -109,19 +109,11 @@ ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
   const unsigned char *ip = ares_addr_bytes(addr, &width);
   unsigned short       key =
     width == 4 ? ARES_SVCB_PARAM_IPV4HINT : ARES_SVCB_PARAM_IPV6HINT;
-  unsigned short other =
-    width == 4 ? ARES_SVCB_PARAM_IPV6HINT : ARES_SVCB_PARAM_IPV4HINT;
-  size_t        len;
   ares_status_t status;
 
   *found = ARES_FALSE;
   if (ip == NULL) {
     return ARES_EFORMERR;
-  }
-  /* A malformed hint of either family invalidates the record. */
-  if (ares_dns_rr_get_opt_byid(rr, svcb_params(rr), other, NULL, &len) &&
-      (len == 0 || len % (width == 4 ? 16 : 4) != 0)) {
-    return ARES_EBADRESP;
   }
   status = svcb_value(rr, key, &buf);
   if (status != ARES_SUCCESS) {
@@ -141,9 +133,10 @@ ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
   return status;
 }
 
-ares_status_t ares_dns_svcb_mandatory(const ares_dns_rr_t  *rr,
-                                      const unsigned short *keys, size_t nkeys,
-                                      ares_bool_t *supported)
+ares_status_t
+  ares_dns_svcb_mandatory(const ares_dns_rr_t *rr,
+                          ares_bool_t (*is_supported)(unsigned short key),
+                          ares_bool_t *supported)
 {
   ares_buf_t    *buf;
   unsigned short prev   = ARES_SVCB_PARAM_MANDATORY;
@@ -157,19 +150,13 @@ ares_status_t ares_dns_svcb_mandatory(const ares_dns_rr_t  *rr,
    * A missing key is malformed, an unknown key just means incompatible. */
   while (ares_buf_len(buf) != 0) {
     unsigned short key;
-    size_t         i;
     if (ares_buf_fetch_be16(buf, &key) != ARES_SUCCESS || key <= prev ||
         !ares_dns_rr_get_opt_byid(rr, svcb_params(rr), key, NULL, NULL)) {
       status = ARES_EBADRESP;
       break;
     }
     prev = key;
-    for (i = 0; i < nkeys; i++) {
-      if (key == ARES_UNSAFE_BUFFERS(keys[i])) {
-        break;
-      }
-    }
-    if (i == nkeys) {
+    if (!is_supported(key)) {
       *supported = ARES_FALSE;
     }
   }

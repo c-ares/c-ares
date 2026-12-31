@@ -1076,11 +1076,12 @@ void ares_server_state_dispatch(ares_channel_t *channel);
  *  \param[in] rec Parsed response to an SVCB query
  *  \param[in] addr Original resolver IP address
  *  \param[out] usable Whether the resolver offers a compatible service
- *  \param[out] ttl Minimum TTL of the usable services and the CNAMEs leading
- *                  to them, or zero if none
+ *  \param[out] ttl Minimum TTL of the AliasMode record or the usable services
+ *                  and of the CNAMEs leading there, or zero if there is neither
  *  \param[out] alias AliasMode target borrowed from rec, or NULL
- *  \return ARES_SUCCESS, ARES_EBADRESP for an invalid response or
- *          ARES_ENOMEM on allocation failure.
+ *  \return ARES_SUCCESS, ARES_EBADRESP for an invalid response, ARES_EFORMERR
+ *          if addr is neither IPv4 nor IPv6 or ARES_ENOMEM on allocation
+ *          failure.
  */
 ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
                               const struct ares_addr *addr, ares_bool_t *usable,
