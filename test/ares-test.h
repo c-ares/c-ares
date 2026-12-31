@@ -398,14 +398,24 @@ public:
     }
   }
 
-  // Send a KeyUpdate that requests one in return on every established TLS
-  // connection.  Returns false if there is none or the TLS backend can't.
-  bool RequestKeyUpdate()
+  // Send count KeyUpdates that request one in return on every established TLS
+  // connection, all in one write so the client receives them together.
+  // Returns false if there is none or the TLS backend can't.
+  bool RequestKeyUpdate(size_t count = 1)
   {
     bool sent = false;
     for (auto &it : tls_conns_) {
-      if (it.second->Established() && it.second->RequestKeyUpdate()) {
-        FlushTLS(it.first, it.second.get());
+      size_t i;
+      if (!it.second->Established()) {
+        continue;
+      }
+      for (i = 0; i < count; i++) {
+        if (!it.second->RequestKeyUpdate()) {
+          break;
+        }
+      }
+      FlushTLS(it.first, it.second.get());
+      if (count > 0 && i == count) {
         sent = true;
       }
     }
