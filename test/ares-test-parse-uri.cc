@@ -275,7 +275,7 @@ TEST_F(LibraryTest, ParseUriReplyErrors) {
   pkt.answers_.clear();
   pkt.add_answer(new DNSMxRR("example.com", 100, 100, "mx1.example.com"));
   data = pkt.data();
-  EXPECT_EQ(ARES_SUCCESS, ares_parse_uri_reply(data.data(), (int)data.size(), &uri));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_uri_reply(data.data(), (int)data.size(), &uri));
   EXPECT_EQ(nullptr, uri);
   pkt.answers_.clear();
   pkt.add_answer(new DNSUriRR("example.abc.def.com", 180, 0, 10, "example.abc.def.com"));
@@ -329,6 +329,18 @@ TEST_F(LibraryTest, ParseUriReplyTtlClamp) {
   EXPECT_EQ(INT_MAX, uri->ttl);
   EXPECT_EQ(nullptr, uri->next);
   ares_free_data(uri);
+}
+
+
+TEST_F(LibraryTest, ParseUriReplyNoData) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_URI))
+    .add_answer(new DNSCnameRR("example.com", 100, "target.example.com"));
+  std::vector<byte> data = rsp.data();
+  struct ares_uri_reply *uri = nullptr;
+  EXPECT_EQ(ARES_ENODATA, ares_parse_uri_reply(data.data(), (int)data.size(), &uri));
+  EXPECT_EQ(nullptr, uri);
 }
 
 }  // namespace test

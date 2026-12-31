@@ -450,18 +450,43 @@ TEST_P(MockUDPChannelTest, DNS0x20BadReply) {
     0x01, 0x02, 0x03, 0x04
   };
 
-  ON_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
-    .WillByDefault(SetReplyData(&server_, reply));
+  /* The UDP reply will be thrown out due to mismatched case for DNS 0x20 in the
+   * response, and the query is sent to the server over TCP, where the case
+   * doesn't matter.  Its technically possible that there is only one request if
+   * somehow the PRNG returns all lowercase domain name so we need to make this
+   * domain fairly long to make sure those odds are very very very low */
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReplyData(&server_, reply));
 
-  /* Reply will be thrown out due to mismatched case for DNS 0x20 in response,
-   * its technically possible this test case may not fail if somehow the
-   * PRNG returns all lowercase domain name so we need to make this domain
-   * fairly long to make sure those odds are very very very low */
+  HostResult result;
+  ares_gethostbyname(channel_, "www.somelongdomainnamebecauseprng.com.", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+  std::stringstream ss;
+  ss << result.host_;
+  EXPECT_THAT(ss.str(), testing::HasSubstr("addrs=[1.2.3.4]"));
+}
+
+TEST_P(MockUDPChannelTest, DNS0x20OtherNameReply) {
+  /* A reply for another name is not a reason to use TCP */
+  DNSPacket reply;
+  reply.set_response().set_aa()
+    .add_question(new DNSQuestion("www.anotherlongdomainnamebecauseprng.com", T_A))
+    .add_answer(new DNSARR("www.anotherlongdomainnamebecauseprng.com", 100, {1, 2, 3, 4}));
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .Times(3)
+    .WillRepeatedly(SetReplyData(&server_, reply.data()));
+
   HostResult result;
   ares_gethostbyname(channel_, "www.somelongdomainnamebecauseprng.com.", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+  EXPECT_EQ(3, result.timeouts_);
 }
 
 TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {
@@ -1270,11 +1295,13 @@ TEST_P(CacheQueriesTest, QueryIdExhaustionCacheHit)
   ares_socket_functions    sock_funcs = {};
   unsigned short           qid        = 0;
 
+  /* Long TTL: under Valgrind with sharded CI runs this test can take longer
+   * than 100 s, which would expire a short-lived cache entry. */
   DNSPacket                rsp;
   rsp.set_response()
     .set_aa()
     .add_question(new DNSQuestion("cached.example", T_A))
-    .add_answer(new DNSARR("cached.example", 100, { 2, 3, 4, 5 }));
+    .add_answer(new DNSARR("cached.example", 86400, { 2, 3, 4, 5 }));
   EXPECT_CALL(server_, OnRequest("cached.example", T_A))
     .WillOnce(SetReply(&server_, &rsp));
   EXPECT_CALL(server_, OnRequest("pending.example", T_A)).Times(0);
@@ -2110,6 +2137,38 @@ TEST_P(CacheQueriesTest, EmptyRawAnswerCached)
   EXPECT_EQ(1, sock_cb_count);
 }
 
+// Our own query reflected back (QR clear, same id and question, no answers)
+// used to be taken as a NODATA answer: the lookup failed with ARES_ENODATA and
+// the empty "answer" was cached, hiding the server's real answer.
+TEST_P(CacheQueriesTest, ReflectedQueryIgnored)
+{
+  DNSPacket reflected;
+  reflected.set_rd().add_question(new DNSQuestion("www.google.com", T_A));
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, { 1, 2, 3, 4 }));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &reflected))
+    .WillOnce(SetReply(&server_, &rsp));
+
+  QueryResult result;
+  ares_query_dnsrec(channel_, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, NULL);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(1, (int)result.timeouts_);
+
+  /* The real answer is what got cached: no further request is made. */
+  HostResult host;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &host);
+  Process();
+  EXPECT_TRUE(host.done_);
+  EXPECT_EQ(ARES_SUCCESS, host.status_);
+}
+
 /* The legacy ares_callback API (ares_query(), ares_search(), ares_send())
  * hands the application the reply serialized again by ares_dns_write()
  * (ares_dnsrec_convert_cb), so an unknown-type answer with RDLENGTH 0 used
@@ -2266,7 +2325,7 @@ TEST_P(MockTCPChannelTest, YXDomainResponse) {
   ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ENODATA, result.status_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
 }
 
 class MockExtraOptsTest
@@ -3567,6 +3626,26 @@ TEST_P(MockChannelTest, GetHostByAddrIPv6)
   EXPECT_EQ("host.example", result.host_.name_);
 }
 
+TEST_P(MockChannelTest, GetHostByAddrInvalidHostname)
+{
+  const char *name = "1.2.0.192.in-addr.arpa";
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion(name, T_PTR))
+    .add_answer(new DNSPtrRR(name, 60, "bad host"));
+  EXPECT_CALL(server_, OnRequest(name, T_PTR))
+    .WillOnce(SetReply(&server_, &reply));
+
+  byte       addr[4] = { 192, 0, 2, 1 };
+  HostResult result;
+  ares_gethostbyaddr(channel_, addr, sizeof(addr), AF_INET, HostCallback,
+                     &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+}
+
 TEST_P(MockChannelTest, GetNameInfoNumericAndService)
 {
   struct sockaddr_in  sa4;
@@ -4781,6 +4860,109 @@ TEST_P(MockTCPSingleTryStayOpenTest, ReInitAfterRestoreDefersPendingWriteFailure
 }
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSingleTryStayOpenTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+class MockTCPStayOpenTwoServersTest
+  : public MockChannelOptsTest,
+    public ::testing::WithParamInterface<int> {
+public:
+  MockTCPStayOpenTwoServersTest()
+    : MockChannelOptsTest(2, GetParam(), true, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS | ARES_OPT_NOROTATE)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(*opts));
+    /* ARES_OPT_FLAGS replaces the defaults, which include EDNS. */
+    opts->flags = ARES_FLAG_STAYOPEN | ARES_FLAG_EDNS;
+    return opts;
+  }
+
+  // Let the library act on what its connections have waiting, without queries
+  // to wait for, until it has no connection left
+  void ProcessIdle()
+  {
+    for (int i = 0; i < 50; i++) {
+      fd_set         readers;
+      fd_set         writers;
+      struct timeval tv;
+      int            nfds;
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      if (nfds == 0) {
+        return;
+      }
+      tv.tv_sec  = 0;
+      tv.tv_usec = 100 * 1000;
+      if (select(nfds, &readers, &writers, nullptr, &tv) > 0) {
+        ares_process(channel_, &readers, &writers);
+      }
+    }
+    ADD_FAILURE() << "the connection is still open";
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+static void CountServerFailures(const char *server_string, ares_bool_t success,
+                                int flags, void *data)
+{
+  (void)server_string;
+  (void)flags;
+  if (!success) {
+    (*static_cast<int *>(data))++;
+  }
+}
+
+// A server closing a TCP connection that has no queries on it is normal
+// connection management, RFC 7766 section 6.2.4, not a failure of the server:
+// the next query must still go to it, not to the next server in the list.
+TEST_P(MockTCPStayOpenTwoServersTest, IdleCloseIsNotAServerFailure)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(servers_[0].get(), &rsp));
+  ON_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(servers_[1].get(), &rsp));
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A)).Times(2);
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A)).Times(0);
+
+  int failures = 0;
+  ares_set_server_state_callback(channel_, CountServerFailures, &failures);
+
+  QueryResult result1;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result1, NULL));
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+
+  servers_[0]->Disconnect();
+  ProcessIdle();
+  EXPECT_EQ(0, failures);
+
+  QueryResult result2;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result2, NULL));
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, failures);
+}
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPStayOpenTwoServersTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);
 
@@ -9560,6 +9742,328 @@ TEST_P(MockTCPSurplusAnswersTest, DuplicatedAnswerKeepsConnection)
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSurplusAnswersTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);
+
+// ares_destroy(3) must not be called from within a callback of the channel
+// being destroyed: the library frames the callback returns to still use the
+// channel.  Such a call is ignored rather than freeing the channel underneath
+// them.  Each test below calls it from a different kind of callback, checks
+// the channel still works afterwards, and leaves the real ares_destroy() to
+// the fixture or to the test itself.
+struct DestroyInCbData {
+  DestroyInCbData()
+    : channel(nullptr), calls(0), done(false), status(ARES_SUCCESS)
+  {
+  }
+
+  ares_channel_t *channel;
+  size_t          calls;
+  bool            done;
+  ares_status_t   status;
+};
+
+static void DestroyInQueryCallback(void *arg, ares_status_t status,
+                                   size_t                   timeouts,
+                                   const ares_dns_record_t *dnsrec)
+{
+  DestroyInCbData *d = static_cast<DestroyInCbData *>(arg);
+  (void)timeouts;
+  (void)dnsrec;
+  d->calls++;
+  d->done   = true;
+  d->status = status;
+  if (d->channel != nullptr) {
+    ares_destroy(d->channel);
+  }
+}
+
+static void DestroyInLegacyCallback(void *arg, int status, int timeouts,
+                                    unsigned char *abuf, int alen)
+{
+  DestroyInCbData *d = static_cast<DestroyInCbData *>(arg);
+  (void)timeouts;
+  (void)abuf;
+  (void)alen;
+  d->calls++;
+  d->done   = true;
+  d->status = (ares_status_t)status;
+  if (d->channel != nullptr) {
+    ares_destroy(d->channel);
+  }
+}
+
+static void DestroyInServerStateCallback(const char *server_string,
+                                         ares_bool_t success, int flags,
+                                         void *data)
+{
+  DestroyInCbData *d = static_cast<DestroyInCbData *>(data);
+  (void)server_string;
+  (void)success;
+  (void)flags;
+  d->calls++;
+  if (d->channel != nullptr) {
+    ares_destroy(d->channel);
+  }
+}
+
+static void DestroyInSockStateCallback(void *data, ares_socket_t socket_fd,
+                                       int readable, int writable)
+{
+  DestroyInCbData *d = static_cast<DestroyInCbData *>(data);
+  (void)socket_fd;
+  (void)readable;
+  (void)writable;
+  d->calls++;
+  if (d->channel != nullptr) {
+    ares_destroy(d->channel);
+  }
+}
+
+static void DestroyInPendingWriteCallback(void *data)
+{
+  DestroyInCbData *d = static_cast<DestroyInCbData *>(data);
+  d->calls++;
+  if (d->channel != nullptr) {
+    ares_destroy(d->channel);
+  }
+}
+
+static int DestroyInSockCreateCallback(ares_socket_t fd, int type, void *data)
+{
+  DestroyInCbData *d = static_cast<DestroyInCbData *>(data);
+  (void)fd;
+  (void)type;
+  d->calls++;
+  if (d->channel != nullptr) {
+    ares_destroy(d->channel);
+  }
+  return ARES_SUCCESS;
+}
+
+static void ExpectChannelStillWorks(ares_channel_t *channel,
+                                    void (*process)(void *), void *ctx)
+{
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+  process(ctx);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
+static void ProcessMockChannel(void *ctx)
+{
+  static_cast<MockChannelOptsTest *>(ctx)->Process();
+}
+
+static void SetExampleReply(MockServer &server, DNSPacket *rsp)
+{
+  rsp->set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(server, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&server, rsp));
+}
+
+TEST_P(MockChannelTest, DestroyInQueryCallbackIgnored)
+{
+  DNSPacket rsp;
+  SetExampleReply(server_, &rsp);
+
+  DestroyInCbData data;
+  data.channel = channel_;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DestroyInQueryCallback, &data,
+                              NULL));
+  Process();
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_SUCCESS, data.status);
+  EXPECT_EQ((size_t)1, data.calls);
+
+  ExpectChannelStillWorks(channel_, ProcessMockChannel, this);
+}
+
+// The callback of a legacy entry point that rejects its arguments runs before
+// any lookup starts; it is a callback all the same.
+TEST_P(MockChannelTest, DestroyInSynchronousCallbackIgnored)
+{
+  DNSPacket rsp;
+  SetExampleReply(server_, &rsp);
+
+  DestroyInCbData     data;
+  const unsigned char short_query[4] = { 0, 0, 0, 0 };
+  data.channel                       = channel_;
+  ares_send(channel_, short_query, (int)sizeof(short_query),
+            DestroyInLegacyCallback, &data);
+  EXPECT_TRUE(data.done);
+  EXPECT_EQ(ARES_EBADQUERY, data.status);
+
+  ExpectChannelStillWorks(channel_, ProcessMockChannel, this);
+}
+
+TEST_P(MockChannelTest, DestroyInServerStateCallbackIgnored)
+{
+  DNSPacket rsp;
+  SetExampleReply(server_, &rsp);
+
+  DestroyInCbData data;
+  data.channel = channel_;
+  ares_set_server_state_callback(channel_, DestroyInServerStateCallback, &data);
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_GT(data.calls, (size_t)0);
+
+  ExpectChannelStillWorks(channel_, ProcessMockChannel, this);
+  ares_set_server_state_callback(channel_, NULL, NULL);
+}
+
+TEST_P(MockChannelTest, DestroyInSockCreateCallbackIgnored)
+{
+  DNSPacket rsp;
+  SetExampleReply(server_, &rsp);
+
+  DestroyInCbData data;
+  data.channel = channel_;
+  ares_set_socket_callback(channel_, DestroyInSockCreateCallback, &data);
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_GT(data.calls, (size_t)0);
+
+  ares_set_socket_callback(channel_, NULL, NULL);
+  ExpectChannelStillWorks(channel_, ProcessMockChannel, this);
+}
+
+TEST_P(MockTCPSingleTryStayOpenTest, DestroyInPendingWriteCallbackIgnored)
+{
+  DNSPacket rsp;
+  SetExampleReply(server_, &rsp);
+
+  /* Answered, so the TCP connection is connected; STAYOPEN keeps it. */
+  QueryResult first;
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &first, NULL);
+  Process();
+  EXPECT_TRUE(first.done_);
+
+  DestroyInCbData data;
+  data.channel = channel_;
+  ares_set_pending_write_cb(channel_, DestroyInPendingWriteCallback, &data);
+
+  QueryResult second;
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &second, NULL);
+  EXPECT_EQ((size_t)1, data.calls);
+
+  ares_process_pending_write(channel_);
+  Process();
+  EXPECT_TRUE(second.done_);
+  EXPECT_EQ(ARES_SUCCESS, second.status_);
+
+  ares_set_pending_write_cb(channel_, NULL, NULL);
+}
+
+// The socket-state callback also runs from within ares_destroy() itself, to
+// report the closure of every socket, so the test keeps it armed across the
+// real destroy too.
+TEST_F(LibraryTest, DestroyInSockStateCallbackIgnored)
+{
+  DestroyInCbData     data;
+  ares_channel_t     *chan = nullptr;
+  struct ares_options opts;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.sock_state_cb      = DestroyInSockStateCallback;
+  opts.sock_state_cb_data = &data;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_init_options(&chan, &opts, ARES_OPT_SOCK_STATE_CB));
+  ASSERT_NE(nullptr, chan);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  data.channel = chan;
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(chan, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+  /* Opening the connection notified, and the destroy from there was ignored:
+   * the query is still outstanding. */
+  EXPECT_GT(data.calls, (size_t)0);
+  EXPECT_FALSE(result.done_);
+  EXPECT_EQ((size_t)1, ares_queue_active_queries(chan));
+
+  size_t calls_before = data.calls;
+  ares_destroy(chan);
+  EXPECT_GT(data.calls, calls_before);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EDESTRUCTION, result.status_);
+}
+
+// ares_destroy() runs the callback of every outstanding query with
+// ARES_EDESTRUCTION; a nested ares_destroy() from there must not tear the
+// channel down underneath that loop.  The mock server never answers, so both
+// queries are still outstanding when the copy of the channel is destroyed.
+TEST_P(MockUDPChannelTest, DestroyInDestructionCallbackIgnored)
+{
+  ares_channel_t *chan = nullptr;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_dup(&chan, channel_));
+  ASSERT_NE(nullptr, chan);
+
+  DestroyInCbData data1;
+  DestroyInCbData data2;
+  data1.channel = chan;
+  data2.channel = chan;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(chan, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DestroyInQueryCallback, &data1,
+                              NULL));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DestroyInQueryCallback, &data2,
+                              NULL));
+  EXPECT_FALSE(data1.done);
+  EXPECT_FALSE(data2.done);
+
+  ares_destroy(chan);
+  EXPECT_EQ((size_t)1, data1.calls);
+  EXPECT_EQ(ARES_EDESTRUCTION, data1.status);
+  EXPECT_EQ((size_t)1, data2.calls);
+  EXPECT_EQ(ARES_EDESTRUCTION, data2.status);
+}
+
+// Only the channel the callback belongs to is protected: destroying a
+// different channel from within the callback is still allowed, and does
+// destroy it (a leak checker would flag it otherwise).
+TEST_P(MockChannelTest, DestroyOtherChannelInCallback)
+{
+  DNSPacket rsp;
+  SetExampleReply(server_, &rsp);
+
+  ares_channel_t *other = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&other));
+  ASSERT_NE(nullptr, other);
+
+  DestroyInCbData data;
+  data.channel = other;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DestroyInQueryCallback, &data,
+                              NULL));
+  Process();
+  EXPECT_TRUE(data.done);
+}
 
 }  // namespace test
 }  // namespace ares

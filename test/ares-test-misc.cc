@@ -235,6 +235,41 @@ TEST_F(DefaultChannelTest, TimeoutValue) {
   Process();
 }
 
+TEST_F(DefaultChannelTest, TimeoutAliasedMaxBuffer)
+{
+  struct timeval  tv;
+  struct timeval  tmax;
+  struct timeval  tinfo;
+  struct timeval *pt;
+  HostResult      result;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "127.0.0.1:65000"));
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &result);
+
+  /* Documented form: maxtv and tv may be the same buffer.  The caller's
+   * maximum is far below the query timeout, so it must be returned. */
+  tv.tv_sec  = 0;
+  tv.tv_usec = 10;
+  pt         = ares_timeout(channel_, &tv, &tv);
+  EXPECT_EQ(&tv, pt);
+  EXPECT_EQ(0, pt->tv_sec);
+  EXPECT_EQ(10, pt->tv_usec);
+
+  /* Separate buffers return the caller's maximum as well. */
+  tmax.tv_sec   = 0;
+  tmax.tv_usec  = 10;
+  tinfo.tv_sec  = 0;
+  tinfo.tv_usec = 0;
+  pt            = ares_timeout(channel_, &tmax, &tinfo);
+  EXPECT_EQ(&tmax, pt);
+  EXPECT_EQ(0, pt->tv_sec);
+  EXPECT_EQ(10, pt->tv_usec);
+
+  ares_cancel(channel_);
+  EXPECT_TRUE(result.done_);
+}
+
 TEST_F(LibraryTest, DupNullSourceClearsDest)
 {
   ares_channel_t *dest = reinterpret_cast<ares_channel_t *>(0x1);
@@ -1476,6 +1511,72 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
     EXPECT_EQ(expected, std::string(csv));
     ares_free_string(csv);
     ares_destroy(dup);
+  }
+
+  /* Fail each allocation in turn until writing the addr%iface URI host
+   * succeeds; every failure must come back as NULL, not a partial string */
+  bool sweep_done = false;
+  for (int fail = 1; fail <= 64; fail++) {
+    SetAllocFail(fail);
+    char *csv = ares_get_servers_csv(channel);
+    ClearFails();
+    if (csv != nullptr) {
+      EXPECT_EQ("dns://[fe80::1%veth~1]:5353?tcpport=53", std::string(csv));
+      ares_free_string(csv);
+      sweep_done = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(sweep_done);
+
+  ares_destroy(channel);
+}
+
+// Both server syntaxes must accept or refuse the same interface name, and must
+// never cut an accepted name short, as the shortened name could be some other
+// interface.
+TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceTooLong)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  for (size_t len = 1; len <= 100; len++) {
+    std::string iface(len, 'a');
+    std::string plain = "[fe80::1]:53%" + iface;
+    std::string uri   = "dns://[fe80::1%" + iface + "]:53";
+    SCOPED_TRACE(len);
+
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
+    bool plain_ok =
+      ares_set_servers_ports_csv(channel, plain.c_str()) == ARES_SUCCESS;
+    char *csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(plain_ok ? plain : "1.2.3.4:53", std::string(csv));
+    ares_free_string(csv);
+
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
+    bool uri_ok =
+      ares_set_servers_ports_csv(channel, uri.c_str()) == ARES_SUCCESS;
+    csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(uri_ok ? plain : "1.2.3.4:53", std::string(csv));
+    ares_free_string(csv);
+
+    EXPECT_EQ(plain_ok, uri_ok);
   }
 
   ares_destroy(channel);

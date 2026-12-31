@@ -162,8 +162,9 @@ static struct ares_addrinfo_node *
     } else if (node->ai_family == AF_INET6) {
       const struct sockaddr_in6 *addr =
         CARES_INADDR_CAST(const struct sockaddr_in6 *, node->ai_addr);
-      is_loopback =
-        IN6_IS_ADDR_LOOPBACK(&addr->sin6_addr) ? ARES_TRUE : ARES_FALSE;
+      is_loopback = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_LOOPBACK(&addr->sin6_addr))
+                      ? ARES_TRUE
+                      : ARES_FALSE;
     }
 
     if (is_loopback) {
@@ -195,21 +196,20 @@ static ares_status_t
   }
 
   for (i = 0; i < table->NumEntries; i++) {
-    if (table->Table[i].InterfaceLuid.Info.IfType !=
-        IF_TYPE_SOFTWARE_LOOPBACK) {
+    const MIB_UNICASTIPADDRESS_ROW *row = ARES_UNSAFE_BUFFERS(&table->Table[i]);
+
+    if (row->InterfaceLuid.Info.IfType != IF_TYPE_SOFTWARE_LOOPBACK) {
       continue;
     }
 
-    if (table->Table[i].Address.si_family == AF_INET &&
+    if (row->Address.si_family == AF_INET &&
         !ares_ai_has_family(AF_INET, *nodes)) {
-      status = ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
-                                   &table->Table[i].Address.Ipv4.sin_addr,
-                                   nodes, tail);
-    } else if (table->Table[i].Address.si_family == AF_INET6 &&
+      status = ares_append_ai_node(row->Address.si_family, port, 0,
+                                   &row->Address.Ipv4.sin_addr, nodes, tail);
+    } else if (row->Address.si_family == AF_INET6 &&
                !ares_ai_has_family(AF_INET6, *nodes)) {
-      status = ares_append_ai_node(table->Table[i].Address.si_family, port, 0,
-                                   &table->Table[i].Address.Ipv6.sin6_addr,
-                                   nodes, tail);
+      status = ares_append_ai_node(row->Address.si_family, port, 0,
+                                   &row->Address.Ipv6.sin6_addr, nodes, tail);
     } else {
       /* Ignore any others */
       continue;

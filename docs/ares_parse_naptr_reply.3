@@ -56,7 +56,8 @@ can return any of the following values:
 The response was successfully parsed.
 .TP 15
 .B ARES_EBADRESP
-The response was malformatted.
+The response was malformatted, or contained a hostname with characters that
+are not valid in a hostname.
 .TP 15
 .B ARES_ENODATA
 The response did not contain an answer to the query.

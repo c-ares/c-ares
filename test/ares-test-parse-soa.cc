@@ -54,6 +54,23 @@ TEST_F(LibraryTest, ParseSoaReplyOK) {
   ares_free_data(soa);
 }
 
+TEST_F(LibraryTest, ParseSoaReplyInvalidHostname)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_SOA))
+    .add_answer(new DNSSoaRR("example.com", 100, "bad name.example.com",
+                             "fred.example.com", 1, 2, 3, 4, 5));
+  std::vector<byte>      data = pkt.data();
+
+  struct ares_soa_reply *soa = nullptr;
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(nullptr, soa);
+}
+
 TEST_F(LibraryTest, ParseSoaReplyErrors) {
   DNSPacket pkt;
   pkt.set_qid(0x1234).set_response().set_aa()
@@ -91,7 +108,7 @@ TEST_F(LibraryTest, ParseSoaReplyErrors) {
   pkt.answers_.clear();
   pkt.add_answer(new DNSMxRR("example.com", 100, 100, "mx1.example.com"));
   data = pkt.data();
-  EXPECT_EQ(ARES_EBADRESP, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
   pkt.answers_.clear();
   pkt.add_answer(new DNSSoaRR("example.com", 100,
                              "soa1.example.com", "fred.example.com",
@@ -100,7 +117,7 @@ TEST_F(LibraryTest, ParseSoaReplyErrors) {
   // No answer.
   pkt.answers_.clear();
   data = pkt.data();
-  EXPECT_EQ(ARES_EBADRESP, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
   pkt.add_answer(new DNSSoaRR("example.com", 100,
                              "soa1.example.com", "fred.example.com",
                              1, 2, 3, 4, 5));
@@ -130,6 +147,18 @@ TEST_F(LibraryTest, ParseSoaReplyAllocFail) {
     SetAllocFail(ii);
     EXPECT_EQ(ARES_ENOMEM, ares_parse_soa_reply(data.data(), (int)data.size(), &soa)) << ii;
   }
+}
+
+
+TEST_F(LibraryTest, ParseSoaReplyNoData) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_SOA))
+    .add_answer(new DNSCnameRR("example.com", 100, "target.example.com"));
+  std::vector<byte> data = rsp.data();
+  struct ares_soa_reply *soa = nullptr;
+  EXPECT_EQ(ARES_ENODATA, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(nullptr, soa);
 }
 
 }  // namespace test

@@ -605,14 +605,67 @@ static ares_status_t ares_dns_write_rr_naptr(ares_buf_t           *buf,
                                 ARES_RR_NAPTR_REPLACEMENT);
 }
 
+/*! Length of the option code and length fields of an EDNS option (RFC 6891
+ *  section 6.1.2) */
+#define ARES_EDNS_OPT_HEADER_LEN 4
+
+/*! Write an EDNS padding option (RFC 7830) if the context asks for it.  The
+ * rest of the message must have been written already. */
+static ares_status_t ares_dns_write_opt_padding(ares_buf_t                 *buf,
+                                                const ares_dns_rr_t        *rr,
+                                                const ares_dns_write_ctx_t *ctx)
+{
+  static const unsigned char zeros[ARES_DNS_QUERY_PADDING_BLOCK] = { 0 };
+  size_t                     len;
+  size_t                     padding;
+  ares_status_t              status;
+
+  if (!ctx->pad) {
+    return ARES_SUCCESS;
+  }
+
+  /* Leave a message of the application alone if it has its own padding, or
+   * records besides OPT: a TSIG (RFC 8945) or SIG(0) (RFC 2931) signature would
+   * no longer match */
+  if (ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_PADDING,
+                               NULL, NULL) ||
+      ares_dns_record_rr_cnt(rr->parent, ARES_SECTION_ADDITIONAL) != 1) {
+    return ARES_SUCCESS;
+  }
+
+  len     = ares_buf_len(buf) - ctx->msg_start + ARES_EDNS_OPT_HEADER_LEN;
+  padding = len % sizeof(zeros);
+  if (padding != 0) {
+    padding = sizeof(zeros) - padding;
+  }
+
+  /* No room for padding: messages are limited to 64k */
+  if (len + padding > 65535) {
+    return ARES_SUCCESS;
+  }
+
+  status = ares_buf_append_be16(buf, ARES_OPT_PARAM_PADDING);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_append_be16(buf, (unsigned short)padding);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (padding == 0) {
+    return ARES_SUCCESS;
+  }
+  return ares_buf_append(buf, zeros, padding);
+}
+
 static ares_status_t ares_dns_write_rr_opt(ares_buf_t           *buf,
                                            const ares_dns_rr_t  *rr,
                                            ares_dns_write_ctx_t *ctx)
 {
   ares_status_t status;
   size_t        i;
-
-  (void)ctx;
 
   /* Append Options */
   for (i = 0; i < ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS); i++) {
@@ -643,7 +696,9 @@ static ares_status_t ares_dns_write_rr_opt(ares_buf_t           *buf,
     }
   }
 
-  return ARES_SUCCESS;
+  /* The padding option comes last, as its length depends on the others (RFC
+   * 8467 section 3) */
+  return ares_dns_write_opt_padding(buf, rr, ctx);
 }
 
 static ares_status_t ares_dns_write_rr_ds(ares_buf_t           *buf,
@@ -1293,7 +1348,7 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
         status = ARES_EFORMERR;
         break;
       case ARES_REC_TYPE_OPT:
-        status = ares_dns_write_rr_opt(buf, rr, ctxptr);
+        status = ares_dns_write_rr_opt(buf, rr, ctx);
         break;
       case ARES_REC_TYPE_DS:
         status = ares_dns_write_rr_ds(buf, rr, ctxptr);
@@ -1377,8 +1432,9 @@ static ares_status_t
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
-                                 ares_buf_t              *buf)
+/*! Implementation of ares_dns_write_buf(), with padding if pad is set */
+static ares_status_t ares_dns_write_buf_int(const ares_dns_record_t *dnsrec,
+                                            ares_bool_t pad, ares_buf_t *buf)
 {
   ares_dns_write_ctx_t ctx;
   size_t               orig_len;
@@ -1400,6 +1456,7 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
    * data such as a TCP length prefix or previously queued messages. */
   ctx.namelist  = NULL;
   ctx.msg_start = orig_len;
+  ctx.pad       = pad;
 
   status = ares_dns_write_header(dnsrec, buf);
   if (status != ARES_SUCCESS) {
@@ -1442,8 +1499,16 @@ done:
   return status;
 }
 
-ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
-                                     ares_buf_t              *buf)
+ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
+                                 ares_buf_t              *buf)
+{
+  return ares_dns_write_buf_int(dnsrec, ARES_FALSE, buf);
+}
+
+/*! Implementation of ares_dns_write_buf_tcp(), with padding if pad is set */
+static ares_status_t ares_dns_write_buf_tcp_int(const ares_dns_record_t *dnsrec,
+                                                ares_bool_t              pad,
+                                                ares_buf_t              *buf)
 {
   ares_status_t status;
   size_t        orig_len;
@@ -1461,7 +1526,7 @@ ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
   }
 
   /* Write message */
-  status = ares_dns_write_buf(dnsrec, buf);
+  status = ares_dns_write_buf_int(dnsrec, pad, buf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
@@ -1474,6 +1539,18 @@ done:
     ares_buf_truncate(buf, orig_len);
   }
   return status;
+}
+
+ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
+                                     ares_buf_t              *buf)
+{
+  return ares_dns_write_buf_tcp_int(dnsrec, ARES_FALSE, buf);
+}
+
+ares_status_t ares_dns_write_buf_tcp_padded(const ares_dns_record_t *dnsrec,
+                                            ares_buf_t              *buf)
+{
+  return ares_dns_write_buf_tcp_int(dnsrec, ARES_TRUE, buf);
 }
 
 ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,

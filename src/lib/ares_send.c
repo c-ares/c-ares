@@ -358,16 +358,11 @@ ares_status_t ares_send_dnsrec(ares_channel_t          *channel,
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
 
   status = ares_send_nolock(channel, NULL, 0, dnsrec, callback, arg, qid);
 
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 
   return status;
 }
@@ -377,43 +372,48 @@ void ares_send(ares_channel_t *channel, const unsigned char *qbuf, int qlen,
 {
   ares_dns_record_t *dnsrec = NULL;
   ares_status_t      status;
-  ares_bool_t        refused;
   void              *carg = NULL;
 
   if (channel == NULL) {
     return;
   }
 
+  /* Hold the lock and a deferred-callback region across the whole call, as
+   * the other entry points do, including the argument and allocation
+   * failures that invoke the callback before any lookup starts: that is what
+   * lets ares_destroy() recognize a call from within the callback and ignore
+   * it.  See ares_channel_lock_notify(). */
+  ares_channel_lock_notify(channel);
+
   /* Verify that the query is at least long enough to hold the header. */
   if (qlen < HFIXEDSZ || qlen >= (1 << 16)) {
     callback(arg, ARES_EBADQUERY, 0, NULL, 0);
-    return;
+    goto done;
   }
 
-  ares_channel_lock(channel);
-  refused = ares_channel_refuses_silently(channel);
-  ares_channel_unlock(channel);
-  if (refused) {
-    return;
+  if (ares_channel_refuses_silently(channel)) {
+    goto done;
   }
 
   status = ares_dns_parse(qbuf, (size_t)qlen, 0, &dnsrec);
   if (status != ARES_SUCCESS) {
     callback(arg, (int)status, 0, NULL, 0);
-    return;
+    goto done;
   }
 
   carg = ares_dnsrec_convert_arg(callback, arg);
   if (carg == NULL) {
     /* LCOV_EXCL_START: OutOfMemory */
     status = ARES_ENOMEM;
-    ares_dns_record_destroy(dnsrec);
     callback(arg, (int)status, 0, NULL, 0);
-    return;
+    goto done;
     /* LCOV_EXCL_STOP */
   }
 
   ares_send_dnsrec(channel, dnsrec, ares_dnsrec_convert_cb, carg, NULL);
+
+done:
+  ares_channel_unlock_notify(channel);
 
   ares_dns_record_destroy(dnsrec);
 }

@@ -139,6 +139,11 @@ during a later call to \fIares_process(3)\fP, \fIares_destroy(3)\fP or
 When the associated callback is called, it is called with a channel lock so care
 must be taken to ensure any processing is minimal to prevent DNS channel stalls.
 
+The callback must not call \fBares_destroy(3)\fP on the channel it was
+invoked for; destroying a channel from within its own callbacks is not
+supported.  Such a call is ignored and the channel is left intact, so
+destroy the channel after the callback has returned.
+
 The callback may be triggered from a different thread than the one which
 called \fIares_getaddrinfo(3)\fP.
 
@@ -169,6 +174,10 @@ There was no data returned to extract a result from.
 The
 .I name
 was not found.
+.TP 19
+.B ARES_EBADRESP
+The server returned a response with an error code that has no more
+specific status mapping, or the response was malformed.
 .TP 19
 .B ARES_ENOMEM
 Memory was exhausted, or all 65,536 query IDs on the channel were in use.

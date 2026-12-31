@@ -21,6 +21,7 @@ fi
 
 PWD=`pwd`
 TESTDIR="${PWD}/test"
+CIDIR="${PWD}/ci"
 
 if [ "$BUILD_TYPE" = "autotools" -o "$BUILD_TYPE" = "coverage" ]; then
     if [ -f "${PWD}/atoolsbld/src/tools/.libs/adig" ] ; then
@@ -44,21 +45,8 @@ $TEST_WRAP "${TOOLSBIN}/adig" www.google.com
 $TEST_WRAP "${TOOLSBIN}/ahost" www.google.com
 cd "${TESTSBIN}"
 
-if [ "$TEST_WRAP" != "" ] ; then
-  $TEST_WRAP ./arestest $TEST_FILTER
-elif [ "$TEST_DEBUGGER" = "gdb" ] ; then
-  gdb --batch --batch-silent --return-child-result -ex "handle SIGPIPE nostop noprint pass" -ex "run" -ex "thread apply all bt" -ex "quit" --args ./arestest $TEST_FILTER
-elif [ "$TEST_DEBUGGER" = "lldb" ] ; then
-  # LLDB won't return the exit code of the child process, so we need to extract it from the test output and verify it.
-  lldb --batch -o "settings set target.process.extra-startup-command 'process handle SIGPIPE -n true -p true -s false'" -o "process launch --shell-expand-args 0" -k "thread backtrace all" -k "quit 1" -- ./arestest $TEST_FILTER 2>&1 | tee test_output.txt
-  exit_code=`grep "Process [0-9]* exited with status = [0-9]* (.*)" test_output.txt | sed 's/.* = \([0-9]*\).*/\1/'`
-  echo "Test Exit Code: ${exit_code}"
-  if [ "${exit_code}" != "0" ] ; then
-    exit 1
-  fi
-else
-  ./arestest $TEST_FILTER
-fi
+# Runs arestest as parallel gtest shards; TEST_SHARDS=1 for a single process.
+"${CIDIR}/arestest.sh" $TEST_FILTER
 
 ./aresfuzz ${TESTDIR}/fuzzinput/*
 ./aresfuzzname ${TESTDIR}/fuzznames/*

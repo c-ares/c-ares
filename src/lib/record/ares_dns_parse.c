@@ -1135,7 +1135,7 @@ static ares_status_t ares_dns_parse_header(ares_buf_t *buf, unsigned int flags,
   }
 
   /* OPCODE */
-  opcode = (u16 >> 11) & 0xf;
+  opcode = ares_dns_flags_get_opcode(u16);
 
   /* AA */
   if (u16 & 0x400) {

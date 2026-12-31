@@ -24,9 +24,12 @@ noinst_PROGRAMS = arestest aresfuzz aresfuzzname aresfuzzresponse aresfuzzbuild 
 EXTRA_DIST = fuzzcheck.sh CMakeLists.txt Makefile.m32 Makefile.msvc README.md $(srcdir)/fuzzinput/* $(srcdir)/fuzznames/* $(srcdir)/fuzzresponse/* $(srcdir)/fuzzbuild/* $(srcdir)/fuzzconfig/*
 arestest_SOURCES = $(TESTSOURCES) $(TESTHEADERS)
 
-# Not interested in coverage of test code, but linking the test binary needs the coverage option
+# Not interested in coverage of test code, but linking the test binary needs the coverage option.
+# The mock DoT server uses the crypto backend directly; its flags go ahead of
+# gmock's, which may name a prefix holding another OpenSSL version.
+arestest_CPPFLAGS = $(AM_CPPFLAGS) $(CARES_CRYPTO_CPPFLAGS)
 arestest_CXXFLAGS = $(AM_CXXFLAGS) $(GMOCK_CFLAGS)
-arestest_LDADD = $(GMOCK_LIBS) $(top_builddir)/src/lib/libcares.la $(PTHREAD_LIBS) $(CODE_COVERAGE_LIBS)
+arestest_LDADD = $(CARES_CRYPTO_LIBS) $(GMOCK_LIBS) $(top_builddir)/src/lib/libcares.la $(PTHREAD_LIBS) $(CODE_COVERAGE_LIBS)
 
 aresfuzz_SOURCES = $(FUZZSOURCES)
 aresfuzz_LDADD = $(top_builddir)/src/lib/libcares.la $(PTHREAD_LIBS) $(CODE_COVERAGE_LIBS)

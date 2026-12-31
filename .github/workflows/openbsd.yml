@@ -1,16 +1,9 @@
 # Copyright (C) The c-ares project and its contributors
 # SPDX-License-Identifier: MIT
 name: OpenBSD
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.ref }}-openbsd
-  cancel-in-progress: true
+  workflow_call:
 
 jobs:
   test:

@@ -5,6 +5,7 @@
 - [Query Cache](#query-cache)
 - [DNS 0x20 Query Name Case Randomization](#dns-0x20-query-name-case-randomization)
 - [DNS Cookies](#dns-cookies)
+- [DNS-over-TLS (DoT)](#dns-over-tls-dot)
 - [TCP FastOpen (0-RTT)](#tcp-fastopen-0-rtt)
 - [Event Thread](#event-thread)
 - [System Configuration Change Monitoring](#system-configuration-change-monitoring)
@@ -161,6 +162,159 @@ by default.
 
 This feature requires the c-ares channel to persist for the lifetime of the
 application.
+
+
+## DNS-over-TLS (DoT)
+
+DNS-over-TLS, defined in
+[RFC7858](https://datatracker.ietf.org/doc/html/rfc7858), carries DNS over a
+TLS-encrypted TCP connection on port 853, protecting queries and responses
+from eavesdropping and tampering on the wire.
+
+DoT is an optional build-time feature enabled with the `CARES_CRYPTO` CMake
+option (or `--enable-cares-crypto` for autotools); it is off by default.
+
+A server is configured for DoT with the `dns+tls://` scheme in the server
+configuration string, for example via `ares_set_servers_csv()`:
+
+```
+dns+tls://1.1.1.1?hostname=one.one.one.one&verify=strict
+```
+
+The `hostname` query parameter supplies the authentication name used for SNI
+and certificate name verification.  It must be a hostname of at least two
+labels (letters, digits and hyphens, RFC 1123; no wildcards or IP literals); an
+invalid name is rejected when the servers are configured.  The `verify`
+parameter selects the verification mode:
+
+- `strict` — verify the certificate chain and the authentication name given by
+  `hostname` (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310));
+  or, when `hostname` is omitted, verify the chain and require the server's IP
+  address in a certificate SAN `iPAddress` entry (per
+  [RFC9525 section 6.4](https://datatracker.ietf.org/doc/html/rfc9525#section-6.4)).
+  No SNI is sent then, so the server must present that certificate without one.
+  Fail the connection otherwise.
+- `opportunistic` — encrypt but perform no certificate verification.
+- `default` (the default) — `strict` when an authentication name is
+  configured, `opportunistic` otherwise.
+
+Secure connections are established over TLS 1.2 or later, and session
+resumption is used to avoid a full handshake on reconnect.  TLS 1.2 is only
+used with forward secrecy and authenticated encryption (ECDHE with AES-GCM or
+ChaCha20-Poly1305), following
+[RFC9325](https://datatracker.ietf.org/doc/html/rfc9325) section 4, which says
+not to use suites without forward secrecy.  Windows versions without TLS 1.3
+support in Schannel (see below) also accept ECDHE with AES-CBC.
+
+### No silent downgrade
+
+The servers of a channel are divided into three tiers:
+
+1. `dns+tls://` with verification (`strict`, or `default` with a `hostname`)
+2. `dns+tls://` without verification (`opportunistic`, or `default` without a
+   `hostname`)
+3. plaintext (`dns://`)
+
+Queries are only sent to the servers of the best tier in the list, whatever
+their order is.  Otherwise an attacker who blocks port 853 could make a query
+move on to a connection that they can intercept
+([RFC8310 section 5.1](https://datatracker.ietf.org/doc/html/rfc8310#section-5.1)).
+When none of these servers answers, a query fails with the status of the last
+attempt, such as `ARES_ECONNREFUSED` or `ARES_ETIMEOUT`.
+
+Applications that prefer an answer over privacy can set
+`ARES_FLAG_DNS_ALLOW_DOWNGRADE`.  Queries are then sent to a server of a lower
+tier while every server of the better ones is failing.  Failed servers are tried
+again as described in [Failed Server Isolation](#failed-server-isolation).
+
+### Padding
+
+The size of an encrypted message is still visible, and can leak information
+about the names being resolved.  Queries sent over DoT are therefore padded to a
+multiple of 128 octets with the EDNS padding option
+([RFC7830](https://datatracker.ietf.org/doc/html/rfc7830),
+[RFC8467](https://datatracker.ietf.org/doc/html/rfc8467)).  Servers that support
+the option then pad their responses too.
+
+This needs EDNS (`ARES_FLAG_EDNS`, on by default).  A query given to
+`ares_send()` that already has a padding option, or additional records besides
+OPT (such as a TSIG signature), is sent as it is.
+
+### Crypto backends
+
+The TLS implementation is provided by a pluggable crypto backend selected at
+configure time with `CARES_CRYPTO_BACKEND` (`auto`, `openssl`, or
+`schannel`).  The default, `auto`, selects the native Windows **Schannel**
+backend on Windows (so DoT works with no external dependency) and
+**OpenSSL** (>= 3.0) everywhere else.
+
+Certificates are verified against the system trust anchors: the system
+certificate store on Windows and macOS.  Elsewhere the OpenSSL backend first
+uses OpenSSL's own defaults (honoring the `SSL_CERT_FILE` and `SSL_CERT_DIR`
+environment variables, unless the channel has `ARES_FLAG_NOENV`), then the
+first well-known CA bundle file that holds certificates (e.g.
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`), and
+only if there is none, the files of a certificate directory (`/etc/ssl/certs`,
+or the Android system CA directories).  If the environment is honored and
+`SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only OpenSSL's own defaults are used
+and the well-known locations are not searched.  OpenSSL keeps its built-in
+default for the one that is not set, so set both to replace the system's CAs.
+
+Verification never performs network I/O, with either backend.  In particular
+the Windows Schannel backend does not fetch missing intermediate certificates
+(AIA) or roots (automatic root update): the server must send its full
+certificate chain, and the root must already be in the system store.
+
+On iOS, tvOS, watchOS, visionOS and Mac Catalyst, the OpenSSL backend has no
+access to the system trust anchors: those platforms don't let applications
+enumerate them.  Only certificates found through OpenSSL's defaults (for
+example a bundle the application ships and points `SSL_CERT_FILE` at) are
+trusted, and c-ares has no API yet for supplying CA certificates, so without
+such a bundle `strict` verification always fails and only `opportunistic`
+DoT works there.  A channel with `ARES_FLAG_NOENV` ignores `SSL_CERT_FILE`, so
+there `strict` verification always fails.
+
+TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
+query without an extra round trip, is available **only with the OpenSSL
+backend**; Schannel does not expose a client-side early-data primitive.  A
+Schannel connection performs an ordinary 1-RTT handshake instead.
+
+Schannel offers TLS 1.3 only on Windows 10 version 1809, Windows Server 2019
+and later.  On older Windows versions the Schannel backend falls back to TLS
+1.2, still with full certificate verification.
+
+0-RTT early data is subject to replay by an on-path attacker, so it is only
+safe for idempotent requests.  A standard DNS QUERY is idempotent (the same as
+the rationale for [TCP FastOpen](#tcp-fastopen-0-rtt) below), so replay cannot
+change resolver state; a replayed query at worst yields a duplicate answer.
+Only the QUERY opcode is sent as early data: a caller-built non-QUERY message
+(e.g. an RFC 2136 UPDATE via `ares_send()`), which is not necessarily
+idempotent, is held back and sent in the normal post-handshake flight, along
+with everything queued behind it.
+
+### Limitations
+
+- **`verify=opportunistic` cannot be combined with a `hostname`.**  The
+  combination is rejected at configuration time (`ARES_EBADSTR`): an
+  authentication name that is never checked provides no security, so the intent
+  must be explicit (RFC 8310 §6.5's soft-fail authentication attempt is not
+  implemented).  Use `verify=strict` (or `default` with a `hostname`) to
+  authenticate the server.
+- **OpenSSL backend uses a private library context.**  c-ares' TLS is isolated
+  from the host application's global OpenSSL configuration, so the host's
+  `openssl.cnf` and system providers (including **FIPS**) do not apply — DoT is
+  not FIPS-validated even in a FIPS deployment.  A future opt-in will allow
+  using the process-default context for such deployments.  If you drive c-ares
+  TLS on your own short-lived threads (instead of the built-in event thread),
+  reuse one thread for the channel's lifetime to avoid a small per-thread
+  OpenSSL leak.
+- **Concurrent DoT channel limit with OpenSSL older than 3.6.**  Each channel
+  using DNS over TLS takes three pthread keys (released when the channel is
+  destroyed).  On systems with a small per-process key limit such as musl
+  (128), about 40 such channels can exist at the same time, after which further
+  channels fail their TLS setup and their DoT queries end with `ARES_ENOMEM`.
+  OpenSSL 3.6 and later, and glibc (1024 keys, a far higher limit), are not
+  affected in practice.
 
 
 ## TCP FastOpen (0-RTT)

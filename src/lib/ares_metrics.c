@@ -185,31 +185,31 @@ void ares_metrics_record(const ares_query_t *query, ares_server_t *server,
 
   /* Place in each bucket */
   for (i = 0; i < ARES_METRIC_COUNT; i++) {
-    time_t ts = ares_metric_timestamp(i, &now, ARES_FALSE);
+    ares_server_metrics_t *metrics = ARES_UNSAFE_BUFFERS(&server->metrics[i]);
+    time_t                 ts      = ares_metric_timestamp(i, &now, ARES_FALSE);
 
     /* Copy metrics to prev and clear */
-    if (ts != server->metrics[i].ts) {
-      server->metrics[i].prev_ts          = server->metrics[i].ts;
-      server->metrics[i].prev_total_ms    = server->metrics[i].total_ms;
-      server->metrics[i].prev_total_count = server->metrics[i].total_count;
-      server->metrics[i].ts               = ts;
-      server->metrics[i].latency_min_ms   = 0;
-      server->metrics[i].latency_max_ms   = 0;
-      server->metrics[i].total_ms         = 0;
-      server->metrics[i].total_count      = 0;
+    if (ts != metrics->ts) {
+      metrics->prev_ts          = metrics->ts;
+      metrics->prev_total_ms    = metrics->total_ms;
+      metrics->prev_total_count = metrics->total_count;
+      metrics->ts               = ts;
+      metrics->latency_min_ms   = 0;
+      metrics->latency_max_ms   = 0;
+      metrics->total_ms         = 0;
+      metrics->total_count      = 0;
     }
 
-    if (server->metrics[i].latency_min_ms == 0 ||
-        server->metrics[i].latency_min_ms > query_ms) {
-      server->metrics[i].latency_min_ms = query_ms;
+    if (metrics->latency_min_ms == 0 || metrics->latency_min_ms > query_ms) {
+      metrics->latency_min_ms = query_ms;
     }
 
-    if (query_ms > server->metrics[i].latency_max_ms) {
-      server->metrics[i].latency_max_ms = query_ms;
+    if (query_ms > metrics->latency_max_ms) {
+      metrics->latency_max_ms = query_ms;
     }
 
-    server->metrics[i].total_count++;
-    server->metrics[i].total_ms += (ares_uint64_t)query_ms;
+    metrics->total_count++;
+    metrics->total_ms += (ares_uint64_t)query_ms;
   }
 }
 
@@ -222,25 +222,24 @@ size_t ares_metrics_server_timeout(const ares_server_t  *server,
   size_t                max_timeout_ms;
 
   for (i = 0; i < ARES_METRIC_COUNT; i++) {
+    const ares_server_metrics_t *metrics =
+      ARES_UNSAFE_BUFFERS(&server->metrics[i]);
     time_t ts = ares_metric_timestamp(i, now, ARES_FALSE);
 
     /* This ts has been invalidated, see if we should use the previous
      * time period */
-    if (ts != server->metrics[i].ts ||
-        server->metrics[i].total_count < MIN_COUNT_FOR_AVERAGE) {
+    if (ts != metrics->ts || metrics->total_count < MIN_COUNT_FOR_AVERAGE) {
       time_t prev_ts = ares_metric_timestamp(i, now, ARES_TRUE);
-      if (prev_ts != server->metrics[i].prev_ts ||
-          server->metrics[i].prev_total_count < MIN_COUNT_FOR_AVERAGE) {
+      if (prev_ts != metrics->prev_ts ||
+          metrics->prev_total_count < MIN_COUNT_FOR_AVERAGE) {
         /* Move onto next bucket */
         continue;
       }
       /* Calculate average time for previous bucket */
-      timeout_ms = (size_t)(server->metrics[i].prev_total_ms /
-                            server->metrics[i].prev_total_count);
+      timeout_ms = (size_t)(metrics->prev_total_ms / metrics->prev_total_count);
     } else {
       /* Calculate average time for current bucket*/
-      timeout_ms =
-        (size_t)(server->metrics[i].total_ms / server->metrics[i].total_count);
+      timeout_ms = (size_t)(metrics->total_ms / metrics->total_count);
     }
 
     /* Multiply average by constant to get timeout value */

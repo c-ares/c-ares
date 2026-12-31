@@ -108,6 +108,9 @@ static int ares_parse_txt_reply_int(const unsigned char *abuf, size_t alen,
   }
 
 done:
+  if (status == ARES_SUCCESS && txt_head == NULL) {
+    status = ARES_ENODATA;
+  }
   /* clean up on error */
   if (status != ARES_SUCCESS) {
     if (txt_head) {

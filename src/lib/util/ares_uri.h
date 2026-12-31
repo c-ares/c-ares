@@ -194,6 +194,13 @@ const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key);
  */
 char **ares_uri_get_query_keys(const ares_uri_t *uri, size_t *num);
 
+/*! Count the query keys, without allocating.
+ *
+ *  \param[in] uri Initialized URI object
+ *  \return number of query keys, 0 if none or uri is NULL
+ */
+size_t ares_uri_num_query_keys(const ares_uri_t *uri);
+
 /*! Set the fragment in the URI object.  Unsupported characters will be
  *  URI-encoded when written.
  *

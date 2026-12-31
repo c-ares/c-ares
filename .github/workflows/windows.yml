@@ -1,16 +1,9 @@
 # Copyright (C) The c-ares project and its contributors
 # SPDX-License-Identifier: MIT
 name: Windows (MSVC)
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.ref }}-windows-msvc
-  cancel-in-progress: true
+  workflow_call:
 
 env:
   # Live tests need real network/DNS and are excluded, matching the other CIs.
@@ -29,6 +22,10 @@ jobs:
           - { name: "MSVC x86 (CMake)", arch: x86, conftool: CMAKE, cmake_extra: '-DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0501" -DCMAKE_CXX_FLAGS="-D_WIN32_WINNT=0x0501"' }
           - { name: "MSVC x64 (NMake)", arch: x64, conftool: NMAKE, cmake_extra: "" }
           - { name: "MSVC x86 (NMake)", arch: x86, conftool: NMAKE, cmake_extra: "" }
+          # Crypto (DoT) builds; the socketpair harness is POSIX-only, the mock
+          # DoT tests run on both backends
+          - { name: "MSVC x64 (CMake+OpenSSL)", arch: x64, conftool: CMAKE, crypto: yes, cmake_extra: '-DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=openssl -DOPENSSL_ROOT_DIR="C:\Program Files\OpenSSL"' }
+          - { name: "MSVC x64 (CMake+Schannel)", arch: x64, conftool: CMAKE, cmake_extra: '-DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=schannel' }
     name: ${{ matrix.name }}
     steps:
       - name: Setup MSVC environment (${{ matrix.arch }})
@@ -38,6 +35,13 @@ jobs:
 
       - name: Checkout c-ares
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install OpenSSL (Win64)
+        if: ${{ matrix.crypto == 'yes' }}
+        shell: cmd
+        run: |
+          choco install openssl -y --no-progress --limit-output || exit /b 1
+          echo C:\Program Files\OpenSSL\bin>> %GITHUB_PATH%
 
       - name: Build GoogleTest
         shell: cmd

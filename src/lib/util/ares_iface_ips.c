@@ -471,7 +471,7 @@ static unsigned char count_addr_bits(const unsigned char *addr, size_t addr_len)
   unsigned char count = 0;
 
   for (i = 0; i < addr_len; i++) {
-    count += ares_count_bits_u8(addr[i]);
+    count += ares_count_bits_u8(ARES_UNSAFE_BUFFERS(addr[i]));
   }
   return count;
 }

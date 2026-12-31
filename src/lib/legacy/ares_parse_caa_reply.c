@@ -123,6 +123,9 @@ int ares_parse_caa_reply(const unsigned char *abuf, int alen_int,
   }
 
 done:
+  if (status == ARES_SUCCESS && caa_head == NULL) {
+    status = ARES_ENODATA;
+  }
   /* clean up on error */
   if (status != ARES_SUCCESS) {
     if (caa_head) {

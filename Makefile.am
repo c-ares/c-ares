@@ -37,7 +37,7 @@ EXTRA_DIST = AUTHORS $(man_MANS) RELEASE-NOTES.md	\
  c-ares-config.cmake.in libcares.pc.cmake libcares.pc.in buildconf \
  README.msvc $(MSVCFILES) INSTALL.md README.md LICENSE.md \
  CMakeLists.txt Makefile.dj Makefile.m32 Makefile.netware Makefile.msvc \
- Makefile.Watcom CONTRIBUTING.md SECURITY.md DEVELOPER-NOTES.md \
+ Makefile.Watcom CONTRIBUTING.md SECURITY.md DEVELOPER-NOTES.md FEATURES.md \
  cmake/EnableWarnings.cmake
 
 CLEANFILES = $(PDFPAGES) $(HTMLPAGES)

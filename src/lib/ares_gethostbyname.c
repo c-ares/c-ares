@@ -101,7 +101,6 @@ void ares_gethostbyname(ares_channel_t *channel, const char *name, int family,
 {
   struct ares_addrinfo_hints hints;
   struct host_query         *ghbn_arg;
-  ares_bool_t                refused;
 
   if (channel == NULL) {
     return;
@@ -111,11 +110,15 @@ void ares_gethostbyname(ares_channel_t *channel, const char *name, int family,
     return;
   }
 
-  ares_channel_lock(channel);
-  refused = ares_channel_refuses_silently(channel);
-  ares_channel_unlock(channel);
-  if (refused) {
-    return;
+  /* Hold the lock and a deferred-callback region across the whole call, as
+   * the other entry points do, including the argument and allocation
+   * failures that invoke the callback before any lookup starts: that is what
+   * lets ares_destroy() recognize a call from within the callback and ignore
+   * it.  See ares_channel_lock_notify(). */
+  ares_channel_lock_notify(channel);
+
+  if (ares_channel_refuses_silently(channel)) {
+    goto done;
   }
 
   memset(&hints, 0, sizeof(hints));
@@ -125,17 +128,20 @@ void ares_gethostbyname(ares_channel_t *channel, const char *name, int family,
   ghbn_arg = ares_malloc(sizeof(*ghbn_arg));
   if (!ghbn_arg) {
     callback(arg, ARES_ENOMEM, 0, NULL);
-    return;
+    goto done;
   }
 
   ghbn_arg->callback = callback;
   ghbn_arg->arg      = arg;
   ghbn_arg->channel  = channel;
 
-  /* NOTE: ares_getaddrinfo() locks the channel, we don't use the channel
-   *       outside so no need to lock */
+  /* ares_getaddrinfo() takes the (recursive) channel lock and opens a nested
+   * region of its own. */
   ares_getaddrinfo(channel, name, NULL, &hints, ares_gethostbyname_callback,
                    ghbn_arg);
+
+done:
+  ares_channel_unlock_notify(channel);
 }
 
 static void sort_addresses(const struct hostent  *host,

@@ -155,6 +155,72 @@ TEST_F(LibraryTest, OptionsChannelInit) {
   ares_destroy(channel2);
 }
 
+TEST_F(LibraryTest, OptionsNullAndStaleCounts) {
+  struct ares_options opts;
+  struct ares_options saved;
+  ares_channel_t     *channel = nullptr;
+  int                 optmask = ARES_OPT_SERVERS | ARES_OPT_DOMAINS |
+                    ARES_OPT_SORTLIST;
+
+  /* NULL arrays with stale counts must not be dereferenced on init, and
+   * the corresponding optmask bits must be cleared. */
+  memset(&opts, 0, sizeof(opts));
+  opts.nservers = 2;
+  opts.ndomains = 2;
+  opts.nsort    = 2;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  ASSERT_NE(nullptr, channel);
+  EXPECT_EQ(0U, channel->optmask & ARES_OPT_SERVERS);
+  EXPECT_EQ(0U, channel->optmask & ARES_OPT_DOMAINS);
+  EXPECT_EQ(0U, channel->optmask & ARES_OPT_SORTLIST);
+
+  /* Stale counts must be cleared when the pointers are reset, both for
+   * an invalid channel and for a successful save. */
+  memset(&saved, 0, sizeof(saved));
+  saved.nservers = 3;
+  saved.ndomains = 3;
+  saved.nsort    = 3;
+  optmask        = 123;
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(nullptr, &saved, &optmask));
+  EXPECT_EQ(0, optmask);
+  EXPECT_EQ(nullptr, saved.servers);
+  EXPECT_EQ(nullptr, saved.domains);
+  EXPECT_EQ(nullptr, saved.sortlist);
+  EXPECT_EQ(0, saved.nservers);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(0, saved.nsort);
+
+  saved.nservers = 3;
+  saved.ndomains = 3;
+  saved.nsort    = 3;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &optmask));
+  EXPECT_EQ(0, saved.nservers);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(0, saved.nsort);
+
+  /* Destroying clears the counts (and pointers), and NULL is accepted. */
+  saved.nservers = 3;
+  saved.ndomains = 3;
+  saved.nsort    = 3;
+  ares_destroy_options(&saved);
+  EXPECT_EQ(nullptr, saved.servers);
+  EXPECT_EQ(nullptr, saved.domains);
+  EXPECT_EQ(nullptr, saved.sortlist);
+  EXPECT_EQ(0, saved.nservers);
+  EXPECT_EQ(0, saved.ndomains);
+  EXPECT_EQ(0, saved.nsort);
+  ares_destroy_options(nullptr);
+
+  /* NULL output arguments are rejected, clearing optmask when possible. */
+  optmask = 123;
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(channel, nullptr, &optmask));
+  EXPECT_EQ(0, optmask);
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(channel, &saved, nullptr));
+  EXPECT_EQ(ARES_ENODATA, ares_save_options(nullptr, nullptr, nullptr));
+
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, DefaultQueryCacheNotSaved) {
   struct ares_options opts;
   struct ares_options saved_opts;
@@ -259,6 +325,66 @@ TEST_F(LibraryTest, ChannelAllocFail) {
       ares_destroy(channel);
     }
   }
+}
+
+// LibraryTest's allocator, keeping count of what has not been freed yet.
+static size_t live_allocs = 0;
+
+static void *CountingMalloc(size_t size)
+{
+  void *ptr = LibraryTest::amalloc(size);
+  if (ptr != nullptr) {
+    live_allocs++;
+  }
+  return ptr;
+}
+
+static void *CountingRealloc(void *ptr, size_t size)
+{
+  void *out = LibraryTest::arealloc(ptr, size);
+  if (ptr == nullptr && out != nullptr) {
+    live_allocs++;
+  }
+  return out;
+}
+
+static void CountingFree(void *ptr)
+{
+  if (ptr != nullptr) {
+    live_allocs--;
+  }
+  LibraryTest::afree(ptr);
+}
+
+// The default server is added when the system configuration names none, and
+// also when reading it failed.  The first failure here makes the channel lose
+// whatever servers the system has, so that this doesn't depend on them, and the
+// second one is in turn each of the allocations made to list the default one.
+TEST_F(LibraryTest, DefaultServerAllocFail)
+{
+  live_allocs = 0;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_library_init_mem(ARES_LIB_INIT_ALL, CountingMalloc,
+                                  CountingFree, CountingRealloc));
+
+  for (int first = 1; first <= 61; first++) {
+    for (int second = first + 1; second <= first + 3; second++) {
+      ares_channel_t *channel = nullptr;
+      SetAllocFail(first);
+      SetAllocFail(second);
+      int rc = ares_init(&channel);
+      ClearFails();
+      if (rc != ARES_SUCCESS) {
+        EXPECT_EQ(nullptr, channel);
+      }
+      ares_destroy(channel);
+      EXPECT_EQ((size_t)0, live_allocs)
+        << "failing allocations " << first << " and " << second;
+      live_allocs = 0;
+    }
+  }
+
+  ares_library_cleanup();
 }
 
 TEST_F(LibraryTest, OptionsChannelAllocFail) {
