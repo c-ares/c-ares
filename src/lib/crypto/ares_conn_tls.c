@@ -226,8 +226,10 @@ ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
    * this way are not reported written until the handshake confirms they were
    * accepted, so a rejected flight is replayed from out_buf. */
   state = ares_tlsimp_get_state(conn->tls);
-  /* Do not send queries to a designated resolver before verifying it
-   * (RFC 9462 section 4.2), even when resuming a session. */
+  /* Never send early data to a designated resolver, even when resuming a
+   * session: queries wait until the handshake has verified it (RFC 9462
+   * section 4.2 requires that verification; skipping early data is our
+   * conservative choice, the RFC doesn't mention it). */
   if (!(conn->flags & ARES_CONN_FLAG_DESIGNATED) &&
       (state == ARES_TLS_STATE_INIT || state == ARES_TLS_STATE_EARLYDATA)) {
     size_t budget = ares_tlsimp_get_earlydata_size(conn->tls);

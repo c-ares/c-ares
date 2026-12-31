@@ -285,8 +285,7 @@ ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
      * the server's real port just as easily. */
     if (err == ARES_CONN_ERR_SUCCESS &&
         !ares_sockaddr_addr_port_eq((struct sockaddr *)&sa_storage,
-                                    &conn->server->addr,
-                                    conn->server->udp_port)) {
+                                    &conn->server->addr, conn->port)) {
       err = ARES_CONN_ERR_WOULDBLOCK;
     }
 #endif
