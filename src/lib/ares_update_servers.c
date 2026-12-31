@@ -431,9 +431,10 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
      * address against certificate SAN iPAddress entries (RFC 9525 sections 6.4
      * and 7.4) */
   } else if (ares_uri_get_query_key(uri, "hostname") != NULL ||
-             ares_uri_get_query_key(uri, "verify") != NULL) {
-    /* Meaningless without TLS.  Ignoring them would send the queries in
-     * plaintext although a verified server was asked for. */
+             ares_uri_get_query_key(uri, "verify") != NULL ||
+             ares_uri_get_query_key(uri, "domain") != NULL) {
+    /* Ignoring these could send queries in plaintext or use a domain-specific
+     * server for unrelated queries. */
     status = ARES_EBADSTR;
     goto done;
   }

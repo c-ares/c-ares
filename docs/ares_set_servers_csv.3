@@ -105,9 +105,9 @@ must present that certificate without one. Fail the connection otherwise),
 \fIdefault\fP (strict when a hostname is configured, opportunistic otherwise).
 Defaults to \fIdefault\fP.
 
-\fIdomain\fP - Not yet implemented; currently parsed but ignored. When
-implemented, this will mark the server as a domain-specific server so that
-queries for the given domain are routed to it.
+\fIdomain\fP - Domain-specific routing is not yet implemented.  For
+\fIdns://\fP, this parameter is rejected with \fIARES_EBADSTR\fP, with or
+without a value.  For \fIdns+tls://\fP, a nonempty value is accepted but ignored.
 .RE
 
 .PP
@@ -135,9 +135,7 @@ dns+tls://1.1.1.1?hostname=one.one.one.one&verify=strict
 \fBNOTE\fP: DNS over TLS (\fIdns+tls://\fP) is implemented when c-ares is built
 with crypto support; without it a \fIdns+tls://\fP server is rejected with
 \fIARES_ENOTIMP\fP.  DNS over HTTPS (\fIdns+https://\fP) is not yet
-implemented and will result in an error if used.  The \fIdomain\fP parameter
-for domain-specific servers is likewise not yet implemented; it is currently
-parsed but silently ignored rather than erroring.
+implemented and will result in an error if used.
 
 Queries are only sent to the servers with the best protection in the list,
 whatever their order is: \fIdns+tls://\fP servers with verification
