@@ -137,7 +137,7 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
   ares_dns_rec_type_t type;
   ares_dns_class_t    cls;
   ares_bool_t         found   = ARES_FALSE;
-  unsigned int        minimum = 0;
+  unsigned int        minimum = 0xFFFFFFFF;
 
   *usable = ARES_FALSE;
   *ttl    = 0;
@@ -159,6 +159,9 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
           return ARES_EBADRESP;
         }
         owner = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
+        if (ares_dns_rr_get_ttl(rr) < minimum) {
+          minimum = ares_dns_rr_get_ttl(rr);
+        }
         break;
       }
     }
@@ -197,12 +200,12 @@ ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
         !ddr_address(rec, target, addr, hint)) {
       continue;
     }
-    if (!found || ares_dns_rr_get_ttl(rr) < minimum) {
+    if (ares_dns_rr_get_ttl(rr) < minimum) {
       minimum = ares_dns_rr_get_ttl(rr);
     }
     found = ARES_TRUE;
   }
   *usable = found;
-  *ttl    = minimum;
+  *ttl    = found ? minimum : 0;
   return ARES_SUCCESS;
 }

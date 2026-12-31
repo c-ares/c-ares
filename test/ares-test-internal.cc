@@ -10574,6 +10574,18 @@ TEST_F(DdrTest, CnameFirst)
   Check(true, 15);
 }
 
+TEST_F(DdrTest, CnameTTL)
+{
+  Service(90, "dns.example", "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME, "svc.example", 20);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "next.example"));
+  Check(true, 20);
+  Param(Service(10, "dns.example", "next.example"), ARES_SVCB_PARAM_PORT,
+        { 0, 53 });
+  Check(true, 20);
+}
+
 TEST_F(DdrTest, CnameLoop)
 {
   auto rr = Add(ARES_REC_TYPE_CNAME);
