@@ -57,6 +57,15 @@ extern "C" {
 #  include <vector>
 #endif
 
+/* On Windows, the OpenSSL backend reads its trust anchors from the system's
+ * certificate store */
+#if defined(CARES_CRYPTO_OPENSSL) && !defined(CARES_SYMBOL_HIDING) && \
+  defined(_WIN32)
+#  define CARES_TEST_WINDOWS_ROOTS 1
+#  include <openssl/x509v3.h>
+#  include <wincrypt.h>
+#endif
+
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -2001,6 +2010,160 @@ CONTAINED_TEST_F(LibraryTest, ContainerCAEnvFileUnusable, "myhostname",
 #  endif
 
 #endif /* CARES_TEST_TLS_HARNESS */
+
+#ifdef CARES_TEST_WINDOWS_ROOTS
+/* A Windows certificate store that holds the test CA.  It is in memory.  The
+ * system's own stores are not changed, and the results don't depend on them. */
+class WindowsRootsTest : public LibraryTest {
+public:
+  void SetUp() override
+  {
+    TlsTestPki     pki;
+    unsigned char *der = nullptr;
+    int            len;
+
+    ASSERT_TRUE(pki.Init());
+    len = i2d_X509(pki.ca_cert, &der);
+    ASSERT_GT(len, 0);
+    store_ = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+    ASSERT_NE(nullptr, store_);
+    EXPECT_TRUE(CertAddEncodedCertificateToStore(
+      store_, X509_ASN_ENCODING, der, (DWORD)len, CERT_STORE_ADD_ALWAYS,
+      &root_));
+    OPENSSL_free(der);
+    ASSERT_NE(nullptr, root_);
+  }
+
+  void TearDown() override
+  {
+    CertFreeCertificateContext(root_);
+    if (store_ != nullptr) {
+      CertCloseStore(store_, 0);
+    }
+  }
+
+  /* Set a property that Windows keeps next to the root */
+  void SetProperty(DWORD id, std::vector<unsigned char> data)
+  {
+    CRYPT_DATA_BLOB blob;
+
+    blob.cbData = (DWORD)data.size();
+    blob.pbData = data.data();
+    EXPECT_TRUE(CertSetCertificateContextProperty(root_, id, 0, &blob));
+  }
+
+  /* Set a property that holds a list of purposes */
+  void SetPurposes(DWORD id, const std::vector<int> &nids)
+  {
+    EXTENDED_KEY_USAGE *purposes = EXTENDED_KEY_USAGE_new();
+    unsigned char      *der      = nullptr;
+    int                 len;
+
+    for (int nid : nids) {
+      EXPECT_GT(sk_ASN1_OBJECT_push(purposes, OBJ_nid2obj(nid)), 0);
+    }
+    len = i2d_EXTENDED_KEY_USAGE(purposes, &der);
+    EXTENDED_KEY_USAGE_free(purposes);
+    ASSERT_GT(len, 0);
+    SetProperty(id, std::vector<unsigned char>(der, der + len));
+    OPENSSL_free(der);
+  }
+
+  /* Add a copy of the root, with the properties that it has now */
+  void AddCopy()
+  {
+    EXPECT_TRUE(CertAddCertificateContextToStore(
+      store_, root_, CERT_STORE_ADD_ALWAYS, nullptr));
+  }
+
+  /* Load the store into a new crypto context */
+  ares_status_t Load()
+  {
+    ares_crypto_ctx_t *ctx = nullptr;
+    ares_status_t      status;
+
+    EXPECT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
+    status = ares_tls_load_ca_store(ctx, store_);
+    ares_crypto_ctx_destroy(ctx);
+    return status;
+  }
+
+private:
+  HCERTSTORE     store_ = nullptr;
+  PCCERT_CONTEXT root_  = nullptr;
+};
+
+/* A root is only a trust anchor if Windows trusts it for TLS servers */
+TEST_F(WindowsRootsTest, Purposes)
+{
+  /* Not limited */
+  EXPECT_EQ(ARES_SUCCESS, Load());
+
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_server_auth });
+  EXPECT_EQ(ARES_SUCCESS, Load());
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_code_sign, NID_server_auth });
+  EXPECT_EQ(ARES_SUCCESS, Load());
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_anyExtendedKeyUsage });
+  EXPECT_EQ(ARES_SUCCESS, Load());
+
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_code_sign, NID_time_stamp });
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+  /* Every purpose removed */
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, {});
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+  /* Not a list */
+  SetProperty(CERT_ENHKEY_USAGE_PROP_ID, { 0x30, 0x7f });
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+}
+
+/* Windows has a second list, of purposes that a root is not trusted for */
+TEST_F(WindowsRootsTest, DisallowedPurposes)
+{
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_code_sign, NID_server_auth });
+  SetPurposes(CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, { NID_code_sign });
+  EXPECT_EQ(ARES_SUCCESS, Load());
+
+  SetPurposes(CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
+              { NID_code_sign, NID_server_auth });
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+  /* Not a list */
+  SetProperty(CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, { 0x30, 0x7f });
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+
+  /* Windows ignores this list if the root is good for every purpose */
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_anyExtendedKeyUsage });
+  EXPECT_EQ(ARES_SUCCESS, Load());
+}
+
+/* A root that Microsoft disabled stays in the store */
+TEST_F(WindowsRootsTest, Disabled)
+{
+  /* Any date will do */
+  SetProperty(CERT_DISALLOWED_FILETIME_PROP_ID,
+              std::vector<unsigned char>(sizeof(FILETIME), 1));
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+
+  /* The purpose doesn't matter then */
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_server_auth });
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+
+  /* An empty date is none */
+  SetProperty(CERT_DISALLOWED_FILETIME_PROP_ID, {});
+  EXPECT_EQ(ARES_SUCCESS, Load());
+}
+
+/* A root that is skipped doesn't keep the others from being loaded */
+TEST_F(WindowsRootsTest, TwoRoots)
+{
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_code_sign });
+  AddCopy();
+  EXPECT_EQ(ARES_ENOTFOUND, Load());
+
+  /* The copy is still limited */
+  SetPurposes(CERT_ENHKEY_USAGE_PROP_ID, { NID_server_auth });
+  EXPECT_EQ(ARES_SUCCESS, Load());
+}
+#endif /* CARES_TEST_WINDOWS_ROOTS */
 
 
 }  // namespace test

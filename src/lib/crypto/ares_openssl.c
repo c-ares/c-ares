@@ -49,6 +49,10 @@
 #  endif
 #  ifdef _WIN32
 #    include <wincrypt.h>
+/* Older SDKs don't define this. */
+#    ifndef CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID
+#      define CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID 122
+#    endif
 #  endif
 #  if !defined(_WIN32) && defined(HAVE_DIRENT_H)
 #    include <dirent.h>
@@ -311,13 +315,133 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
 
 #  elif defined(_WIN32)
 
+/*! Read a list of purposes that Windows keeps in a property of a certificate.
+ *  It is encoded like an extended key usage extension.
+ *  \param[in]  cert     Certificate
+ *  \param[in]  prop_id  Property that holds the list
+ *  \param[out] purposes The list, or NULL if there is none.  Free it with
+ *                       EXTENDED_KEY_USAGE_free().
+ *  \return ARES_FALSE if there is a list that can't be read */
+static ares_bool_t ares_ossl_read_purposes(PCCERT_CONTEXT cert, DWORD prop_id,
+                                           EXTENDED_KEY_USAGE **purposes)
+{
+  unsigned char       *buf;
+  const unsigned char *der;
+  DWORD                len = 0;
+
+  *purposes = NULL;
+  if (!CertGetCertificateContextProperty(cert, prop_id, NULL, &len) ||
+      len == 0) {
+    return ARES_TRUE;
+  }
+
+  buf = ares_malloc(len);
+  if (buf == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* d2i_EXTENDED_KEY_USAGE() advances the pointer it is given */
+  der = buf;
+  if (CertGetCertificateContextProperty(cert, prop_id, buf, &len)) {
+    *purposes = d2i_EXTENDED_KEY_USAGE(NULL, &der, (long)len);
+  }
+  ares_free(buf);
+  if (*purposes == NULL) {
+    ERR_clear_error();
+    return ARES_FALSE;
+  }
+  return ARES_TRUE;
+}
+
+/*! Whether a list of purposes, which may be NULL, has the given one in it */
+static ares_bool_t ares_ossl_has_purpose(const EXTENDED_KEY_USAGE *purposes,
+                                         int                       nid)
+{
+  int i;
+
+  for (i = 0; i < sk_ASN1_OBJECT_num(purposes); i++) {
+    if (OBJ_obj2nid(sk_ASN1_OBJECT_value(purposes, i)) == nid) {
+      return ARES_TRUE;
+    }
+  }
+  return ARES_FALSE;
+}
+
+/*! Whether Windows trusts a root for TLS servers.  It keeps the limits of a
+ *  root in properties next to the certificate, which OpenSSL can't see.  Limits
+ *  in the certificate's own extensions are left to OpenSSL.  Not checked: dates
+ *  after which Windows no longer trusts new certificates of a root, and the
+ *  Untrusted Certificates store. */
+static ares_bool_t ares_ossl_is_tls_server_root(PCCERT_CONTEXT cert)
+{
+  EXTENDED_KEY_USAGE *allowed    = NULL;
+  EXTENDED_KEY_USAGE *disallowed = NULL;
+  DWORD               len        = 0;
+  ares_bool_t         trusted    = ARES_FALSE;
+
+  /* Microsoft disables a root by giving it a date (the "Disable" mechanism in
+   * the Trusted Root Program's Deprecation Definitions).  Only signatures that
+   * were time stamped before it stay valid, so nothing in TLS does. */
+  if (CertGetCertificateContextProperty(cert, CERT_DISALLOWED_FILETIME_PROP_ID,
+                                        NULL, &len) &&
+      len != 0) {
+    return ARES_FALSE;
+  }
+
+  if (!ares_ossl_read_purposes(cert, CERT_ENHKEY_USAGE_PROP_ID, &allowed)) {
+    return ARES_FALSE;
+  }
+
+  if (allowed == NULL ||
+      ares_ossl_has_purpose(allowed, NID_anyExtendedKeyUsage)) {
+    /* Good for every purpose.  Windows then ignores the second list, as
+     * observed with CertGetCertificateChain(); it is not documented. */
+    trusted = ARES_TRUE;
+  } else if (ares_ossl_has_purpose(allowed, NID_server_auth) &&
+             ares_ossl_read_purposes(cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
+                                     &disallowed) &&
+             !ares_ossl_has_purpose(disallowed, NID_server_auth)) {
+    trusted = ARES_TRUE;
+  }
+
+  EXTENDED_KEY_USAGE_free(allowed);
+  EXTENDED_KEY_USAGE_free(disallowed);
+  return trusted;
+}
+
+/*! Load the trust anchors from a Windows certificate store, except for the
+ *  roots that Windows doesn't trust for TLS servers.
+ *  \return ARES_SUCCESS if anything was loaded, ARES_ENOTFOUND if not */
+static ares_status_t ares_ossl_load_ca_store(X509_STORE   *store,
+                                             OSSL_LIB_CTX *libctx,
+                                             HCERTSTORE    hStore)
+{
+  PCCERT_CONTEXT pContext = NULL;
+  size_t         count    = 0;
+
+  while ((pContext = CertEnumCertificatesInStore(hStore, pContext)) != NULL) {
+    if (ares_ossl_is_tls_server_root(pContext) &&
+        ares_ossl_store_add_der(store, libctx, pContext->pbCertEncoded,
+                                (long)pContext->cbCertEncoded)) {
+      count++;
+    }
+  }
+
+  /* The enumeration freed the last context when it returned NULL */
+  return count ? ARES_SUCCESS : ARES_ENOTFOUND;
+}
+
+ares_status_t ares_tlsimp_load_ca_store(ares_cryptoimp_ctx_t *ctx, void *hstore)
+{
+  return ares_ossl_load_ca_store(SSL_CTX_get_cert_store(ctx->sslctx),
+                                 ctx->libctx, hstore);
+}
+
 static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
                                             ares_bool_t ignore_env)
 {
-  HCERTSTORE     hStore;
-  PCCERT_CONTEXT pContext = NULL;
-  X509_STORE    *store;
-  size_t         count = 0;
+  HCERTSTORE    hStore;
+  ares_status_t status;
 
   (void)ignore_env; /* The system store does not depend on it */
 
@@ -326,23 +450,9 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
     return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
-  store = SSL_CTX_get_cert_store(ctx);
-
-  while ((pContext = CertEnumCertificatesInStore(hStore, pContext)) != NULL) {
-    if (ares_ossl_store_add_der(store, libctx, pContext->pbCertEncoded,
-                                (long)pContext->cbCertEncoded)) {
-      count++;
-    }
-  }
-
-  /* The enumeration freed the last context when it returned NULL */
+  status = ares_ossl_load_ca_store(SSL_CTX_get_cert_store(ctx), libctx, hStore);
   CertCloseStore(hStore, 0);
-
-  if (!count) {
-    return ARES_ENOTFOUND; /* LCOV_EXCL_LINE: UntestablePath */
-  }
-
-  return ARES_SUCCESS;
+  return status;
 }
 
 #  else
