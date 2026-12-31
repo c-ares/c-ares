@@ -38,6 +38,7 @@
 #    define SECURITY_WIN32
 #  endif
 
+#  include <stddef.h>
 #  include <windows.h>
 /* <winternl.h> provides UNICODE_STRING, which the modern schannel.h
  * CRYPTO_SETTINGS / TLS_PARAMETERS / SCH_CREDENTIALS structures reference;

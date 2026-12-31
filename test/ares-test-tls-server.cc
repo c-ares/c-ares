@@ -28,6 +28,7 @@
 
 #ifdef CARES_USE_CRYPTO
 
+#  include <cstddef>
 #  include <cstring>
 
 namespace ares {
