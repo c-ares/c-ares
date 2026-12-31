@@ -4811,6 +4811,9 @@ TEST_F(LibraryTest, PtonCallerAllocFailConfig)
     ares_status_t status  = ares_sconfig_append_fromstr(
       channel, &servers, "1.2.3.4:53,[2001:db8::1]:53,dns://5.6.7.8:5353",
       ARES_TRUE);
+    if (status == ARES_SUCCESS) {
+      EXPECT_EQ((size_t)3, ares_llist_len(servers));
+    }
     ares_llist_destroy(servers);
     return status;
   });
@@ -4820,6 +4823,9 @@ TEST_F(LibraryTest, PtonCallerAllocFailConfig)
     ares_llist_t *servers = nullptr;
     ares_status_t status  = ares_sconfig_append_fromstr(
       channel, &servers, "dns+tls://1.2.3.4?hostname=one.example", ARES_TRUE);
+    if (status == ARES_SUCCESS) {
+      EXPECT_EQ((size_t)1, ares_llist_len(servers));
+    }
     ares_llist_destroy(servers);
     return status;
   });
