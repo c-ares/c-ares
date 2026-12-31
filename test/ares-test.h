@@ -992,7 +992,7 @@ typedef std::vector<std::pair<std::string, std::string>> NameContentList;
 
 class ContainerFilesystem {
 public:
-  ContainerFilesystem(NameContentList files, const std::string &mountpt);
+  explicit ContainerFilesystem(NameContentList files);
   ~ContainerFilesystem();
 
   std::string root() const
@@ -1000,15 +1000,9 @@ public:
     return rootdir_;
   }
 
-  std::string mountpt() const
-  {
-    return mountpt_;
-  }
-
 private:
   void                   EnsureDirExists(const std::string &dir);
-  std::string            rootdir_;
-  std::string            mountpt_;
+  std::string                                 rootdir_;
   std::list<std::string> dirs_;
   std::vector<std::unique_ptr<TransientFile>> files_;
 };
@@ -1027,7 +1021,7 @@ int RunInContainer(ContainerFilesystem *fs, const std::string &hostname,
     };                                                                        \
     TEST_F(ICLASS_NAME(casename, testname), _)                                \
     {                                                                         \
-      ContainerFilesystem chroot(files, "..");                                \
+      ContainerFilesystem chroot(files);                                      \
       VoidToIntFn         fn(ICLASS_NAME(casename, testname)::InnerTestBody); \
       EXPECT_EQ(0, RunInContainer(&chroot, hostname, domainname, fn));        \
     }                                                                         \
@@ -1051,14 +1045,14 @@ int RunInContainer(ContainerFilesystem *fs, const std::string &hostname,
       GTEST_TEST_CLASS_NAME_(test_suite_name, test_name)()                   \
       {                                                                      \
       }                                                                      \
-      int  InnerTestBody();                                                  \
+      int InnerTestBody();                                                   \
       void TestBody()                                                        \
       {                                                                      \
-        ContainerFilesystem chroot(files, "..");                             \
+        ContainerFilesystem chroot(files);                                   \
         VoidToIntFn         fn = [this](void) -> int {                       \
-          ares_reinit(this->channel_);                               \
-          ares_sleep_time(100);                                      \
-          return this->InnerTestBody();                              \
+          ares_reinit(this->channel_);                                       \
+          ares_sleep_time(100);                                              \
+          return this->InnerTestBody();                                      \
         };                                                                   \
         EXPECT_EQ(0, RunInContainer(&chroot, hostname, domainname, fn));     \
       }                                                                      \
