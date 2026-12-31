@@ -72,6 +72,7 @@ struct ares_cryptoimp_ctx {
   CredHandle  cred;      /* Client credential handle */
   ares_bool_t have_cred; /* Whether cred was acquired */
   HCERTSTORE  ca_store;  /* Custom CA store (set_cadata), or NULL */
+  ares_bool_t ca_exclusive; /* Only ca_store is trusted, not the system roots */
 };
 
 struct ares_tls {
@@ -499,52 +500,53 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
   (void)ctx;
 }
 
+/* Replace the supplied CAs, taking ownership of store (NULL for none) */
+static void schan_set_ca_store(ares_cryptoimp_ctx_t *ctx, HCERTSTORE store,
+                               ares_bool_t exclusive)
+{
+  if (ctx->ca_store != NULL) {
+    CertCloseStore(ctx->ca_store, 0);
+  }
+  ctx->ca_store     = store;
+  ctx->ca_exclusive = exclusive;
+}
+
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len,
-                                     size_t *count)
+                                     ares_bool_t exclusive, size_t *count)
 {
   /* Custom CAs are provided as PEM; convert each certificate to DER and add
    * it to an in-memory store, which certificate verification trusts in
-   * addition to the system roots (see schan_verify_cert()). */
-  static const char begin_marker[] = "-----BEGIN CERTIFICATE-----";
-  static const char end_marker[]   = "-----END CERTIFICATE-----";
-  ares_buf_t       *buf;
+   * addition to, or instead of, the system roots (see schan_verify_cert()).
+   * It is a new store, so that a failure keeps the current one. */
+  ares_buf_t          *buf;
+  HCERTSTORE           store;
+  const unsigned char *block     = NULL;
+  size_t               block_len = 0;
 
   *count = 0;
 
-  if (ctx->ca_store == NULL) {
-    ctx->ca_store =
-      CertOpenStore(CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0, 0, NULL);
-    if (ctx->ca_store == NULL) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
+  if (pem == NULL) {
+    schan_set_ca_store(ctx, NULL, exclusive);
+    return ARES_SUCCESS;
+  }
+
+  store =
+    CertOpenStore(CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0, 0, NULL);
+  if (store == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   buf = ares_buf_create_const(pem, len);
   if (buf == NULL) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    CertCloseStore(store, 0); /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM;       /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Each block runs from a BEGIN marker through the next END marker; text
-   * outside the blocks (comments, other PEM types) is skipped */
-  while (ares_buf_consume_until_seq(buf, (const unsigned char *)begin_marker,
-                                    sizeof(begin_marker) - 1,
-                                    ARES_TRUE) != SIZE_MAX) {
-    const unsigned char *block;
-    size_t               block_len = 0;
-    DWORD                derlen    = 0;
-    unsigned char       *der;
+  while (ares_tls_pem_next_cert(buf, &block, &block_len)) {
+    DWORD          derlen = 0;
+    unsigned char *der;
 
-    ares_buf_tag(buf);
-    if (ares_buf_consume(buf, sizeof(begin_marker) - 1) != ARES_SUCCESS ||
-        ares_buf_consume_until_seq(buf, (const unsigned char *)end_marker,
-                                   sizeof(end_marker) - 1,
-                                   ARES_TRUE) == SIZE_MAX ||
-        ares_buf_consume(buf, sizeof(end_marker) - 1) != ARES_SUCCESS) {
-      break; /* Unterminated block: nothing more to decode */
-    }
-
-    block = ares_buf_tag_fetch(buf, &block_len);
     if ((size_t)((DWORD)block_len) != block_len) {
       break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
@@ -559,14 +561,15 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
     }
     der = ares_malloc(derlen);
     if (der == NULL) {
-      ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
-      return ARES_ENOMEM;    /* LCOV_EXCL_LINE: OutOfMemory */
+      ares_buf_destroy(buf);    /* LCOV_EXCL_LINE: OutOfMemory */
+      CertCloseStore(store, 0); /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_ENOMEM;       /* LCOV_EXCL_LINE: OutOfMemory */
     }
     if (CryptStringToBinaryA((LPCSTR)block, (DWORD)block_len,
                              CRYPT_STRING_BASE64HEADER, der, &derlen, NULL,
                              NULL)) {
       if (CertAddEncodedCertificateToStore(
-            ctx->ca_store, X509_ASN_ENCODING, der, derlen,
+            store, X509_ASN_ENCODING, der, derlen,
             CERT_STORE_ADD_REPLACE_EXISTING, NULL)) {
         (*count)++;
       }
@@ -575,6 +578,12 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   }
   ares_buf_destroy(buf);
 
+  if (*count == 0) {
+    CertCloseStore(store, 0);
+    return ARES_SUCCESS;
+  }
+
+  schan_set_ca_store(ctx, store, exclusive);
   return ARES_SUCCESS;
 }
 
@@ -729,12 +738,12 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
 
   /* System roots first, through the default chain engine (roots already in
    * the store only: see schan_verify_chain()) */
-  if (schan_verify_chain(cert, NULL, wname)) {
+  if (!tls->ctx->ca_exclusive && schan_verify_chain(cert, NULL, wname)) {
     rv = ARES_CONN_ERR_SUCCESS;
     goto done;
   }
 
-  /* Supplied CAs are trusted in addition to the system roots.  One engine
+  /* Supplied CAs may be trusted in addition to the system roots.  One engine
    * can't do both (hExclusiveRoot is the only trust; rghAdditionalStore never
    * supplies trust), so try a second engine whose exclusive roots they are. */
   if (tls->ctx->ca_store != NULL) {

@@ -657,8 +657,8 @@ static int ares_idnamap_cmp(const void *key, const void *member)
  *  no entry, meaning it is valid and used as-is. */
 static const ares_idnamap_data_t *ares_idnamap_lookup(unsigned int cp)
 {
-  return bsearch(&cp, ares_idnamap_data, ares_idnamap_data_len,
-                 sizeof(*ares_idnamap_data), ares_idnamap_cmp);
+  return ares_bsearch(&cp, ares_idnamap_data, ares_idnamap_data_len,
+                      sizeof(*ares_idnamap_data), ares_idnamap_cmp);
 }
 
 /*! Apply the UTS #46 mapping step to an entire domain.  This must occur
