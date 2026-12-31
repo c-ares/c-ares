@@ -122,7 +122,11 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
       flags |= ARES_EVENT_FLAG_READ;
     }
 
-    if (pollfd[i].revents & POLLOUT) {
+    /* Some systems (macOS) report a failed or reset connection as POLLHUP
+     * alone, without POLLOUT, also when only POLLOUT was asked for */
+    if (pollfd[i].revents & POLLOUT ||
+        (pollfd[i].revents & (POLLERR | POLLHUP) &&
+         pollfd[i].events & POLLOUT)) {
       flags |= ARES_EVENT_FLAG_WRITE;
     }
 
