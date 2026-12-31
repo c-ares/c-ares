@@ -66,7 +66,7 @@ ninja -C build
   per iteration (`x = ARES_UNSAFE_BUFFERS(&arr[i]);`) rather than every
   field access.  `ARES_UNSAFE_BUFFERS_BEGIN`/`_END` regions, with a
   comment saying why, are only for the raw buffer primitives (ares_buf,
-  ares_str, `dsa/`, ares_rand, legacy inet_*) and statement-like system
+  ares_str, `dsa/`, ares_rand, legacy inet_ntop) and statement-like system
   macros (`FD_ZERO()`, `FD_SET()`).
   Regions do not nest, and an `ARES_UNSAFE_BUFFERS()` inside one is a
   clang error.  The check is CMake-only (`configure.ac` has no

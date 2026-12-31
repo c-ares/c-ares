@@ -83,8 +83,7 @@ static ares_bool_t ares_pton_consume_hex_prefix(ares_buf_t *buf)
 
   /* Most input does not start with '0', one peek settles it */
   if (ares_buf_peek_byte(buf, &c) != ARES_SUCCESS || c != '0' ||
-      (!ares_buf_begins_with(buf, (const unsigned char *)"0x", 2) &&
-       !ares_buf_begins_with(buf, (const unsigned char *)"0X", 2))) {
+      !ares_buf_begins_with_ci(buf, (const unsigned char *)"0x", 2)) {
     return ARES_FALSE;
   }
 

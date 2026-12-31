@@ -4510,6 +4510,15 @@ TEST_F(LibraryTest, InetPtoNTable)
   }
 }
 
+// SOCKERRNO after a failed parse, for the values ares_socket.h doesn't map
+#ifdef USE_WINSOCK
+static const int kPtonNoMem   = (int)WSA_NOT_ENOUGH_MEMORY;
+static const int kPtonInvalid = (int)WSA_INVALID_PARAMETER;
+#else
+static const int kPtonNoMem   = ENOMEM;
+static const int kPtonInvalid = ENOENT;
+#endif
+
 TEST_F(LibraryTest, InetPtoNAllocFail)
 {
   static const struct {
@@ -4528,11 +4537,9 @@ TEST_F(LibraryTest, InetPtoNAllocFail)
 
     // Out of memory is not "not an address"
     SetAllocFail(1);
-    errno = 0;
+    SET_SOCKERRNO(0);
     EXPECT_EQ(-1, ares_inet_pton(c.af, c.src, dst)) << c.src;
-#ifndef _WIN32
-    EXPECT_EQ(ENOMEM, errno) << c.src;
-#endif
+    EXPECT_EQ(kPtonNoMem, SOCKERRNO) << c.src;
     // There is no second allocation
     SetAllocFail(2);
     EXPECT_EQ(ret, ares_inet_pton(c.af, c.src, dst)) << c.src;
@@ -4548,24 +4555,29 @@ TEST_F(LibraryTest, DnsPtonAllocFail)
   memset(&addr, 0, sizeof(addr));
   addr.family = AF_UNSPEC;
   SetAllocFail(1);
-  errno = 0;
+  SET_SOCKERRNO(0);
   EXPECT_EQ(nullptr, ares_dns_pton("::1", &addr, &len));
-#ifndef _WIN32
-  EXPECT_EQ(ENOMEM, errno);
-#endif
+  EXPECT_EQ(kPtonNoMem, SOCKERRNO);
   EXPECT_EQ((size_t)0, len);
   // It isn't tried as IPv4 first, so there is no second allocation
   SetAllocFail(2);
   EXPECT_NE(nullptr, ares_dns_pton("::1", &addr, &len));
   EXPECT_EQ((size_t)16, len);
   ClearFails();
-#ifndef _WIN32
-  // An address of the other family isn't taken for out of memory
+
+  // No other error leaves an earlier out of memory in place
+  auto error = [](const char *ipaddr, struct ares_addr *a, size_t *out_len) {
+    SET_SOCKERRNO(kPtonNoMem);
+    EXPECT_EQ(nullptr, ares_dns_pton(ipaddr, a, out_len));
+    return SOCKERRNO;
+  };
+  EXPECT_EQ(EINVAL, error("::1", &addr, nullptr));
+  EXPECT_EQ(EINVAL, error("::1", nullptr, &len));
+  EXPECT_EQ(EINVAL, error(nullptr, &addr, &len));
   addr.family = AF_INET;
-  errno       = ENOMEM;
-  EXPECT_EQ(nullptr, ares_dns_pton("::1", &addr, &len));
-  EXPECT_EQ(ENOENT, errno);
-#endif
+  EXPECT_EQ(kPtonInvalid, error("::1", &addr, &len));
+  addr.family = -1;
+  EXPECT_EQ(EAFNOSUPPORT, error("::1", &addr, &len));
 }
 
 #ifndef CARES_SYMBOL_HIDING
@@ -4795,49 +4807,39 @@ TEST_F(LibraryTest, InetNetPtoNErrno)
   // A prefix length with no address in front of it
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "/64", dst, sizeof(dst)));
 
-#  ifndef _WIN32
-  errno = 0;
+  SET_SOCKERRNO(0);
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4.5", dst, 4));
-  EXPECT_EQ(EMSGSIZE, errno);
-  errno = 0;
+  EXPECT_EQ(EMSGSIZE, SOCKERRNO);
+  SET_SOCKERRNO(0);
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.x", dst, 4));
-  EXPECT_EQ(ENOENT, errno);
-  errno = 0;
+  EXPECT_EQ(kPtonInvalid, SOCKERRNO);
+  SET_SOCKERRNO(0);
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::1/64", dst, 7));
-  EXPECT_EQ(EMSGSIZE, errno);
-  errno = 0;
+  EXPECT_EQ(EMSGSIZE, SOCKERRNO);
+  SET_SOCKERRNO(0);
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "2001:db8::1/129", dst, 16));
-  EXPECT_EQ(ENOENT, errno);
-#  endif
+  EXPECT_EQ(kPtonInvalid, SOCKERRNO);
 
   // A valid address, but too long for a network
   std::string toolong = "::1.2.3." + std::string(64, '0') + "4";
   EXPECT_EQ(1, ares_inet_pton(AF_INET6, toolong.c_str(), dst));
-  errno = 0;
+  SET_SOCKERRNO(0);
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, toolong.c_str(), dst, 16));
-#  ifndef _WIN32
-  EXPECT_EQ(EMSGSIZE, errno);
-#  endif
+  EXPECT_EQ(EMSGSIZE, SOCKERRNO);
 
-  for (const char *src : { "2001:db8::/32", "::ffff:1.2.3.4/32" }) {
+  for (const char *src : { "10/8", "2001:db8::/32", "::ffff:1.2.3.4/32" }) {
+    int af   = (ares_strchr(src, ':') != nullptr) ? AF_INET6 : AF_INET;
+    int bits = ares_inet_net_pton(af, src, dst, sizeof(dst));
+
     SetAllocFail(1);
-    errno = 0;
-    EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, src, dst, 16)) << src;
-#  ifndef _WIN32
-    EXPECT_EQ(ENOMEM, errno) << src;
-#  endif
+    SET_SOCKERRNO(0);
+    EXPECT_EQ(-1, ares_inet_net_pton(af, src, dst, sizeof(dst))) << src;
+    EXPECT_EQ(kPtonNoMem, SOCKERRNO) << src;
     // There is no second allocation
     SetAllocFail(2);
-    EXPECT_EQ(32, ares_inet_net_pton(AF_INET6, src, dst, 16)) << src;
+    EXPECT_EQ(bits, ares_inet_net_pton(af, src, dst, sizeof(dst))) << src;
     ClearFails();
   }
-  SetAllocFail(1);
-  errno = 0;
-  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "10/8", dst, 4));
-#  ifndef _WIN32
-  EXPECT_EQ(ENOMEM, errno);
-#  endif
-  ClearFails();
 }
 
 // Fails each allocation op makes in turn, the ones in the address parsers
@@ -4873,7 +4875,7 @@ TEST_F(LibraryTest, PtonCallerAllocFailLookup)
 
   memset(&opts, 0, sizeof(opts));
   opts.hosts_path = const_cast<char *>(onefile.filename());
-  EXPECT_EQ(ARES_SUCCESS,
+  ASSERT_EQ(ARES_SUCCESS,
             ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
   memset(&hints, 0, sizeof(hints));
   hints.ai_family = AF_UNSPEC;
@@ -4901,9 +4903,9 @@ TEST_F(LibraryTest, PtonCallerAllocFailLookup)
 
   // With two addresses a failure could lose just one of them
   opts.hosts_path = const_cast<char *>(twofile.filename());
-  EXPECT_EQ(ARES_SUCCESS,
+  ASSERT_EQ(ARES_SUCCESS,
             ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE));
-  EXPECT_EQ(ARES_SUCCESS,
+  ASSERT_EQ(ARES_SUCCESS,
             ares_hosts_search_host(channel, ARES_FALSE, "example.com", &entry));
   PtonCallerAllocFail("hosts entry", [&]() {
     struct ares_addrinfo *ai =
@@ -4933,7 +4935,7 @@ TEST_F(LibraryTest, PtonCallerAllocFailConfig)
   });
 
   // As from resolv.conf, where an invalid server is ignored
-  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
   PtonCallerAllocFail("servers", [&]() {
     ares_llist_t *servers = nullptr;
     ares_status_t status  = ares_sconfig_append_fromstr(
@@ -4985,7 +4987,7 @@ TEST_F(LibraryTest, HostsAddrInfoOneFamily)
   memset(&opts, 0, sizeof(opts));
   opts.hosts_path = const_cast<char *>(hostsfile.filename());
   opts.lookups    = const_cast<char *>("f");
-  EXPECT_EQ(
+  ASSERT_EQ(
     ARES_SUCCESS,
     ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
   memset(&hints, 0, sizeof(hints));
@@ -5017,7 +5019,7 @@ TEST_F(LibraryTest, HostnameLookupNoIPv6Parse)
   memset(&opts, 0, sizeof(opts));
   opts.hosts_path = const_cast<char *>("/does/not/exist");
   opts.lookups    = const_cast<char *>("f");
-  EXPECT_EQ(
+  ASSERT_EQ(
     ARES_SUCCESS,
     ares_init_options(&channel, &opts, ARES_OPT_HOSTS_FILE | ARES_OPT_LOOKUPS));
   memset(&hints, 0, sizeof(hints));

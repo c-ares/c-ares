@@ -13,8 +13,8 @@ int ares_inet_pton(int \fIaf\fP, const char *\fIsrc\fP, void *\fIdst\fP);
 .fi
 .SH DESCRIPTION
 This is a portable version of the commonly available \fIinet_pton\fP.  It
-behaves the same for AF_INET6, and for AF_INET it additionally accepts the
-legacy forms described below.
+accepts the same input for AF_INET6, and for AF_INET additionally the legacy
+forms described below.
 
 The ares_inet_pton() function converts the address in its standard text
 presentation form into its numeric binary form. The \fBaf\fP argument shall

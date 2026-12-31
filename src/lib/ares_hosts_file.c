@@ -155,16 +155,15 @@ ares_status_t ares_addr_pton(const char *ipaddr, struct ares_addr *addr)
   /* An IPv6 address always has a ':' and an IPv4 address never does.  Parsing
    * allocates, so do it only once. */
   if (family == AF_UNSPEC) {
-    family = ares_memmem((const unsigned char *)ipaddr, ares_strlen(ipaddr),
-                         (const unsigned char *)":", 1) != NULL
-               ? AF_INET6
-               : AF_INET;
+    family = (ares_strchr(ipaddr, ':') != NULL) ? AF_INET6 : AF_INET;
   }
 
   if (family == AF_INET) {
     rc = ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4);
   } else if (family == AF_INET6) {
     rc = ares_inet_pton(AF_INET6, ipaddr, &addr->addr.addr6);
+  } else {
+    SET_SOCKERRNO(EAFNOSUPPORT);
   }
 
   if (rc > 0) {
@@ -180,13 +179,15 @@ const void *ares_dns_pton(const char *ipaddr, struct ares_addr *addr,
                           size_t *out_len)
 {
   if (out_len == NULL) {
-    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+    SET_SOCKERRNO(EINVAL);
+    return NULL;
   }
 
   *out_len = 0;
 
   if (ipaddr == NULL || addr == NULL) {
-    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+    SET_SOCKERRNO(EINVAL);
+    return NULL;
   }
 
   if (ares_addr_pton(ipaddr, addr) != ARES_SUCCESS) {

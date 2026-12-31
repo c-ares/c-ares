@@ -917,23 +917,10 @@ static ares_status_t ares_uri_write_authority(const ares_uri_t *uri,
     }
   }
 
-  /* We need to write ipv6 addresses with [ ] */
-  if (ares_strchr(uri->host, '%') != NULL) {
-    /* If we have a % in the name, it must be ipv6 link local scope, so we
-     * don't need to check anything else */
+  /* We need to write ipv6 addresses with [ ].  ares_uri_set_host() accepts a
+   * ':' only as part of one. */
+  if (ares_strchr(uri->host, ':') != NULL) {
     is_ipv6 = ARES_TRUE;
-  } else {
-    /* Parse the host to see if it is an ipv6 address */
-    struct ares_addr addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.family = AF_INET6;
-    status      = ares_addr_pton(uri->host, &addr);
-    if (status == ARES_ENOMEM) {
-      return status;
-    }
-    if (status == ARES_SUCCESS) {
-      is_ipv6 = ARES_TRUE;
-    }
   }
 
   if (is_ipv6) {
