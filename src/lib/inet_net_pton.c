@@ -153,18 +153,19 @@ static ares_status_t ares_pton_ipv4_buf(ares_buf_t *buf, unsigned char *dst,
 
   if (ares_pton_consume_hex_prefix(buf)) {
     /* Hexadecimal: eat nybble string. */
+    unsigned int xval;
     unsigned int nybble      = 0;
     ares_bool_t  have_nybble = ARES_FALSE;
 
-    while (ares_buf_peek_byte(buf, &c) == ARES_SUCCESS && ares_isxdigit(c)) {
+    while (ares_buf_peek_byte(buf, &c) == ARES_SUCCESS &&
+           ares_xdigit_val(c, &xval)) {
       ares_buf_consume(buf, 1);
       if (!have_nybble) {
-        nybble      = ares_xdigit_val(c);
+        nybble      = xval;
         have_nybble = ARES_TRUE;
         continue;
       }
-      if (!ares_pton_put(dst, size, &cnt, (nybble << 4) | ares_xdigit_val(c),
-                         1)) {
+      if (!ares_pton_put(dst, size, &cnt, (nybble << 4) | xval, 1)) {
         return ARES_EBADRESP;
       }
       have_nybble = ARES_FALSE;

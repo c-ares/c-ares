@@ -83,6 +83,39 @@ CARES_EXTERN void ares_str_trim(char *str);
 CARES_EXTERN void ares_str_lower(char *str);
 
 CARES_EXTERN unsigned char ares_tolower(unsigned char c);
+
+/*! Find the first occurrence of a character in a NULL-terminated string.
+ *  This takes the place of strchr(): newer C libraries make strchr() a macro
+ *  that needs C11 _Generic.  Use ares_strchr_mut() when the result is written
+ *  through.
+ *
+ *  \param[in] str  NULL-terminated string to search, may be NULL
+ *  \param[in] c    character to find.  The NULL terminator is never found.
+ *  \return pointer to the first occurrence of c in str, or NULL if not found,
+ *          if str is NULL or if c is '\0'
+ */
+CARES_EXTERN const char *ares_strchr(const char *str, char c);
+
+/*! Same as ares_strchr(), but for a modifiable string, so the caller can
+ *  write through the result, such as to terminate the string there.
+ *
+ *  \param[in] str  NULL-terminated string to search, may be NULL
+ *  \param[in] c    character to find.  The NULL terminator is never found.
+ *  \return pointer to the first occurrence of c in str, or NULL if not found,
+ *          if str is NULL or if c is '\0'
+ */
+CARES_EXTERN char *ares_strchr_mut(char *str, char c);
+
+/*! Get the value of a hexadecimal digit.  This does not depend on the locale
+ *  and accepts both upper and lower case.
+ *
+ *  \param[in]  c    character to convert
+ *  \param[out] val  value of the digit, 0 to 15.  Not touched if c is not a
+ *                   hexadecimal digit.
+ *  \return ARES_TRUE if c is a hexadecimal digit, ARES_FALSE otherwise (or
+ *          if val is NULL)
+ */
+CARES_EXTERN ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val);
 CARES_EXTERN unsigned char *ares_memmem(const unsigned char *big,
                                         size_t               big_len,
                                         const unsigned char *little,
@@ -115,14 +148,6 @@ CARES_EXTERN ares_bool_t ares_str_isprint(const char *str, size_t len);
   (ares_isdigit(x) ||                                          \
    (((unsigned char)x) >= 'a' && ((unsigned char)x) <= 'f') || \
    (((unsigned char)x) >= 'A' && ((unsigned char)x) <= 'F'))
-
-/*! Value of an ASCII hexadecimal digit.
- *
- *  \param[in] x  Character for which ares_isxdigit() is true.
- *  \return value of the digit, 0 to 15
- */
-#define ares_xdigit_val(x) \
-  ((unsigned int)(ares_isdigit(x) ? ((x) - '0') : (((x) | 0x20) - 'a' + 10)))
 
 #define ares_isupper(x) (((unsigned char)x) >= 'A' && ((unsigned char)x) <= 'Z')
 

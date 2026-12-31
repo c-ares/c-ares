@@ -965,9 +965,11 @@ TEST_F(MockDoTStayOpenTest, KeyUpdateBlockedWaitsForWriteOnly)
   ASSERT_TRUE(ARES_GETSOCK_READABLE(bits, 0));
   EXPECT_FALSE(ARES_GETSOCK_WRITABLE(bits, 0));
 
-  /* The second one stays in the socket, unread */
+  /* OpenSSL only sends the reply to a KeyUpdate once it processes another
+   * handshake record, so send two, in one write: if the client's read only
+   * found the first one, it would rightly go on waiting to read */
   dot_send_full = true;
-  if (!server_.RequestKeyUpdate() || !server_.RequestKeyUpdate()) {
+  if (!server_.RequestKeyUpdate(2)) {
     dot_send_full = false;
     GTEST_SKIP() << "no KeyUpdate for this crypto build";
   }

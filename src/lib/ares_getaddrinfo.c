@@ -442,8 +442,7 @@ ares_status_t ares_is_localhost(const char *name, ares_bool_t *is_localhost)
    * is sent as "localhost" while "x\.localhost" is the single label
    * "x.localhost".  So a name with an escape is judged only by its decoded
    * form. */
-  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
-                  (const unsigned char *)"\\", 1) != NULL) {
+  if (ares_strchr(name, '\\') != NULL) {
     return ares_dns_name_in_tld(name, "localhost", ARES_TRUE, is_localhost);
   }
 

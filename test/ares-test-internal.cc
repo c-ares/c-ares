@@ -302,6 +302,77 @@ TEST_F(LibraryTest, StrCharacterChecks)
   EXPECT_FALSE(ares_str_isprint(NULL, 1));
 }
 
+TEST_F(LibraryTest, StrXdigitVal)
+{
+  unsigned int val;
+  unsigned int c;
+
+  for (c = 0; c < 256; c++) {
+    unsigned int expected;
+    bool         is_xdigit = true;
+
+    if (c >= '0' && c <= '9') {
+      expected = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      expected = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      expected = c - 'A' + 10;
+    } else {
+      expected  = 0xFFFF;
+      is_xdigit = false;
+    }
+
+    val = 0xFFFF;
+    EXPECT_EQ(is_xdigit ? ARES_TRUE : ARES_FALSE,
+              ares_xdigit_val((unsigned char)c, &val))
+      << "character " << c;
+    /* val is left alone for a non hex digit */
+    EXPECT_EQ(expected, val) << "character " << c;
+  }
+
+  EXPECT_FALSE(ares_xdigit_val('a', NULL));
+}
+
+TEST_F(LibraryTest, StrChr)
+{
+  const char str[]    = "a.b.c";
+  char       mstr[]   = "a.b.c";
+  const char empty[]  = "";
+  char       mempty[] = "";
+
+  /* Found, and the first of several */
+  EXPECT_EQ(&str[0], ares_strchr(str, 'a'));
+  EXPECT_EQ(&str[1], ares_strchr(str, '.'));
+  EXPECT_EQ(&str[4], ares_strchr(str, 'c'));
+  EXPECT_EQ(&mstr[0], ares_strchr_mut(mstr, 'a'));
+  EXPECT_EQ(&mstr[1], ares_strchr_mut(mstr, '.'));
+  EXPECT_EQ(&mstr[4], ares_strchr_mut(mstr, 'c'));
+
+  /* The result can be written through */
+  *ares_strchr_mut(mstr, '.') = '\0';
+  EXPECT_STREQ("a", mstr);
+  EXPECT_EQ(nullptr, ares_strchr_mut(mstr, 'b'));
+
+  /* Not found, including in an empty string */
+  EXPECT_EQ(nullptr, ares_strchr(str, 'x'));
+  EXPECT_EQ(nullptr, ares_strchr(empty, 'x'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mempty, 'x'));
+
+  /* NULL string */
+  EXPECT_EQ(nullptr, ares_strchr(NULL, 'a'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(NULL, 'a'));
+
+  /* The terminator is never found */
+  EXPECT_EQ(nullptr, ares_strchr(str, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr(empty, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mstr, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mempty, '\0'));
+
+  /* High bit characters are found as themselves */
+  const char hb[] = "x\xe6y";
+  EXPECT_EQ(&hb[1], ares_strchr(hb, (char)0xe6));
+}
+
 TEST_F(LibraryTest, MemEqCaseInsensitive)
 {
   const unsigned char upper[] = { 'A', 'Z', 0x00, 0xDD, 'X' };
@@ -612,6 +683,36 @@ TEST_F(LibraryTest, InetNetPtoN) {
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x0xyz", &a4, 0));
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x1122334", &a4, sizeof(a4) - 1));
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "253", &a4, sizeof(a4) - 1));
+}
+
+// Hex digits of either case parse to the same value, and bytes with the high
+// bit set are never taken as digits.
+TEST_F(LibraryTest, InetNetPtoNDigitValues)
+{
+  unsigned char  a6[16];
+  struct in_addr a4;
+
+  EXPECT_EQ(16 * 8, ares_inet_net_pton(
+                      AF_INET6, "aBcD:EF01:2345:6789:AbCd:eF01:9876:fEdC", a6,
+                      sizeof(a6)));
+  EXPECT_EQ("abcd:ef01:2345:6789:abcd:ef01:9876:fedc", AddressToString(a6, 16));
+  EXPECT_EQ(16 * 8, ares_inet_net_pton(AF_INET6, "FFFF::fFfF", a6, sizeof(a6)));
+  EXPECT_EQ("ffff:0000:0000:0000:0000:0000:0000:ffff", AddressToString(a6, 16));
+  EXPECT_EQ(109, ares_inet_net_pton(AF_INET6, "1::/109", a6, sizeof(a6)));
+
+  EXPECT_EQ(4 * 8, ares_inet_net_pton(AF_INET, "0xaBcDeF09", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xabcdef09), a4.s_addr);
+  EXPECT_EQ(4 * 8,
+            ares_inet_net_pton(AF_INET, "198.51.100.79", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xc633644f), a4.s_addr);
+  EXPECT_EQ(19, ares_inet_net_pton(AF_INET, "198.51.96/19", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xc6336000), a4.s_addr);
+
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "12:34::\xe6", a6, sizeof(a6)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "12:34::/1\xb2", a6, sizeof(a6)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x12\xe6", &a4, sizeof(a4)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.\xb4", &a4, sizeof(a4)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4/\xb2", &a4, sizeof(a4)));
 }
 
 // An IPv6 network with a prefix length only carries (bits+7)/8 bytes; the
@@ -1370,6 +1471,33 @@ TEST_F(LibraryTest, URINumQueryKeys)
   ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, "dns://1.2.3.4?a=1&b&c=3"));
   EXPECT_EQ((size_t)3, ares_uri_num_query_keys(uri));
   ares_uri_destroy(uri);
+}
+
+TEST_F(LibraryTest, URIGetQueryKeyWithoutValue)
+{
+  static const struct {
+    const char *uri;
+    const char *val; /* Expected value of the key "a" */
+    const char *out; /* Expected written form */
+  } tests[] = {
+    { "dns://1.2.3.4?a=b", "b",     "dns://1.2.3.4?a=b" },
+    { "dns://1.2.3.4?a=",  "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?a",   "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?c=d", nullptr, "dns://1.2.3.4?c=d" },
+    { "dns://1.2.3.4",     nullptr, "dns://1.2.3.4"     }
+  };
+
+  for (const auto &test : tests) {
+    ares_uri_t *uri = nullptr;
+    char       *out = nullptr;
+
+    ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, test.uri)) << test.uri;
+    EXPECT_STREQ(test.val, ares_uri_get_query_key(uri, "a")) << test.uri;
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri)) << test.uri;
+    EXPECT_STREQ(test.out, out);
+    ares_free(out);
+    ares_uri_destroy(uri);
+  }
 }
 
 TEST_F(LibraryTest, URI) {
@@ -8947,14 +9075,6 @@ TEST_F(LibraryTest, BufFetchNumDec)
   EXPECT_EQ(ARES_EFORMERR, ares_buf_fetch_num_dec(nullptr, 1, nullptr));
 }
 
-TEST_F(LibraryTest, XdigitVal)
-{
-  for (unsigned int i = 0; i < 16; i++) {
-    EXPECT_EQ(i, ares_xdigit_val("0123456789abcdef"[i]));
-    EXPECT_EQ(i, ares_xdigit_val("0123456789ABCDEF"[i]));
-  }
-}
-
 TEST_F(LibraryTest, BufFetchNumHex)
 {
   static const struct {
@@ -9202,6 +9322,61 @@ static int array_sort_cmp(const void *data1, const void *data2)
   if (m1->id < m2->id)
     return -1;
   return 0;
+}
+
+static int bsearch_int_cmp(const void *key, const void *member)
+{
+  int k = *(const int *)key;
+  int m = *(const int *)member;
+  if (k > m) {
+    return 1;
+  }
+  if (k < m) {
+    return -1;
+  }
+  return 0;
+}
+
+TEST_F(LibraryTest, Bsearch)
+{
+  static const int sorted[] = { -40, -3, 0, 2, 5, 8, 13, 21, 34, 1000 };
+  const size_t     cnt      = sizeof(sorted) / sizeof(*sorted);
+  size_t           n;
+  size_t           i;
+  int              key;
+
+  /* Every prefix length, so both odd and even counts and a single member are
+   * covered, and every member of each is found at its own position */
+  for (n = 0; n <= cnt; n++) {
+    for (i = 0; i < n; i++) {
+      key = sorted[i];
+      EXPECT_EQ(&sorted[i], ares_bsearch(&key, sorted, n, sizeof(*sorted),
+                                         bsearch_int_cmp));
+    }
+
+    /* Below, between and above the members are not found */
+    key = -41;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 1;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 999;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 1001;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+  }
+
+  /* Misuse */
+  key = 5;
+  EXPECT_EQ(nullptr,
+            ares_bsearch(NULL, sorted, cnt, sizeof(*sorted), bsearch_int_cmp));
+  EXPECT_EQ(nullptr,
+            ares_bsearch(&key, NULL, cnt, sizeof(*sorted), bsearch_int_cmp));
+  EXPECT_EQ(nullptr, ares_bsearch(&key, sorted, cnt, 0, bsearch_int_cmp));
+  EXPECT_EQ(nullptr, ares_bsearch(&key, sorted, cnt, sizeof(*sorted), NULL));
 }
 
 TEST_F(LibraryTest, Array) {

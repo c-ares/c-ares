@@ -366,9 +366,11 @@ char **ares_get_android_server_list(size_t max_servers, size_t *num_servers)
     goto done;        /* LCOV_EXCL_LINE: OutOfMemory */
   }
   for (i = 0; i < *num_servers; i++) {
-    size_t len  = 64;
-    dns_list[i] = ares_malloc_zero(len);
-    if (dns_list[i] == NULL) {
+    /* dns_list has *num_servers entries */
+    char **entry = ARES_UNSAFE_BUFFERS(&dns_list[i]);
+    size_t len   = 64;
+    *entry       = ares_malloc_zero(len);
+    if (*entry == NULL) {
       /* LCOV_EXCL_START: OutOfMemory */
       ares_free_array(dns_list, *num_servers, ares_free);
       dns_list     = NULL;
@@ -383,7 +385,7 @@ char **ares_get_android_server_list(size_t max_servers, size_t *num_servers)
     }
     str = (*env)->CallObjectMethod(env, server, android_ia_host_addr_mid);
     ch_server_address = (*env)->GetStringUTFChars(env, str, 0);
-    ares_strcpy(dns_list[i], ch_server_address, len);
+    ares_strcpy(*entry, ch_server_address, len);
     (*env)->ReleaseStringUTFChars(env, str, ch_server_address);
     (*env)->DeleteLocalRef(env, str);
     (*env)->DeleteLocalRef(env, server);

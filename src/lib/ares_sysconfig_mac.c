@@ -108,8 +108,9 @@ static ares_status_t dnsinfo_init(dnsinfo_t **dnsinfo_out)
     goto done;
   }
 
-  for (i = 0; searchlibs[i] != NULL; i++) {
-    dnsinfo->handle = dlopen(searchlibs[i], RTLD_LAZY /* | RTLD_NOLOAD */);
+  for (i = 0; ARES_UNSAFE_BUFFERS(searchlibs[i]) != NULL; i++) {
+    dnsinfo->handle =
+      dlopen(ARES_UNSAFE_BUFFERS(searchlibs[i]), RTLD_LAZY /* | RTLD_NOLOAD */);
     if (dnsinfo->handle == NULL) {
       /* Fail, loop */
       continue;
@@ -206,7 +207,7 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
   for (i = 0; i < resolver->n_search; i++) {
     const char *search;
     /* UBSAN: copy pointer using memcpy due to misalignment */
-    memcpy(&search, resolver->search + i, sizeof(search));
+    memcpy(&search, ARES_UNSAFE_BUFFERS(resolver->search + i), sizeof(search));
 
     if (search_is_duplicate(sysconfig, search)) {
       continue;
@@ -261,7 +262,8 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
     ares_sconfig_t         sc;
 
     /* UBSAN alignment workaround to fetch memory address */
-    memcpy(&sockaddr, resolver->nameserver + i, sizeof(sockaddr));
+    memcpy(&sockaddr, ARES_UNSAFE_BUFFERS(resolver->nameserver + i),
+           sizeof(sockaddr));
 
     if (!ares_sockaddr_to_ares_addr(&addr, &addrport, sockaddr)) {
       continue;
@@ -307,7 +309,8 @@ static ares_status_t read_resolvers(const ares_channel_t *channel,
      * address.  Equivalent to:
      *   resolver = resolvers[i]
      */
-    memcpy(&resolver_ptr, resolvers + i, sizeof(resolver_ptr));
+    memcpy(&resolver_ptr, ARES_UNSAFE_BUFFERS(resolvers + i),
+           sizeof(resolver_ptr));
 
     status = read_resolver(channel, resolver_ptr, sysconfig);
   }

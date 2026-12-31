@@ -274,6 +274,20 @@ ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
 }
 #  endif
 
+#  if defined(CARES_CRYPTO_OPENSSL) && defined(_WIN32)
+ares_status_t ares_tls_load_ca_store(ares_crypto_ctx_t *crypto_ctx,
+                                     void              *hstore)
+{
+  ares_status_t status = ares_crypto_ctx_ensure_backend(crypto_ctx);
+
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  return ares_tlsimp_load_ca_store(crypto_ctx->imp_ctx, hstore);
+}
+#  endif
+
 void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn)
 {
   char *key;

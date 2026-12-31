@@ -115,6 +115,9 @@ For \fIdns+tls://\fP, any query parameter other than \fIhostname\fP,
 \fIverify\fP and \fIdomain\fP, or one of those given without a value, is
 rejected with \fIARES_EBADSTR\fP rather than ignored, so a misspelled
 parameter cannot silently weaken certificate verification.
+For \fIdns://\fP, \fIhostname\fP and \fIverify\fP are rejected with
+\fIARES_EBADSTR\fP, with or without a value, so a missing \fI+tls\fP cannot
+silently turn a verified server into a plaintext one.
 
 \fIURI\fP format Examples:
 .nf

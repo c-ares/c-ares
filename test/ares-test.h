@@ -73,6 +73,21 @@ struct iovec {
 };
 #endif
 
+/* Addresses of "dead" DNS servers: nothing listens there, so queries sent to
+ * them go unanswered (or are refused).  The ports are below 1024 on purpose:
+ * test shards run as concurrent processes and every MockServer binds port 0,
+ * so it can be given any ephemeral port.  A dead server on an ephemeral port
+ * could therefore be another shard's live MockServer, which would then receive
+ * a stray query.  No supported OS hands out ports below 1024 as ephemeral
+ * ports, so a dead server there can never collide with a concurrently running
+ * MockServer, and nothing listens there either.  The numbered variants are for
+ * tests that need several distinct dead servers. */
+#define ARES_TEST_DEAD_PORT    1
+#define ARES_TEST_DEAD_SERVER  "127.0.0.1:1"
+#define ARES_TEST_DEAD_SERVER2 "127.0.0.1:2"
+#define ARES_TEST_DEAD_SERVER3 "127.0.0.1:3"
+#define ARES_TEST_DEAD_SERVER6 "[::1]:1"
+
 namespace ares {
 
 typedef unsigned char byte;
@@ -401,14 +416,24 @@ public:
     }
   }
 
-  // Send a KeyUpdate that requests one in return on every established TLS
-  // connection.  Returns false if there is none or the TLS backend can't.
-  bool RequestKeyUpdate()
+  // Send count KeyUpdates that request one in return on every established TLS
+  // connection, all in one write so the client receives them together.
+  // Returns false if there is none or the TLS backend can't.
+  bool RequestKeyUpdate(size_t count = 1)
   {
     bool sent = false;
     for (auto &it : tls_conns_) {
-      if (it.second->Established() && it.second->RequestKeyUpdate()) {
-        FlushTLS(it.first, it.second.get());
+      size_t i;
+      if (!it.second->Established()) {
+        continue;
+      }
+      for (i = 0; i < count; i++) {
+        if (!it.second->RequestKeyUpdate()) {
+          break;
+        }
+      }
+      FlushTLS(it.first, it.second.get());
+      if (count > 0 && i == count) {
         sent = true;
       }
     }
@@ -970,7 +995,7 @@ typedef std::vector<std::pair<std::string, std::string>> NameContentList;
 
 class ContainerFilesystem {
 public:
-  ContainerFilesystem(NameContentList files, const std::string &mountpt);
+  explicit ContainerFilesystem(NameContentList files);
   ~ContainerFilesystem();
 
   std::string root() const
@@ -978,15 +1003,9 @@ public:
     return rootdir_;
   }
 
-  std::string mountpt() const
-  {
-    return mountpt_;
-  }
-
 private:
   void                   EnsureDirExists(const std::string &dir);
-  std::string            rootdir_;
-  std::string            mountpt_;
+  std::string                                 rootdir_;
   std::list<std::string> dirs_;
   std::vector<std::unique_ptr<TransientFile>> files_;
 };
@@ -1005,7 +1024,7 @@ int RunInContainer(ContainerFilesystem *fs, const std::string &hostname,
     };                                                                        \
     TEST_F(ICLASS_NAME(casename, testname), _)                                \
     {                                                                         \
-      ContainerFilesystem chroot(files, "..");                                \
+      ContainerFilesystem chroot(files);                                      \
       VoidToIntFn         fn(ICLASS_NAME(casename, testname)::InnerTestBody); \
       EXPECT_EQ(0, RunInContainer(&chroot, hostname, domainname, fn));        \
     }                                                                         \
@@ -1029,14 +1048,14 @@ int RunInContainer(ContainerFilesystem *fs, const std::string &hostname,
       GTEST_TEST_CLASS_NAME_(test_suite_name, test_name)()                   \
       {                                                                      \
       }                                                                      \
-      int  InnerTestBody();                                                  \
+      int InnerTestBody();                                                   \
       void TestBody()                                                        \
       {                                                                      \
-        ContainerFilesystem chroot(files, "..");                             \
+        ContainerFilesystem chroot(files);                                   \
         VoidToIntFn         fn = [this](void) -> int {                       \
-          ares_reinit(this->channel_);                               \
-          ares_sleep_time(100);                                      \
-          return this->InnerTestBody();                              \
+          ares_reinit(this->channel_);                                       \
+          ares_sleep_time(100);                                              \
+          return this->InnerTestBody();                                      \
         };                                                                   \
         EXPECT_EQ(0, RunInContainer(&chroot, hostname, domainname, fn));     \
       }                                                                      \

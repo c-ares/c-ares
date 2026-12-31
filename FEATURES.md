@@ -260,6 +260,13 @@ or the Android system CA directories).  If the environment is honored and
 and the well-known locations are not searched.  OpenSSL keeps its built-in
 default for the one that is not set, so set both to replace the system's CAs.
 
+With the OpenSSL backend on Windows, a root in the system store is skipped if
+Windows limits it to other purposes, such as code signing, or if Microsoft has
+disabled it.  Not every kind of distrust that Windows knows is checked, for
+example roots that are only distrusted for certificates issued after a certain
+date, and the *Untrusted Certificates* store.  With Schannel, Windows applies
+all of these itself.
+
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
 (AIA) or roots (automatic root update): the server must send its full

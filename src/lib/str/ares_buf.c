@@ -30,6 +30,12 @@
 #  include <stdint.h>
 #endif
 
+/* ares_buf is the bounds-checked buffer primitive that the rest of the library
+ * uses instead of raw buffers, so its implementation is where the raw buffer
+ * access lives.  Every access is checked against the lengths and offsets the
+ * ares_buf_t itself keeps. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 struct ares_buf {
   const unsigned char *data;          /*!< pointer to start of data buffer */
   size_t               data_len;      /*!< total size of data in buffer */
@@ -742,17 +748,18 @@ ares_status_t ares_buf_fetch_num_hex(ares_buf_t *buf, size_t max_len,
   size_t               remaining_len;
   const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
   size_t               val = 0;
+  unsigned int         xval;
   size_t               i;
 
   if (buf == NULL || num == NULL || max_len == 0 || max_len > sizeof(val) * 2) {
     return ARES_EFORMERR;
   }
 
-  for (i = 0; i < remaining_len && ares_isxdigit(ptr[i]); i++) {
+  for (i = 0; i < remaining_len && ares_xdigit_val(ptr[i], &xval); i++) {
     if (i == max_len) {
       return ARES_EBADSTR;
     }
-    val = (val << 4) | ares_xdigit_val(ptr[i]);
+    val = (val << 4) | xval;
   }
 
   if (i == 0) {
@@ -1095,7 +1102,7 @@ size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
 
   /* Optimize for single character searches */
   if (len == 1) {
-    const unsigned char *p = memchr(ptr, charset[0], remaining_len);
+    const unsigned char *p = ares_memmem(ptr, remaining_len, charset, 1);
     if (p != NULL) {
       found = ARES_TRUE;
       pos   = (size_t)(p - ptr);
@@ -2020,3 +2027,5 @@ done:
   }
   return status;
 }
+
+ARES_UNSAFE_BUFFERS_END

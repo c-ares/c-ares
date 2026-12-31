@@ -16,16 +16,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: "MSVC x64 (CMake)", arch: x64, conftool: CMAKE, cmake_extra: "" }
+          # CMake and NMake (Makefile.msvc) builds of the same architecture
+          # share one runner, so the MSVC and GoogleTest setup is done once.
+          # They build in separate trees (CMake in build\ and build-cfg\,
+          # NMake in msvc\ and test\msvc\), and NMake runs last because it
+          # copies ares_build.h.dist into include\.
+          - { name: "MSVC x64 (CMake, NMake)", arch: x64, nmake: yes, cmake_extra: "" }
           # 32-bit build also verifies the code still compiles for an older
           # Windows API level, matching the historical AppVeyor coverage.
-          - { name: "MSVC x86 (CMake)", arch: x86, conftool: CMAKE, cmake_extra: '-DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0501" -DCMAKE_CXX_FLAGS="-D_WIN32_WINNT=0x0501"' }
-          - { name: "MSVC x64 (NMake)", arch: x64, conftool: NMAKE, cmake_extra: "" }
-          - { name: "MSVC x86 (NMake)", arch: x86, conftool: NMAKE, cmake_extra: "" }
+          - { name: "MSVC x86 (CMake, NMake)", arch: x86, nmake: yes, cmake_extra: '-DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0501" -DCMAKE_CXX_FLAGS="-D_WIN32_WINNT=0x0501"' }
           # Crypto (DoT) builds; the socketpair harness is POSIX-only, the mock
           # DoT tests run on both backends
-          - { name: "MSVC x64 (CMake+OpenSSL)", arch: x64, conftool: CMAKE, crypto: yes, cmake_extra: '-DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=openssl -DOPENSSL_ROOT_DIR="C:\Program Files\OpenSSL"' }
-          - { name: "MSVC x64 (CMake+Schannel)", arch: x64, conftool: CMAKE, cmake_extra: '-DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=schannel' }
+          - { name: "MSVC x64 (CMake+OpenSSL)", arch: x64, crypto: yes, cmake_extra: '-DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=openssl -DOPENSSL_ROOT_DIR="C:\Program Files\OpenSSL"' }
+          - { name: "MSVC x64 (CMake+Schannel)", arch: x64, cmake_extra: '-DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=schannel' }
     name: ${{ matrix.name }}
     steps:
       - name: Setup MSVC environment (${{ matrix.arch }})
@@ -44,6 +47,7 @@ jobs:
           echo C:\Program Files\OpenSSL\bin>> %GITHUB_PATH%
 
       - name: Build GoogleTest
+        id: gtest
         shell: cmd
         run: |
           git clone --depth=1 -b v1.15.x https://github.com/google/googletest googletest || exit /b 1
@@ -53,7 +57,6 @@ jobs:
           cmake --install build --config Debug || exit /b 1
 
       - name: "CMake: build and test"
-        if: ${{ matrix.conftool == 'CMAKE' }}
         shell: cmd
         run: |
           cmake -DCMAKE_BUILD_TYPE=Debug -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_BUILD_TESTS=ON -DGTEST_ROOT=%GITHUB_WORKSPACE%\gtest-install -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL ${{ matrix.cmake_extra }} -GNinja -Bbuild || exit /b 1
@@ -65,7 +68,7 @@ jobs:
           dnsdump.exe "%GITHUB_WORKSPACE%\test\fuzzinput\answer_a" "%GITHUB_WORKSPACE%\test\fuzzinput\answer_aaaa" || exit /b 1
 
       - name: Verify Control Flow Guard in the Release DLL
-        if: ${{ matrix.conftool == 'CMAKE' && matrix.arch == 'x64' }}
+        if: ${{ matrix.arch == 'x64' }}
         shell: pwsh
         run: |
           cmake -S . -B build-cfg -G Ninja -DCMAKE_BUILD_TYPE=Release -DCARES_STATIC=ON -DCARES_BUILD_TOOLS=OFF
@@ -80,8 +83,10 @@ jobs:
             throw 'The Release c-ares DLL is missing Control Flow Guard metadata.'
           }
 
+      # Runs even when the CMake build failed, so that failure does not hide
+      # an NMake one (the job still fails).
       - name: "NMake: build and test (Makefile.msvc)"
-        if: ${{ matrix.conftool == 'NMAKE' }}
+        if: ${{ !cancelled() && matrix.nmake == 'yes' && steps.gtest.outcome == 'success' }}
         shell: cmd
         run: |
           copy .\include\ares_build.h.dist .\include\ares_build.h || exit /b 1
