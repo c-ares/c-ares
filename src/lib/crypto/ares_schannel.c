@@ -78,6 +78,9 @@ struct ares_tls {
   ares_conn_err_t           last_io_error;
   /* Records without application data in a row, see ares_tlsimp_read() */
   size_t                    nonapp_records;
+  /* Bytes received before the session was established, see
+   * ARES_TLS_MAX_HANDSHAKE_BYTES */
+  size_t                    handshake_bytes;
   ares_tls_verify_t         verify; /* Resolved verification mode */
 
   SecPkgContext_StreamSizes sizes;
@@ -200,9 +203,24 @@ static ares_conn_err_t schan_hs_flush(ares_tls_t *tls)
 
 static ares_conn_err_t schan_hs_fill(ares_tls_t *tls)
 {
-  ares_conn_err_t err = schan_fill(tls);
+  size_t          before = tls->enc_in_len;
+  ares_conn_err_t err;
+
+  /* Only the initial handshake is limited here: a post-handshake flight is
+   * limited by ares_tlsimp_read() */
+  if (tls->state != ARES_TLS_STATE_ESTABLISHED &&
+      tls->handshake_bytes >= ARES_TLS_MAX_HANDSHAKE_BYTES) {
+    tls->state = ARES_TLS_STATE_ERROR;
+    return ARES_CONN_ERR_CONNRESET;
+  }
+
+  err = schan_fill(tls);
   if (err == ARES_CONN_ERR_WOULDBLOCK) {
     tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
+  }
+  if (err == ARES_CONN_ERR_SUCCESS &&
+      tls->state != ARES_TLS_STATE_ESTABLISHED) {
+    tls->handshake_bytes += tls->enc_in_len - before;
   }
   return err;
 }
