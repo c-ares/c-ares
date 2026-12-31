@@ -587,17 +587,19 @@ static void handle_conn_read_error(ares_conn_t *conn)
 }
 
 static ares_status_t read_conn_packets(ares_conn_t *conn,
-                                       ares_bool_t *conn_error)
+                                       ares_bool_t *conn_error,
+                                       ares_bool_t *more)
 {
   ares_bool_t           read_again;
   ares_conn_err_t       err;
   const ares_channel_t *channel = conn->server->channel;
 
-  if (conn_error == NULL) {
+  if (conn_error == NULL || more == NULL) {
     return ARES_EFORMERR;
   }
 
   *conn_error = ARES_FALSE;
+  *more       = ARES_FALSE;
 
   do {
     size_t         count;
@@ -637,12 +639,11 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     ares_buf_append_finish(conn->in_buf, count);
 
     /* Only loop if sockets support non-blocking operation, and are using UDP
-     * or are using TCP and read the maximum buffer size */
+     * or are using TCP and read the maximum buffer size.  With TLS each read
+     * returns at most one record, process_read() decides whether to go on. */
     read_again = ARES_FALSE;
     if (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
-        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len ||
-         (conn->flags & ARES_CONN_FLAG_TLS &&
-          ares_conn_tls_read_pending(conn)))) {
+        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len)) {
       read_again = ARES_TRUE;
     }
 
@@ -670,6 +671,10 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     }
 
     *conn_error = ARES_TRUE;
+  }
+
+  if (err == ARES_CONN_ERR_SUCCESS) {
+    *more = ARES_TRUE;
   }
 
   return ARES_SUCCESS;
@@ -1022,19 +1027,16 @@ cleanup:
   return status;
 }
 
-static ares_status_t process_read(ares_channel_t       *channel,
-                                  ares_socket_t         read_fd,
-                                  const ares_timeval_t *now)
+/* Read from a connection and process the answers that were read.  Sets more
+ * unless the last read failed or would have blocked. */
+static ares_status_t process_conn_read(ares_conn_t          *conn,
+                                       const ares_timeval_t *now,
+                                       ares_bool_t          *more)
 {
-  ares_conn_t  *conn = ares_conn_from_fd(channel, read_fd);
   ares_bool_t   conn_error;
   ares_status_t status;
 
-  if (conn == NULL) {
-    return ARES_SUCCESS;
-  }
-
-  status = read_conn_packets(conn, &conn_error);
+  status = read_conn_packets(conn, &conn_error, more);
 
   if (status != ARES_SUCCESS) {
     return status;
@@ -1072,6 +1074,59 @@ static ares_status_t process_read(ares_channel_t       *channel,
   }
 
   return ARES_SUCCESS;
+}
+
+/* Number of queries sent on a connection that don't wait on it anymore */
+static size_t conn_queries_done(const ares_conn_t *conn)
+{
+  return conn->total_queries - ares_llist_len(conn->queries_to_conn);
+}
+
+static ares_status_t process_read(ares_channel_t       *channel,
+                                  ares_socket_t         read_fd,
+                                  const ares_timeval_t *now)
+{
+  ares_conn_t  *conn = ares_conn_from_fd(channel, read_fd);
+  size_t        queries_sent;
+  ares_bool_t   more;
+  ares_status_t status;
+
+  if (conn == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  queries_sent = conn->total_queries;
+
+  while (1) {
+    status = process_conn_read(conn, now, &more);
+    if (status != ARES_SUCCESS || !more || conn->flags & ARES_CONN_FLAG_DEAD ||
+        !(conn->flags & ARES_CONN_FLAG_TLS)) {
+      break;
+    }
+
+    /* A complete record that the TLS layer already took from the socket never
+     * causes another read event.  It is read whatever the socket functions
+     * are, as that doesn't have to wait for the socket. */
+    if (ares_conn_tls_read_pending(conn)) {
+      continue;
+    }
+
+    /* The rest may still be in the socket, and an edge-triggered event loop
+     * reports it only when more data arrives.  Read on, but only if the socket
+     * is non-blocking, and stop once as many queries are done as were sent
+     * before this call.  The answers to later ones arrive after the event that
+     * is processed here, so they cause another one, and an application that
+     * sends a query from each callback would keep this going.  The server may
+     * also have closed the connection after its last answer.  Nothing needs to
+     * find that out here, and OpenSSL 3.5 drops the session of a connection
+     * that ends without a close_notify. */
+    if (!(channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING) ||
+        conn_queries_done(conn) >= queries_sent) {
+      break;
+    }
+  }
+
+  return status;
 }
 
 /* If any queries have timed out, note the timeout and move them on. */
