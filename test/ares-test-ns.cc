@@ -27,7 +27,6 @@
 
 #ifdef HAVE_CONTAINER
 
-#include <sys/mount.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -85,19 +84,6 @@ int EnterContainer(void *data) {
     std::cerr << "Child in user namespace has uid " << getuid() << std::endl;
     return -1;
   }
-  if (!container->fs_->mountpt().empty()) {
-    // We want to bind mount this inside the specified directory.
-    std::string innerdir = container->fs_->root() + container->fs_->mountpt();
-    if (verbose) std::cerr << " mount --bind " << container->fs_->mountpt()
-                           << " " << innerdir << std::endl;
-    int rc = mount(container->fs_->mountpt().c_str(), innerdir.c_str(),
-                   "none", MS_BIND, 0);
-    if (rc != 0) {
-      std::cerr << "Warning: failed to bind mount " << container->fs_->mountpt() << " at "
-                << innerdir << ", errno=" << errno << std::endl;
-    }
-  }
-
   // Move into the specified directory.
   if (chdir(container->fs_->root().c_str()) != 0) {
     std::cerr << "Failed to chdir('" << container->fs_->root()
@@ -155,10 +141,10 @@ int RunInContainer(ContainerFilesystem* fs, const std::string& hostname,
   // child also shares our thread-local storage (errno, allocator caches, the
   // AddressSanitizer fake stack, ...), so we must not run at the same time as
   // it: CLONE_VFORK suspends us until it exits.
-  pid_t child = clone(EnterContainer, stack.data() + stack_size,
-                      CLONE_VM|CLONE_VFORK|CLONE_NEWNS|CLONE_NEWUSER|
-                      CLONE_NEWUTS|SIGCHLD,
-                      (void *)&container);
+  pid_t             child =
+    clone(EnterContainer, stack.data() + stack_size,
+          CLONE_VM | CLONE_VFORK | CLONE_NEWUSER | CLONE_NEWUTS | SIGCHLD,
+          (void *)&container);
   if (child < 0) {
     std::cerr << "Failed to clone(), errno=" << errno << std::endl;
     return -1;
@@ -178,7 +164,8 @@ int RunInContainer(ContainerFilesystem* fs, const std::string& hostname,
   return status;
 }
 
-ContainerFilesystem::ContainerFilesystem(NameContentList files, const std::string& mountpt) {
+ContainerFilesystem::ContainerFilesystem(NameContentList files)
+{
   rootdir_ = TempNam(nullptr, "ares-chroot");
   mkdir(rootdir_.c_str(), 0755);
   dirs_.push_front(rootdir_);
@@ -194,14 +181,6 @@ ContainerFilesystem::ContainerFilesystem(NameContentList files, const std::strin
     EnsureDirExists(dir);
     files_.push_back(std::unique_ptr<TransientFile>(
         new TransientFile(fullpath, nc.second)));
-  }
-  if (!mountpt.empty()) {
-    char buffer[PATH_MAX + 1];
-    if (realpath(mountpt.c_str(), buffer)) {
-      mountpt_ = buffer;
-      std::string fullpath = rootdir_ + mountpt_;
-      EnsureDirExists(fullpath);
-    }
   }
 }
 

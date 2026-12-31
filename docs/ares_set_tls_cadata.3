@@ -1,0 +1,88 @@
+.\"
+.\" Copyright 2026 by The c-ares project and its contributors
+.\" SPDX-License-Identifier: MIT
+.\"
+.TH ARES_SET_TLS_CADATA 3 "30 December 2026"
+.SH NAME
+ares_set_tls_cadata, ares_set_tls_cafile \- Set the CA certificates that DNS over
+TLS servers are verified with.
+.SH SYNOPSIS
+.nf
+#include <ares.h>
+
+typedef enum {
+  ARES_TLS_CADATA_EXCLUSIVE = 1 << 0
+} ares_tls_cadata_flags_t;
+
+ares_status_t ares_set_tls_cadata(
+  ares_channel_t      *\fIchannel\fP,
+  const unsigned char *\fIpem\fP,
+  size_t               \fIpem_len\fP,
+  unsigned int         \fIflags\fP);
+
+ares_status_t ares_set_tls_cafile(
+  ares_channel_t *\fIchannel\fP,
+  const char     *\fIpath\fP,
+  unsigned int    \fIflags\fP);
+.fi
+.SH DESCRIPTION
+The certificate of a DNS over TLS server (\fBdns+tls://\fP, see
+\fBares_set_servers_csv(3)\fP) is verified with the CA certificates of the
+system by default.  \fBares_set_tls_cadata(3)\fP sets CA certificates for the
+channel \fIchannel\fP that are used in addition to them, or instead of them.
+This is needed for a server whose certificate was issued by a private CA, and
+on platforms where c-ares has no access to the certificates of the system.
+
+\fIpem\fP points to one or more certificates in PEM form, \fIpem_len\fP bytes in
+total.  The data does not have to be NUL terminated and is copied.  Text around
+the certificates is ignored, and so is a certificate that can't be decoded.
+
+\fBares_set_tls_cafile(3)\fP does the same with the certificates in the file
+\fIpath\fP.  The file is read once, before the function returns.  Call the
+function again if the file has changed.
+
+\fIflags\fP is 0 or the following value:
+.TP 23
+.B ARES_TLS_CADATA_EXCLUSIVE
+Only the given certificates are trusted.  A server whose certificate was issued
+by any other CA is refused, even if the system trusts this CA.
+.PP
+The certificates replace those of an earlier call to either function.  If
+\fIpem\fP or \fIpath\fP is NULL and \fIpem_len\fP and \fIflags\fP are 0, only the
+certificates of the system are used again.
+
+The functions can be called at any time.  Idle DNS over TLS connections are
+closed.  Connections with queries in flight are closed once those queries
+finish.  Later queries use new connections, and the server is verified again
+with the new certificates.
+
+\fBares_dup(3)\fP copies the certificates to the new channel.
+.SH RETURN VALUES
+.TP 15
+.B ARES_SUCCESS
+The certificates have been set.
+.TP 15
+.B ARES_EFORMERR
+\fIchannel\fP is NULL, only one of \fIpem\fP and \fIpem_len\fP is set, \fIflags\fP
+has an unknown value, or \fBARES_TLS_CADATA_EXCLUSIVE\fP is used without
+certificates.
+.TP 15
+.B ARES_EBADSTR
+There is no usable certificate in \fIpem\fP or in the file.  The certificates of
+an earlier call are still in use.
+.TP 15
+.B ARES_EFILE
+The file \fIpath\fP does not exist or can't be read.  The certificates of an
+earlier call are still in use.
+.TP 15
+.B ARES_ENOMEM
+Out of memory.
+.TP 15
+.B ARES_ENOTIMP
+c-ares was built without DNS over TLS.
+.SH AVAILABILITY
+These functions were first introduced in c-ares version 1.35.0.
+.SH SEE ALSO
+.BR ares_dup (3),
+.BR ares_init_options (3),
+.BR ares_set_servers_csv (3)

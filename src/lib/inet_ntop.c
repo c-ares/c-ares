@@ -29,6 +29,11 @@
 #include "ares_nameser.h"
 #include "ares_ipv6.h"
 
+/* Legacy inet_ntop() code, which formats addresses in fixed size buffers by
+ * walking raw pointers.  Until it is rewritten on ares_buf, it stays exempt as
+ * a whole. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 #ifdef USE_WINSOCK
 #  define SOCKERRNO        ((int)WSAGetLastError())
 #  define SET_SOCKERRNO(x) (WSASetLastError((int)(x)))
@@ -217,3 +222,5 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
   ares_strcpy(dst, tmp, size);
   return dst;
 }
+
+ARES_UNSAFE_BUFFERS_END

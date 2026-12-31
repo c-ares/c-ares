@@ -185,16 +185,60 @@ The `hostname` query parameter supplies the authentication name used for SNI
 and certificate name verification.  It must be a hostname of at least two
 labels (letters, digits and hyphens, RFC 1123; no wildcards or IP literals); an
 invalid name is rejected when the servers are configured.  The `verify`
-parameter selects the verification mode (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310)):
+parameter selects the verification mode:
 
-- `strict` — verify the certificate chain and the authentication name
-  (`hostname` is required); fail the connection otherwise.
+- `strict` — verify the certificate chain and the authentication name given by
+  `hostname` (per [RFC8310](https://datatracker.ietf.org/doc/html/rfc8310));
+  or, when `hostname` is omitted, verify the chain and require the server's IP
+  address in a certificate SAN `iPAddress` entry (per
+  [RFC9525 section 6.4](https://datatracker.ietf.org/doc/html/rfc9525#section-6.4)).
+  No SNI is sent then, so the server must present that certificate without one.
+  Fail the connection otherwise.
 - `opportunistic` — encrypt but perform no certificate verification.
 - `default` (the default) — `strict` when an authentication name is
   configured, `opportunistic` otherwise.
 
 Secure connections are established over TLS 1.2 or later, and session
-resumption is used to avoid a full handshake on reconnect.
+resumption is used to avoid a full handshake on reconnect.  TLS 1.2 is only
+used with forward secrecy and authenticated encryption (ECDHE with AES-GCM or
+ChaCha20-Poly1305), following
+[RFC9325](https://datatracker.ietf.org/doc/html/rfc9325) section 4, which says
+not to use suites without forward secrecy.  Windows versions without TLS 1.3
+support in Schannel (see below) also accept ECDHE with AES-CBC.
+
+### No silent downgrade
+
+The servers of a channel are divided into three tiers:
+
+1. `dns+tls://` with verification (`strict`, or `default` with a `hostname`)
+2. `dns+tls://` without verification (`opportunistic`, or `default` without a
+   `hostname`)
+3. plaintext (`dns://`)
+
+Queries are only sent to the servers of the best tier in the list, whatever
+their order is.  Otherwise an attacker who blocks port 853 could make a query
+move on to a connection that they can intercept
+([RFC8310 section 5.1](https://datatracker.ietf.org/doc/html/rfc8310#section-5.1)).
+When none of these servers answers, a query fails with the status of the last
+attempt, such as `ARES_ECONNREFUSED` or `ARES_ETIMEOUT`.
+
+Applications that prefer an answer over privacy can set
+`ARES_FLAG_DNS_ALLOW_DOWNGRADE`.  Queries are then sent to a server of a lower
+tier while every server of the better ones is failing.  Failed servers are tried
+again as described in [Failed Server Isolation](#failed-server-isolation).
+
+### Padding
+
+The size of an encrypted message is still visible, and can leak information
+about the names being resolved.  Queries sent over DoT are therefore padded to a
+multiple of 128 octets with the EDNS padding option
+([RFC7830](https://datatracker.ietf.org/doc/html/rfc7830),
+[RFC8467](https://datatracker.ietf.org/doc/html/rfc8467)).  Servers that support
+the option then pad their responses too.
+
+This needs EDNS (`ARES_FLAG_EDNS`, on by default).  A query given to
+`ares_send()` that already has a padding option, or additional records besides
+OPT (such as a TSIG signature), is sent as it is.
 
 ### Crypto backends
 
@@ -207,11 +251,27 @@ backend on Windows (so DoT works with no external dependency) and
 Certificates are verified against the system trust anchors: the system
 certificate store on Windows and macOS.  Elsewhere the OpenSSL backend first
 uses OpenSSL's own defaults (honoring the `SSL_CERT_FILE` and `SSL_CERT_DIR`
-environment variables), then the first well-known CA bundle file that holds
-certificates (e.g. `/etc/ssl/certs/ca-certificates.crt`,
-`/etc/pki/tls/certs/ca-bundle.crt`), and only if there is none, the files of a
-certificate directory (`/etc/ssl/certs`, or the Android system CA
-directories).
+environment variables, unless the channel has `ARES_FLAG_NOENV`), then the
+first well-known CA bundle file that holds certificates (e.g.
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`), and
+only if there is none, the files of a certificate directory (`/etc/ssl/certs`,
+or the Android system CA directories).  If the environment is honored and
+`SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only OpenSSL's own defaults are used
+and the well-known locations are not searched.  OpenSSL keeps its built-in
+default for the one that is not set, so set both to replace the system's CAs.
+
+With the OpenSSL backend on Windows, a root in the system store is skipped if
+Windows limits it to other purposes, such as code signing, or if Microsoft has
+disabled it.  Not every kind of distrust that Windows knows is checked, for
+example roots that are only distrusted for certificates issued after a certain
+date, and the *Untrusted Certificates* store.  With Schannel, Windows applies
+all of these itself.
+
+`ares_set_tls_cadata()` and `ares_set_tls_cafile()` set further CA certificates
+for a channel from memory or from a PEM file, for example the private CA of an
+organization that runs its own DoT servers.  They are trusted in addition to the
+system trust anchors or, with `ARES_TLS_CADATA_EXCLUSIVE`, instead of them.  Then
+no other CA can issue a certificate that the channel accepts.
 
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
@@ -220,11 +280,11 @@ certificate chain, and the root must already be in the system store.
 
 On iOS, tvOS, watchOS, visionOS and Mac Catalyst, the OpenSSL backend has no
 access to the system trust anchors: those platforms don't let applications
-enumerate them.  Only certificates found through OpenSSL's defaults (for
-example a bundle the application ships and points `SSL_CERT_FILE` at) are
-trusted, and c-ares has no API yet for supplying CA certificates, so without
-such a bundle `strict` verification always fails and only `opportunistic`
-DoT works there.
+enumerate them.  Only certificates set with `ares_set_tls_cadata()` or
+`ares_set_tls_cafile()`, or found through OpenSSL's defaults (for example a
+bundle the application ships and points `SSL_CERT_FILE` at) are trusted.
+Without them `strict` verification always fails and only `opportunistic` DoT
+works there.
 
 TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
 query without an extra round trip, is available **only with the OpenSSL
@@ -246,14 +306,6 @@ with everything queued behind it.
 
 ### Limitations
 
-- **No EDNS(0) padding yet** (RFC 7830 / RFC 8467).  The connection is
-  encrypted, but query and response *sizes* remain observable to a passive
-  on-path observer, which can leak information about the names being resolved.
-- **Strict Privacy requires an all-DoT server list.**  If a channel mixes
-  plaintext (`dns://`) and `dns+tls://?verify=strict` servers, a strict query
-  can currently fail over to a plaintext server.  For Strict Privacy
-  (RFC 8310), configure only `dns+tls://` servers.  A no-silent-downgrade
-  server tier is planned.
 - **`verify=opportunistic` cannot be combined with a `hostname`.**  The
   combination is rejected at configuration time (`ARES_EBADSTR`): an
   authentication name that is never checked provides no security, so the intent

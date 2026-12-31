@@ -60,7 +60,10 @@ typedef enum {
    *  ares_close_connection() on a dead connection does nothing. */
   ARES_CONN_FLAG_DEAD = 1 << 4,
   /*! Connection uses TLS */
-  ARES_CONN_FLAG_TLS = 1 << 5
+  ARES_CONN_FLAG_TLS = 1 << 5,
+  /*! The TLS sessions of the connection are not cached for resumption: the
+   *  trusted CA certificates have been changed since it was opened */
+  ARES_CONN_FLAG_NOSESSION = 1 << 6
 } ares_conn_flags_t;
 
 typedef enum {
@@ -87,6 +90,10 @@ struct ares_conn {
   /*! Bytes at the head of out_buf sent as TLS 1.3 early data, kept queued
    *  until the handshake confirms the server accepted them */
   size_t                  tls_earlydata_sent;
+
+  /*! Length of an early data write that returned WOULDBLOCK.  The retry must
+   *  offer exactly this much, see ares_conn_tls_write(). */
+  size_t                  tls_earlydata_blocked;
 
   /*! Outbound buffered data that is not yet sent.  Exists as one contiguous
    *  stream in TCP format (big endian 16bit length prefix followed by DNS

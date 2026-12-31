@@ -80,18 +80,47 @@
  */
 #define CARES_INADDR_CAST(type, var) ((type)((const void *)var))
 
-/* Marks an access through a raw pointer that is known to stay in bounds, such
- * as an index into a fixed table, a walk over a string up to its terminator or
- * an index checked against the element count passed with the array, in a file
- * which is held to clang's -Wunsafe-buffer-usage (see
- * CARES_UNSAFE_BUFFERS_SOURCES in CMakeLists.txt).  Never use it for a position
- * or length that was read from a buffer, that is what ares_buf is for. */
+/*! Marks an access through a raw pointer that is known to stay in bounds,
+ *  such as an index into a fixed table, a walk over a string up to its
+ *  terminator or an index checked against the element count passed with the
+ *  array.  Every library source is held to clang's -Wunsafe-buffer-usage (see
+ *  "Safe Buffers" in src/lib/CMakeLists.txt).  Never use it for a position or
+ *  length that was read from a buffer, that is what ares_buf is for.
+ *
+ *  \param[in] expr  The expression that does the access
+ *  \return The value of expr */
 #ifdef CARES_HAVE_UNSAFE_BUFFER_PRAGMA
 #  define ARES_UNSAFE_BUFFERS(expr)                  \
     _Pragma("clang unsafe_buffer_usage begin")(expr) \
       _Pragma("clang unsafe_buffer_usage end")
 #else
 #  define ARES_UNSAFE_BUFFERS(expr) (expr)
+#endif
+
+/*! Starts a region of raw buffer access that clang's -Wunsafe-buffer-usage
+ *  does not warn about, up to the matching ARES_UNSAFE_BUFFERS_END.  Only for
+ *  the implementations of the raw buffer primitives that the rest of the
+ *  library uses instead of raw buffers (ares_buf, ares_str, the data
+ *  structures in dsa/, ares_rand, the legacy inet_* code) and for code that
+ *  can not be written as an expression for ARES_UNSAFE_BUFFERS(), such as a
+ *  statement-like system macro.  Always put a comment next to it that says
+ *  why the region needs raw buffer access.  Everywhere else, mark each access
+ *  with ARES_UNSAFE_BUFFERS().  Regions do not nest, and ARES_UNSAFE_BUFFERS()
+ *  must not be used inside one: clang rejects a nested unsafe_buffer_usage
+ *  pragma as an error.  Expands to nothing for compilers without the
+ *  warning, so they never see the pragma. */
+#ifdef CARES_HAVE_UNSAFE_BUFFER_PRAGMA
+#  define ARES_UNSAFE_BUFFERS_BEGIN _Pragma("clang unsafe_buffer_usage begin")
+#else
+#  define ARES_UNSAFE_BUFFERS_BEGIN
+#endif
+
+/*! Ends a region started with ARES_UNSAFE_BUFFERS_BEGIN.  Expands to nothing
+ *  for compilers without clang's -Wunsafe-buffer-usage. */
+#ifdef CARES_HAVE_UNSAFE_BUFFER_PRAGMA
+#  define ARES_UNSAFE_BUFFERS_END _Pragma("clang unsafe_buffer_usage end")
+#else
+#  define ARES_UNSAFE_BUFFERS_END
 #endif
 
 #if defined(USE_WINSOCK)
@@ -172,6 +201,9 @@ struct ares_query {
   /*! Query cache key, derived from the caller's request before the send path
    *  can mutate query->query.  NULL when the cache is disabled. */
   char                *qcache_key;
+  /*! Query name as requested by the caller, if its case was randomized for DNS
+   *  0x20, otherwise NULL. */
+  char                *orig_name;
 
   /*
    * Node object for each list entry the query belongs to in order to
@@ -885,6 +917,38 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name);
 
+/*! Characters that a name converted by ares_dns_name_to_wire() may hold */
+typedef enum {
+  /*! Any octet, as written or escaped */
+  ARES_DNS_NAME_CHARS_ANY,
+  /*! Characters accepted by ares_is_hostnamech() */
+  ARES_DNS_NAME_CHARS_HOSTNAME,
+  /*! A hostname in the LDH syntax of RFC 952 as updated by RFC 1123 section
+   *  2.1: ASCII letters, digits and hyphens only, no escape sequences, no
+   *  label beginning or ending with a hyphen, no trailing '.', and at most 253
+   *  characters */
+  ARES_DNS_NAME_CHARS_LDH
+} ares_dns_name_chars_t;
+
+/*! Parse the escaped presentation form of a name (RFC 1035 5.1) and append its
+ *  wire form to a buffer: length-prefixed labels without the terminating zero
+ *  octet (RFC 1035 3.1).  The root name, "" or ".", has an empty wire form.  A
+ *  single trailing "." is permitted; any other empty label is rejected, as are
+ *  labels over 63 octets and names over ARES_MAX_NAME_PRESENTATION_LEN
+ *  unescaped characters.
+ *
+ *  \param[in,out] wire   Initialized buffer object to append to
+ *  \param[in]     chars  Restricts the characters the name may hold.
+ *                        ARES_DNS_NAME_CHARS_LDH also applies the other LDH
+ *                        hostname rules listed with it.
+ *  \param[in]     name   Name in presentation format, may contain escapes.
+ *  \return ARES_SUCCESS, ARES_EBADNAME if the name is not valid, ARES_ENOMEM on
+ *          allocation failure, or ARES_EFORMERR on invalid parameters.
+ */
+ares_status_t ares_dns_name_to_wire(ares_buf_t           *wire,
+                                    ares_dns_name_chars_t chars,
+                                    const char           *name);
+
 /*! Determine whether a name in presentation format ends in the given
  *  top-level label once its escape sequences (RFC 1035 5.1) are decoded
  *  exactly as ares_dns_name_write() decodes them, so the result describes the
@@ -907,6 +971,32 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
  */
 ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
                                    ares_bool_t allow_bare, ares_bool_t *match);
+
+/*! Undo the case randomization of the query name (DNS 0x20) in a name of the
+ *  answer.  A server can compress a name with a pointer to any label of the
+ *  question, so the last labels that the name has in common with the name that
+ *  was sent are replaced by those of the name that was requested.  The labels
+ *  are compared case-sensitively, in wire form.
+ *
+ *  \param[in]  name       Name to restore in presentation format, may contain
+ *                         escapes.
+ *  \param[in,out] sent_wire  Query name as it was sent, converted with
+ *                            ares_dns_name_to_wire().  Can be used again for
+ *                            the next name, its position is not changed.  Its
+ *                            tag is cleared.
+ *  \param[in,out] orig_wire  Query name as it was requested, likewise.  Must
+ *                            only differ from sent_wire in its case.
+ *  \param[out] restored   Set to the new name, which must be ares_free()'d by
+ *                         the caller, or to NULL if the name is NULL, if it has
+ *                         no label in common with sent_wire, or if it can't be
+ *                         encoded.
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR if
+ *          sent_wire, orig_wire or restored is NULL.
+ */
+ares_status_t ares_dns_name_restore_case(const char *name,
+                                         ares_buf_t *sent_wire,
+                                         ares_buf_t *orig_wire,
+                                         char      **restored);
 
 /*! Validate that a name is a hostname in the LDH (letters, digits, hyphen)
  *  syntax of RFC 952 as updated by RFC 1123 section 2.1: one or more labels
@@ -1042,6 +1132,14 @@ void ares_server_state_dispatch(ares_channel_t *channel);
 #define ARES_CONFIG_CHECK(x)                                              \
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
+
+/*! The raw bytes of an IPv4 or IPv6 address, in network byte order.
+ *
+ *  \param[in]  addr  Address
+ *  \param[out] len   Set to 4 for IPv4 or 16 for IPv6, otherwise to 0
+ *  \return Pointer into addr, or NULL if addr is NULL or of any other family
+ */
+const unsigned char *ares_addr_bytes(const struct ares_addr *addr, size_t *len);
 
 /*! Return the number of leading bits two addresses of the same family have
  *  in common.

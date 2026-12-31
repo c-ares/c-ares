@@ -49,6 +49,10 @@
 #  endif
 #  ifdef _WIN32
 #    include <wincrypt.h>
+/* Older SDKs don't define this. */
+#    ifndef CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID
+#      define CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID 122
+#    endif
 #  endif
 #  if !defined(_WIN32) && defined(HAVE_DIRENT_H)
 #    include <dirent.h>
@@ -67,6 +71,11 @@ struct ares_tls {
   ares_cryptoimp_ctx_t *ctx;
   SSL                  *ssl;
   ares_conn_err_t       last_io_error;
+  /* Records without application data in a row, see ares_tlsimp_read() */
+  size_t                nonapp_records;
+  /* Bytes received before the session was established, see
+   * ARES_TLS_MAX_HANDSHAKE_BYTES */
+  size_t                handshake_bytes;
   ares_tls_state_t      state;
   ares_tls_stateflag_t  flags;
 };
@@ -254,22 +263,24 @@ static ares_bool_t ares_ossl_store_add_der(X509_STORE          *store,
 #  endif
 
 #  if defined(ARES_OSSL_APPLE_ANCHORS)
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
+                                            OSSL_LIB_CTX *libctx,
+                                            ares_bool_t   ignore_env)
 {
   CFArrayRef  anchors;
   OSStatus    ret;
   CFIndex     i;
   CFIndex     num;
   size_t      count = 0;
-  X509_STORE *store;
+
+  (void)ignore_env; /* The system store does not depend on it */
 
   ret = SecTrustCopyAnchorCertificates(&anchors);
   if (ret != errSecSuccess) {
     return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
-  store = SSL_CTX_get_cert_store(ctx);
-  num   = CFArrayGetCount(anchors);
+  num = CFArrayGetCount(anchors);
   for (i = 0; i < num; i++) {
     const void       *ptr = CFArrayGetValueAtIndex(anchors, i);
     /* CFArrayGetValueAtIndex() returns const void * because CoreFoundation
@@ -303,35 +314,145 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
 
 #  elif defined(_WIN32)
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+/*! Read a list of purposes that Windows keeps in a property of a certificate.
+ *  It is encoded like an extended key usage extension.
+ *  \param[in]  cert     Certificate
+ *  \param[in]  prop_id  Property that holds the list
+ *  \param[out] purposes The list, or NULL if there is none.  Free it with
+ *                       EXTENDED_KEY_USAGE_free().
+ *  \return ARES_FALSE if there is a list that can't be read */
+static ares_bool_t ares_ossl_read_purposes(PCCERT_CONTEXT cert, DWORD prop_id,
+                                           EXTENDED_KEY_USAGE **purposes)
 {
-  HCERTSTORE     hStore;
-  PCCERT_CONTEXT pContext = NULL;
-  X509_STORE    *store;
-  size_t         count = 0;
+  unsigned char       *buf;
+  const unsigned char *der;
+  DWORD                len = 0;
 
-  hStore = CertOpenSystemStoreA(0, "ROOT");
-  if (hStore == NULL) {
-    return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
+  *purposes = NULL;
+  if (!CertGetCertificateContextProperty(cert, prop_id, NULL, &len) ||
+      len == 0) {
+    return ARES_TRUE;
   }
 
-  store = SSL_CTX_get_cert_store(ctx);
+  buf = ares_malloc(len);
+  if (buf == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* d2i_EXTENDED_KEY_USAGE() advances the pointer it is given */
+  der = buf;
+  if (CertGetCertificateContextProperty(cert, prop_id, buf, &len)) {
+    *purposes = d2i_EXTENDED_KEY_USAGE(NULL, &der, (long)len);
+  }
+  ares_free(buf);
+  if (*purposes == NULL) {
+    ERR_clear_error();
+    return ARES_FALSE;
+  }
+  return ARES_TRUE;
+}
+
+/*! Whether a list of purposes, which may be NULL, has the given one in it */
+static ares_bool_t ares_ossl_has_purpose(const EXTENDED_KEY_USAGE *purposes,
+                                         int                       nid)
+{
+  int i;
+
+  for (i = 0; i < sk_ASN1_OBJECT_num(purposes); i++) {
+    if (OBJ_obj2nid(sk_ASN1_OBJECT_value(purposes, i)) == nid) {
+      return ARES_TRUE;
+    }
+  }
+  return ARES_FALSE;
+}
+
+/*! Whether Windows trusts a root for TLS servers.  It keeps the limits of a
+ *  root in properties next to the certificate, which OpenSSL can't see.  Limits
+ *  in the certificate's own extensions are left to OpenSSL.  Not checked: dates
+ *  after which Windows no longer trusts new certificates of a root, and the
+ *  Untrusted Certificates store. */
+static ares_bool_t ares_ossl_is_tls_server_root(PCCERT_CONTEXT cert)
+{
+  EXTENDED_KEY_USAGE *allowed    = NULL;
+  EXTENDED_KEY_USAGE *disallowed = NULL;
+  DWORD               len        = 0;
+  ares_bool_t         trusted    = ARES_FALSE;
+
+  /* Microsoft disables a root by giving it a date (the "Disable" mechanism in
+   * the Trusted Root Program's Deprecation Definitions).  Only signatures that
+   * were time stamped before it stay valid, so nothing in TLS does. */
+  if (CertGetCertificateContextProperty(cert, CERT_DISALLOWED_FILETIME_PROP_ID,
+                                        NULL, &len) &&
+      len != 0) {
+    return ARES_FALSE;
+  }
+
+  if (!ares_ossl_read_purposes(cert, CERT_ENHKEY_USAGE_PROP_ID, &allowed)) {
+    return ARES_FALSE;
+  }
+
+  if (allowed == NULL ||
+      ares_ossl_has_purpose(allowed, NID_anyExtendedKeyUsage)) {
+    /* Good for every purpose.  Windows then ignores the second list, as
+     * observed with CertGetCertificateChain(); it is not documented. */
+    trusted = ARES_TRUE;
+  } else if (ares_ossl_has_purpose(allowed, NID_server_auth) &&
+             ares_ossl_read_purposes(cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
+                                     &disallowed) &&
+             !ares_ossl_has_purpose(disallowed, NID_server_auth)) {
+    trusted = ARES_TRUE;
+  }
+
+  EXTENDED_KEY_USAGE_free(allowed);
+  EXTENDED_KEY_USAGE_free(disallowed);
+  return trusted;
+}
+
+/*! Load the trust anchors from a Windows certificate store, except for the
+ *  roots that Windows doesn't trust for TLS servers.
+ *  \return ARES_SUCCESS if anything was loaded, ARES_ENOTFOUND if not */
+static ares_status_t ares_ossl_load_ca_store(X509_STORE   *store,
+                                             OSSL_LIB_CTX *libctx,
+                                             HCERTSTORE    hStore)
+{
+  PCCERT_CONTEXT pContext = NULL;
+  size_t         count    = 0;
 
   while ((pContext = CertEnumCertificatesInStore(hStore, pContext)) != NULL) {
-    if (ares_ossl_store_add_der(store, libctx, pContext->pbCertEncoded,
+    if (ares_ossl_is_tls_server_root(pContext) &&
+        ares_ossl_store_add_der(store, libctx, pContext->pbCertEncoded,
                                 (long)pContext->cbCertEncoded)) {
       count++;
     }
   }
 
   /* The enumeration freed the last context when it returned NULL */
-  CertCloseStore(hStore, 0);
+  return count ? ARES_SUCCESS : ARES_ENOTFOUND;
+}
 
-  if (!count) {
-    return ARES_ENOTFOUND; /* LCOV_EXCL_LINE: UntestablePath */
+ares_status_t ares_tlsimp_load_ca_store(ares_cryptoimp_ctx_t *ctx, void *hstore)
+{
+  return ares_ossl_load_ca_store(SSL_CTX_get_cert_store(ctx->sslctx),
+                                 ctx->libctx, hstore);
+}
+
+static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
+                                            OSSL_LIB_CTX *libctx,
+                                            ares_bool_t   ignore_env)
+{
+  HCERTSTORE    hStore;
+  ares_status_t status;
+
+  (void)ignore_env; /* The system store does not depend on it */
+
+  hStore = CertOpenSystemStoreA(0, "ROOT");
+  if (hStore == NULL) {
+    return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
-  return ARES_SUCCESS;
+  status = ares_ossl_load_ca_store(store, libctx, hStore);
+  CertCloseStore(hStore, 0);
+  return status;
 }
 
 #  else
@@ -357,7 +478,9 @@ static size_t ares_ossl_store_count(X509_STORE *store)
   return cnt > 0 ? (size_t)cnt : 0;
 }
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
+static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
+                                            OSSL_LIB_CTX *libctx,
+                                            ares_bool_t   ignore_env)
 {
   /* CA bundles, tried in order; the first one that yields certificates
    * wins.  A bundle is a single file with the complete set, so it is far
@@ -380,63 +503,119 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx)
     "/etc/ssl/certs"
     ":/apex/com.android.conscrypt/cacerts" /* Android 14+ (updatable) */
     ":/system/etc/security/cacerts";       /* Android before 14 */
-  X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-  size_t      before;
+  size_t before;
 
-  /* OpenSSL's own defaults first (SSL_CERT_FILE, SSL_CERT_DIR, OPENSSLDIR).
+  /* OpenSSL's own defaults first (SSL_CERT_FILE and SSL_CERT_DIR, which
+   * ARES_FLAG_NOENV turns off, and OPENSSLDIR).
    * This always reports success and the directory part is a lazy lookup, so
    * judge it by whether any certificate was actually loaded. */
   before = ares_ossl_store_count(store);
-  (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
+  if (ignore_env) {
+    /* The same built-in locations, without the variables that override them */
+    (void)ares_ossl_load_cafile(store, libctx, X509_get_default_cert_file());
+    (void)X509_STORE_load_path(store, X509_get_default_cert_dir());
+  } else {
+    (void)X509_STORE_set_default_paths_ex(store, libctx, NULL);
+  }
   ERR_clear_error();
   if (ares_ossl_store_count(store) > before) {
     return ARES_SUCCESS;
+  }
+
+  /* The search below is for an OpenSSL whose built-in locations don't match
+   * the system.  It must not add to trust anchors chosen through the
+   * environment: nothing being loaded yet can also mean a directory, which is
+   * only read on lookup, or an unusable file. */
+  if (!ignore_env && (ares_getenv(X509_get_default_cert_file_env()) != NULL ||
+                      ares_getenv(X509_get_default_cert_dir_env()) != NULL)) {
+    return ARES_ENOTFOUND;
   }
 
   return ares_ossl_load_ca_paths(store, libctx, cafiles, cadirs);
 }
 #  endif
 
-ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
-                                     const unsigned char *pem, size_t len,
-                                     size_t *count)
+/*! Add the PEM certificates to the store.  Sets count to the number added. */
+static ares_status_t ares_ossl_store_add_pem(X509_STORE          *store,
+                                             OSSL_LIB_CTX        *libctx,
+                                             const unsigned char *pem,
+                                             size_t len, size_t *count)
 {
-  BIO        *bio;
-  X509_STORE *store = SSL_CTX_get_cert_store(ctx->sslctx);
-
-  *count = 0;
+  ares_buf_t          *buf;
+  const unsigned char *block     = NULL;
+  size_t               block_len = 0;
+  ares_status_t        status    = ARES_SUCCESS;
 
   /* A memory BIO takes an int length */
   if (len > INT_MAX) {
     return ARES_EFORMERR;
   }
 
-  bio = BIO_new_mem_buf(pem, (int)len);
-  if (bio == NULL) {
+  buf = ares_buf_create_const(pem, len);
+  if (buf == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  while (1) {
+  while (ares_tls_pem_next_cert(buf, &block, &block_len)) {
     /* Allocated first so the certificate belongs to the private library
-     * context.  A failed decode frees it and clears the pointer; reaching the
-     * end of the data leaves it allocated. */
-    X509 *x509 = X509_new_ex(ctx->libctx, NULL);
-    if (x509 == NULL) {
-      BIO_free(bio);      /* LCOV_EXCL_LINE: OutOfMemory */
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+     * context.  A failed decode frees it and clears the pointer. */
+    X509 *x509 = X509_new_ex(libctx, NULL);
+    BIO  *bio  = BIO_new_mem_buf(block, (int)block_len);
+
+    if (x509 == NULL || bio == NULL) {
+      X509_free(x509);      /* LCOV_EXCL_LINE: OutOfMemory */
+      BIO_free(bio);        /* LCOV_EXCL_LINE: OutOfMemory */
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      break;                /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    if (PEM_read_bio_X509(bio, &x509, NULL, NULL) == NULL) {
-      /* End of data, or an undecodable remainder */
-      X509_free(x509);
-      ERR_clear_error();
-      break;
-    }
-    if (X509_STORE_add_cert(store, x509)) {
-      (*count)++;
+    if (PEM_read_bio_X509(bio, &x509, NULL, NULL) != NULL) {
+      if (X509_STORE_add_cert(store, x509)) {
+        (*count)++;
+      }
     }
     X509_free(x509);
+    BIO_free(bio);
   }
-  BIO_free(bio);
+  ERR_clear_error();
+  ares_buf_destroy(buf);
+
+  return status;
+}
+
+ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
+                                     const unsigned char *pem, size_t len,
+                                     ares_bool_t exclusive, size_t *count)
+{
+  ares_status_t status;
+  X509_STORE   *store;
+
+  *count = 0;
+
+  /* Certificates can't be taken out of a store.  Fill a new one and replace the
+   * current one when nothing can fail any more, so that a failed call doesn't
+   * change anything. */
+  store = X509_STORE_new();
+  if (store == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (pem != NULL) {
+    status = ares_ossl_store_add_pem(store, ctx->libctx, pem, len, count);
+    if (status != ARES_SUCCESS || *count == 0) {
+      /* Keep the current store */
+      X509_STORE_free(store);
+      return status;
+    }
+  }
+
+  if (!exclusive) {
+    /* Missing system roots are not fatal, see ares_cryptoimp_ctx_init() */
+    (void)ares_ossl_load_caroots(store, ctx->libctx,
+                                 ares_crypto_ctx_get_ignore_env(ctx->crypto));
+  }
+
+  /* Takes ownership of the new store and releases the previous one */
+  SSL_CTX_set_cert_store(ctx->sslctx, store);
 
   return ARES_SUCCESS;
 }
@@ -468,8 +647,20 @@ static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
   ares_tls_t *tls = BIO_get_data(b);
   BIO_clear_retry_flags(b);
 
+  /* SSL_connect() only returns once the handshake needs something it doesn't
+   * have, so a server that keeps sending messages OpenSSL skips would keep it
+   * from returning.  Only failing the read ends it. */
+  if (tls->state != ARES_TLS_STATE_ESTABLISHED &&
+      tls->handshake_bytes >= ARES_TLS_MAX_HANDSHAKE_BYTES) {
+    tls->last_io_error = ARES_CONN_ERR_CONNRESET;
+    return 0;
+  }
+
   tls->last_io_error = ares_conn_read_raw(tls->conn, buf, len, readbytes);
   if (tls->last_io_error == ARES_CONN_ERR_SUCCESS) {
+    if (tls->state != ARES_TLS_STATE_ESTABLISHED) {
+      tls->handshake_bytes += *readbytes;
+    }
     return 1;
   }
 
@@ -603,7 +794,9 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   /* Missing trust anchors are not fatal (minimal containers often have none):
    * a connection that needs verification fails at connect time instead */
-  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->libctx);
+  (void)ares_ossl_load_caroots(SSL_CTX_get_cert_store((*ctx)->sslctx),
+                               (*ctx)->libctx,
+                               ares_crypto_ctx_get_ignore_env(crypto));
 
   SSL_CTX_set_app_data((*ctx)->sslctx, *ctx);
   SSL_CTX_set_min_proto_version((*ctx)->sslctx, TLS1_2_VERSION);
@@ -615,9 +808,29 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
   /* Level 2 (112-bit).  Level 3 disables session tickets, and so 0-RTT, and
    * rejects the RSA-2048 certificates common on public resolvers. */
   SSL_CTX_set_security_level((*ctx)->sslctx, 2);
+  /* TLS 1.2 only with ECDHE and authenticated encryption.  RFC 9325 section
+   * 4.1 says not to negotiate RSA key transport or finite-field DHE (no
+   * forward secrecy, fragile), and section 4.2 recommends the ECDHE AES-GCM
+   * suites.  ChaCha20-Poly1305 is added for hosts without AES hardware, and
+   * CBC is left out entirely even though section 4.2 allows it with
+   * encrypt-then-MAC.  TLS 1.3 suites are configured separately and all
+   * qualify. */
+  if (SSL_CTX_set_cipher_list((*ctx)->sslctx,
+                              "ECDHE-ECDSA-AES128-GCM-SHA256:"
+                              "ECDHE-RSA-AES128-GCM-SHA256:"
+                              "ECDHE-ECDSA-AES256-GCM-SHA384:"
+                              "ECDHE-RSA-AES256-GCM-SHA384:"
+                              "ECDHE-ECDSA-CHACHA20-POLY1305:"
+                              "ECDHE-RSA-CHACHA20-POLY1305") != 1) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
   SSL_CTX_set_mode((*ctx)->sslctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
-                                     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
-                                     SSL_MODE_AUTO_RETRY);
+                                     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  /* On by default.  With it SSL_read_ex() only returns for application data or
+   * a drained socket, so a server that keeps sending session tickets would
+   * keep it from returning; ares_tlsimp_read() retries, with a limit. */
+  SSL_CTX_clear_mode((*ctx)->sslctx, SSL_MODE_AUTO_RETRY);
   /* A DoT client never needs TLS 1.2 renegotiation (also a DoS vector) */
   SSL_CTX_set_options((*ctx)->sslctx, SSL_OP_NO_RENEGOTIATION);
   SSL_CTX_set_verify((*ctx)->sslctx, SSL_VERIFY_PEER, NULL);
@@ -690,9 +903,11 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SSL object owns the bio (both directions) from here on */
   SSL_set_bio(state->ssl, bio, bio);
 
-  /* SNI and peer name verification.  Configuration only accepts LDH hostnames
-   * (never IP literals, which RFC 6066 section 3 forbids as SNI), so only
-   * allocation can fail here. */
+  /* SNI and peer identity verification.  When an authentication name is
+   * configured it is sent as SNI and matched against SAN dNSName entries;
+   * otherwise strict mode matches the server's IP against SAN iPAddress
+   * entries (RFC 9525 section 6.4) without sending SNI, which can only carry
+   * names (RFC 9525 section 7.4, RFC 6066 section 3). */
   auth_name = ares_tls_auth_name(&conn->server->tls);
   if (auth_name != NULL) {
     /* Match SAN dNSName entries only, never the CN (RFC 6125, RFC 8310), and
@@ -703,6 +918,20 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
      * the (non-const) server field auth_name points to */
     if (SSL_set_tlsext_host_name(state->ssl, conn->server->tls.hostname) != 1 ||
         ares_ossl_set_peer_dnsname(state->ssl, auth_name) != 1) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  } else if (ares_tls_effective_verify(conn) == ARES_TLS_VERIFY_STRICT) {
+    size_t               iplen;
+    const unsigned char *ip = ares_addr_bytes(&conn->server->addr, &iplen);
+
+    /* Fail closed: X509_VERIFY_PARAM_set1_ip() with a NULL or zero-length
+     * address would clear the check and still return 1 */
+    if (ip == NULL) {
+      status = ARES_EFORMERR;
+      goto done;
+    }
+    if (X509_VERIFY_PARAM_set1_ip(SSL_get0_param(state->ssl), ip, iplen) != 1) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -873,18 +1102,41 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
 ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                                  size_t *buf_len)
 {
-  int rv;
-  int err;
+  size_t want = *buf_len;
+  int    err;
 
   tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
 
-  ERR_clear_error();
-  rv = SSL_read_ex(tls->ssl, buf, *buf_len, buf_len);
-  if (rv == 1) {
-    return ARES_CONN_ERR_SUCCESS;
+  while (1) {
+    int rv;
+
+    ERR_clear_error();
+    tls->last_io_error = ARES_CONN_ERR_SUCCESS;
+    rv                 = SSL_read_ex(tls->ssl, buf, want, buf_len);
+    if (rv == 1) {
+      tls->nonapp_records = 0;
+      return ARES_CONN_ERR_SUCCESS;
+    }
+
+    err = SSL_get_error(tls->ssl, rv);
+    if (err != SSL_ERROR_WANT_READ ||
+        tls->last_io_error != ARES_CONN_ERR_SUCCESS) {
+      break;
+    }
+
+    /* Not blocked: OpenSSL processed a record without application data.  Read
+     * on, as the socket is always drained, but give up on a server that sends
+     * nothing else: nothing on the channel, including timeouts, is processed
+     * until this returns.  Counted across calls, so sending them slowly does
+     * not help. */
+    tls->nonapp_records++;
+    if (tls->nonapp_records > ARES_TLS_MAX_NONAPP_RECORDS) {
+      ERR_clear_error();
+      tls->state = ARES_TLS_STATE_ERROR;
+      return ARES_CONN_ERR_CONNRESET;
+    }
   }
 
-  err = SSL_get_error(tls->ssl, rv);
   if (err == SSL_ERROR_ZERO_RETURN) {
     /* close_notify: a DoT server closing an idle connection.  Answer with our
      * own (RFC 8446 section 6.1): OpenSSL marks the session of an SSL freed

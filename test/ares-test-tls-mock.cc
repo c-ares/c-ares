@@ -54,6 +54,8 @@ extern "C" {
 #  include <sstream>
 #  include <vector>
 
+using testing::_;
+
 namespace ares {
 namespace test {
 
@@ -90,9 +92,9 @@ public:
                     const char  *verify     = "strict",
                     const char  *hostname   = kMockDoTHostname,
                     unsigned int timeout_ms = kDoTTimeoutMs,
-                    int          flags      = ARES_FLAG_EDNS)
+                    int flags = ARES_FLAG_EDNS, int family = AF_INET)
     : MockChannelOptsTest(
-        1, AF_INET, false, false, DoTOptions(&opts_, timeout_ms, flags),
+        1, family, false, false, DoTOptions(&opts_, timeout_ms, flags),
         kDoTOptMask,
         MockTLSConfig(TlsServerCtx::Create(kind), trust, verify, hostname))
   {
@@ -205,6 +207,272 @@ private:
   struct ares_options                     opts_;
 };
 
+/* One DoT server and one plaintext server.  The plaintext one comes first in
+ * the configuration, and both answer unless a test says otherwise. */
+class MockDoTMixedTest : public MockDoTServerTest {
+public:
+  MockDoTMixedTest(TlsCertKind kind = kTlsCertValid, int flags = 0)
+    : MockDoTServerTest(kind, true, "strict", kMockDoTHostname, kDoTTimeoutMs,
+                        ARES_FLAG_EDNS | flags)
+  {
+    servers_.push_back(
+      std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+    plain_ = servers_.back().get();
+  }
+
+  void SetUp() override
+  {
+    MockDoTServerTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+
+    char *dot = ares_get_servers_csv(channel_);
+    dot_csv_  = dot;
+    ares_free_string(dot);
+    SetServers(PlainCsv() + "," + dot_csv_);
+    ReplyA("www.example.com");
+    Reply(plain_, "www.example.com", NOERROR, 5);
+  }
+
+  void SetServers(const std::string &csv)
+  {
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.c_str()));
+  }
+
+  std::string PlainCsv() const
+  {
+    std::stringstream ss;
+    ss << "dns://127.0.0.1:" << plain_->udpport()
+       << "?tcpport=" << plain_->tcpport();
+    return ss.str();
+  }
+
+  /* Configure the plaintext server, the DoT server, and one more DoT server
+   * with the given parameters, which is returned */
+  NiceMockServer *AddDoTServer(
+    const std::string &params = std::string("?hostname=") + kMockDoTHostname)
+  {
+    servers_.push_back(
+      std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+    NiceMockServer *server = servers_.back().get();
+    server->SetTLSCtx(tls_ctx_);
+
+    std::stringstream ss;
+    ss << PlainCsv() << "," << dot_csv_
+       << ",dns+tls://127.0.0.1:" << server->tcpport() << params;
+    SetServers(ss.str());
+    return server;
+  }
+
+  /* Answer A queries for name with the given rcode, and 1.2.3.last if it is
+   * NOERROR */
+  void Reply(NiceMockServer *server, const char *name, int rcode, byte last = 0)
+  {
+    std::unique_ptr<DNSPacket> rsp(new DNSPacket());
+    rsp->set_response().set_aa().set_rcode(rcode).add_question(
+      new DNSQuestion(name, T_A));
+    if (rcode == NOERROR) {
+      rsp->add_answer(new DNSARR(name, 100, { 1, 2, 3, last }));
+    }
+    ON_CALL(*server, OnRequest(name, T_A))
+      .WillByDefault(SetReply(server, rsp.get()));
+    mixed_rsps_.push_back(std::move(rsp));
+  }
+
+  /* Look up www.example.com.  addr is the expected address, if any. */
+  void Lookup(int status, const char *addr = nullptr)
+  {
+    HostResult result;
+    Query(&result, "www.example.com");
+    EXPECT_EQ(status, result.status_);
+    if (addr != nullptr) {
+      ASSERT_EQ((size_t)1, result.host_.addrs_.size());
+      EXPECT_EQ(addr, result.host_.addrs_[0]);
+    }
+  }
+
+  NiceMockServer *plain_;
+  std::string     dot_csv_;
+
+private:
+  std::vector<std::unique_ptr<DNSPacket>> mixed_rsps_;
+};
+
+/* The certificate is expired, so no DoT connection can be established */
+class MockDoTMixedDownTest : public MockDoTMixedTest {
+public:
+  MockDoTMixedDownTest(int flags = 0) : MockDoTMixedTest(kTlsCertExpired, flags)
+  {
+  }
+};
+
+class MockDoTMixedDowngradeTest : public MockDoTMixedDownTest {
+public:
+  MockDoTMixedDowngradeTest()
+    : MockDoTMixedDownTest(ARES_FLAG_DNS_ALLOW_DOWNGRADE)
+  {
+  }
+};
+
+TEST_F(MockDoTMixedTest, PrefersDoT)
+{
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_SUCCESS, "1.2.3.4");
+  Lookup(ARES_SUCCESS, "1.2.3.4");
+}
+
+/* Failures of the DoT server don't make the plaintext one more attractive */
+TEST_F(MockDoTMixedTest, FailuresKeepDoT)
+{
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  /* An answer from the DoT server is reported as it is */
+  Reply(&server_, "www.example.com", SERVFAIL);
+  Lookup(ARES_ESERVFAIL);
+  Reply(&server_, "www.example.com", NOERROR, 4);
+  Lookup(ARES_SUCCESS, "1.2.3.4");
+}
+
+/* A random server is only picked among the DoT servers */
+TEST_F(MockDoTMixedTest, Rotate)
+{
+  channel_->rotate = ARES_TRUE;
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  for (int i = 0; i < 20; i++) {
+    Lookup(ARES_SUCCESS, "1.2.3.4");
+  }
+}
+
+/* A probe has the question of the query, so it must not reach a plaintext
+ * server that failed before the DoT servers were configured */
+TEST_F(MockDoTMixedTest, NoPlaintextProbe)
+{
+  channel_->server_retry_chance = 1;
+  channel_->server_retry_delay  = 0;
+
+  SetServers(PlainCsv());
+  Reply(plain_, "www.example.com", SERVFAIL);
+  Lookup(ARES_ESERVFAIL);
+
+  /* The first query makes one DoT server fail, which is then not probed
+   * because of the long delay */
+  channel_->server_retry_delay = 60 * 1000;
+  NiceMockServer *second       = AddDoTServer();
+  Reply(&server_, "www.example.com", SERVFAIL);
+  Reply(second, "www.example.com", NOERROR, 6);
+
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A)).Times(1);
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+}
+
+/* A failed DoT server is still probed, though the plaintext server behind it
+ * has no failures */
+TEST_F(MockDoTMixedTest, ProbesDoT)
+{
+  channel_->server_retry_chance = 1;
+  channel_->server_retry_delay  = 0;
+
+  NiceMockServer *second = AddDoTServer();
+  Reply(&server_, "www.example.com", SERVFAIL);
+  Reply(second, "www.example.com", NOERROR, 6);
+
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A)).Times(2);
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+}
+
+/* A query that the DoT server never answers times out */
+TEST_F(MockDoTMixedTest, NoAnswer)
+{
+  HostResult result;
+
+  channel_->timeout = 200;
+  Reply(plain_, "silent.example.com", NOERROR, 5);
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Query(&result, "silent.example.com");
+  EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+}
+
+/* The query ends with the status of the failed DoT connection */
+TEST_F(MockDoTMixedDownTest, NoDowngrade)
+{
+  int failures = 0;
+  ares_set_server_state_callback(
+    channel_,
+    [](const char *, ares_bool_t success, int, void *data) {
+      EXPECT_FALSE(success);
+      (*static_cast<int *>(data))++;
+    },
+    &failures);
+  EXPECT_CALL(server_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_ECONNREFUSED);
+  /* Two tries for the one DoT server, none for the plaintext one */
+  EXPECT_EQ(2, failures);
+  Lookup(ARES_ECONNREFUSED);
+}
+
+/* Opportunistic mode accepts the expired certificate, so the query would be
+ * answered if it could move on from the strict server */
+TEST_F(MockDoTMixedDownTest, StrictToOpportunistic)
+{
+  for (const char *params : { "", "?verify=opportunistic" }) {
+    NiceMockServer *opportunistic = AddDoTServer(params);
+    Reply(opportunistic, "www.example.com", NOERROR, 6);
+    EXPECT_CALL(*opportunistic, OnRequest(_, _)).Times(0);
+    EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+    Lookup(ARES_ECONNREFUSED);
+    Lookup(ARES_ECONNREFUSED);
+  }
+}
+
+/* The plaintext server is used once it is the only one configured */
+TEST_F(MockDoTMixedDownTest, PlaintextOnly)
+{
+  Lookup(ARES_ECONNREFUSED);
+  SetServers(PlainCsv());
+  Lookup(ARES_SUCCESS, "1.2.3.5");
+}
+
+TEST_F(MockDoTMixedDowngradeTest, DowngradeAllowed)
+{
+  EXPECT_CALL(server_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_SUCCESS, "1.2.3.5");
+  Lookup(ARES_SUCCESS, "1.2.3.5");
+}
+
+/* The opportunistic server is the next best one */
+TEST_F(MockDoTMixedDowngradeTest, DowngradeToOpportunistic)
+{
+  NiceMockServer *opportunistic = AddDoTServer("?verify=opportunistic");
+  Reply(opportunistic, "www.example.com", NOERROR, 6);
+  EXPECT_CALL(server_, OnRequest(_, _)).Times(0);
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+  Lookup(ARES_SUCCESS, "1.2.3.6");
+}
+
+/* Allowing a downgrade doesn't change which server is preferred */
+class MockDoTMixedAllowedTest : public MockDoTMixedTest {
+public:
+  MockDoTMixedAllowedTest()
+    : MockDoTMixedTest(kTlsCertValid, ARES_FLAG_DNS_ALLOW_DOWNGRADE)
+  {
+  }
+};
+
+TEST_F(MockDoTMixedAllowedTest, PrefersDoT)
+{
+  EXPECT_CALL(*plain_, OnRequest(_, _)).Times(0);
+  channel_->rotate = ARES_TRUE;
+  for (int i = 0; i < 20; i++) {
+    Lookup(ARES_SUCCESS, "1.2.3.4");
+  }
+}
+
 /* Verification modes against certificates that chain to the test CA */
 struct DoTVerifyCase {
   const char *name;
@@ -280,6 +548,311 @@ INSTANTIATE_TEST_SUITE_P(Modes, MockDoTVerifyTest,
                            return std::string(info.param.name);
                          });
 
+#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32) && !defined(__APPLE__)
+/* The server's CA is only known through SSL_CERT_FILE, which OpenSSL reads
+ * when the first TLS connection of the channel loads the trust anchors */
+class MockDoTEnvCATest : public MockDoTServerTest,
+                         public ::testing::WithParamInterface<bool> {
+public:
+  MockDoTEnvCATest()
+    : MockDoTServerTest(kTlsCertValid, false, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs,
+                        ARES_FLAG_EDNS | (GetParam() ? ARES_FLAG_NOENV : 0))
+  {
+  }
+};
+
+TEST_P(MockDoTEnvCATest, Query)
+{
+  TempFile   bundle(tls_ctx_->CaPEM());
+  EnvValue   env("SSL_CERT_FILE", bundle.filename());
+  HostResult result;
+
+  if (GetParam()) {
+    /* ARES_FLAG_NOENV: the environment must not add a trusted CA */
+    EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+    Query(&result);
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  } else {
+    ReplyA(kMockDoTHostname);
+    QueryA(kMockDoTHostname);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Flags, MockDoTEnvCATest,
+                         ::testing::Values(false, true),
+                         [](const testing::TestParamInfo<bool> &info) {
+                           return std::string(info.param ? "NoEnv" : "Env");
+                         });
+#  endif
+
+/* A CA that did not issue any certificate (its key was not kept) */
+static const char * const kOtherCA =
+  "-----BEGIN CERTIFICATE-----\n"
+  "MIIBrjCCAVOgAwIBAgIUJiZyWhhksZNlYd1efdpKOfO/7tQwCgYIKoZIzj0EAwIw\n"
+  "IzEhMB8GA1UEAwwYYy1hcmVzIHVucmVsYXRlZCB0ZXN0IENBMCAXDTI2MTIzMDA1\n"
+  "MjAwMFoYDzIxMjYxMjA2MDUyMDAwWjAjMSEwHwYDVQQDDBhjLWFyZXMgdW5yZWxh\n"
+  "dGVkIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQkHn/pOpg5Clfu\n"
+  "jPbBw0pRcHFOTjm5f2ZbOxdk5M16EVmXpf1+4aZ7q0GVvBZ6vdLIgzHXlWtFgDTZ\n"
+  "vyMP60Rwo2MwYTAdBgNVHQ4EFgQUJazqREWr6ccpuh1A0ZyjTF3NcF0wHwYDVR0j\n"
+  "BBgwFoAUJazqREWr6ccpuh1A0ZyjTF3NcF0wDwYDVR0TAQH/BAUwAwEB/zAOBgNV\n"
+  "HQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAJzAnk6kxe2+iqDZxIUgR3UL\n"
+  "jF30Hf6jGnE0K3+pq/i0AiEA5VXJNz8fkn6xAxFlQznp7EVMFFjn4maLQ8lHzjmd\n"
+  "Vbw=\n"
+  "-----END CERTIFICATE-----\n";
+
+/* The server's CA is not trusted until ares_set_tls_cadata() is called */
+class MockDoTSetCATest : public MockDoTServerTest {
+public:
+  MockDoTSetCATest(int flags = ARES_FLAG_EDNS)
+    : MockDoTServerTest(kTlsCertValid, false, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, flags)
+  {
+  }
+
+  ares_status_t SetCA(const std::string &pem, unsigned int flags = 0)
+  {
+    return ares_set_tls_cadata(
+      channel_, reinterpret_cast<const unsigned char *>(pem.data()), pem.size(),
+      flags);
+  }
+
+  /* The certificate of the server must not verify */
+  void ExpectRefused()
+  {
+    HostResult result;
+    Query(&result);
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  }
+};
+
+TEST_F(MockDoTSetCATest, Trusted)
+{
+  ReplyA(kMockDoTHostname);
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTSetCATest, Exclusive)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS,
+            SetCA(kOtherCA + tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+}
+
+/* Each call replaces the certificates of the previous one.  The server resumes
+ * sessions, which must not carry the trust in its certificate over: OpenSSL
+ * doesn't verify it again in that case, so they are not resumed.  Schannel has
+ * its own session cache, but the certificate is verified in any case. */
+TEST_F(MockDoTSetCATest, Replaced)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  /* Back to the certificates of the system */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cadata(channel_, nullptr, 0, 0));
+  ExpectRefused();
+#  if defined(CARES_CRYPTO_OPENSSL)
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
+
+/* A failed call leaves the trusted certificates as they are */
+TEST_F(MockDoTSetCATest, Invalid)
+{
+  std::string ca = tls_ctx_->CaPEM();
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(ca, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EBADSTR, SetCA("not a certificate"));
+  EXPECT_EQ(ARES_EBADSTR,
+            SetCA("not a certificate", ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR, SetCA(""));
+  EXPECT_EQ(ARES_EFORMERR, SetCA(kOtherCA, 1u << 31));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_cadata(channel_, nullptr, 0,
+                                               ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cadata(
+              nullptr, reinterpret_cast<const unsigned char *>(ca.data()),
+              ca.size(), 0));
+  QueryA(kMockDoTHostname);
+}
+
+/* Certificates that can't be decoded are skipped.  The query only succeeds if
+ * the last certificate was loaded. */
+TEST_F(MockDoTSetCATest, SkipsBadCertificates)
+{
+  const std::string begin      = "-----BEGIN CERTIFICATE-----\n";
+  const std::string end        = "-----END CERTIFICATE-----\n";
+  const std::string bad_base64 = begin + "!!!!\n" + end;
+  const std::string bad_der    = begin + "AAAA\n" + end;
+  const std::string bad        = bad_base64 + bad_der + begin + end;
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_EBADSTR, SetCA(bad, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_SUCCESS,
+            SetCA(bad + tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA + bad + "text\n" + tls_ctx_->CaPEM(),
+                                ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+}
+
+/* The same with the certificates in a file */
+TEST_F(MockDoTSetCATest, File)
+{
+  TempFile ca(tls_ctx_->CaPEM());
+  TempFile other(kOtherCA);
+
+  ReplyA(kMockDoTHostname);
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(), 0));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, other.filename(),
+                                              ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(),
+                                              ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+
+  /* Back to the certificates of the system */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, nullptr, 0));
+  ExpectRefused();
+}
+
+/* A failed call leaves the trusted certificates as they are.  An empty file
+ * must not bring the certificates of the system back. */
+TEST_F(MockDoTSetCATest, InvalidFile)
+{
+  TempFile    ca(tls_ctx_->CaPEM());
+  TempFile    text("not a certificate");
+  TempFile    empty("");
+  std::string missing = std::string(ca.filename()) + ".missing";
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(), 0));
+  EXPECT_EQ(ARES_EFILE, ares_set_tls_cafile(channel_, missing.c_str(), 0));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_tls_cafile(channel_, text.filename(), 0));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_tls_cafile(channel_, empty.filename(), 0));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cafile(channel_, ca.filename(), 1u << 31));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cafile(channel_, nullptr, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_cafile(nullptr, ca.filename(), 0));
+  QueryA(kMockDoTHostname);
+}
+
+/* A query in flight finishes on its connection, later ones use a new one.  With
+ * OpenSSL it doesn't resume the session, see above. */
+TEST_F(MockDoTSetCATest, QueryInFlight)
+{
+  HostResult result;
+
+  ReplyA(kMockDoTHostname);
+  ReplyA("again.test");
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  EXPECT_FALSE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+
+  QueryA("again.test");
+  EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+#  if defined(CARES_CRYPTO_OPENSSL)
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
+
+/* ares_dup() copies the certificates */
+TEST_F(MockDoTSetCATest, Dup)
+{
+  ares_channel_t *copy = nullptr;
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  std::swap(copy, channel_);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+  std::swap(copy, channel_);
+  ares_destroy(copy);
+  QueryA(kMockDoTHostname);
+}
+
+class MockDoTSetCAStayOpenTest : public MockDoTSetCATest {
+public:
+  MockDoTSetCAStayOpenTest()
+    : MockDoTSetCATest(ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+};
+
+/* An idle connection is closed */
+TEST_F(MockDoTSetCAStayOpenTest, IdleConnection)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+}
+
+#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32) && !defined(__APPLE__)
+/* The server's CA is one of the certificates of the system.  Other
+ * certificates are trusted in addition to it, unless they are exclusive. */
+TEST_F(MockDoTSetCATest, SystemCertificates)
+{
+  TempFile bundle(tls_ctx_->CaPEM());
+  EnvValue env("SSL_CERT_FILE", bundle.filename());
+
+  ReplyA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+
+  /* The certificates of the system are loaded again */
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cadata(channel_, nullptr, 0, 0));
+  QueryA(kMockDoTHostname);
+}
+#  endif
+
 /* The channel's send function before DoTFailEstablishedSendto() replaced it
  * (the default one, which ignores its user data) */
 static decltype(ares_socket_functions_ex::asendto) dot_orig_asendto = nullptr;
@@ -322,6 +895,42 @@ TEST_F(MockDoTServerTest, QueuedQueryWriteFails)
   EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
   ExpectPromptFailure(kDoTTimeoutMs);
   EXPECT_LT(0, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+}
+
+/* A TLS record holds at most 16 KB (RFC 8446 section 5.1), so a larger query is
+ * written in several parts.  The socket must be waited on for writing until all
+ * of it was sent, although the read that completed the handshake stopped
+ * because nothing more had arrived. */
+TEST_F(MockDoTServerTest, QueryLargerThanARecord)
+{
+  ReplyA(kMockDoTHostname);
+
+  std::vector<unsigned char> txt(250, 'x');
+  ares_dns_record_t         *query = nullptr;
+  ares_dns_rr_t             *rr    = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&query, 0, ARES_FLAG_RD, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(query, kMockDoTHostname, ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, query, ARES_SECTION_ADDITIONAL,
+                                   kMockDoTHostname, ARES_REC_TYPE_TXT,
+                                   ARES_CLASS_IN, 1));
+  for (int i = 0; i < 200; i++) {
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_add_abin(rr, ARES_RR_TXT_DATA,
+                                                 txt.data(), txt.size()));
+  }
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel_, query, QueryCallback, &result, nullptr));
+  ares_dns_record_destroy(query);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((size_t)0, result.timeouts_);
 }
 
 /* The first query establishes and caches a TLS session; after the server
@@ -681,6 +1290,87 @@ TEST_F(MockDoTStayOpenTest, SequentialQueriesReuseConnection)
   EXPECT_EQ(0, server_.TLSResumedHandshakes());
 }
 
+/* The channel's send function before DoTSendWouldBlock() replaced it (the
+ * default one, which ignores its user data), and whether to report that the
+ * send buffer is full */
+static decltype(ares_socket_functions_ex::asendto) dot_full_asendto = nullptr;
+static bool                                        dot_send_full    = false;
+
+static ares_ssize_t DoTSendWouldBlock(ares_socket_t s, const void *buf,
+                                      size_t len, int flags,
+                                      const struct sockaddr *addr,
+                                      ares_socklen_t addr_len, void *user_data)
+{
+  (void)user_data;
+  if (dot_send_full) {
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EWOULDBLOCK;
+#  endif
+    return -1;
+  }
+  return dot_full_asendto(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* The server requests a KeyUpdate while the send buffer is full, so the TLS
+ * layer can't go on reading before the socket is writable.  As long as that
+ * lasts, waiting for a read event as well would make a level-triggered event
+ * loop spin on the data that is left in the socket. */
+TEST_F(MockDoTStayOpenTest, KeyUpdateBlockedWaitsForWriteOnly)
+{
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_full_asendto                      = funcs.asendto;
+  dot_send_full                         = false;
+  funcs.asendto                         = DoTSendWouldBlock;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, nullptr));
+
+  ReplyA("first.test");
+  ReplyA("second.test");
+  QueryA("first.test");
+
+  ares_socket_t fds[ARES_GETSOCK_MAXNUM];
+  int           bits = ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM);
+  ASSERT_TRUE(ARES_GETSOCK_READABLE(bits, 0));
+  EXPECT_FALSE(ARES_GETSOCK_WRITABLE(bits, 0));
+
+  /* OpenSSL only sends the reply to a KeyUpdate once it processes another
+   * handshake record, so send two, in one write: if the client's read only
+   * found the first one, it would rightly go on waiting to read */
+  dot_send_full = true;
+  if (!server_.RequestKeyUpdate(2)) {
+    dot_send_full = false;
+    GTEST_SKIP() << "no KeyUpdate for this crypto build";
+  }
+
+  fd_set         readers;
+  fd_set         writers;
+  struct timeval tv = { 5, 0 };
+  FD_ZERO(&readers);
+  FD_SET(fds[0], &readers);
+  ASSERT_EQ(1, select((int)fds[0] + 1, &readers, nullptr, nullptr, &tv));
+  ares_process_fd(channel_, fds[0], ARES_SOCKET_BAD);
+
+  bits = ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM);
+  EXPECT_FALSE(ARES_GETSOCK_READABLE(bits, 0));
+  EXPECT_TRUE(ARES_GETSOCK_WRITABLE(bits, 0));
+  FD_ZERO(&readers);
+  FD_ZERO(&writers);
+  EXPECT_LT((int)fds[0], ares_fds(channel_, &readers, &writers));
+  EXPECT_FALSE(FD_ISSET(fds[0], &readers));
+  EXPECT_TRUE(FD_ISSET(fds[0], &writers));
+
+  /* Once there is room, everything goes on where it was */
+  dot_send_full = false;
+  ares_process_fd(channel_, ARES_SOCKET_BAD, fds[0]);
+  bits = ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM);
+  EXPECT_TRUE(ARES_GETSOCK_READABLE(bits, 0));
+  EXPECT_FALSE(ARES_GETSOCK_WRITABLE(bits, 0));
+  QueryA("second.test");
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+}
+
 /* TLSv1.3 Early Data (0-RTT): the first query establishes and caches a
  * session; once that connection goes idle and closes, the next query opens a
  * fresh connection that resumes the session and sends the query in the 0-RTT
@@ -725,6 +1415,235 @@ TEST_F(MockDoTServerTest, EarlyDataReject)
 
   EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
   EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+}
+
+/* The number of EDNS padding options in the last request of the server, and the
+ * value of the first one */
+static size_t PaddingOptions(const MockServer &server, std::string *value)
+{
+  const std::vector<byte> &req    = server.LastRequest();
+  ares_dns_record_t       *dnsrec = nullptr;
+  size_t                   cnt    = 0;
+
+  value->clear();
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(req.data(), req.size(), 0, &dnsrec));
+  const ares_dns_rr_t *rr = ares_dns_get_opt_rr_const(dnsrec);
+  for (size_t i = 0;
+       rr != nullptr && i < ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS);
+       i++) {
+    const unsigned char *val = nullptr;
+    size_t               len = 0;
+    if (ares_dns_rr_get_opt(rr, ARES_RR_OPT_OPTIONS, i, &val, &len) !=
+        ARES_OPT_PARAM_PADDING) {
+      continue;
+    }
+    if (cnt++ == 0) {
+      value->assign((const char *)val, len);
+    }
+  }
+  ares_dns_record_destroy(dnsrec);
+  return cnt;
+}
+
+/* Queries are padded to a multiple of 128 octets */
+TEST_F(MockDoTServerTest, Padding)
+{
+  const struct {
+    size_t label_len; /* length of each of the four labels */
+    size_t request_len;
+    size_t padding;
+  } cases[] = {
+    { 1,  128, 88  },
+    { 5,  128, 72  },
+    { 23, 128, 0   },
+    { 24, 256, 124 }
+  };
+
+  for (const auto &c : cases) {
+    std::string label(c.label_len, 'a');
+    std::string name = label + "." + label + "." + label + "." + label;
+    std::string value;
+    ReplyA(name.c_str());
+    QueryA(name.c_str());
+    EXPECT_EQ(c.request_len, server_.LastRequest().size()) << name;
+    EXPECT_EQ((size_t)1, PaddingOptions(server_, &value));
+    EXPECT_EQ(std::string(c.padding, '\0'), value);
+  }
+}
+
+/* A retry is padded like the first attempt, and not twice */
+TEST_F(MockDoTServerTest, PaddingRetry)
+{
+  HostResult  result;
+  std::string value;
+  DNSPacket   rsp;
+
+  rsp.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReply(&server_, &rsp));
+  Query(&result, "www.example.com");
+  EXPECT_EQ(ARES_ESERVFAIL, result.status_);
+  EXPECT_EQ((size_t)128, server_.LastRequest().size());
+  EXPECT_EQ((size_t)1, PaddingOptions(server_, &value));
+}
+
+/* A query that was sent over TLS first and then moves to a plaintext server is
+ * not padded there */
+TEST_F(MockDoTServerTest, PaddingNotInPlaintext)
+{
+  HostResult  result;
+  std::string value;
+  DNSPacket   rsp;
+
+  servers_.push_back(
+    std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+  NiceMockServer &plain = *servers_.back();
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.example.com", T_A))
+    .add_answer(new DNSARR("www.example.com", 100, { 1, 2, 3, 4 }));
+  ON_CALL(plain, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&plain, &rsp));
+
+  /* The DoT server gets the query, but the servers are changed instead of an
+   * answer */
+  std::stringstream csv;
+  csv << "dns://127.0.0.1:" << plain.udpport()
+      << "?tcpport=" << plain.tcpport();
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A))
+    .WillOnce([this, &csv](const std::string &, int) {
+      EXPECT_EQ((size_t)128, server_.LastRequest().size());
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_set_servers_csv(channel_, csv.str().c_str()));
+    });
+  Query(&result, "www.example.com");
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((size_t)0, PaddingOptions(plain, &value));
+}
+
+/* With ARES_FLAG_DNS_ALLOW_DOWNGRADE, a query over TLS can make c-ares probe a
+ * failed plaintext server with the same question, which is not padded either */
+TEST_F(MockDoTServerTest, PaddingNotInPlaintextProbe)
+{
+  std::string value;
+  DNSPacket   rsp;
+
+  channel_->flags               |= ARES_FLAG_DNS_ALLOW_DOWNGRADE;
+  channel_->server_retry_chance  = 1;
+  channel_->server_retry_delay   = 0;
+
+  servers_.push_back(
+    std::unique_ptr<NiceMockServer>(new NiceMockServer(AF_INET, 0)));
+  NiceMockServer &plain = *servers_.back();
+  rsp.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  ON_CALL(plain, OnRequest("www.example.com", T_A))
+    .WillByDefault(SetReply(&plain, &rsp));
+
+  char             *dot = ares_get_servers_csv(channel_);
+  std::stringstream csv;
+  csv << "dns://127.0.0.1:" << plain.udpport()
+      << "?tcpport=" << plain.tcpport();
+  const std::string plain_only = csv.str();
+  csv << "," << dot;
+  ares_free_string(dot);
+
+  /* The first query fails on the plaintext server */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, plain_only.c_str()));
+  HostResult failed;
+  Query(&failed, "www.example.com");
+  EXPECT_EQ(ARES_ESERVFAIL, failed.status_);
+
+  /* The second one goes to the DoT server and probes the plaintext one */
+  EXPECT_CALL(plain, OnRequest("www.example.com", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("www.example.com", T_A)).Times(1);
+  ReplyA("www.example.com");
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.str().c_str()));
+  HostResult result;
+  Query(&result, "www.example.com");
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ((size_t)1, PaddingOptions(server_, &value));
+  EXPECT_EQ((size_t)128, server_.LastRequest().size());
+  EXPECT_EQ((size_t)0, PaddingOptions(plain, &value));
+}
+
+/* Send an A query for www.example.com with one EDNS option, and optionally with
+ * a TSIG record */
+static void DoTSendCustom(ares_channel_t *channel, unsigned short opt,
+                          size_t opt_len, bool tsig, QueryResult *result)
+{
+  const std::vector<unsigned char> data(opt_len, 0);
+  ares_dns_record_t               *dnsrec = nullptr;
+  ares_dns_rr_t                   *rr     = nullptr;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
+                            &dnsrec, "www.example.com", ARES_CLASS_IN,
+                            ARES_REC_TYPE_A, 0, ARES_FLAG_RD, 1232));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_opt(ares_dns_get_opt_rr(dnsrec),
+                                              ARES_RR_OPT_OPTIONS, opt,
+                                              data.data(), data.size()));
+  if (tsig) {
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                              &rr, dnsrec, ARES_SECTION_ADDITIONAL, "key.test",
+                              ARES_REC_TYPE_RAW_RR, ARES_CLASS_ANY, 0));
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_RAW_RR_TYPE, 250));
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_bin(rr, ARES_RR_RAW_RR_DATA,
+                                                data.data(), data.size()));
+  }
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_send_dnsrec(channel, dnsrec, QueryCallback, result, nullptr));
+  ares_dns_record_destroy(dnsrec);
+}
+
+/* Messages that c-ares doesn't pad: with padding of the application, and signed
+ * ones */
+TEST_F(MockDoTServerTest, PaddingLeftToApplication)
+{
+  const unsigned short kOtherOption = 65001; /* local use, RFC 6891 */
+
+  const struct {
+    unsigned short opt;
+    size_t         opt_len;
+    bool           tsig;
+    size_t         padding_options;
+    size_t         padding;
+  } cases[] = {
+    { ARES_OPT_PARAM_PADDING, 5, false, 1, 5  },
+    { kOtherOption,           5, true,  0, 0  },
+    { kOtherOption,           5, false, 1, 71 }
+  };
+
+  ReplyA("www.example.com");
+  for (const auto &c : cases) {
+    QueryResult result;
+    std::string value;
+    DoTSendCustom(channel_, c.opt, c.opt_len, c.tsig, &result);
+    Process();
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(c.padding_options, PaddingOptions(server_, &value));
+    EXPECT_EQ(c.padding, value.size());
+  }
+}
+
+/* Without EDNS there is no way to pad a query */
+class MockDoTNoEDNSTest : public MockDoTServerTest {
+public:
+  MockDoTNoEDNSTest()
+    : MockDoTServerTest(kTlsCertValid, true, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, 0)
+  {
+  }
+};
+
+TEST_F(MockDoTNoEDNSTest, NoPadding)
+{
+  std::string value;
+  ReplyA("www.example.com");
+  QueryA("www.example.com");
+  EXPECT_EQ((size_t)33, server_.LastRequest().size());
+  EXPECT_EQ((size_t)0, PaddingOptions(server_, &value));
 }
 
 /* A caller-built RFC 2136 UPDATE, a non-QUERY opcode the mock server answers,
@@ -818,6 +1737,73 @@ TEST_F(MockDoTServerTest, EarlyDataBatchedQueryUpdate)
   EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
 }
 
+static int dot_block_sends = 0;
+
+/* The first write of a connection over a real network: with TCP Fast Open
+ * enabled c-ares tries it right after connect(), and unless the peer's cookie
+ * is cached the socket is not connected yet.  Loopback connects at once, so
+ * this has to be simulated. */
+static ares_ssize_t DoTBlockFirstSendto(ares_socket_t s, const void *buf,
+                                        size_t len, int flags,
+                                        const struct sockaddr *addr,
+                                        ares_socklen_t         addr_len,
+                                        void                  *user_data)
+{
+  (void)user_data;
+  if (dot_block_sends > 0) {
+    dot_block_sends--;
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAEWOULDBLOCK);
+#  else
+    errno = EAGAIN;
+#  endif
+    return -1;
+  }
+  return dot_orig_asendto(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* A query queued while the early data flight of a resuming connection is still
+ * blocked (the socket isn't connected yet) must not be taken as sent along
+ * with it: OpenSSL only flushes the data of the first call then, but reports
+ * the length passed to the retry. */
+TEST_F(MockDoTServerTest, EarlyDataQueryQueuedWhileBlocked)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data for this crypto build";
+  }
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_orig_asendto                      = funcs.asendto;
+  funcs.asendto                         = DoTBlockFirstSendto;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, channel_));
+
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ReplyA("third.test");
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("second.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("third.test", T_A)).Times(1);
+
+  QueryA("first.test");
+  dot_block_sends = 1;
+
+  /* Each lookup flushes on its own, before the connection is established */
+  HostResult result2;
+  HostResult result3;
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  ares_gethostbyname(channel_, "third.test", AF_INET, HostCallback, &result3);
+  Process();
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+  EXPECT_TRUE(result3.done_);
+  EXPECT_EQ(ARES_SUCCESS, result3.status_);
+  EXPECT_EQ(0, result3.timeouts_);
+
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_LT((size_t)0, server_.TLSEarlyDataQueries());
+}
+
 #  ifdef CARES_THREADS /* The event thread needs threading support */
 /* Run a DoT query under c-ares's own event thread, parametrized over every
  * event backend the platform supports (epoll / kqueue / poll / select / IOCP)
@@ -869,6 +1855,174 @@ INSTANTIATE_TEST_SUITE_P(EventBackends, MockDoTEventThreadTest,
                          ::testing::ValuesIn(ares::test::evsys_families),
                          PrintEvsysFamily);
 #  endif /* CARES_THREADS */
+
+/* Strict IP-in-SAN verification matrix across IPv4 (127.0.0.1) and IPv6
+ * ([::1]), parameterized over ares::test::families so -4 skips IPv6.
+ * RFC 9525 section 6.4. */
+struct DoTIPVerifyCase {
+  const char *name;
+  TlsCertKind cert_v4;
+  TlsCertKind cert_v6;
+  bool        trust;
+  const char *verify;
+  const char *hostname;
+  bool        succeeds;
+};
+
+static TlsCertKind SelectIPCert(int family, const DoTIPVerifyCase &c)
+{
+  return family == AF_INET ? c.cert_v4 : c.cert_v6;
+}
+
+class MockDoTIPVerifyTest
+  : public MockDoTServerTest,
+    public ::testing::WithParamInterface<std::tuple<int, DoTIPVerifyCase>> {
+public:
+  MockDoTIPVerifyTest()
+    : MockDoTServerTest(
+        SelectIPCert(std::get<0>(GetParam()), std::get<1>(GetParam())),
+        std::get<1>(GetParam()).trust, std::get<1>(GetParam()).verify,
+        std::get<1>(GetParam()).hostname, kDoTTimeoutMs, ARES_FLAG_EDNS,
+        std::get<0>(GetParam()))
+  {
+  }
+};
+
+TEST_P(MockDoTIPVerifyTest, Query)
+{
+  const DoTIPVerifyCase &c = std::get<1>(GetParam());
+  HostResult             result;
+
+  if (c.succeeds) {
+    ReplyA(kMockDoTHostname);
+  } else {
+    EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  }
+
+  Query(&result);
+  if (c.succeeds) {
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    std::stringstream ss;
+    ss << result.host_;
+    EXPECT_EQ("{'dot.example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+  } else {
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  }
+}
+
+/* clang-format off */
+static const DoTIPVerifyCase kDoTIPVerifyCases[] = {
+  /* Matching SAN iPAddress succeeds */
+  { "StrictIPMatch",                kTlsCertIPv4,             kTlsCertIPv6,             true,  "strict",        nullptr,          true  },
+  /* Matching IP is last among multiple SANs */
+  { "StrictIPMultiSANLast",         kTlsCertMultiSANLastIPv4, kTlsCertMultiSANLastIPv6, true,  "strict",        nullptr,          true  },
+  /* Mismatched IP in SAN */
+  { "StrictIPWrong",                kTlsCertIPv4Wrong,        kTlsCertIPv6Wrong,        true,  "strict",        nullptr,          false },
+  /* Certificate carries only dNSName SAN, no iPAddress */
+  { "StrictDNSOnly",                kTlsCertValid,            kTlsCertValid,            true,  "strict",        nullptr,          false },
+  /* Certificate carries no SAN extension */
+  { "StrictNoSAN",                  kTlsCertNoSAN,            kTlsCertNoSAN,            true,  "strict",        nullptr,          false },
+  /* IP written in subject CN only */
+  { "StrictIPInCN",                 kTlsCertIPv4InCN,         kTlsCertIPv6InCN,         true,  "strict",        nullptr,          false },
+  /* IP written as text in SAN dNSName */
+  { "StrictIPInDNS",                kTlsCertIPv4InDNS,        kTlsCertIPv6InDNS,        true,  "strict",        nullptr,          false },
+  /* IPv4-mapped IPv6 SAN (::ffff:127.0.0.1) matches neither IPv4 nor ::1 */
+  { "StrictIPv4Mapped",             kTlsCertIPv4Mapped,       kTlsCertIPv4Mapped,       true,  "strict",        nullptr,          false },
+  /* Wrong byte length (16-byte SAN with matching 4-byte prefix for IPv4;
+   * 4-byte IPv4 SAN for IPv6) must be rejected */
+  { "StrictIPWrongLen",             kTlsCertIPv6PrefixIPv4,   kTlsCertIPv4,             true,  "strict",        nullptr,          false },
+  /* Matching SAN iPAddress but untrusted CA must still fail */
+  { "StrictIPUntrustedCA",          kTlsCertIPv4,             kTlsCertIPv6,             false, "strict",        nullptr,          false },
+  /* With hostname= set, only dNSName is checked (matching IP SAN does not
+   * satisfy hostname verification) */
+  { "StrictHostnameWithIPOnlyCert", kTlsCertIPv4,             kTlsCertIPv6,             true,  "strict",        kMockDoTHostname, false },
+  /* Omitting verify= on an IP-only server stays opportunistic (encrypt-only) */
+  { "OmittedVerifyIPMismatch",      kTlsCertIPv4Wrong,        kTlsCertIPv6Wrong,        false, nullptr,         nullptr,          true  },
+  /* Explicit opportunistic on IP-only server with mismatched cert succeeds */
+  { "OpportunisticIPMismatch",      kTlsCertIPv4Wrong,        kTlsCertIPv6Wrong,        false, "opportunistic", nullptr,          true  },
+};
+/* clang-format on */
+
+INSTANTIATE_TEST_SUITE_P(
+  IPSan, MockDoTIPVerifyTest,
+  ::testing::Combine(::testing::ValuesIn(ares::test::families),
+                     ::testing::ValuesIn(kDoTIPVerifyCases)),
+  [](const testing::TestParamInfo<std::tuple<int, DoTIPVerifyCase>> &info) {
+    return std::string(af_tostr(std::get<0>(info.param))) + "_" +
+           std::get<1>(info.param).name;
+  });
+
+/* Switching from opportunistic to verify=strict on an IP-only server must
+ * never let an unauthenticated session bypass strict verification. */
+struct DoTIPSessionCase {
+  const char *name;
+  TlsCertKind cert;
+  bool        trust;
+  bool        strict_succeeds;
+};
+
+class MockDoTIPSessionTest
+  : public MockDoTServerTest,
+    public ::testing::WithParamInterface<DoTIPSessionCase> {
+public:
+  MockDoTIPSessionTest()
+    : MockDoTServerTest(GetParam().cert, GetParam().trust, "opportunistic",
+                        nullptr)
+  {
+  }
+};
+
+TEST_P(MockDoTIPSessionTest, OpportunisticToStrict)
+{
+  const DoTIPSessionCase &c = GetParam();
+  ReplyA(kMockDoTHostname);
+
+  server_.DisconnectAfterReply();
+  HostResult r1;
+  Query(&r1);
+  ASSERT_EQ(ARES_SUCCESS, r1.status_);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+
+  std::stringstream strict_csv;
+  strict_csv << "dns+tls://127.0.0.1:" << server_.tcpport() << "?verify=strict";
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, strict_csv.str().c_str()));
+
+  if (!c.strict_succeeds) {
+    EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A)).Times(0);
+  }
+  HostResult r2;
+  Query(&r2);
+  if (c.strict_succeeds) {
+    ASSERT_EQ(ARES_SUCCESS, r2.status_);
+#  ifdef CARES_CRYPTO_OPENSSL
+    /* OpenSSL caches sessions in ares_tls_session_key(), which includes the
+     * effective verify mode, so strict never resumes an opportunistic
+     * session. */
+    EXPECT_EQ(2, server_.TLSFullHandshakes());
+    EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  else
+    /* Schannel shares one CredHandle per channel and re-verifies on every
+     * strict handshake completion (covered by the failure cases below). */
+    EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+#  endif
+  } else {
+    EXPECT_EQ(ARES_ECONNREFUSED, r2.status_);
+  }
+}
+
+static const DoTIPSessionCase kDoTIPSessionCases[] = {
+  { "Valid",     kTlsCertIPv4,      true,  true  },
+  { "Mismatch",  kTlsCertIPv4Wrong, true,  false },
+  { "Untrusted", kTlsCertIPv4,      false, false },
+};
+
+INSTANTIATE_TEST_SUITE_P(
+  IPSession, MockDoTIPSessionTest, ::testing::ValuesIn(kDoTIPSessionCases),
+  [](const testing::TestParamInfo<DoTIPSessionCase> &info) {
+    return std::string(info.param.name);
+  });
 
 }  // namespace test
 }  // namespace ares

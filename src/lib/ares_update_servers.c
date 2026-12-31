@@ -60,6 +60,10 @@
 static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
                                    const struct ares_addr *addr2)
 {
+  const unsigned char *bytes1;
+  const unsigned char *bytes2;
+  size_t               len;
+
   if (addr1 == NULL && addr2 == NULL) {
     return ARES_TRUE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
@@ -72,18 +76,14 @@ static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
     return ARES_FALSE;
   }
 
-  if (addr1->family == AF_INET && memcmp(&addr1->addr.addr4, &addr2->addr.addr4,
-                                         sizeof(addr1->addr.addr4)) == 0) {
-    return ARES_TRUE;
+  /* Same family, so the same length */
+  bytes1 = ares_addr_bytes(addr1, &len);
+  bytes2 = ares_addr_bytes(addr2, &len);
+  if (bytes1 == NULL || bytes2 == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  if (addr1->family == AF_INET6 &&
-      memcmp(&addr1->addr.addr6._S6_un._S6_u8, &addr2->addr.addr6._S6_un._S6_u8,
-             sizeof(addr1->addr.addr6._S6_un._S6_u8)) == 0) {
-    return ARES_TRUE;
-  }
-
-  return ARES_FALSE;
+  return memcmp(bytes1, bytes2, len) == 0 ? ARES_TRUE : ARES_FALSE;
 }
 
 /* Fetch an IPv4 address as a host byte order value. */
@@ -136,6 +136,31 @@ static size_t ares_word_common_prefix_len(unsigned int a, unsigned int b)
     x <<= 1;
   }
   return i;
+}
+
+const unsigned char *ares_addr_bytes(const struct ares_addr *addr, size_t *len)
+{
+  *len = 0;
+
+  if (addr == NULL) {
+    return NULL;
+  }
+
+  /* This structure is weird, and due to padding SonarCloud complains if you
+   * don't punch all the way down.  At some point we should rework this
+   * structure */
+  switch (addr->family) {
+    case AF_INET:
+      *len = sizeof(addr->addr.addr4);
+      return (const unsigned char *)&addr->addr.addr4;
+    case AF_INET6:
+      *len = sizeof(addr->addr.addr6._S6_un._S6_u8);
+      return addr->addr.addr6._S6_un._S6_u8;
+    default:
+      break;
+  }
+
+  return NULL;
 }
 
 size_t ares_addr_common_prefix_len(const struct ares_addr *a,
@@ -251,14 +276,14 @@ static ares_status_t ares_sconfig_tls_query_keys_known(const ares_uri_t *uri)
 {
   size_t known = 0;
 
-  if (ares_uri_get_query_key(uri, "hostname") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "hostname")) != 0) {
     known++;
   }
-  if (ares_uri_get_query_key(uri, "verify") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "verify")) != 0) {
     known++;
   }
   /* Documented as accepted and ignored until domain-specific servers exist */
-  if (ares_uri_get_query_key(uri, "domain") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "domain")) != 0) {
     known++;
   }
 
@@ -296,10 +321,16 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   }
 
   ares_strcpy(hoststr, ares_uri_get_host(uri), sizeof(hoststr));
-  ll_scope = strchr(hoststr, '%');
+  ll_scope = ares_strchr_mut(hoststr, '%');
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ARES_UNSAFE_BUFFERS(ll_scope++);
+    /* Refuse a name that does not fit, as parse_nameserver() does.  A shortened
+     * copy could name some other interface. */
+    if (ares_strlen(ll_scope) >= sizeof(sconfig->ll_iface)) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
     ares_strcpy(sconfig->ll_iface, ll_scope, sizeof(sconfig->ll_iface));
   }
 
@@ -313,7 +344,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   sconfig->udp_port = ares_uri_get_port(uri);
   sconfig->tcp_port = sconfig->udp_port;
   port              = ares_uri_get_query_key(uri, "tcpport");
-  if (port != NULL) {
+  if (ares_strlen(port) != 0) {
     /* Meaningless for DoT, which only uses TCP on the authority port */
     if (sconfig->tls.use_tls) {
       status = ARES_EBADSTR;
@@ -366,8 +397,9 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
         goto done;
       }
 
-      /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and only
-       * dNSName SANs are matched, so strict verification could never pass */
+      /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and
+       * hostname= only matches dNSName SANs (omit hostname= to authenticate
+       * the server by its IP address instead) */
       if (ares_dns_pton(sconfig->tls.hostname, &ip, &addrlen) != NULL) {
         status = ARES_EBADSTR;
         goto done;
@@ -395,13 +427,16 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       goto done;
     }
 
-    /* Strict needs an authentication name (RFC 8310 sections 6.6 and 8.1),
-     * or it would silently be chain-only */
-    if (sconfig->tls.verify == ARES_TLS_VERIFY_STRICT &&
-        ares_tls_auth_name(&sconfig->tls) == NULL) {
-      status = ARES_EBADSTR;
-      goto done;
-    }
+    /* verify=strict without a hostname authenticates the server by its IP
+     * address against certificate SAN iPAddress entries (RFC 9525 sections 6.4
+     * and 7.4) */
+  } else if (ares_uri_get_query_key(uri, "hostname") != NULL ||
+             ares_uri_get_query_key(uri, "verify") != NULL ||
+             ares_uri_get_query_key(uri, "domain") != NULL) {
+    /* Ignoring these could send queries in plaintext or use a domain-specific
+     * server for unrelated queries. */
+    status = ARES_EBADSTR;
+    goto done;
   }
 
 done:
@@ -1240,7 +1275,9 @@ static ares_bool_t ares_server_use_uri(const ares_server_t *server)
 static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
                                               ares_buf_t          *buf)
 {
-  ares_uri_t   *uri = NULL;
+  ares_uri_t   *uri      = NULL;
+  ares_buf_t   *host_buf = NULL;
+  char         *host     = NULL;
   ares_status_t status;
   char          addr[INET6_ADDRSTRLEN];
 
@@ -1257,10 +1294,34 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
   ares_inet_ntop(server->addr.family, &server->addr.addr, addr, sizeof(addr));
 
   if (ares_strlen(server->ll_iface)) {
-    char addr_iface[256];
+    /* IPv6 link-local address with a zone: addr%iface (RFC 6874 section 2),
+     * ares_uri_set_host() parses off and validates the zone. */
+    host_buf = ares_buf_create();
+    if (host_buf == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
 
-    snprintf(addr_iface, sizeof(addr_iface), "%s%%%s", addr, server->ll_iface);
-    status = ares_uri_set_host(uri, addr_iface);
+    status = ares_buf_append_str(host_buf, addr);
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_append_byte(host_buf, '%');
+    }
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_append_str(host_buf, server->ll_iface);
+    }
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    host = ares_buf_finish_str(host_buf, NULL);
+    if (host == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    /* ares_buf_finish_str() freed host_buf, host now owns its data */
+    host_buf = NULL;
+
+    status = ares_uri_set_host(uri, host);
   } else {
     status = ares_uri_set_host(uri, addr);
   }
@@ -1309,6 +1370,8 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
   }
 
 done:
+  ares_buf_destroy(host_buf);
+  ares_free(host);
   ares_uri_destroy(uri);
   return status;
 }

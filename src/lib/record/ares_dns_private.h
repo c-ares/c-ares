@@ -63,6 +63,22 @@ ares_bool_t ares_dns_class_isvalid(ares_dns_class_t    qclass,
                                    ares_dns_rec_type_t type,
                                    ares_bool_t         is_query);
 ares_bool_t ares_dns_section_isvalid(ares_dns_section_t sect);
+/*! Undo the case randomization of the query name (DNS 0x20) in an answer, see
+ *  ares_dns_name_restore_case().  This changes the question, the owner names,
+ *  and the names in the record data that a server may compress.  Nothing is
+ *  changed if one of the two query names is NULL or not valid, or if they
+ *  differ in more than their case.
+ *
+ *  \param[in,out] dnsrec    DNS record object to modify
+ *  \param[in]     sent_name Query name as it was sent
+ *  \param[in]     orig_name Query name as it was requested
+ *  \return ARES_SUCCESS, or ARES_ENOMEM on allocation failure, which can leave
+ *          the case of some names restored.
+ */
+ares_status_t ares_dns_record_restore_case(ares_dns_record_t *dnsrec,
+                                           const char        *sent_name,
+                                           const char        *orig_name);
+
 ares_status_t ares_dns_rr_set_str_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, char *val);
 ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
@@ -119,6 +135,8 @@ typedef struct {
    *  offsets are relative to the start of the DNS message (RFC 1035 4.1.4),
    *  so this is subtracted from buffer positions. */
   size_t        msg_start;
+  /*! Pad the message, see ares_dns_write_buf_tcp_padded() */
+  ares_bool_t   pad;
 } ares_dns_write_ctx_t;
 
 /* Same as ares_dns_write() but appends to an existing buffer object.  The
@@ -130,6 +148,26 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
 /* Same as ares_dns_write_buf(), but prepends a 16bit length */
 ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
                                      ares_buf_t              *buf);
+
+/*! Clients should pad queries to a multiple of 128 octets (RFC 8467 section
+ *  4.1) */
+#define ARES_DNS_QUERY_PADDING_BLOCK 128
+
+/*! Same as ares_dns_write_buf_tcp(), but pads the message to a multiple of
+ *  ARES_DNS_QUERY_PADDING_BLOCK octets, not counting the length prefix, with an
+ *  EDNS padding option (RFC 7830).  Only for encrypted connections, RFC 7830
+ *  section 6 forbids the option on others.
+ *
+ *  The DNS record itself is not changed.  The message is written without
+ *  padding if the record has no OPT resource record, already has a padding
+ *  option or other additional records (which may be a signature), or if the
+ *  padded message would be larger than 64k.
+ *
+ *  \param[in]     dnsrec DNS record object to write
+ *  \param[in,out] buf    Buffer the message is appended to
+ *  \return ARES_SUCCESS, or the same errors as ares_dns_write() */
+ares_status_t ares_dns_write_buf_tcp_padded(const ares_dns_record_t *dnsrec,
+                                            ares_buf_t              *buf);
 
 /*! Create a DNS record object for a query. The arguments are the same as
  *  those for ares_create_query().

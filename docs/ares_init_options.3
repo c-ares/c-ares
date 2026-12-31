@@ -130,7 +130,8 @@ used to test or debug name servers.
 .TP 23
 .B ARES_FLAG_EDNS
 Include an EDNS pseudo-resource record (RFC 2671) in generated requests.  As of
-v1.22, this is on by default if flags are otherwise not set.
+v1.22, this is on by default if flags are otherwise not set.  Queries sent over
+DNS over TLS are only padded (RFC 7830) with this flag.
 .TP 23
 .B ARES_FLAG_NO_DFLT_SVR
 Do not attempt to add a default local named server if there are no other
@@ -139,21 +140,35 @@ servers available.  Instead, fail initialization with \fIARES_ENOSERVER\fP.
 .B ARES_FLAG_DNS0x20
 Enable support for DNS 0x20 as per https://datatracker.ietf.org/doc/html/draft-vixie-dnsext-dns0x20-00
 which adds additional entropy to the request by randomizing the case of the
-query name.  Integrators need to ensure they treat DNS name responses as
-case-insensitive.  In rare circumstances this may cause the inability to lookup
-certain domains if the upstream server or the authoritative server for the
-domain is non-compliant.
+query name.  The case of the query name is restored in the response before it
+is passed on, but names in a response may still differ in case from the
+request, for example when it comes from the query cache or from the zone's own
+data.  Integrators must treat DNS names as case-insensitive (RFC 4343).  If a
+server does not preserve the case of the query name in its response, the query
+is sent to it again over TCP, which does not use this feature.
 .TP 23
 .B ARES_FLAG_NOENV
 Do not read c-ares or resolver environment variables: \fILOCALDOMAIN\fP
 and \fIRES_OPTIONS\fP are not applied, \fIHOSTALIASES\fP is not honored, and
 \fICARES_HOSTS\fP is ignored even when \fIARES_AI_ENVHOSTS\fP is requested.
+For DNS over TLS, \fISSL_CERT_FILE\fP and \fISSL_CERT_DIR\fP do not select the
+trusted CA certificates.  On iOS, tvOS, watchOS, visionOS and Mac Catalyst,
+where OpenSSL has no access to the system trust anchors, strict DNS over TLS
+verification then only works with certificates set by
+\fIares_set_tls_cadata(3)\fP.
 Useful for applications that want their resolver configuration to come only
 from system configuration and explicitly set options.  Regardless of this
 flag, these environment variables are always ignored when the system
 reports the process as privileged via \fIsecure_getenv(3)\fP or
 \fIissetugid(2)\fP: setuid and setgid programs, and on some systems also
 programs with file capabilities or that changed user or group IDs.
+.TP 23
+.B ARES_FLAG_DNS_ALLOW_DOWNGRADE
+Send queries to less protected servers while every better one is failing.  DNS
+over TLS servers with verification are the best ones, followed by DNS over TLS
+servers without verification and plaintext servers.  Without this flag only the
+best kind of server that is configured is used, and a query fails if none of
+these servers answers.
 .RE
 .TP 18
 .B ARES_OPT_TIMEOUT

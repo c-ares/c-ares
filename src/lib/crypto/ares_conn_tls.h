@@ -61,6 +61,23 @@ ares_tls_verify_t ares_tls_verify_resolve_default(ares_tls_verify_t verify,
  */
 const char *ares_tls_auth_name(const ares_tls_config_t *cfg);
 
+/*! Protection of the queries sent to a server.  A lower value is better. */
+typedef enum {
+  /*! DNS-over-TLS with an authenticated server: Strict Privacy (RFC 8310) */
+  ARES_TLS_TIER_AUTHENTICATED = 0,
+  /*! DNS-over-TLS without authentication: Opportunistic Privacy */
+  ARES_TLS_TIER_UNAUTHENTICATED = 1,
+  /*! No encryption */
+  ARES_TLS_TIER_PLAINTEXT = 2
+} ares_tls_tier_t;
+
+/*! The protection a server configuration asks for.
+ *
+ *  \param[in] cfg Server TLS configuration
+ *  \return the tier the server belongs to
+ */
+ares_tls_tier_t ares_tls_tier(const ares_tls_config_t *cfg);
+
 /*! Whether two server TLS configurations are the same server identity: the
  *  same ip:port with a different authentication name (compared
  *  case-insensitively) or effective verification mode is a different
@@ -126,14 +143,14 @@ ares_conn_err_t ares_conn_tls_read(ares_conn_t *conn, void *data, size_t len,
 ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
                                     size_t len, size_t *written);
 
-/*! Whether a TLS connection needs a write event after a flush.  Decided from
- *  the TLS layer's state rather than from queued data alone, which would
- *  busy-spin a level-triggered event loop while TLS waits to read.
+/*! The events a TLS connection waits for after a read or a flush.  An event
+ *  that the TLS layer can't use at the moment is left out, as waiting for it
+ *  would busy-spin a level-triggered event loop.
  *
- *  \param[in] conn TLS connection that was flushed
- *  \return ARES_TRUE if the write event should be armed, ARES_FALSE otherwise
+ *  \param[in] conn TLS connection that was read from or flushed
+ *  \return ARES_CONN_STATE_READ, ARES_CONN_STATE_WRITE or both
  */
-ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn);
+ares_conn_state_flags_t ares_conn_tls_wait_flags(const ares_conn_t *conn);
 
 /*! Whether the TLS backend holds buffered decrypted data or complete records
  *  that won't refire a socket read event; the read loop must keep reading
@@ -147,7 +164,8 @@ ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn);
 /*! Flush queries queued behind the handshake after a read event.  A read
  *  event can complete the TLS handshake, and nothing else would send what
  *  was queued behind it: the write event is not armed while the handshake
- *  waits to read (that would busy-spin).  Does nothing if nothing is queued.
+ *  waits to read (that would busy-spin).  If nothing is queued, only the
+ *  events to wait for are updated.
  *  The flush runs the application's send function, which may tear the
  *  connection down: the caller checks ARES_CONN_FLAG_DEAD afterwards.
  *
