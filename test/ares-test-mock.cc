@@ -5733,6 +5733,7 @@ struct FakeSockData {
   bool               recv_answer_then_reconfigure;
   bool               recv_answered;
   bool               recv_answer;
+  bool            recv_keep_qr_clear;
   bool               close_reconfigure;
   unsigned char      query[512];
   size_t             query_len;
@@ -5943,7 +5944,9 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
   }
   // Answer the query: the same message with QR set, no records.
   memcpy(buffer, d->query, d->query_len);
-  static_cast<unsigned char *>(buffer)[2] |= 0x80;
+  if (!d->recv_keep_qr_clear) {
+    static_cast<unsigned char *>(buffer)[2] |= 0x80;
+  }
   if (address != NULL && address_len != NULL &&
       *address_len >= (ares_socklen_t)sizeof(d->peer)) {
     memcpy(address, &d->peer, sizeof(d->peer));
@@ -6590,7 +6593,8 @@ TEST_F(LibraryTest, UDPQueryMessageWithMatchingQueryIdNotParsed)
   ASSERT_LE(bytes.size(), sizeof(data.query));
   memcpy(data.query, bytes.data(), bytes.size());
   data.query_len   = bytes.size();
-  data.recv_answer = true;
+  data.recv_answer        = true;
+  data.recv_keep_qr_clear = true;
 
   /* Parsing the TXT record would copy its string and add a NUL terminator */
   SetAllocSizeFail(txt.size() + 1);
@@ -6604,7 +6608,8 @@ TEST_F(LibraryTest, UDPQueryMessageWithMatchingQueryIdNotParsed)
   reply.set_response();
   bytes = reply.data();
   memcpy(data.query, bytes.data(), bytes.size());
-  data.recv_answer = true;
+  data.recv_answer        = true;
+  data.recv_keep_qr_clear = false;
   ares_process_fd(chan, 100, ARES_SOCKET_BAD);
   EXPECT_TRUE(data.done);
   EXPECT_EQ(ARES_SUCCESS, data.status);
