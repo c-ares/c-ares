@@ -58,6 +58,7 @@ struct SocketIFace *ISocket = NULL;
 #include "ares_dns.h"
 #include "ares_getopt.h"
 #include "ares_mem.h"
+#include "ares_private.h" /* ARES_UNSAFE_BUFFERS() */
 #include "ares_str.h"
 
 #include "limits.h"
@@ -213,8 +214,13 @@ static void print_help(void)
 {
   size_t i;
   printf("adig version %s\n\n", ares_version(NULL));
-  for (i = 0; helpstr[i] != NULL; i++) {
-    printf("%s\n", helpstr[i]);
+  for (i = 0;; i++) {
+    /* Bounded by the NULL entry at the end of the table */
+    const char *str = ARES_UNSAFE_BUFFERS(helpstr[i]);
+    if (str == NULL) {
+      break;
+    }
+    printf("%s\n", str);
   }
 }
 
@@ -309,92 +315,114 @@ static void print_opt_none(const unsigned char *val, size_t val_len)
 
 static void print_opt_addr_list(const unsigned char *val, size_t val_len)
 {
-  size_t i;
-  if (val_len % 4 != 0) {
+  ares_buf_t    *buf;
+  struct in_addr addr;
+  size_t         cnt = 0;
+
+  if (val_len % sizeof(addr) != 0) {
     printf("INVALID!");
     return;
   }
-  for (i = 0; i < val_len; i += 4) {
-    char buf[256] = "";
-    ares_inet_ntop(AF_INET, val + i, buf, sizeof(buf));
-    if (i != 0) {
+
+  buf = ares_buf_create_const(val, val_len);
+  while (ares_buf_fetch_bytes(buf, (unsigned char *)&addr, sizeof(addr)) ==
+         ARES_SUCCESS) {
+    char str[256] = "";
+
+    ares_inet_ntop(AF_INET, &addr, str, sizeof(str));
+    if (cnt != 0) {
       printf(",");
     }
-    printf("%s", buf);
+    printf("%s", str);
+    cnt++;
   }
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_addr6_list(const unsigned char *val, size_t val_len)
 {
-  size_t i;
-  if (val_len % 16 != 0) {
+  ares_buf_t          *buf;
+  struct ares_in6_addr addr;
+  size_t               cnt = 0;
+
+  if (val_len % sizeof(addr) != 0) {
     printf("INVALID!");
     return;
   }
-  for (i = 0; i < val_len; i += 16) {
-    char buf[256] = "";
 
-    ares_inet_ntop(AF_INET6, val + i, buf, sizeof(buf));
-    if (i != 0) {
+  buf = ares_buf_create_const(val, val_len);
+  while (ares_buf_fetch_bytes(buf, (unsigned char *)&addr, sizeof(addr)) ==
+         ARES_SUCCESS) {
+    char str[256] = "";
+
+    ares_inet_ntop(AF_INET6, &addr, str, sizeof(str));
+    if (cnt != 0) {
       printf(",");
     }
-    printf("%s", buf);
+    printf("%s", str);
+    cnt++;
   }
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_u8_list(const unsigned char *val, size_t val_len)
 {
-  size_t i;
+  ares_buf_t   *buf = ares_buf_create_const(val, val_len);
+  unsigned char u8  = 0;
+  size_t        cnt = 0;
 
-  for (i = 0; i < val_len; i++) {
-    if (i != 0) {
+  while (ares_buf_fetch_bytes(buf, &u8, 1) == ARES_SUCCESS) {
+    if (cnt != 0) {
       printf(",");
     }
-    printf("%u", (unsigned int)val[i]);
+    printf("%u", (unsigned int)u8);
+    cnt++;
   }
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_u16_list(const unsigned char *val, size_t val_len)
 {
-  size_t i;
+  ares_buf_t    *buf;
+  unsigned short u16 = 0;
+  size_t         cnt = 0;
+
   if (val_len < 2 || val_len % 2 != 0) {
     printf("INVALID!");
     return;
   }
-  for (i = 0; i < val_len; i += 2) {
-    unsigned short u16 = 0;
-    unsigned short c;
-    /* Jumping over backwards to try to avoid odd compiler warnings */
-    c    = (unsigned short)val[i];
-    u16 |= (unsigned short)((c << 8) & 0xFFFF);
-    c    = (unsigned short)val[i + 1];
-    u16 |= c;
-    if (i != 0) {
+
+  buf = ares_buf_create_const(val, val_len);
+  while (ares_buf_fetch_be16(buf, &u16) == ARES_SUCCESS) {
+    if (cnt != 0) {
       printf(",");
     }
     printf("%u", (unsigned int)u16);
+    cnt++;
   }
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_u32_list(const unsigned char *val, size_t val_len)
 {
-  size_t i;
+  ares_buf_t  *buf;
+  unsigned int u32 = 0;
+  size_t       cnt = 0;
+
   if (val_len < 4 || val_len % 4 != 0) {
     printf("INVALID!");
     return;
   }
-  for (i = 0; i < val_len; i += 4) {
-    unsigned int u32 = 0;
 
-    u32 |= (unsigned int)(val[i] << 24);
-    u32 |= (unsigned int)(val[i + 1] << 16);
-    u32 |= (unsigned int)(val[i + 2] << 8);
-    u32 |= (unsigned int)(val[i + 3]);
-    if (i != 0) {
+  buf = ares_buf_create_const(val, val_len);
+  while (ares_buf_fetch_be32(buf, &u32) == ARES_SUCCESS) {
+    if (cnt != 0) {
       printf(",");
     }
     printf("%u", u32);
+    cnt++;
   }
+  ares_buf_destroy(buf);
 }
 
 /* Write a byte range in the escaped presentation format of RFC 1035 section
@@ -404,17 +432,19 @@ static void print_opt_u32_list(const unsigned char *val, size_t val_len)
  * emitted so this can be used inside a larger quoted value. */
 static void print_opt_bin_escaped(const unsigned char *val, size_t val_len)
 {
-  size_t i;
+  ares_buf_t   *buf = ares_buf_create_const(val, val_len);
+  unsigned char c   = 0;
 
-  for (i = 0; i < val_len; i++) {
-    if (val[i] == '"' || val[i] == '\\') {
-      printf("\\%c", val[i]);
-    } else if (ares_isprint(val[i])) {
-      printf("%c", val[i]);
+  while (ares_buf_fetch_bytes(buf, &c, 1) == ARES_SUCCESS) {
+    if (c == '"' || c == '\\') {
+      printf("\\%c", c);
+    } else if (ares_isprint(c)) {
+      printf("%c", c);
     } else {
-      printf("\\%03d", val[i]);
+      printf("\\%03d", c);
     }
   }
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_str_list(const unsigned char *val, size_t val_len)
@@ -468,11 +498,13 @@ static void print_opt_name(const unsigned char *val, size_t val_len)
 
 static void print_opt_bin(const unsigned char *val, size_t val_len)
 {
-  size_t i;
+  ares_buf_t   *buf = ares_buf_create_const(val, val_len);
+  unsigned char c   = 0;
 
-  for (i = 0; i < val_len; i++) {
-    printf("%02x", (unsigned int)val[i]);
+  while (ares_buf_fetch_bytes(buf, &c, 1) == ARES_SUCCESS) {
+    printf("%02x", (unsigned int)c);
   }
+  ares_buf_destroy(buf);
 }
 
 static void print_opt_binp(const unsigned char *val, size_t val_len)
@@ -661,44 +693,46 @@ static void print_rr(const ares_dns_rr_t *rr)
 
   /* Output params here */
   for (i = 0; i < keys_cnt; i++) {
-    ares_dns_datatype_t datatype = ares_dns_rr_key_datatype(keys[i]);
+    /* i is below the count that came with keys */
+    ares_dns_rr_key_t   key      = ARES_UNSAFE_BUFFERS(keys[i]);
+    ares_dns_datatype_t datatype = ares_dns_rr_key_datatype(key);
     if (i != 0) {
       printf(" ");
     }
 
     switch (datatype) {
       case ARES_DATATYPE_INADDR:
-        print_addr(rr, keys[i]);
+        print_addr(rr, key);
         break;
       case ARES_DATATYPE_INADDR6:
-        print_addr6(rr, keys[i]);
+        print_addr6(rr, key);
         break;
       case ARES_DATATYPE_U8:
-        print_u8(rr, keys[i]);
+        print_u8(rr, key);
         break;
       case ARES_DATATYPE_U16:
-        print_u16(rr, keys[i]);
+        print_u16(rr, key);
         break;
       case ARES_DATATYPE_U32:
-        print_u32(rr, keys[i]);
+        print_u32(rr, key);
         break;
       case ARES_DATATYPE_NAME:
-        print_name(rr, keys[i]);
+        print_name(rr, key);
         break;
       case ARES_DATATYPE_STR:
-        print_str(rr, keys[i]);
+        print_str(rr, key);
         break;
       case ARES_DATATYPE_BIN:
-        print_bin(rr, keys[i]);
+        print_bin(rr, key);
         break;
       case ARES_DATATYPE_BINP:
-        print_binp(rr, keys[i]);
+        print_binp(rr, key);
         break;
       case ARES_DATATYPE_ABINP:
-        print_abinp(rr, keys[i]);
+        print_abinp(rr, key);
         break;
       case ARES_DATATYPE_OPT:
-        print_opts(rr, keys[i]);
+        print_opts(rr, key);
         break;
     }
   }
@@ -919,8 +953,9 @@ static int event_loop(ares_channel_t *channel)
     struct timeval *tvp;
     int             count;
 
-    FD_ZERO(&read_fds);
-    FD_ZERO(&write_fds);
+    /* Not FD_ZERO(), which indexes a raw array in glibc */
+    memset(&read_fds, 0, sizeof(read_fds));
+    memset(&write_fds, 0, sizeof(write_fds));
     memset(&tv, 0, sizeof(tv));
 
     nfds = ares_fds(channel, &read_fds, &write_fds);
@@ -1072,13 +1107,6 @@ static ares_bool_t opt_dig_bare_cb(char prefix, const char *name,
   (void)name;
   (void)is_true;
 
-  /* Handle @servers */
-  if (*value == '@') {
-    free(global_config.servers);
-    global_config.servers = strdup(value + 1);
-    return ARES_TRUE;
-  }
-
   /* Make sure we don't pass options */
   if (*value == '-' || *value == '+') {
     snprintf(global_config.error, sizeof(global_config.error),
@@ -1108,7 +1136,7 @@ static ares_bool_t opt_dig_bare_cb(char prefix, const char *name,
   return ARES_FALSE;
 }
 
-static const struct {
+typedef struct {
   /* Prefix for option.  If 0 then this param is a non-option and type must be
    * OPT_TYPE_FUNC where the entire value for the param will be passed */
   char         prefix;
@@ -1126,7 +1154,9 @@ static const struct {
   void        *opt;
   /* Callback if OPT_TYPE_FUNC */
   dig_opt_cb_t cb;
-} dig_options[] = {
+} dig_option_t;
+
+static const dig_option_t dig_options[] = {
   /* -4 (ipv4 only) */
   /* -6 (ipv6 only) */
   /* { '-', "b",          0,   OPT_TYPE_FUNC,   NULL, opt_bind_address_cb },
@@ -1179,9 +1209,84 @@ static const struct {
   { '+', "tries",      '=', OPT_TYPE_SIZE_T, &global_config.opts.tries,              NULL            },
   { '+', "ttlid",      0,   OPT_TYPE_BOOL,   &global_config.opts.display_ttl,        NULL            },
   { '+', "vc",         0,   OPT_TYPE_BOOL,   &global_config.opts.tcp,                NULL            },
+  { '@', NULL,         0,   OPT_TYPE_STRING, &global_config.servers,                 NULL            },
   { 0,   NULL,         0,   OPT_TYPE_FUNC,   NULL,                                   opt_dig_bare_cb },
   { 0,   NULL,         0,   0,               NULL,                                   NULL            }
 };
+
+/* Match one command line argument against an option.
+ * \param[in]  option   option to match
+ * \param[in]  arg      command line argument
+ * \param[out] is_true  ARES_FALSE if a "no" prefix negates the option
+ * \param[out] value    value that is part of arg, or NULL if there is none
+ * \return ARES_TRUE if arg is this option */
+static ares_bool_t match_option(const dig_option_t *option, const char *arg,
+                                ares_bool_t *is_true, const char **value)
+{
+  ares_buf_t   *buf   = NULL;
+  size_t        len   = 0;
+  unsigned char c     = 0;
+  ares_bool_t   match = ARES_FALSE;
+
+  *is_true = ARES_TRUE;
+  *value   = NULL;
+
+  /* Without a prefix the entire argument is the value */
+  if (option->prefix == 0) {
+    *value = arg;
+    return ARES_TRUE;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)arg, ares_strlen(arg));
+
+  /* Match prefix character */
+  if (ares_buf_fetch_bytes(buf, &c, 1) != ARES_SUCCESS ||
+      c != (unsigned char)option->prefix) {
+    goto done;
+  }
+
+  /* Negated option if it has a 'no' prefix */
+  if (option->prefix == '+' &&
+      ares_buf_begins_with(buf, (const unsigned char *)"no", 2)) {
+    *is_true = ARES_FALSE;
+    (void)ares_buf_consume(buf, 2);
+  }
+
+  /* Match name */
+  if (option->name != NULL) {
+    const char *name;
+
+    ares_buf_tag(buf);
+    if (option->separator != 0) {
+      c = (unsigned char)option->separator;
+      (void)ares_buf_consume_until_charset(buf, &c, 1, ARES_FALSE);
+    } else {
+      (void)ares_buf_consume(buf, ares_buf_len(buf));
+    }
+
+    name = (const char *)ares_buf_tag_fetch(buf, &len);
+    if (!ares_streq_max(name, option->name, len)) {
+      goto done;
+    }
+  }
+
+  match = ARES_TRUE;
+
+  /* Skip the separator.  Without one the argument ends after the name. */
+  if (option->name != NULL && ares_buf_consume(buf, 1) != ARES_SUCCESS) {
+    goto done;
+  }
+
+  /* buf does not own its data, so this is the end of arg with its terminator */
+  *value = (const char *)ares_buf_peek(buf, &len);
+  if (*value == NULL) {
+    *value = "";
+  }
+
+done:
+  ares_buf_destroy(buf);
+  return match;
+}
 
 static ares_bool_t read_cmdline(int argc, const char * const *argv,
                                 int start_idx, ares_bool_t detect_no_rcfile)
@@ -1191,92 +1296,59 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
 
   for (arg = start_idx; arg < argc; arg++) {
     ares_bool_t option_handled = ARES_FALSE;
+    /* arg is below argc */
+    const char *argstr = ARES_UNSAFE_BUFFERS(argv[arg]);
 
-    for (opt = 0; !option_handled &&
-                  (dig_options[opt].opt != NULL || dig_options[opt].cb != NULL);
-         opt++) {
-      ares_bool_t is_true = ARES_TRUE;
-      const char *value   = NULL;
-      const char *nameptr = NULL;
-      size_t      namelen;
+    for (opt = 0; !option_handled; opt++) {
+      /* Bounded by the empty entry at the end of the table */
+      const dig_option_t *option  = ARES_UNSAFE_BUFFERS(&dig_options[opt]);
+      ares_bool_t         is_true = ARES_TRUE;
+      const char         *value   = NULL;
 
-      /* Match prefix character */
-      if (dig_options[opt].prefix != 0 &&
-          dig_options[opt].prefix != *(argv[arg])) {
+      if (option->opt == NULL && option->cb == NULL) {
+        break;
+      }
+
+      if (!match_option(option, argstr, &is_true, &value)) {
         continue;
-      }
-
-      nameptr = argv[arg];
-
-      /* skip prefix */
-      if (dig_options[opt].prefix != 0) {
-        nameptr++;
-        /* Negated option if it has a 'no' prefix */
-        if (dig_options[opt].prefix == '+' &&
-            ares_streq_max(nameptr, "no", 2)) {
-          is_true  = ARES_FALSE;
-          nameptr += 2;
-        }
-      }
-
-      if (dig_options[opt].separator != 0) {
-        const char *ptr = strchr(nameptr, dig_options[opt].separator);
-        if (ptr == NULL) {
-          namelen = ares_strlen(nameptr);
-        } else {
-          namelen = (size_t)(ptr - nameptr);
-          value   = ptr + 1;
-        }
-      } else {
-        namelen = ares_strlen(nameptr);
-      }
-
-      /* Match name */
-      if (dig_options[opt].name != NULL &&
-          !ares_streq_max(nameptr, dig_options[opt].name, namelen)) {
-        continue;
-      }
-
-      if (dig_options[opt].name == NULL) {
-        value = nameptr;
       }
 
       /* We need another argument for the value */
-      if (dig_options[opt].type != OPT_TYPE_BOOL &&
-          dig_options[opt].prefix != 0 && dig_options[opt].separator == 0) {
+      if (option->type != OPT_TYPE_BOOL && option->separator == 0 &&
+          value == NULL) {
         if (arg == argc - 1) {
           if (detect_no_rcfile) {
             option_handled = ARES_TRUE;
             break;
           }
           snprintf(global_config.error, sizeof(global_config.error),
-                   "insufficient arguments for %c%s", dig_options[opt].prefix,
-                   dig_options[opt].name);
+                   "insufficient arguments for %c%s", option->prefix,
+                   option->name);
           return ARES_FALSE;
         }
         arg++;
-        value = argv[arg];
+        /* arg was below argc - 1 before the increment */
+        value = ARES_UNSAFE_BUFFERS(argv[arg]);
       }
 
       /* Use the same option matching and argument consumption when checking
        * for -r, but leave all other validation and side effects to the full
        * command-line pass. */
       if (detect_no_rcfile) {
-        if (dig_options[opt].opt == &global_config.no_rcfile) {
+        if (option->opt == &global_config.no_rcfile) {
           global_config.no_rcfile = ARES_TRUE;
         }
         option_handled = ARES_TRUE;
         break;
       }
 
-      switch (dig_options[opt].type) {
+      switch (option->type) {
         case OPT_TYPE_BOOL:
           {
-            ares_bool_t *b = dig_options[opt].opt;
+            ares_bool_t *b = option->opt;
             if (b == NULL) {
               snprintf(global_config.error, sizeof(global_config.error),
-                       "invalid use for %c%s", dig_options[opt].prefix,
-                       dig_options[opt].name);
+                       "invalid use for %c%s", option->prefix, option->name);
               return ARES_FALSE;
             }
             *b = is_true;
@@ -1284,17 +1356,15 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
           break;
         case OPT_TYPE_STRING:
           {
-            char **str = dig_options[opt].opt;
+            char **str = option->opt;
             if (str == NULL) {
               snprintf(global_config.error, sizeof(global_config.error),
-                       "invalid use for %c%s", dig_options[opt].prefix,
-                       dig_options[opt].name);
+                       "invalid use for %c%s", option->prefix, option->name);
               return ARES_FALSE;
             }
             if (value == NULL) {
               snprintf(global_config.error, sizeof(global_config.error),
-                       "missing value for %c%s", dig_options[opt].prefix,
-                       dig_options[opt].name);
+                       "missing value for %c%s", option->prefix, option->name);
               return ARES_FALSE;
             }
             if (*str != NULL) {
@@ -1305,17 +1375,15 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
           }
         case OPT_TYPE_SIZE_T:
           {
-            size_t *s = dig_options[opt].opt;
+            size_t *s = option->opt;
             if (s == NULL) {
               snprintf(global_config.error, sizeof(global_config.error),
-                       "invalid use for %c%s", dig_options[opt].prefix,
-                       dig_options[opt].name);
+                       "invalid use for %c%s", option->prefix, option->name);
               return ARES_FALSE;
             }
             if (value == NULL) {
               snprintf(global_config.error, sizeof(global_config.error),
-                       "missing value for %c%s", dig_options[opt].prefix,
-                       dig_options[opt].name);
+                       "missing value for %c%s", option->prefix, option->name);
               return ARES_FALSE;
             }
             {
@@ -1325,8 +1393,8 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
               if (!ares_str_parse_uint(value, (unsigned long)INT_MAX,
                                        &parsed)) {
                 snprintf(global_config.error, sizeof(global_config.error),
-                         "%c%s is not a valid value", dig_options[opt].prefix,
-                         dig_options[opt].name);
+                         "%c%s is not a valid value", option->prefix,
+                         option->name);
                 return ARES_FALSE;
               }
               *s = (size_t)parsed;
@@ -1335,17 +1403,15 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
           }
         case OPT_TYPE_U16:
           {
-            unsigned short *s = dig_options[opt].opt;
+            unsigned short *s = option->opt;
             if (s == NULL) {
               snprintf(global_config.error, sizeof(global_config.error),
-                       "invalid use for %c%s", dig_options[opt].prefix,
-                       dig_options[opt].name);
+                       "invalid use for %c%s", option->prefix, option->name);
               return ARES_FALSE;
             }
             if (value == NULL) {
               snprintf(global_config.error, sizeof(global_config.error),
-                       "missing value for %c%s", dig_options[opt].prefix,
-                       dig_options[opt].name);
+                       "missing value for %c%s", option->prefix, option->name);
               return ARES_FALSE;
             }
             {
@@ -1353,8 +1419,8 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
 
               if (!ares_str_parse_uint(value, 65535UL, &parsed)) {
                 snprintf(global_config.error, sizeof(global_config.error),
-                         "%c%s is not a valid value", dig_options[opt].prefix,
-                         dig_options[opt].name);
+                         "%c%s is not a valid value", option->prefix,
+                         option->name);
                 return ARES_FALSE;
               }
               *s = (unsigned short)parsed;
@@ -1362,13 +1428,12 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
             break;
           }
         case OPT_TYPE_FUNC:
-          if (dig_options[opt].cb == NULL) {
+          if (option->cb == NULL) {
             snprintf(global_config.error, sizeof(global_config.error),
                      "missing callback");
             return ARES_FALSE;
           }
-          if (!dig_options[opt].cb(dig_options[opt].prefix,
-                                   dig_options[opt].name, is_true, value)) {
+          if (!option->cb(option->prefix, option->name, is_true, value)) {
             return ARES_FALSE;
           }
           break;
@@ -1381,7 +1446,7 @@ static ares_bool_t read_cmdline(int argc, const char * const *argv,
         continue;
       }
       snprintf(global_config.error, sizeof(global_config.error),
-               "unrecognized option %s", argv[arg]);
+               "unrecognized option %s", argstr);
       return ARES_FALSE;
     }
   }
