@@ -157,8 +157,18 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 #ifdef CARES_USE_CRYPTO
 
 /* RFC 9460 section 7.1.2: offer the supported protocol for this transport. */
-#  define ARES_TLS_ALPN_DOT  "dot"
-#  define ARES_TLS_ALPN_LIST "\003" ARES_TLS_ALPN_DOT
+#  define ARES_TLS_ALPN_DOT "dot"
+
+/*! Build an ALPN protocol name list (RFC 7301 section 3.1): each name is
+ *  written as a one-byte length followed by the name.
+ *
+ *  \param[in]  protos  NULL-terminated list of protocol names
+ *  \param[out] out     Buffer to append the encoded list to.  On failure it may
+ *                      hold part of the list.
+ *  \return ARES_SUCCESS, ARES_EBADSTR for an empty name or one over 255 bytes,
+ *          or ARES_ENOMEM
+ */
+ares_status_t ares_tls_alpn_encode(const char * const *protos, ares_buf_t *out);
 
 /*! Check the negotiated protocol for a designated DoT connection.
  *  \param[in] protocol  Selected protocol, or NULL if none

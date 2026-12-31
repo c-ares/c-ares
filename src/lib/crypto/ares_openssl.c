@@ -716,6 +716,35 @@ static int ares_ossl_set_peer_dnsname(SSL *ssl, const char *name)
 #  endif
 }
 
+/*! Offer DNS over TLS as the only ALPN protocol. */
+static ares_status_t ares_ossl_offer_alpn(SSL *ssl)
+{
+  static const char * const protos[] = { ARES_TLS_ALPN_DOT, NULL };
+  ares_buf_t               *buf      = ares_buf_create();
+  const unsigned char      *list;
+  size_t                    len = 0;
+  ares_status_t             status;
+
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_tls_alpn_encode(protos, buf);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Copies the list.  Unlike most of the API it returns 0 on success. */
+  list = ares_buf_peek(buf, &len);
+  if (SSL_set_alpn_protos(ssl, list, (unsigned int)len) != 0) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+done:
+  ares_buf_destroy(buf);
+  return status;
+}
+
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
                                  ares_conn_t          *conn)
@@ -751,11 +780,11 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SSL object owns the bio (both directions) from here on */
   SSL_set_bio(state->ssl, bio, bio);
 
-  if ((conn->flags & ARES_CONN_FLAG_DESIGNATED) &&
-      SSL_set_alpn_protos(state->ssl, (const unsigned char *)ARES_TLS_ALPN_LIST,
-                          sizeof(ARES_TLS_ALPN_LIST) - 1) != 0) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  if (conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+    status = ares_ossl_offer_alpn(state->ssl);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
 
   /* SNI and peer identity verification.  When an authentication name is

@@ -921,6 +921,57 @@ static ares_bool_t schan_reneg_must_refuse(ares_tls_t *tls)
  * Handshake driver
  * ------------------------------------------------------------------------- */
 
+#  ifdef ARES_SCHAN_ALPN
+/*! Build the SEC_APPLICATION_PROTOCOLS input offering DNS over TLS as the only
+ *  ALPN protocol.
+ *
+ *  \param[out] len  Length of the input
+ *  \return Input to release with ares_free(), or NULL on allocation failure
+ */
+static unsigned char *schan_alpn_input(size_t *len)
+{
+  static const char * const protos[] = { ARES_TLS_ALPN_DOT, NULL };
+  SEC_APPLICATION_PROTOCOLS hdr;
+  ares_buf_t               *names = ares_buf_create();
+  ares_buf_t               *input = ares_buf_create();
+  const unsigned char      *list;
+  size_t                    list_len = 0;
+  size_t                    list_hdr_len;
+  size_t                    hdr_len;
+
+  if (names == NULL || input == NULL ||
+      ares_tls_alpn_encode(protos, names) != ARES_SUCCESS) {
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  list = ares_buf_peek(names, &list_len);
+
+  /* Neither the lengths nor the input include the padding after the list */
+  list_hdr_len = offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList);
+  hdr_len = offsetof(SEC_APPLICATION_PROTOCOLS, ProtocolLists) + list_hdr_len;
+
+  memset(&hdr, 0, sizeof(hdr));
+  hdr.ProtocolListsSize             = (ULONG)(list_hdr_len + list_len);
+  hdr.ProtocolLists[0].ProtoNegoExt = SecApplicationProtocolNegotiationExt_ALPN;
+  hdr.ProtocolLists[0].ProtocolListSize = (USHORT)list_len;
+
+  if (ares_buf_append(input, (const unsigned char *)&hdr, hdr_len) !=
+        ARES_SUCCESS ||
+      ares_buf_append(input, list, list_len) != ARES_SUCCESS) {
+    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  ares_buf_destroy(names);
+  return ares_buf_finish_bin(input, len);
+
+fail:
+  /* LCOV_EXCL_START: OutOfMemory */
+  ares_buf_destroy(names);
+  ares_buf_destroy(input);
+  return NULL;
+  /* LCOV_EXCL_STOP */
+}
+#  endif
+
 /* Drive the (initial or post-handshake) negotiation using non-blocking socket
  * I/O.  `post` is TRUE when processing a post-handshake flight triggered by
  * SEC_I_RENEGOTIATE from DecryptMessage: on completion it returns SUCCESS
@@ -961,21 +1012,7 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     ares_conn_err_t ferr;
     ares_conn_err_t rerr;
 #  ifdef ARES_SCHAN_ALPN
-    /* SEC_APPLICATION_PROTOCOLS with one list. Exclude trailing padding
-     * and the string terminator from both lengths. */
-    struct {
-      /*! Size of the list header and its protocol bytes. */
-      ULONG                                    lists_size;
-      /*! Negotiation mechanism. */
-      SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT extension;
-      /*! Size of the length-prefixed protocols. */
-      USHORT                                   list_size;
-      /*! ProtocolNameList for DNS over TLS. */
-      unsigned char                            list[sizeof(ARES_TLS_ALPN_LIST)];
-    } alpn = { offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList) +
-                 sizeof(ARES_TLS_ALPN_LIST) - 1,
-               SecApplicationProtocolNegotiationExt_ALPN,
-               sizeof(ARES_TLS_ALPN_LIST) - 1, ARES_TLS_ALPN_LIST };
+    unsigned char *alpn = NULL;
 #  endif
 
     /* Flush any pending output before generating more */
@@ -1005,9 +1042,15 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
     }
 #  ifdef ARES_SCHAN_ALPN
     else if (tls->conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+      size_t alpn_len = 0;
+
+      alpn = schan_alpn_input(&alpn_len);
+      if (alpn == NULL) {
+        return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
       inbuf[0].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
-      inbuf[0].pvBuffer   = &alpn;
-      inbuf[0].cbBuffer   = (ULONG)sizeof(alpn.lists_size) + alpn.lists_size;
+      inbuf[0].pvBuffer   = alpn;
+      inbuf[0].cbBuffer   = (ULONG)alpn_len;
       indesc.cBuffers     = 1;
       input               = &indesc;
     }
@@ -1036,6 +1079,9 @@ static ares_conn_err_t schan_handshake(ares_tls_t *tls, ares_bool_t post)
       ARES_SCHAN_ISC_FLAGS |
         (tls->use_supplied_creds ? ISC_REQ_USE_SUPPLIED_CREDS : 0),
       0, 0, input, 0, initial ? &tls->ctxt : NULL, &outdesc, &ret_flags, NULL);
+#  ifdef ARES_SCHAN_ALPN
+    ares_free(alpn);
+#  endif
 
     /* A hard error on the initial call leaves the context handle invalid, so
      * it must not reach DeleteSecurityContext() */

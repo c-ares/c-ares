@@ -101,6 +101,31 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
  * context lifecycle and ares_tls_create() are needed, for linking */
 #ifdef CARES_USE_CRYPTO
 
+ares_status_t ares_tls_alpn_encode(const char * const *protos, ares_buf_t *out)
+{
+  for (; *protos != NULL; ARES_UNSAFE_BUFFERS(protos++)) {
+    size_t        len = ares_strlen(*protos);
+    ares_status_t status;
+
+    /* RFC 7301 section 3.1: opaque ProtocolName<1..2^8-1> */
+    if (len == 0 || len > 255) {
+      return ARES_EBADSTR;
+    }
+
+    status = ares_buf_append_byte(out, (unsigned char)(len & 0xFF));
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    status = ares_buf_append(out, (const unsigned char *)*protos, len);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
 ares_bool_t ares_tls_alpn_valid(const unsigned char *protocol, size_t len)
 {
   return len == 0 || (len == sizeof(ARES_TLS_ALPN_DOT) - 1 &&

@@ -10282,6 +10282,40 @@ TEST_F(LibraryTest, DesignatedSessionKey)
   ares_free(key);
 }
 
+/* RFC 7301 section 3.1: names of 1 to 255 bytes, each after its length */
+TEST_F(LibraryTest, TlsAlpnEncode)
+{
+  const std::string longest(255, 'a');
+  const std::string too_long(256, 'a');
+
+  const struct {
+    std::vector<const char *> protos;
+    ares_status_t             status;
+    std::string               wire;
+  } tests[] = {
+    { { "dot", nullptr },            ARES_SUCCESS, "\003dot"            },
+    { { "h2", "http/1.1", nullptr }, ARES_SUCCESS, "\002h2\010http/1.1" },
+    { { longest.c_str(), nullptr },  ARES_SUCCESS, "\377" + longest     },
+    { { nullptr },                   ARES_SUCCESS, ""                   },
+    { { "", nullptr },               ARES_EBADSTR, ""                   },
+    { { "dot", "", nullptr },        ARES_EBADSTR, ""                   },
+    { { too_long.c_str(), nullptr }, ARES_EBADSTR, ""                   },
+  };
+
+  for (const auto &test : tests) {
+    ares_buf_t *buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    EXPECT_EQ(test.status, ares_tls_alpn_encode(test.protos.data(), buf));
+    if (test.status == ARES_SUCCESS) {
+      size_t               len  = 0;
+      const unsigned char *data = ares_buf_peek(buf, &len);
+      EXPECT_EQ(test.wire,
+                std::string(reinterpret_cast<const char *>(data), len));
+    }
+    ares_buf_destroy(buf);
+  }
+}
+
 /* Both backends may reject an unsolicited selection before it reaches
  * the post-handshake check. Exercise that check separately too. */
 TEST_F(LibraryTest, DesignatedAlpn)
