@@ -63,6 +63,22 @@ ares_bool_t ares_dns_class_isvalid(ares_dns_class_t    qclass,
                                    ares_dns_rec_type_t type,
                                    ares_bool_t         is_query);
 ares_bool_t ares_dns_section_isvalid(ares_dns_section_t sect);
+/*! Undo the case randomization of the query name (DNS 0x20) in an answer, see
+ *  ares_dns_name_restore_case().  This changes the question, the owner names,
+ *  and the names in the record data that a server may compress.  Nothing is
+ *  changed if one of the two query names is NULL or not valid, or if they
+ *  differ in more than their case.
+ *
+ *  \param[in,out] dnsrec    DNS record object to modify
+ *  \param[in]     sent_name Query name as it was sent
+ *  \param[in]     orig_name Query name as it was requested
+ *  \return ARES_SUCCESS, or ARES_ENOMEM on allocation failure, which can leave
+ *          the case of some names restored.
+ */
+ares_status_t ares_dns_record_restore_case(ares_dns_record_t *dnsrec,
+                                           const char        *sent_name,
+                                           const char        *orig_name);
+
 ares_status_t ares_dns_rr_set_str_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, char *val);
 ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
