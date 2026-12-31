@@ -916,23 +916,34 @@ static void udp_count_datagram(ares_conn_t *conn)
 }
 
 /* Check whether the next message in the connection's buffer, a UDP datagram of
- * msg_len bytes, carries the query id of a query in flight on this connection.
- * Leaves the read position as it was, but replaces any tag the caller set. */
-static ares_bool_t udp_query_id_matches(ares_conn_t *conn, size_t msg_len)
+ * msg_len bytes, is a response carrying the query id of a query in flight on
+ * this connection.  Leaves the read position as it was, but replaces any tag
+ * the caller set. */
+static ares_bool_t udp_reply_matches(ares_conn_t *conn, size_t msg_len)
 {
   const ares_channel_t *channel = conn->server->channel;
   const ares_query_t   *query;
-  unsigned short        id = 0;
+  unsigned short        id       = 0;
+  unsigned char         flags_hi = 0;
 
-  /* Too short to hold an id, and what follows is the next datagram */
-  if (msg_len < sizeof(id)) {
+  /* Too short to hold an id and the QR bit, and what follows is the next
+   * datagram */
+  if (msg_len < sizeof(id) + sizeof(flags_hi)) {
     return ARES_FALSE;
   }
 
   ares_buf_tag(conn->in_buf);
   /* Can't fail, the whole message is buffered */
   (void)ares_buf_fetch_be16(conn->in_buf, &id);
+  (void)ares_buf_fetch_bytes(conn->in_buf, &flags_hi, sizeof(flags_hi));
   ares_buf_tag_rollback(conn->in_buf);
+
+  /* RFC 1035 section 4.1.1: QR clear means a query, not an answer, however
+   * well its id and question match.  process_answer() would drop it after
+   * parsing it in full; drop it here instead, like an unknown query id. */
+  if (!(flags_hi & 0x80)) {
+    return ARES_FALSE;
+  }
 
   query = ares_htable_szvp_get_direct(channel->queries_by_qid, id);
   return query != NULL && query->conn == conn ? ARES_TRUE : ARES_FALSE;
@@ -975,13 +986,13 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
       break;
     }
 
-    /* Drop a UDP datagram unparsed unless it has the id of a query it could
-     * answer (RFC 5452 section 9.1); process_answer() still makes all of its
-     * own checks.  Over TCP, a message that does not parse means the server is
-     * failing. */
+    /* Drop a UDP datagram unparsed unless it is a response with the id of a
+     * query it could answer (RFC 5452 section 9.1); process_answer() still
+     * makes all of its own checks.  Over TCP, a message that does not parse
+     * means the server is failing. */
     if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
       udp_count_datagram(conn);
-      if (!udp_query_id_matches(conn, dns_len)) {
+      if (!udp_reply_matches(conn, dns_len)) {
         ares_buf_consume(conn->in_buf, dns_len);
         ares_buf_tag_clear(conn->in_buf);
         continue;
