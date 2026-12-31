@@ -73,6 +73,21 @@ struct iovec {
 };
 #endif
 
+/* Addresses of "dead" DNS servers: nothing listens there, so queries sent to
+ * them go unanswered (or are refused).  The ports are below 1024 on purpose:
+ * test shards run as concurrent processes and every MockServer binds port 0,
+ * so it can be given any ephemeral port.  A dead server on an ephemeral port
+ * could therefore be another shard's live MockServer, which would then receive
+ * a stray query.  No supported OS hands out ports below 1024 as ephemeral
+ * ports, so a dead server there can never collide with a concurrently running
+ * MockServer, and nothing listens there either.  The numbered variants are for
+ * tests that need several distinct dead servers. */
+#define ARES_TEST_DEAD_PORT    1
+#define ARES_TEST_DEAD_SERVER  "127.0.0.1:1"
+#define ARES_TEST_DEAD_SERVER2 "127.0.0.1:2"
+#define ARES_TEST_DEAD_SERVER3 "127.0.0.1:3"
+#define ARES_TEST_DEAD_SERVER6 "[::1]:1"
+
 namespace ares {
 
 typedef unsigned char byte;

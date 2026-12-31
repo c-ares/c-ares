@@ -1253,7 +1253,7 @@ static void QcacheReentrantCallback(void *arg, ares_status_t status,
   }
   /* Documented re-entry.  Reconfiguring servers flushes the query cache. */
   EXPECT_EQ(ARES_SUCCESS,
-            ares_set_servers_csv(data->channel, "127.0.0.1:53055"));
+            ares_set_servers_csv(data->channel, ARES_TEST_DEAD_SERVER));
   /* Still inside the callback, so this record must still be readable. */
   data->ancount = ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
 }
@@ -4195,7 +4195,7 @@ static void ReconfigureServersCallback(void *arg, ares_status_t status,
   data->cbs++;
   /* Frees every server absent from the new configuration, closing their
    * connections -- which still hold the queries being torn down. */
-  ares_set_servers_csv(data->channel, "127.0.0.1:53055");
+  ares_set_servers_csv(data->channel, ARES_TEST_DEAD_SERVER);
 }
 
 // Reconfiguring the server list from a cancellation callback.
@@ -4359,7 +4359,7 @@ TEST_F(LibraryTest, NewQueryInDestroyCallbackIsRefusedAndNotified) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
   // Nothing listens here; no traffic is needed.
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, ARES_TEST_DEAD_SERVER));
 
   DestroyReentryData data;
   data.channel            = channel;
@@ -4621,7 +4621,7 @@ TEST_P(DestroyRetryTest, RetryFromRefusalNotificationIsRefusedSilently) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
   // Nothing listens here; no traffic is needed.
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, ARES_TEST_DEAD_SERVER));
 
   DestroyRetryData data;
   data.channel         = channel;
@@ -5103,7 +5103,8 @@ TEST_P(MockUDPSingleTryTest, CancelInCallbackServerRemovalNoDoubleFree) {
                     CancelChannelCallback, &data, NULL);
 
   /* Drops the server the in-flight query is attached to. */
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER));
   EXPECT_TRUE(data.done);
 }
 
@@ -5192,7 +5193,7 @@ TEST_F(LibraryTest, CancelInSockStateCallbackNoUseAfterFree) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   /* Armed only now, so channel setup itself does not cancel. */
   data.channel = chan;
@@ -5257,7 +5258,7 @@ TEST_F(LibraryTest, SockStateCloseIsReportedBeforeDescriptorCloses) {
   EXPECT_EQ(ARES_SUCCESS,
             ares_init_options(&chan, &opts, ARES_OPT_SOCK_STATE_CB));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   QueryResult result;
   ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
@@ -5292,7 +5293,7 @@ static int ReconfigureConfigureCallback(ares_socket_t fd, int type, void *data)
   (void)fd;
   (void)type;
   // Frees the server this connection is being opened for.
-  ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+  ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   return 0;
 }
 
@@ -5321,7 +5322,7 @@ TEST_F(LibraryTest, ReconfigureInConfigureHookNoUseAfterFree) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   data.channel = chan;
   data.done    = false;
@@ -5362,7 +5363,7 @@ static ares_ssize_t ReconfigureSendv(ares_socket_t fd, const struct iovec *iov,
   }
   // Frees the server this connection belongs to.  Reconfiguring to the same
   // list again is a no-op, so the retry is written normally.
-  ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+  ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   return len;
 }
 
@@ -5391,7 +5392,7 @@ TEST_F(LibraryTest, ReconfigureInSuccessfulSendNoUseAfterFree) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   data.channel = chan;
   data.done    = false;
@@ -5455,7 +5456,7 @@ TEST_F(LibraryTest, ReconfigureInSendReportsNoBadSocket) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   data.channel = chan;
   data.done    = false;
@@ -5517,7 +5518,7 @@ static ares_ssize_t PendingWriteSendv(ares_socket_t fd, const struct iovec *iov,
   }
   d->reconfigure = false;
   // Closes this connection and frees its server.
-  ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+  ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   if (d->fail) {
 #ifdef USE_WINSOCK
     WSASetLastError(WSAECONNREFUSED);
@@ -5577,7 +5578,7 @@ static void ReconfigureInPendingWrite(bool fail)
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   data.channel         = chan;
   data.reconfigure     = false;
@@ -5642,7 +5643,7 @@ static void PendingWriteReconfigureNotify(void *user_data)
   if (d->reconfigure) {
     d->reconfigure = false;
     // Closes the connection the query was just buffered on.
-    ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+    ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   }
 }
 
@@ -5661,7 +5662,7 @@ TEST_F(LibraryTest, ReconfigureInPendingWriteCallbackNoUseAfterFree) {
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   data.channel         = chan;
   data.reconfigure     = false;
@@ -5838,7 +5839,7 @@ static int FakeSockClose(ares_socket_t sock, void *user_data)
   if (d->close_reconfigure) {
     d->close_reconfigure = false;
     // Frees the server this connection belonged to.
-    ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+    ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   }
   return 0;
 }
@@ -5925,7 +5926,7 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
     // Answer first; reconfigure on the next call, which has nothing to read.
     if (d->recv_answered) {
       d->recv_answer_then_reconfigure = false;
-      ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+      ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
       FakeSockSetErrno(true);
       return -1;
     }
@@ -5933,7 +5934,7 @@ static ares_ssize_t FakeSockRecvfrom(ares_socket_t sock, void *buffer,
   } else if (d->recv_reconfigure) {
     d->recv_reconfigure = false;
     // Frees the server this connection belongs to.
-    ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+    ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   } else if (d->recv_answer) {
     d->recv_answer = false;
   } else {
@@ -6009,7 +6010,7 @@ static int FakeSockGetsockname(ares_socket_t sock, struct sockaddr *address,
   if (d->getsockname_reconfigure) {
     d->getsockname_reconfigure = false;
     // Frees the server this connection belongs to.
-    ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+    ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   }
   if (*address_len < (ares_socklen_t)sizeof(sin)) {
     FakeSockSetErrno(false);
@@ -6065,8 +6066,8 @@ static void FakeSockReconfigureCallback(void *arg, ares_status_t status,
     /* Move the remaining query twice: the first move tears down the
      * connection that reported the deferred error, and the second tears
      * down the connection the first move created. */
-    ares_set_servers_csv(d->channel, "127.0.0.1:53056");
-    ares_set_servers_csv(d->channel, "127.0.0.1:53057");
+    ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
+    ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER3);
   }
 }
 
@@ -6105,7 +6106,7 @@ static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
   }
   ASSERT_EQ(ARES_SUCCESS, ares_init_options(chan, &opts, optmask));
   ASSERT_NE(nullptr, *chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(*chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(*chan, ARES_TEST_DEAD_SERVER));
 
   data->channel             = *chan;
   data->next_fd             = 100;
@@ -6690,8 +6691,8 @@ TEST_F(LibraryTest, TCPDeferredErrorAfterPartialAnswerClosesConnection)
 
 // Socket functions need not filter on connect(), so ares_conn_read() checks
 // a UDP datagram's source itself.  An answer reported from the server's
-// address but another port (here 127.0.0.1:53 for a server at
-// 127.0.0.1:53055) must be dropped, so that one server cannot answer for
+// address but another port (here port 53 for a server on
+// ARES_TEST_DEAD_PORT) must be dropped, so that one server cannot answer for
 // another on the same address.  The same answer from the right port is then
 // accepted.
 TEST_F(LibraryTest, UDPAnswerFromWrongPortDropped) {
@@ -6704,7 +6705,7 @@ TEST_F(LibraryTest, UDPAnswerFromWrongPortDropped) {
   ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
                     FakeSockQueryCallback, &data, NULL);
   ASSERT_NE((size_t)0, data.query_len);
-  ASSERT_EQ(htons(53055), data.peer.sin_port);
+  ASSERT_EQ(htons(ARES_TEST_DEAD_PORT), data.peer.sin_port);
 
   data.recv_port   = htons(53);
   data.recv_answer = true;
@@ -6738,7 +6739,7 @@ TEST_F(LibraryTest, UDPAnswerWithoutPortAccepted)
   ares_query_dnsrec(chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
                     FakeSockQueryCallback, &data, NULL);
   ASSERT_NE((size_t)0, data.query_len);
-  ASSERT_EQ(htons(53055), data.peer.sin_port);
+  ASSERT_EQ(htons(ARES_TEST_DEAD_PORT), data.peer.sin_port);
 
   data.recv_no_port = true;
   data.recv_answer  = true;
@@ -6947,7 +6948,7 @@ static void SockStateReconfigureCallback(void *data, ares_socket_t socket_fd,
   d->calls++;
   if (d->channel != nullptr) {
     // Destroys the server, and with it the connection being opened.
-    ares_set_servers_csv(d->channel, "127.0.0.1:53056");
+    ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2);
   }
 }
 
@@ -6966,7 +6967,7 @@ TEST_F(LibraryTest, ReconfigureInSockStateCallbackNoUseAfterFree) {
   EXPECT_EQ(ARES_SUCCESS,
             ares_init_options(&chan, &opts, ARES_OPT_SOCK_STATE_CB));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
 
   /* Armed only now, so channel setup itself does not reconfigure. */
   data.channel = chan;
@@ -7004,7 +7005,7 @@ static void FailoverOnServerDown(const char *server_string, ares_bool_t success,
   (void)flags;
   if (!success) {
     ares_set_servers_csv(static_cast<ares_channel_t *>(data),
-                         "127.0.0.1:53063");
+                         ARES_TEST_DEAD_SERVER3);
   }
 }
 
@@ -7021,8 +7022,8 @@ static ares_channel_t *FailoverChannel(ares_socket_functions *funcs)
   if (chan == nullptr) {
     return nullptr;
   }
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_set_servers_csv(chan, "[::1]:53061,127.0.0.1:53062"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER6
+                                               "," ARES_TEST_DEAD_SERVER2));
   ares_set_server_state_callback(chan, FailoverOnServerDown, chan);
 
   memset(funcs, 0, sizeof(*funcs));
@@ -7126,7 +7127,7 @@ protected:
     ASSERT_NE(nullptr, *chan);
     /* Dead server on loopback, guaranteed not to answer, so the socket is still
      * open when the call under test runs. */
-    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(*chan, "127.0.0.1:53055"));
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(*chan, ARES_TEST_DEAD_SERVER));
 
     ares_query_dnsrec(*chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
                       QueryCallback, result, NULL);
@@ -7155,7 +7156,7 @@ TEST_F(SockStateDeliveryTest, SetServersReportsSocketClose) {
   QueryResult         result;
 
   OpenConnection(&chan, &data, &result);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53056"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER2));
   EXPECT_TRUE(SawClose(data)) << "ares_set_servers_csv() closed the socket "
                                  "without telling the application";
   ares_destroy(chan);
@@ -7357,7 +7358,7 @@ static void ReconfigureChannelCallback(void *arg, ares_status_t status,
   (void)dnsrec;
   data->done = true;
   /* Frees every server absent from the new configuration. */
-  ares_set_servers_csv(data->channel, "127.0.0.1:53055");
+  ares_set_servers_csv(data->channel, ARES_TEST_DEAD_SERVER);
 }
 
 TEST_P(MockUDPChannelTest, ReconfigureInCallbackStaleRequeueServer) {
@@ -7475,9 +7476,9 @@ TEST_F(LibraryTest, NestedReconfigureInCallbackRemoveStale) {
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
   /* Three servers, so the loop still has entries after destroying the first.
    * Nothing listens on these ports; no traffic is needed. */
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_set_servers_csv(channel, "127.0.0.1:53101,127.0.0.1:53102,"
-                                          "127.0.0.1:53103"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, ARES_TEST_DEAD_SERVER
+                                               "," ARES_TEST_DEAD_SERVER2
+                                               "," ARES_TEST_DEAD_SERVER3));
 
   NestedReconfigureData data;
   data.channel = channel;
@@ -7511,7 +7512,7 @@ static void NestedReplaceCallback(void *arg, ares_status_t status,
   }
   data->nested = true;
   // Installs a server the outer loop has never seen.
-  ares_set_servers_csv(data->channel, "127.0.0.1:53201");
+  ares_set_servers_csv(data->channel, ARES_TEST_DEAD_SERVER2);
 }
 
 TEST_F(LibraryTest, NestedReconfigureInCallbackKeepsNestedServers) {
@@ -7526,7 +7527,7 @@ TEST_F(LibraryTest, NestedReconfigureInCallbackKeepsNestedServers) {
   optmask    |= ARES_OPT_FLAGS;
 
   EXPECT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:53101"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, ARES_TEST_DEAD_SERVER));
 
   NestedReconfigureData data;
   data.channel = channel;
@@ -7537,13 +7538,14 @@ TEST_F(LibraryTest, NestedReconfigureInCallbackKeepsNestedServers) {
                               ARES_REC_TYPE_A, NestedReplaceCallback, &data,
                               NULL));
 
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:53301"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, ARES_TEST_DEAD_SERVER3));
   EXPECT_TRUE(data.nested);
 
   // The nested call reconciled the whole list; what it installed must survive.
   char *csv = ares_get_servers_csv(channel);
   ASSERT_NE(nullptr, csv);
-  EXPECT_STREQ("127.0.0.1:53201", csv);
+  EXPECT_STREQ(ARES_TEST_DEAD_SERVER2, csv);
   ares_free_string(csv);
 
   ares_destroy(channel);
@@ -9990,7 +9992,7 @@ TEST_F(LibraryTest, DestroyInSockStateCallbackIgnored)
   EXPECT_EQ(ARES_SUCCESS,
             ares_init_options(&chan, &opts, ARES_OPT_SOCK_STATE_CB));
   ASSERT_NE(nullptr, chan);
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
   data.channel = chan;
 
   QueryResult result;
