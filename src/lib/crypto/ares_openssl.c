@@ -871,17 +871,16 @@ static int ares_ossl_set_peer_dnsname(SSL *ssl, const char *name)
 /*! Offer DNS over TLS as the only ALPN protocol. */
 static ares_status_t ares_ossl_offer_alpn(SSL *ssl)
 {
-  static const char * const protos[] = { ARES_TLS_ALPN_DOT, NULL };
-  ares_buf_t               *buf      = ares_buf_create();
-  const unsigned char      *list;
-  size_t                    len = 0;
-  ares_status_t             status;
+  ares_buf_t          *buf = ares_buf_create();
+  const unsigned char *list;
+  size_t               len = 0;
+  ares_status_t        status;
 
   if (buf == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  status = ares_tls_alpn_encode(protos, buf);
+  status = ares_tls_alpn_append(buf, ARES_TLS_ALPN_DOT);
   if (status != ARES_SUCCESS) {
     goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }

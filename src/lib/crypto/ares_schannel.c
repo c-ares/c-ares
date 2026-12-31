@@ -939,7 +939,6 @@ static ares_bool_t schan_reneg_must_refuse(ares_tls_t *tls)
  */
 static unsigned char *schan_alpn_input(size_t *len)
 {
-  static const char * const protos[] = { ARES_TLS_ALPN_DOT, NULL };
   SEC_APPLICATION_PROTOCOLS hdr;
   ares_buf_t               *names = ares_buf_create();
   ares_buf_t               *input = ares_buf_create();
@@ -949,7 +948,7 @@ static unsigned char *schan_alpn_input(size_t *len)
   size_t                    hdr_len;
 
   if (names == NULL || input == NULL ||
-      ares_tls_alpn_encode(protos, names) != ARES_SUCCESS) {
+      ares_tls_alpn_append(names, ARES_TLS_ALPN_DOT) != ARES_SUCCESS) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
   list = ares_buf_peek(names, &list_len);
