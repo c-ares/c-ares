@@ -301,6 +301,77 @@ TEST_F(LibraryTest, StrCharacterChecks)
   EXPECT_FALSE(ares_str_isprint(NULL, 1));
 }
 
+TEST_F(LibraryTest, StrXdigitVal)
+{
+  unsigned int val;
+  unsigned int c;
+
+  for (c = 0; c < 256; c++) {
+    unsigned int expected;
+    bool         is_xdigit = true;
+
+    if (c >= '0' && c <= '9') {
+      expected = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      expected = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      expected = c - 'A' + 10;
+    } else {
+      expected  = 0xFFFF;
+      is_xdigit = false;
+    }
+
+    val = 0xFFFF;
+    EXPECT_EQ(is_xdigit ? ARES_TRUE : ARES_FALSE,
+              ares_xdigit_val((unsigned char)c, &val))
+      << "character " << c;
+    /* val is left alone for a non hex digit */
+    EXPECT_EQ(expected, val) << "character " << c;
+  }
+
+  EXPECT_FALSE(ares_xdigit_val('a', NULL));
+}
+
+TEST_F(LibraryTest, StrChr)
+{
+  const char str[]    = "a.b.c";
+  char       mstr[]   = "a.b.c";
+  const char empty[]  = "";
+  char       mempty[] = "";
+
+  /* Found, and the first of several */
+  EXPECT_EQ(&str[0], ares_strchr(str, 'a'));
+  EXPECT_EQ(&str[1], ares_strchr(str, '.'));
+  EXPECT_EQ(&str[4], ares_strchr(str, 'c'));
+  EXPECT_EQ(&mstr[0], ares_strchr_mut(mstr, 'a'));
+  EXPECT_EQ(&mstr[1], ares_strchr_mut(mstr, '.'));
+  EXPECT_EQ(&mstr[4], ares_strchr_mut(mstr, 'c'));
+
+  /* The result can be written through */
+  *ares_strchr_mut(mstr, '.') = '\0';
+  EXPECT_STREQ("a", mstr);
+  EXPECT_EQ(nullptr, ares_strchr_mut(mstr, 'b'));
+
+  /* Not found, including in an empty string */
+  EXPECT_EQ(nullptr, ares_strchr(str, 'x'));
+  EXPECT_EQ(nullptr, ares_strchr(empty, 'x'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mempty, 'x'));
+
+  /* NULL string */
+  EXPECT_EQ(nullptr, ares_strchr(NULL, 'a'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(NULL, 'a'));
+
+  /* The terminator is never found */
+  EXPECT_EQ(nullptr, ares_strchr(str, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr(empty, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mstr, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mempty, '\0'));
+
+  /* High bit characters are found as themselves */
+  const char hb[] = "x\xe6y";
+  EXPECT_EQ(&hb[1], ares_strchr(hb, (char)0xe6));
+}
+
 TEST_F(LibraryTest, MemEqCaseInsensitive)
 {
   const unsigned char upper[] = { 'A', 'Z', 0x00, 0xDD, 'X' };
@@ -613,6 +684,36 @@ TEST_F(LibraryTest, InetNetPtoN) {
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "253", &a4, sizeof(a4) - 1));
 }
 
+// Hex digits of either case parse to the same value, and bytes with the high
+// bit set are never taken as digits.
+TEST_F(LibraryTest, InetNetPtoNDigitValues)
+{
+  unsigned char  a6[16];
+  struct in_addr a4;
+
+  EXPECT_EQ(16 * 8, ares_inet_net_pton(
+                      AF_INET6, "aBcD:EF01:2345:6789:AbCd:eF01:9876:fEdC", a6,
+                      sizeof(a6)));
+  EXPECT_EQ("abcd:ef01:2345:6789:abcd:ef01:9876:fedc", AddressToString(a6, 16));
+  EXPECT_EQ(16 * 8, ares_inet_net_pton(AF_INET6, "FFFF::fFfF", a6, sizeof(a6)));
+  EXPECT_EQ("ffff:0000:0000:0000:0000:0000:0000:ffff", AddressToString(a6, 16));
+  EXPECT_EQ(109, ares_inet_net_pton(AF_INET6, "1::/109", a6, sizeof(a6)));
+
+  EXPECT_EQ(4 * 8, ares_inet_net_pton(AF_INET, "0xaBcDeF09", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xabcdef09), a4.s_addr);
+  EXPECT_EQ(4 * 8,
+            ares_inet_net_pton(AF_INET, "198.51.100.79", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xc633644f), a4.s_addr);
+  EXPECT_EQ(19, ares_inet_net_pton(AF_INET, "198.51.96/19", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xc6336000), a4.s_addr);
+
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "12:34::\xe6", a6, sizeof(a6)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "12:34::/1\xb2", a6, sizeof(a6)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x12\xe6", &a4, sizeof(a4)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.\xb4", &a4, sizeof(a4)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4/\xb2", &a4, sizeof(a4)));
+}
+
 // An IPv6 network with a prefix length only carries (bits+7)/8 bytes; the
 // rest of the destination must be zeroed rather than left as it was.
 TEST_F(LibraryTest, InetNetPtoNPrefixZeroFills) {
@@ -736,6 +837,257 @@ TEST(Misc, DnsNameInTld)
   EXPECT_EQ(ARES_SUCCESS,
             ares_dns_name_in_tld(longname.c_str(), "bar", ARES_TRUE, &match));
   EXPECT_EQ(ARES_FALSE, match);
+}
+
+TEST_F(LibraryTest, DnsNameRestoreCase)
+{
+  struct {
+    const char *name;
+    const char *sent;
+    const char *orig;
+    const char *restored; /* NULL if nothing changes */
+  } tests[] = {
+    { "wWw.eXample.CoM",     "wWw.eXample.CoM", "Www.Example.com",
+     "Www.Example.com"                                                              },
+    { "a.eXample.CoM",       "wWw.eXample.CoM", "Www.Example.com", "a.Example.com"  },
+    { "eXample.CoM",         "wWw.eXample.CoM", "Www.Example.com", "Example.com"    },
+    { "A.b.wWw.eXample.CoM", "wWw.eXample.CoM", "Www.Example.com",
+     "A.b.Www.Example.com"                                                          },
+    { "a.b.CoM",             "wWw.eXample.CoM", "Www.Example.com", "a.b.com"        },
+    { "Www.eXample.CoM",     "wWw.eXample.CoM", "wwW.Example.com",
+     "Www.Example.com"                                                              },
+    { "wWw.example.CoM",     "wWw.eXample.CoM", "www.Example.com",
+     "wWw.example.com"                                                              },
+    { "www.example.com",     "wWw.eXample.CoM", "Www.Example.com", NULL             },
+    { "eXample.CoM.net",     "eXample.CoM",     "Example.com",     NULL             },
+    { "wWw.CoM.eXample",     "wWw.eXample.CoM", "Www.Example.com", NULL             },
+    /* A part of a label is not enough */
+    { "noteXample.CoM",      "eXample.CoM",     "Example.com",     "noteXample.com" },
+    { "notCoM",              "CoM",             "com",             NULL             },
+    { "CoM",                 "notCoM",          "notcom",          NULL             },
+    /* A '.' that belongs to the label.  In "\\\\" the backslash is escaped. */
+    { "a\\.B.CoM",           "B.CoM",           "b.com",           "a\\.B.com"      },
+    { "a\\.B.CoM",           "x.a\\.B.CoM",     "x.a\\.b.com",     "a\\.b.com"      },
+    { "a\\\\.B.CoM",         "B.CoM",           "b.com",           "a\\\\.b.com"    },
+    { "a\\\\\\.B.CoM",       "B.CoM",           "b.com",           "a\\\\\\.B.com"  },
+    { "\\000\\255.CoM",      "\\000\\255.CoM",  "\\000\\255.com",  "\\000\\255.com" },
+    /* Other spellings of the same labels */
+    { "a.B.CoM.",            "B.CoM",           "b.com",           "a.b.com"        },
+    { "a.B.CoM",             "B.CoM.",          "b.com.",          "a.b.com"        },
+    { "a.\\066.CoM",         "B.CoM",           "b.com",           "a.b.com"        },
+    { "a.\\B.CoM",           "B.CoM",           "b.com",           "a.b.com"        },
+    /* Names without labels */
+    { "",                    "CoM",             "com",             NULL             },
+    { ".",                   "CoM",             "com",             NULL             },
+    { "CoM",                 "",                "",                NULL             },
+    { "",                    "",                "",                NULL             },
+    /* Not valid */
+    { NULL,                  "a.CoM",           "a.com",           NULL             },
+    { "a..CoM",              "a.CoM",           "a.com",           NULL             },
+    { "a.CoM\\",             "a.CoM",           "a.com",           NULL             }
+  };
+
+  for (const auto &t : tests) {
+    ares_buf_t *sent = ares_buf_create();
+    ares_buf_t *orig = ares_buf_create();
+    std::string desc = std::string(t.name == NULL ? "NULL" : t.name) + " " +
+                       t.sent + " " + t.orig;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_name_to_wire(sent, ARES_DNS_NAME_CHARS_ANY, t.sent));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_name_to_wire(orig, ARES_DNS_NAME_CHARS_ANY, t.orig));
+    /* The query names can be used again */
+    for (size_t i = 0; i < 2; i++) {
+      char *restored = NULL;
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_dns_name_restore_case(t.name, sent, orig, &restored))
+        << desc;
+      EXPECT_STREQ(t.restored, restored) << desc;
+      ares_free(restored);
+    }
+    ares_buf_destroy(sent);
+    ares_buf_destroy(orig);
+  }
+
+  /* Every allocation can fail */
+  ares_buf_t *sent = ares_buf_create();
+  ares_buf_t *orig = ares_buf_create();
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_name_to_wire(sent, ARES_DNS_NAME_CHARS_ANY,
+                                                "wWw.eXample.CoM"));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_name_to_wire(orig, ARES_DNS_NAME_CHARS_ANY,
+                                                "Www.Example.com"));
+  for (int i = 1; i <= 64; i++) {
+    char         *restored = NULL;
+    ares_status_t status;
+    ClearFails();
+    SetAllocFail(i);
+    status = ares_dns_name_restore_case("a.eXample.CoM", sent, orig, &restored);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      EXPECT_GT(i, 5);
+      EXPECT_STREQ("a.Example.com", restored);
+      ares_free(restored);
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, status);
+    EXPECT_EQ(nullptr, restored);
+    EXPECT_LT(i, 64);
+  }
+  ares_buf_destroy(sent);
+  ares_buf_destroy(orig);
+}
+
+/* Fill in the data of a record: the given name in names, the other one in all
+ * keys that can hold it but are not names */
+static void SetRestoreCaseData(ares_dns_rr_t *rr, const char *name,
+                               const char *other)
+{
+  size_t                   cnt = 0;
+  const ares_dns_rr_key_t *keys =
+    ares_dns_rr_get_keys(ares_dns_rr_get_type(rr), &cnt);
+  for (size_t i = 0; i < cnt; i++) {
+    switch (ares_dns_rr_key_datatype(keys[i])) {
+      case ARES_DATATYPE_NAME:
+        EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, keys[i], name));
+        break;
+      case ARES_DATATYPE_STR:
+        EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, keys[i], other));
+        break;
+      case ARES_DATATYPE_BIN:
+      case ARES_DATATYPE_BINP:
+        EXPECT_EQ(ARES_SUCCESS,
+                  ares_dns_rr_set_bin(rr, keys[i], (const unsigned char *)other,
+                                      strlen(other)));
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+/* Check the data that SetRestoreCaseData() filled in.  Returns the number of
+ * names. */
+static size_t CheckRestoreCaseData(const ares_dns_rr_t *rr, const char *name,
+                                   const char *other)
+{
+  size_t      cnt   = 0;
+  size_t      names = 0;
+  const char *type  = ares_dns_rec_type_tostr(ares_dns_rr_get_type(rr));
+  const ares_dns_rr_key_t *keys =
+    ares_dns_rr_get_keys(ares_dns_rr_get_type(rr), &cnt);
+  for (size_t i = 0; i < cnt; i++) {
+    const unsigned char *bin;
+    size_t               len = 0;
+    switch (ares_dns_rr_key_datatype(keys[i])) {
+      case ARES_DATATYPE_NAME:
+        EXPECT_STREQ(name, ares_dns_rr_get_str(rr, keys[i])) << type;
+        names++;
+        break;
+      case ARES_DATATYPE_STR:
+        EXPECT_STREQ(other, ares_dns_rr_get_str(rr, keys[i])) << type;
+        break;
+      case ARES_DATATYPE_BIN:
+      case ARES_DATATYPE_BINP:
+        bin = ares_dns_rr_get_bin(rr, keys[i], &len);
+        EXPECT_EQ(std::string(other), std::string((const char *)bin, len))
+          << type;
+        break;
+      default:
+        break;
+    }
+  }
+  return names;
+}
+
+TEST_F(LibraryTest, DnsRecordRestoreCase)
+{
+  const char        *sent = "wWw.eXample.CoM";
+  const char        *orig = "Www.Example.com";
+  const char        *data = "a.wWw.eXample.CoM"; /* in the record data */
+  ares_dns_record_t *rec  = NULL;
+  ares_dns_rr_t     *rr   = NULL;
+
+  /* One record of each type */
+  std::vector<ares_dns_rec_type_t> types;
+  for (int i = 1; i <= 65535; i++) {
+    ares_dns_rec_type_t type = (ares_dns_rec_type_t)i;
+    if (ares_dns_rec_type_isvalid(type, ARES_FALSE)) {
+      types.push_back(type);
+    }
+  }
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            rec, sent, ARES_REC_TYPE_ANY, ARES_CLASS_IN));
+  for (ares_dns_rec_type_t type : types) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, rec, ARES_SECTION_ANSWER, sent, type,
+                                     ARES_CLASS_IN, 100));
+    SetRestoreCaseData(rr, data, data);
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, rec, ARES_SECTION_AUTHORITY, "eXample.CoM",
+                            ARES_REC_TYPE_NS, ARES_CLASS_IN, 100));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, rec, ARES_SECTION_ADDITIONAL,
+                                   "ns.wWw.eXample.CoM", ARES_REC_TYPE_A,
+                                   ARES_CLASS_IN, 100));
+
+  /* Nothing happens if the names can't belong together or are not valid */
+  struct {
+    const char *sent;
+    const char *orig;
+  } bad[] = {
+    { sent,       "Www.Example.com.org" },
+    { sent,       "example.com"         },
+    { sent,       NULL                  },
+    { NULL,       orig                  },
+    { NULL,       NULL                  },
+    { "eX..CoM",  "ex..com"             },
+    { "eX.CoM\\", "ex.com\\"            }
+  };
+
+  const char *name = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(NULL, sent, orig));
+  for (const auto &t : bad) {
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, t.sent, t.orig));
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_get(rec, 0, &name, NULL, NULL));
+  EXPECT_STREQ(sent, name);
+  for (size_t i = 0; i < types.size(); i++) {
+    rr = ares_dns_record_rr_get(rec, ARES_SECTION_ANSWER, i);
+    EXPECT_STREQ(sent, ares_dns_rr_get_name(rr));
+    CheckRestoreCaseData(rr, data, data);
+  }
+
+  /* It can be repeated after running out of memory */
+  SetAllocFail(40);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_record_restore_case(rec, sent, orig));
+  ClearFails();
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, sent, orig));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_get(rec, 0, &name, NULL, NULL));
+  EXPECT_STREQ(orig, name);
+  /* In the record data, only the names that the parser decompresses change */
+  size_t names = 0;
+  for (size_t i = 0; i < types.size(); i++) {
+    rr = ares_dns_record_rr_get(rec, ARES_SECTION_ANSWER, i);
+    EXPECT_STREQ(orig, ares_dns_rr_get_name(rr));
+    if (ares_dns_rec_allow_name_comp_read(types[i])) {
+      names += CheckRestoreCaseData(rr, "a.Www.Example.com", data);
+    } else {
+      CheckRestoreCaseData(rr, data, data);
+    }
+  }
+  EXPECT_LE(9U, names);
+  EXPECT_STREQ("Example.com", ares_dns_rr_get_name(ares_dns_record_rr_get(
+                                rec, ARES_SECTION_AUTHORITY, 0)));
+  EXPECT_STREQ("ns.Www.Example.com",
+               ares_dns_rr_get_name(
+                 ares_dns_record_rr_get(rec, ARES_SECTION_ADDITIONAL, 0)));
+
+  ares_dns_record_destroy(rec);
 }
 
 TEST_F(LibraryTest, DnsNameValidateLdhHostname)
@@ -8426,6 +8778,61 @@ static int array_sort_cmp(const void *data1, const void *data2)
   if (m1->id < m2->id)
     return -1;
   return 0;
+}
+
+static int bsearch_int_cmp(const void *key, const void *member)
+{
+  int k = *(const int *)key;
+  int m = *(const int *)member;
+  if (k > m) {
+    return 1;
+  }
+  if (k < m) {
+    return -1;
+  }
+  return 0;
+}
+
+TEST_F(LibraryTest, Bsearch)
+{
+  static const int sorted[] = { -40, -3, 0, 2, 5, 8, 13, 21, 34, 1000 };
+  const size_t     cnt      = sizeof(sorted) / sizeof(*sorted);
+  size_t           n;
+  size_t           i;
+  int              key;
+
+  /* Every prefix length, so both odd and even counts and a single member are
+   * covered, and every member of each is found at its own position */
+  for (n = 0; n <= cnt; n++) {
+    for (i = 0; i < n; i++) {
+      key = sorted[i];
+      EXPECT_EQ(&sorted[i], ares_bsearch(&key, sorted, n, sizeof(*sorted),
+                                         bsearch_int_cmp));
+    }
+
+    /* Below, between and above the members are not found */
+    key = -41;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 1;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 999;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 1001;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+  }
+
+  /* Misuse */
+  key = 5;
+  EXPECT_EQ(nullptr,
+            ares_bsearch(NULL, sorted, cnt, sizeof(*sorted), bsearch_int_cmp));
+  EXPECT_EQ(nullptr,
+            ares_bsearch(&key, NULL, cnt, sizeof(*sorted), bsearch_int_cmp));
+  EXPECT_EQ(nullptr, ares_bsearch(&key, sorted, cnt, 0, bsearch_int_cmp));
+  EXPECT_EQ(nullptr, ares_bsearch(&key, sorted, cnt, sizeof(*sorted), NULL));
 }
 
 TEST_F(LibraryTest, Array) {

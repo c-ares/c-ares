@@ -1045,7 +1045,7 @@ size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
 
   /* Optimize for single character searches */
   if (len == 1) {
-    const unsigned char *p = memchr(ptr, charset[0], remaining_len);
+    const unsigned char *p = ares_memmem(ptr, remaining_len, charset, 1);
     if (p != NULL) {
       found = ARES_TRUE;
       pos   = (size_t)(p - ptr);

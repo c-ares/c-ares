@@ -129,7 +129,7 @@ $(OBJ_BASE)\tools\ares_getopt.obj:
 
 adig.exe: $(LIBNAME).lib
 	$(CC) $(CFLAGS) src\tools\adig.c -fo=$(OBJ_BASE)\tools\adig.obj
-	$(LD) name $^@ system nt $(LFLAGS) file { $(OBJ_BASE)\tools\adig.obj $[@ } library $]@, ws2_32.lib, iphlpapi.lib
+	$(LD) name $^@ system nt $(LFLAGS) file { $(OBJ_BASE)\tools\adig.obj } library $]@, ws2_32.lib, iphlpapi.lib
 
 ahost.exe: $(OBJ_BASE)\tools\ares_getopt.obj $(LIBNAME).lib
 	$(CC) $(CFLAGS) src\tools\ahost.c -fo=$(OBJ_BASE)\tools\ahost.obj

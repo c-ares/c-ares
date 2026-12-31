@@ -149,10 +149,13 @@ ares_bool_t ares_str_parse_uint(const char *str, unsigned long max,
   }
 
   /* out is unsigned int, so a max above UINT_MAX would let strtoul's result
-   * truncate silently on assignment.  Cap it. */
+   * truncate silently on assignment.  Cap it.  Only needed where unsigned long
+   * is wider than unsigned int; elsewhere the comparison is always false. */
+#if ULONG_MAX > UINT_MAX
   if (max > UINT_MAX) {
     max = UINT_MAX;
   }
+#endif
 
   errno = 0;
   val   = strtoul(str, &end, 10);
@@ -277,6 +280,48 @@ static const unsigned char ares_tolower_lookup[] = {
 unsigned char ares_tolower(unsigned char c)
 {
   return ares_tolower_lookup[c];
+}
+
+const char *ares_strchr(const char *str, char c)
+{
+  unsigned char ch = (unsigned char)c;
+
+  if (str == NULL || c == '\0') {
+    return NULL;
+  }
+
+  return (const char *)ares_memmem((const unsigned char *)str, ares_strlen(str),
+                                   &ch, 1);
+}
+
+char *ares_strchr_mut(char *str, char c)
+{
+  unsigned char ch = (unsigned char)c;
+
+  if (str == NULL || c == '\0') {
+    return NULL;
+  }
+
+  return (char *)ares_memmem((const unsigned char *)str, ares_strlen(str), &ch,
+                             1);
+}
+
+ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val)
+{
+  if (val == NULL) {
+    return ARES_FALSE;
+  }
+
+  if (ares_isdigit(c)) {
+    *val = (unsigned int)(c - '0');
+  } else if (c >= 'a' && c <= 'f') {
+    *val = (unsigned int)(c - 'a') + 10;
+  } else if (c >= 'A' && c <= 'F') {
+    *val = (unsigned int)(c - 'A') + 10;
+  } else {
+    return ARES_FALSE;
+  }
+  return ARES_TRUE;
 }
 
 void ares_str_lower(char *str)

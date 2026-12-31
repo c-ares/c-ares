@@ -571,6 +571,45 @@ CARES_EXTERN void ares_process_pending_write(ares_channel_t *channel);
 CARES_EXTERN int ares_set_sortlist(ares_channel_t *channel,
                                    const char     *sortstr);
 
+/*! Flags for ares_set_tls_cadata() */
+typedef enum {
+  /*! Trust only the given certificates, not the ones of the system */
+  ARES_TLS_CADATA_EXCLUSIVE = 1 << 0
+} ares_tls_cadata_flags_t;
+
+/*! Set the CA certificates that DNS over TLS servers are verified with, in
+ *  addition to or instead of the ones of the system.  They replace the
+ *  certificates of an earlier call.  Open DNS over TLS connections finish
+ *  their queries, later queries use new connections.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \param[in] pem      One or more certificates in PEM form, or NULL to go
+ *                      back to the certificates of the system
+ *  \param[in] pem_len  Length of pem in bytes
+ *  \param[in] flags    Bitmask of ares_tls_cadata_flags_t
+ *  \return ARES_SUCCESS, ARES_EFORMERR on misuse, ARES_EBADSTR if pem has no
+ *          usable certificate, ARES_ENOMEM if out of memory, or ARES_ENOTIMP
+ *          if c-ares was built without DNS over TLS
+ */
+CARES_EXTERN ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
+                                               const unsigned char *pem,
+                                               size_t               pem_len,
+                                               unsigned int         flags);
+
+/*! Same as ares_set_tls_cadata(), with the certificates in a file.  It is read
+ *  once, before the function returns.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \param[in] path     File with one or more certificates in PEM form, or NULL
+ *                      to go back to the certificates of the system
+ *  \param[in] flags    Bitmask of ares_tls_cadata_flags_t
+ *  \return ARES_EFILE if the file is missing or can't be read, otherwise the
+ *          same as ares_set_tls_cadata()
+ */
+CARES_EXTERN ares_status_t ares_set_tls_cafile(ares_channel_t *channel,
+                                               const char     *path,
+                                               unsigned int    flags);
+
 CARES_EXTERN void ares_getaddrinfo(ares_channel_t *channel, const char *node,
                                    const char                       *service,
                                    const struct ares_addrinfo_hints *hints,

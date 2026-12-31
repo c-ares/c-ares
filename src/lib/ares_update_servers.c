@@ -328,7 +328,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   }
 
   ares_strcpy(hoststr, ares_uri_get_host(uri), sizeof(hoststr));
-  ll_scope = strchr(hoststr, '%');
+  ll_scope = ares_strchr_mut(hoststr, '%');
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ARES_UNSAFE_BUFFERS(ll_scope++);

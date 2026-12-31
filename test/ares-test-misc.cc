@@ -243,7 +243,8 @@ TEST_F(DefaultChannelTest, TimeoutAliasedMaxBuffer)
   struct timeval *pt;
   HostResult      result;
 
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "127.0.0.1:65000"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER));
   ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
                      &result);
 

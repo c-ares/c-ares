@@ -1134,9 +1134,9 @@ void MockChannelOptsTest::ConfigureDoTServers(int                  family,
 
   if (tls.trust) {
     std::string ca = tls_ctx_->CaPEM();
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel_->crypto_ctx,
-                                  (const unsigned char *)ca.data(), ca.size()));
+    EXPECT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
+                              channel_->crypto_ctx,
+                              (const unsigned char *)ca.data(), ca.size(), 0));
   }
   EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.str().c_str()));
 #else
