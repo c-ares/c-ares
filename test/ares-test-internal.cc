@@ -10178,17 +10178,21 @@ TEST_F(LibraryTest, DesignatedSessionKey)
   conn.port   = server.tcp_port;
   conn.flags  = ARES_CONN_FLAG_DESIGNATED;
   char *key   = ares_tls_session_key(&conn);
-  EXPECT_STREQ("1;@[192.0.2.1]:853", key);
+  EXPECT_STREQ("1;@[192.0.2.1]:853;dot", key);
   ares_free(key);
 
   server.tls.hostname[0] = 0;
   server.tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
   key                    = ares_tls_session_key(&conn);
-  EXPECT_STREQ("1;@[192.0.2.1]:853", key);
+  EXPECT_STREQ("1;@[192.0.2.1]:853;dot", key);
   ares_free(key);
   conn.flags = ARES_CONN_FLAG_TLS;
   key        = ares_tls_session_key(&conn);
   EXPECT_STREQ("2;@[192.0.2.1]:853", key);
+  ares_free(key);
+  server.tls.verify = ARES_TLS_VERIFY_STRICT;
+  key               = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;@[192.0.2.1]:853", key);
   ares_free(key);
 }
 
@@ -10400,6 +10404,27 @@ TEST_F(DesignatedTest, ResumeWithoutEarlyData)
   EXPECT_EQ(1, server_.TLSFullHandshakes());
   EXPECT_EQ(1, server_.TLSResumedHandshakes());
   EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+}
+
+/* A configured server can have the same IP, port and verification, but it
+ * doesn't offer ALPN and can't use the session for its early data. */
+TEST_F(DesignatedTest, ConfiguredServerSession)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data";
+  }
+  tls_ctx_->alpn = TlsServerCtx::Dot;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  server->tcp_port        = server_.tcpport();
+  server->tls.use_tls     = ARES_TRUE;
+  server->tls.verify      = ARES_TLS_VERIFY_STRICT;
+  server->tls.hostname[0] = 0;
+  Query(true);
+  EXPECT_EQ(2, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
 }
 #  else
 class NoCryptoEndpointTest : public MockChannelOptsTest {
