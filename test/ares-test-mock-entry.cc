@@ -52,7 +52,7 @@ namespace {
 // request that owns its wire queries for the life of the lookup, and a lookup
 // answered without the network creates a request too, completed through the
 // deferred path like any other.  The exception is a getnameinfo result that
-// needs no DNS, which at the top level is delivered without a request.
+// needs no DNS, which is delivered without a request before the call returns.
 
 struct EntryResult {
   explicit EntryResult(ares_channel_t *chan)
@@ -334,8 +334,8 @@ static const EntryKind entry_sync_kinds[] = {
   { "getnameinfo-badflags",    StartBadFlagsNameInfo,    ARES_EBADFLAGS, ""         },
 };
 
-// getnameinfo results that need no DNS.  At the top level they use no request
-// ID: they are delivered before the call returns without a request.
+// getnameinfo results that need no DNS.  They are delivered before the call
+// returns, also from inside a callback, and use no request ID.
 static bool EntryAnsweredWithoutRequest(const EntryKind *kind)
 {
   return kind->start == StartNumericNameInfo ||
@@ -582,7 +582,8 @@ static void EntryOuterCallback(void *arg, ares_status_t status, size_t timeouts,
 
 // AC: a lookup answered without the network, started from inside a callback,
 // has its callback run after that callback returns, not inline from inside
-// the call that started it.
+// the call that started it.  A getnameinfo result that needs no DNS changes no
+// channel state, so it is delivered inline here too.
 TEST_P(MockEntryRequestTest, SyncResultsFromCallbackRunAfterIt)
 {
   Answer();
@@ -600,16 +601,20 @@ TEST_P(MockEntryRequestTest, SyncResultsFromCallbackRunAfterIt)
                       ARES_REC_TYPE_A, EntryOuterCallback, &outer, NULL);
     Process();
 
+    const bool        no_request = EntryAnsweredWithoutRequest(kind);
+    const std::string event =
+      std::string("inner:") + ares_strerror(kind->status);
     std::vector<std::string> expected;
-    expected.push_back("outer-begin");
-    expected.push_back("returned");
-    expected.push_back("outer-end");
-    expected.push_back(std::string("inner:") + ares_strerror(kind->status));
+    if (no_request) {
+      expected = { "outer-begin", event, "returned-after-inner", "outer-end" };
+    } else {
+      expected = { "outer-begin", "returned", "outer-end", event };
+    }
     EXPECT_EQ(expected, events);
     EXPECT_EQ(1, inner.calls);
     EXPECT_EQ(std::string(kind->node), inner.node);
     EXPECT_EQ(std::string(EntryExpectedService(kind)), inner.service);
-    EXPECT_EQ((ares_uint64_t)1, outer.ids_used);
+    EXPECT_EQ((ares_uint64_t)(no_request ? 0 : 1), outer.ids_used);
   }
 }
 
@@ -971,7 +976,7 @@ TEST_P(MockEntryRequestTest, CompositeOutOfMemory)
   static const EntryKind *kinds[] = {
     &entry_net_kinds[0],  &entry_net_kinds[1],  &entry_net_kinds[2],
     &entry_net_kinds[4],  &entry_net_kinds[5],  &entry_sync_kinds[0],
-    &entry_sync_kinds[2], &entry_sync_kinds[4], &entry_sync_kinds[8],
+    &entry_sync_kinds[2], &entry_sync_kinds[4],
   };
   int deferred_nomem = 0;
 
@@ -1000,6 +1005,60 @@ TEST_P(MockEntryRequestTest, CompositeOutOfMemory)
     EXPECT_EQ((size_t)0, ares_llist_len(channel_->all_queries));
   }
   EXPECT_GE(deferred_nomem, 10);
+}
+
+// Fails every allocation of a lookup started from inside a callback.
+static void EntryNoAllocOuterCallback(void *arg, ares_status_t status,
+                                      size_t                   timeouts,
+                                      const ares_dns_record_t *dnsrec)
+{
+  EntryOuterArg *outer = static_cast<EntryOuterArg *>(arg);
+  ares_uint64_t  id    = outer->inner->channel->next_request_id;
+  (void)timeouts;
+  (void)dnsrec;
+  EXPECT_EQ(ARES_SUCCESS, status);
+
+  LibraryTest::ClearFails();
+  for (int ii = 1; ii <= 16; ii++) {
+    LibraryTest::SetAllocFail(ii);
+  }
+  outer->kind->start(outer->inner);
+  LibraryTest::ClearFails();
+
+  EXPECT_EQ(1, outer->inner->calls);
+  outer->ids_used = outer->inner->channel->next_request_id - id;
+}
+
+// A getnameinfo result that needs no DNS allocates nothing, so out of memory
+// does not change it, also from inside a callback.
+TEST_P(MockEntryRequestTest, NameInfoWithoutDnsNeedsNoMemory)
+{
+  size_t tested = 0;
+
+  Answer();
+
+  for (size_t i = 0; i < sizeof(entry_sync_kinds) / sizeof(*entry_sync_kinds);
+       i++) {
+    const EntryKind *kind = &entry_sync_kinds[i];
+    if (!EntryAnsweredWithoutRequest(kind)) {
+      continue;
+    }
+    SCOPED_TRACE(kind->name);
+    tested++;
+
+    EntryResult   inner(channel_);
+    EntryOuterArg outer = { &inner, kind, 0 };
+    ares_query_dnsrec(channel_, "cancel.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, EntryNoAllocOuterCallback, &outer, NULL);
+    Process();
+
+    EXPECT_EQ(1, inner.calls);
+    EXPECT_EQ(kind->status, inner.status);
+    EXPECT_EQ(std::string(kind->node), inner.node);
+    EXPECT_EQ(std::string(EntryExpectedService(kind)), inner.service);
+    EXPECT_EQ((ares_uint64_t)0, outer.ids_used);
+  }
+  EXPECT_EQ((size_t)4, tested);
 }
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockEntryRequestTest,
