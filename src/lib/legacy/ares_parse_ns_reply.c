@@ -93,6 +93,14 @@ int ares_parse_ns_reply(const unsigned char *abuf, int alen_int,
   if (status != ARES_SUCCESS) {
     goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
+  /* The question name is returned to the application as hostent->h_name.
+   * Reject characters outside the hostname set so a crafted response cannot
+   * inject them (CVE-2021-3672); see ares_is_hostnamech().  An empty name
+   * (root ".") is accepted by ares_is_hostname(). */
+  if (hostname == NULL || !ares_is_hostname(hostname)) {
+    status = ARES_EBADRESP;
+    goto done;
+  }
   hostent->h_name = ares_strdup(hostname);
   if (hostent->h_name == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */

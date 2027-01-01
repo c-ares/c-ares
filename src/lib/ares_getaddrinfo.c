@@ -560,8 +560,8 @@ static void host_callback(void *arg, ares_status_t status, size_t timeouts,
     if (dnsrec == NULL) {
       addinfostatus = ARES_EBADRESP; /* LCOV_EXCL_LINE: DefensiveCoding */
     } else {
-      addinfostatus =
-        ares_parse_into_addrinfo(dnsrec, ARES_TRUE, hquery->port, hquery->ai);
+      addinfostatus = ares_parse_into_addrinfo(dnsrec, ARES_TRUE, ARES_FALSE,
+                                               hquery->port, hquery->ai);
     }
 
     /* We sent out ipv4 and ipv6 requests simultaneously.  If we got a
