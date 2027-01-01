@@ -778,14 +778,15 @@ ares_status_t ares_sconfig_append_fromstr(const ares_channel_t *channel,
     ares_sconfig_t s;
 
     status = parse_nameserver_uri(entry, &s);
-    /* ENOTIMP is a URI scheme this build can't honor (dns+tls:// without
-     * crypto support); the plain parser would only turn it into EBADSTR */
-    if (status != ARES_SUCCESS && status != ARES_ENOTIMP) {
+    /* Allocation failure is not a parse error. ENOTIMP is a URI scheme this
+     * build can't honor; neither should fall back to the plain parser. */
+    if (status != ARES_SUCCESS && status != ARES_ENOMEM &&
+        status != ARES_ENOTIMP) {
       status = parse_nameserver(entry, &s);
     }
 
     if (status != ARES_SUCCESS) {
-      if (ignore_invalid) {
+      if (ignore_invalid && status != ARES_ENOMEM) {
         continue;
       } else {
         goto done;
