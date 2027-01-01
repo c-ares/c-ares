@@ -10681,6 +10681,516 @@ static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
   return ARES_TRUE;
 }
 
+class SvcbTest : public LibraryTest {
+protected:
+  SvcbTest()
+  {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_create(&rec, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                     ARES_RCODE_NOERROR));
+  }
+
+  ~SvcbTest() override
+  {
+    ares_dns_record_destroy(rec);
+  }
+
+  ares_dns_rr_t *Add(ares_dns_rec_type_t type = ARES_REC_TYPE_SVCB,
+                     const char *owner = "svc.example", unsigned int ttl = 60,
+                     ares_dns_section_t section = ARES_SECTION_ANSWER,
+                     ares_dns_class_t   cls     = ARES_CLASS_IN)
+  {
+    ares_dns_rr_t *rr = nullptr;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, rec, section, owner, type, cls, ttl));
+    return rr;
+  }
+
+  void Param(ares_dns_rr_t *rr, unsigned short key,
+             const std::vector<unsigned char> &value)
+  {
+    auto params = ares_dns_rr_get_type(rr) == ARES_REC_TYPE_HTTPS
+                    ? ARES_RR_HTTPS_PARAMS
+                    : ARES_RR_SVCB_PARAMS;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_opt(rr, params, key, value.data(), value.size()));
+  }
+
+  ares_dns_record_t *rec = nullptr;
+};
+
+TEST_F(SvcbTest, Alpn)
+{
+  auto        rr = Add(ARES_REC_TYPE_HTTPS);
+  ares_bool_t found;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_alpn(rr, "dot", &found));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2', 3, 'd', 'o', 't' });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "dot", &found));
+  EXPECT_TRUE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "Dot", &found));
+  EXPECT_FALSE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "do", &found));
+  EXPECT_FALSE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "dots", &found));
+  EXPECT_FALSE(found);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 0 },
+         { 4, 'd', 'o', 't' },
+         { 3, 'd', 'o', 't', 0 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_ALPN, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_alpn(rr, "dot", &found));
+  }
+}
+
+TEST_F(SvcbTest, Port)
+{
+  auto           rr   = Add();
+  unsigned short port = 853;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_port(rr, &port));
+  EXPECT_EQ(853, port);
+  Param(rr, ARES_SVCB_PARAM_PORT, { 1, 2 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_port(rr, &port));
+  EXPECT_EQ(258, port);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1 },
+         { 1, 2, 3 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_PORT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_port(rr, &port));
+  }
+}
+
+TEST_F(SvcbTest, AddressHints)
+{
+  auto        rr = Add();
+  auto        v4 = TestAddr("192.0.2.1");
+  auto        v6 = TestAddr("2001:db8::1");
+  ares_bool_t found;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_hint(rr, &v4, &found));
+  Param(rr, ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2, 2, 192, 0, 2, 1 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  EXPECT_TRUE(found);
+  v4 = TestAddr("192.0.2.3");
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  EXPECT_FALSE(found);
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT,
+        { 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v6, &found));
+  EXPECT_TRUE(found);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1, 2, 3, 4 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_IPV6HINT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v6, &found));
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  }
+  rr = Add();
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1, 2, 3 },
+         { 192, 0, 2, 3, 1 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_IPV4HINT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v4, &found));
+    EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_hint(rr, &v6, &found));
+  }
+  v4.family = AF_UNSPEC;
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_svcb_hint(rr, &v4, &found));
+}
+
+static ares_bool_t AlpnOnly(unsigned short key)
+{
+  return key == ARES_SVCB_PARAM_ALPN ? ARES_TRUE : ARES_FALSE;
+}
+
+static ares_bool_t AlpnOrPort(unsigned short key)
+{
+  return AlpnOnly(key) || key == ARES_SVCB_PARAM_PORT ? ARES_TRUE : ARES_FALSE;
+}
+
+TEST_F(SvcbTest, Mandatory)
+{
+  auto        rr = Add();
+  ares_bool_t supported;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_mandatory(rr, AlpnOrPort, &supported));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2' });
+  Param(rr, ARES_SVCB_PARAM_PORT, { 0, 80 });
+  Param(rr, ARES_SVCB_PARAM_MANDATORY, { 0, 1, 0, 3 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_mandatory(rr, AlpnOrPort, &supported));
+  EXPECT_TRUE(supported);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_mandatory(rr, AlpnOnly, &supported));
+  EXPECT_FALSE(supported);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 0 },
+         { 0, 0 },
+         { 0, 3, 0, 1 },
+         { 0, 1, 0, 1 },
+         { 0, 4 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_MANDATORY, v);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_svcb_mandatory(rr, AlpnOrPort, &supported));
+  }
+}
+
+TEST_F(SvcbTest, AllocationFailure)
+{
+  auto           rr = Add();
+  unsigned short port;
+  Param(rr, ARES_SVCB_PARAM_PORT, { 3, 85 });
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_svcb_port(rr, &port));
+}
+
+class DdrTest : public SvcbTest {
+protected:
+  DdrTest()
+  {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                        ARES_CLASS_IN));
+  }
+
+  ares_dns_rr_t *Service(unsigned int lifetime = 60,
+                         const char  *target   = "dns.example",
+                         const char  *owner    = "svc.example")
+  {
+    auto rr = Add(ARES_REC_TYPE_SVCB, owner, lifetime);
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, 1));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_str(rr, ARES_RR_SVCB_TARGET, target));
+    Param(rr, ARES_SVCB_PARAM_ALPN, { 3, 'd', 'o', 't' });
+    Param(rr, ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2, 1 });
+    return rr;
+  }
+
+  void Alias(const char *target, unsigned int lifetime = 60,
+             const char *owner = "svc.example")
+  {
+    auto rr = Add(ARES_REC_TYPE_SVCB, owner, lifetime);
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_str(rr, ARES_RR_SVCB_TARGET, target));
+  }
+
+  void Address(const char *ip, const char *name = "dns.example")
+  {
+    auto a = TestAddr(ip);
+    if (a.family == AF_INET) {
+      auto rr = Add(ARES_REC_TYPE_A, name, 60, ARES_SECTION_ADDITIONAL);
+      ASSERT_EQ(ARES_SUCCESS,
+                ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &a.addr.addr4));
+    } else {
+      auto rr = Add(ARES_REC_TYPE_AAAA, name, 60, ARES_SECTION_ADDITIONAL);
+      ASSERT_EQ(ARES_SUCCESS,
+                ares_dns_rr_set_addr6(rr, ARES_RR_AAAA_ADDR, &a.addr.addr6));
+    }
+  }
+
+  void Check(bool usable, unsigned int ttl = 0, const char *alias = nullptr,
+             ares_status_t status = ARES_SUCCESS)
+  {
+    ares_bool_t  result   = ARES_TRUE;
+    unsigned int lifetime = 123;
+    const char  *next     = "unset";
+    EXPECT_EQ(status, ares_ddr_select(rec, &addr, &result, &lifetime, &next));
+    EXPECT_EQ(usable, result == ARES_TRUE);
+    EXPECT_EQ(ttl, lifetime);
+    EXPECT_STREQ(alias, next);
+  }
+
+  struct ares_addr addr = TestAddr("192.0.2.1");
+};
+
+TEST_F(DdrTest, DefaultAndExplicitPort)
+{
+  Service(90);
+  Check(true, 90);
+  Param(Service(30), ARES_SVCB_PARAM_PORT, { 3, 85 });
+  Check(true, 30);
+  Service(50);
+  Check(true, 30);
+}
+
+TEST_F(DdrTest, Question)
+{
+  Service();
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_set_type(rec, 0, ARES_REC_TYPE_HTTPS));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_set_type(rec, 0, ARES_REC_TYPE_SVCB));
+  Check(true, 60);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                      ARES_CLASS_IN));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, QuestionClass)
+{
+  ares_dns_record_destroy(rec);
+  rec = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                      ARES_CLASS_CHAOS));
+  Service();
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+/* Records with another owner or class aren't part of the RRset */
+TEST_F(DdrTest, OtherRecordSets)
+{
+  Service(90);
+  Service(10, "dns.example", "other.example");
+  Add(ARES_REC_TYPE_SVCB, "svc.example", 60, ARES_SECTION_ANSWER,
+      ARES_CLASS_CHAOS);
+  Add(ARES_REC_TYPE_A, "dns.example", 60, ARES_SECTION_ADDITIONAL,
+      ARES_CLASS_CHAOS);
+  Check(true, 90);
+}
+
+TEST_F(DdrTest, OtherPorts)
+{
+  Param(Service(1), ARES_SVCB_PARAM_PORT, { 0, 53 });
+  Param(Service(2), ARES_SVCB_PARAM_PORT, { 0x20, 0x55 });
+  Check(false);
+  Service();
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, NoDot)
+{
+  Param(Service(), ARES_SVCB_PARAM_ALPN, { 2, 'h', '2' });
+  Check(false);
+}
+
+TEST_F(DdrTest, UnsupportedMandatory)
+{
+  auto rr = Service();
+  Param(rr, ARES_SVCB_PARAM_MANDATORY, { 0, 7 });
+  Param(rr, ARES_SVCB_PARAM_DOHPATH, { '/' });
+  Check(false);
+}
+
+TEST_F(DdrTest, MalformedSibling)
+{
+  Service();
+  auto rr = Service();
+  Param(rr, ARES_SVCB_PARAM_PORT, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  Param(rr, ARES_SVCB_PARAM_PORT, { 0, 53 });
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 0 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2' });
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+/* A hint of either family must hold complete addresses, whichever family the
+ * resolver has. */
+TEST_F(DdrTest, MalformedHint)
+{
+  auto rr = Service();
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT, { 192, 0, 2, 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  addr = TestAddr("2001:db8::1");
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT,
+        { 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+  Check(true, 60);
+  Param(rr, ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  addr = TestAddr("192.0.2.1");
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AddressFamily)
+{
+  Service();
+  addr.family = AF_UNSPEC;
+  Check(false, 0, nullptr, ARES_EFORMERR);
+}
+
+TEST_F(DdrTest, MissingMandatoryKey)
+{
+  Service();
+  Param(Service(), ARES_SVCB_PARAM_MANDATORY, { 0, 3 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, InvalidNoDefaultAlpn)
+{
+  Param(Service(), ARES_SVCB_PARAM_NO_DEFAULT_ALPN, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, ResolverArpa)
+{
+  Service(10, "resolver.arpa");
+  Service(20, "dns.Resolver.Arpa");
+  Check(false);
+}
+
+TEST_F(DdrTest, MismatchedHint)
+{
+  Param(Service(), ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2, 2 });
+  Check(false);
+  Address("192.0.2.1");
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, AdditionalByFamily)
+{
+  Service();
+  Address("2001:db8::1");
+  Address("192.0.2.2", "other.example");
+  Check(true, 60);
+  Address("192.0.2.2");
+  Check(false);
+  addr = TestAddr("2001:db8::1");
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, ServiceRoot)
+{
+  Service(60, ".");
+  Address("192.0.2.2", "svc.example");
+  Check(false);
+  Address("192.0.2.1", "svc.example");
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, AliasFirst)
+{
+  Service(10);
+  Alias("other.example");
+  Check(false, 60, "other.example");
+}
+
+TEST_F(DdrTest, AliasTTL)
+{
+  Alias("other.example", 40, "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME, "svc.example", 50);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "mid.example"));
+  Check(false);
+  rr = Add(ARES_REC_TYPE_CNAME, "mid.example", 45);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "next.example"));
+  Check(false, 40, "other.example");
+}
+
+TEST_F(DdrTest, AliasCnameTTL)
+{
+  Alias("other.example", 40, "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME, "svc.example", 20);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "next.example"));
+  Check(false, 20, "other.example");
+}
+
+/* RFC 9460 sections 2.4.1 and 2.4.2 */
+TEST_F(DdrTest, AliasIgnoresParameters)
+{
+  Param(Service(), ARES_SVCB_PARAM_PORT, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  auto rr = Service(60, "other.example");
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, 0));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 0 });
+  Check(false, 60, "other.example");
+}
+
+TEST_F(DdrTest, AliasRoot)
+{
+  Alias("");
+  Service();
+  Check(false, 60);
+}
+
+TEST_F(DdrTest, CnameFirst)
+{
+  Alias("alias.example");
+  Service(15, "dns.example", "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "Next.example"));
+  Check(true, 15);
+}
+
+TEST_F(DdrTest, CnameTTL)
+{
+  Service(90, "dns.example", "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME, "svc.example", 20);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "next.example"));
+  Check(true, 20);
+  Param(Service(10, "dns.example", "next.example"), ARES_SVCB_PARAM_PORT,
+        { 0, 53 });
+  Check(true, 20);
+}
+
+TEST_F(DdrTest, CnameLoop)
+{
+  auto rr = Add(ARES_REC_TYPE_CNAME);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "svc.example"));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AnswerLimit)
+{
+  for (int i = 0; i < 64; i++) {
+    Service();
+  }
+  Check(true, 60);
+  Service();
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AdditionalLimit)
+{
+  Service();
+  for (int i = 0; i < 64; i++) {
+    Address("192.0.2.1");
+  }
+  Check(true, 60);
+  Address("192.0.2.1");
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AllocationFailure)
+{
+  Service();
+  SetAllocFail(1);
+  Check(false, 0, nullptr, ARES_ENOMEM);
+}
+
+TEST_F(LibraryTest, AddrEqual)
+{
+  auto a = TestAddr("192.0.2.1");
+  auto b = TestAddr("192.0.2.2");
+  auto c = TestAddr("2001:db8::1");
+  auto d = TestAddr("2001:db8::2");
+  EXPECT_TRUE(ares_addr_equal(&a, &a));
+  EXPECT_TRUE(ares_addr_equal(&c, &c));
+  EXPECT_FALSE(ares_addr_equal(&a, &b));
+  EXPECT_FALSE(ares_addr_equal(&c, &d));
+  EXPECT_FALSE(ares_addr_equal(&a, &c));
+  EXPECT_FALSE(ares_addr_equal(&a, nullptr));
+  EXPECT_FALSE(ares_addr_equal(nullptr, &a));
+  EXPECT_TRUE(ares_addr_equal(nullptr, nullptr));
+  a.family = b.family = AF_UNSPEC;
+  EXPECT_TRUE(ares_addr_equal(&a, &b));
+}
+
 TEST_F(LibraryTest, AddrBytes)
 {
   struct ares_addr     v4           = TestAddr("192.0.2.129");

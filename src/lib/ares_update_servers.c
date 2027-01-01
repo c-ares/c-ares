@@ -57,8 +57,8 @@
 #include "ares_data.h"
 #include "ares_inet_net_pton.h"
 
-static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
-                                   const struct ares_addr *addr2)
+ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
+                            const struct ares_addr *addr2)
 {
   const unsigned char *bytes1;
   const unsigned char *bytes2;
@@ -74,6 +74,13 @@ static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
 
   if (addr1->family != addr2->family) {
     return ARES_FALSE;
+  }
+
+  /* Both addresses are unknown, e.g. a cookie's source IP when there's no
+   * getsockname socket callback to fetch it.  They haven't changed relative to
+   * each other, so treat them as equal to keep cookies usable */
+  if (addr1->family == AF_UNSPEC) {
+    return ARES_TRUE;
   }
 
   /* Same family, so the same length */
@@ -814,7 +821,7 @@ static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
-    if (!ares_addr_match(&server->addr, &s->addr)) {
+    if (!ares_addr_equal(&server->addr, &s->addr)) {
       continue;
     }
 
@@ -850,7 +857,7 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
        prev = ares_llist_node_prev(prev)) {
     const ares_sconfig_t *p = ares_llist_node_val(prev);
 
-    if (!ares_addr_match(&server->addr, &p->addr)) {
+    if (!ares_addr_equal(&server->addr, &p->addr)) {
       continue;
     }
 
@@ -947,7 +954,7 @@ static ares_bool_t ares_server_in_newconfig(const ares_server_t *server,
        node = ares_llist_node_next(node)) {
     const ares_sconfig_t *s = ares_llist_node_val(node);
 
-    if (!ares_addr_match(&server->addr, &s->addr)) {
+    if (!ares_addr_equal(&server->addr, &s->addr)) {
       continue;
     }
 

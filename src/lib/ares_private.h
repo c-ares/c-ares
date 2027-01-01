@@ -1133,6 +1133,21 @@ void ares_server_state_dispatch(ares_channel_t *channel);
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
 
+/*! Select a same-address DNS over TLS designation (RFC 9462 section 4).
+ *  \param[in] rec Parsed response to an SVCB query
+ *  \param[in] addr Original resolver IP address
+ *  \param[out] usable Whether the resolver offers a compatible service
+ *  \param[out] ttl Minimum TTL of the AliasMode record or the usable services
+ *                  and of the CNAMEs leading there, or zero if there is neither
+ *  \param[out] alias AliasMode target borrowed from rec, or NULL
+ *  \return ARES_SUCCESS, ARES_EBADRESP for an invalid response, ARES_EFORMERR
+ *          if addr is neither IPv4 nor IPv6 or ARES_ENOMEM on allocation
+ *          failure.
+ */
+ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
+                              const struct ares_addr *addr, ares_bool_t *usable,
+                              unsigned int *ttl, const char **alias);
+
 /*! The raw bytes of an IPv4 or IPv6 address, in network byte order.
  *
  *  \param[in]  addr  Address
@@ -1140,6 +1155,14 @@ void ares_server_state_dispatch(ares_channel_t *channel);
  *  \return Pointer into addr, or NULL if addr is NULL or of any other family
  */
 const unsigned char *ares_addr_bytes(const struct ares_addr *addr, size_t *len);
+
+/*! Compare two IP addresses.
+ *  \param[in] addr1 First address
+ *  \param[in] addr2 Second address
+ *  \return True for equal IPs, two AF_UNSPEC addresses or two NULL pointers.
+ */
+ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
+                            const struct ares_addr *addr2);
 
 /*! Return the number of leading bits two addresses of the same family have
  *  in common.
