@@ -677,8 +677,13 @@ ares_bool_t ares_tlsimp_drbg_reseed_counter(const ares_cryptoimp_ctx_t *ctx,
   ERR_set_mark();
   primary = RAND_get0_primary(ctx->libctx);
   if (primary != NULL) {
-    params[0] = OSSL_PARAM_construct_uint(OSSL_DRBG_PARAM_RESEED_COUNTER, &val);
-    params[1] = OSSL_PARAM_construct_end();
+    /* Populate OSSL_PARAM directly rather than via OSSL_PARAM_construct_*() to
+     * stay clean under -Waggregate-return. */
+    memset(params, 0, sizeof(params));
+    params[0].key       = OSSL_DRBG_PARAM_RESEED_COUNTER;
+    params[0].data_type = OSSL_PARAM_UNSIGNED_INTEGER;
+    params[0].data      = &val;
+    params[0].data_size = sizeof(val);
     if (EVP_RAND_CTX_get_params(primary, params) == 1) {
       *counter = val;
       ok       = ARES_TRUE;
