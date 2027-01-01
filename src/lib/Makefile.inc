@@ -129,6 +129,7 @@ HHEADERS = ares_android.h			\
   include/ares_mem.h			\
   include/ares_punycode.h		\
   include/ares_str.h			\
+  include/ares_unsafe_buffers.h		\
   record/ares_dns_multistring.h		\
   record/ares_dns_private.h		\
   str/ares_idnamap.h			\
