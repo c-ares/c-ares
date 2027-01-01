@@ -82,6 +82,20 @@ typedef enum {
  */
 #define ARES_MAX_RETIRED_UDP_CONNS 2
 
+/*! Soft cap on bytes buffered in conn->in_buf during one read_conn_packets()
+ *  pass.  Holds several maximum-size (64 KiB) DNS messages while bounding
+ *  memory growth and channel-lock hold time under continuous packet floods. */
+#define ARES_MAX_IN_BUF_BYTES ((size_t)256 * 1024)
+
+/*! Maximum socket/TLS read iterations performed in a single read event before
+ *  yielding channel->lock so timeouts and other sockets can be processed. */
+#define ARES_MAX_READ_ITERS_PER_EVENT 256
+
+/*! Maximum consecutive zero-length or unsolicited (QR clear, unknown ID, or
+ *  mismatched question) frames accepted on a TCP/DoT connection without a
+ *  matched answer.  Mirrors ARES_TLS_MAX_NONAPP_RECORDS for TLS records. */
+#define ARES_MAX_TCP_UNSOLICITED_FRAMES 32
+
 struct ares_conn {
   ares_server_t          *server;
   ares_socket_t           fd;
@@ -117,6 +131,10 @@ struct ares_conn {
   /* total number of datagrams received on this connection, whether or not they
    * matched a query.  UDP only. */
   size_t                  total_udp_received;
+
+  /* consecutive zero-length or unsolicited frames received on this connection
+   * without a matched answer.  TCP/DoT only. */
+  size_t                  unsolicited_tcp_frames;
 
   /* list of outstanding queries to this connection */
   ares_llist_t           *queries_to_conn;

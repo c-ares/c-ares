@@ -933,6 +933,42 @@ void MockServer::SendEmptyDatagram() {
   SendData(last_fd_, &last_addr_, last_addrlen_, 0, std::vector<byte>());
 }
 
+void MockServer::SendEmptyTCPFrame()
+{
+  ASSERT_NE(ARES_SOCKET_BAD, last_fd_);
+  ASSERT_NE(udpfd_, last_fd_);
+  ASSERT_NE((size_t)0, connfds_.count(last_fd_))
+    << "the most recent requester's connection has closed";
+  SendData(last_fd_, &last_addr_, last_addrlen_, 0, std::vector<byte>());
+}
+
+void MockServer::SendRawTCP(const std::vector<byte> &raw)
+{
+  int flags = 0;
+
+  ASSERT_NE(ARES_SOCKET_BAD, last_fd_);
+  ASSERT_NE(udpfd_, last_fd_);
+  ASSERT_NE((size_t)0, connfds_.count(last_fd_))
+    << "the most recent requester's connection has closed";
+
+#ifdef MSG_NOSIGNAL
+  flags |= MSG_NOSIGNAL;
+#endif
+
+#ifdef CARES_USE_CRYPTO
+  auto tls_it = tls_conns_.find(last_fd_);
+  if (tls_it != tls_conns_.end()) {
+    ASSERT_TRUE(tls_it->second->WritePlain(raw.data(), raw.size()));
+    FlushTLS(last_fd_, tls_it->second.get(), tls_corrupt_app_);
+    return;
+  }
+#endif
+  ares_ssize_t rc =
+    (ares_ssize_t)sendto(last_fd_, BYTE_CAST raw.data(),
+                         (SEND_TYPE_ARG3)raw.size(), flags, nullptr, 0);
+  EXPECT_EQ(static_cast<ares_ssize_t>(raw.size()), rc);
+}
+
 void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,
                                 ares_socklen_t addrlen, const std::vector<byte> &req,
                                 const std::string &reqstr,

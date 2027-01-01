@@ -338,6 +338,14 @@ public:
   // Send an empty datagram to the most recent requester.  UDP only.
   void SendEmptyDatagram();
 
+  // Send a zero-length DNS frame (0x00 0x00) to the most recent requester.
+  // TCP / DoT only.
+  void SendEmptyTCPFrame();
+
+  // Send raw bytes without framing to the most recent requester (or as a
+  // single TLS application-data record on DoT).  TCP / DoT only.
+  void SendRawTCP(const std::vector<byte> &raw);
+
   // The set of file descriptors that the server handles.
   std::set<ares_socket_t> fds() const;
 

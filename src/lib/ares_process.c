@@ -588,13 +588,14 @@ static void handle_conn_read_error(ares_conn_t *conn)
 
 static ares_status_t read_conn_packets(ares_conn_t *conn,
                                        ares_bool_t *conn_error,
-                                       ares_bool_t *more)
+                                       ares_bool_t *more, size_t *reads_left)
 {
   ares_bool_t           read_again;
   ares_conn_err_t       err;
+  ares_bool_t           capped  = ARES_FALSE;
   const ares_channel_t *channel = conn->server->channel;
 
-  if (conn_error == NULL || more == NULL) {
+  if (conn_error == NULL || more == NULL || reads_left == NULL) {
     return ARES_EFORMERR;
   }
 
@@ -606,6 +607,7 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     size_t         len = 65535;
     unsigned char *ptr;
     size_t         start_len = ares_buf_len(conn->in_buf);
+    ares_bool_t    socket_may_have_more;
 
     /* If UDP, lets write out a placeholder for the length indicator */
     if (!(conn->flags & ARES_CONN_FLAG_TCP) &&
@@ -637,15 +639,30 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
 
     /* Record amount of data read */
     ares_buf_append_finish(conn->in_buf, count);
+    if (*reads_left > 0) {
+      (*reads_left)--;
+    }
 
     /* Only loop if sockets support non-blocking operation, and are using UDP
      * or are using TCP and read the maximum buffer size.  With TLS a shorter
      * read doesn't mean that the socket is drained, so process_read() decides
-     * whether to go on. */
+     * whether to go on.  Stop this batch once the per-event read budget or
+     * in_buf soft cap is reached so read_answers() can drain conn->in_buf
+     * before any further reads and a continuous flood cannot grow in_buf to
+     * OOM or starve channel->lock. */
+    socket_may_have_more =
+      (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
+       (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len))
+        ? ARES_TRUE
+        : ARES_FALSE;
     read_again = ARES_FALSE;
-    if (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
-        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len)) {
-      read_again = ARES_TRUE;
+    if (socket_may_have_more) {
+      if (*reads_left > 0 &&
+          ares_buf_len(conn->in_buf) < ARES_MAX_IN_BUF_BYTES) {
+        read_again = ARES_TRUE;
+      } else {
+        capped = ARES_TRUE;
+      }
     }
 
     /* Queue UDP datagrams with the same length prefix as TCP.  A read can
@@ -674,7 +691,8 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     *conn_error = ARES_TRUE;
   }
 
-  if (err == ARES_CONN_ERR_SUCCESS) {
+  if (err == ARES_CONN_ERR_SUCCESS &&
+      ((conn->flags & ARES_CONN_FLAG_TLS) || capped)) {
     *more = ARES_TRUE;
   }
 
@@ -1029,15 +1047,16 @@ cleanup:
 }
 
 /* Read from a connection and process the answers that were read.  Sets more
- * unless the last read failed or would have blocked. */
+ * when TLS may still hold unread data or when a non-blocking TCP/UDP batch
+ * stopped at the per-batch buffer cap before draining the socket. */
 static ares_status_t process_conn_read(ares_conn_t          *conn,
                                        const ares_timeval_t *now,
-                                       ares_bool_t          *more)
+                                       ares_bool_t *more, size_t *reads_left)
 {
   ares_bool_t   conn_error;
   ares_status_t status;
 
-  status = read_conn_packets(conn, &conn_error, more);
+  status = read_conn_packets(conn, &conn_error, more, reads_left);
 
   if (status != ARES_SUCCESS) {
     return status;
@@ -1089,6 +1108,7 @@ static ares_status_t process_read(ares_channel_t       *channel,
 {
   ares_conn_t  *conn = ares_conn_from_fd(channel, read_fd);
   size_t        queries_sent;
+  size_t        reads_left = ARES_MAX_READ_ITERS_PER_EVENT;
   ares_bool_t   more;
   ares_status_t status;
 
@@ -1099,24 +1119,34 @@ static ares_status_t process_read(ares_channel_t       *channel,
   queries_sent = conn->total_queries;
 
   while (1) {
-    status = process_conn_read(conn, now, &more);
-    if (status != ARES_SUCCESS || !more || conn->flags & ARES_CONN_FLAG_DEAD ||
-        !(conn->flags & ARES_CONN_FLAG_TLS)) {
+    status = process_conn_read(conn, now, &more, &reads_left);
+    if (status != ARES_SUCCESS || !more || conn->flags & ARES_CONN_FLAG_DEAD) {
       break;
     }
 
     /* What the TLS layer already took from the socket never causes another
      * read event, be it data or the end of the session.  It is read whatever
      * the socket functions are, as that doesn't have to wait for the socket. */
-    if (ares_conn_tls_read_pending(conn)) {
+    if ((conn->flags & ARES_CONN_FLAG_TLS) &&
+        ares_conn_tls_read_pending(conn)) {
       continue;
+    }
+
+    /* Bound total socket reads per event so a continuous flood or a peer
+     * trickling tiny partial TLS records cannot hold channel->lock
+     * indefinitely. */
+    if (reads_left == 0) {
+      break;
     }
 
     /* The rest may still be in the socket, and an edge-triggered event loop
      * reports it only when more data arrives.  Read on, but only if the socket
      * is non-blocking, and stop once as many queries are done as were sent
-     * before this call.  The answers to later ones arrive after the event that
-     * is processed here, so they cause another one, and an application that
+     * before this call.  For plain TCP and UDP, continuing after read_answers()
+     * drains conn->in_buf also lets legitimate bursts larger than
+     * ARES_MAX_IN_BUF_BYTES complete in one event while bounding peak buffer
+     * memory.  The answers to later ones arrive after the event that is
+     * processed here, so they cause another one, and an application that
      * sends a query from each callback would keep this going.  The server may
      * also have closed the connection after its last answer.  Nothing needs to
      * find that out here, and OpenSSL 3.5 drops the session of a connection
@@ -1329,6 +1359,26 @@ done:
   return status;
 }
 
+/* Count a zero-length or unsolicited TCP/DoT frame (QR clear, unknown query
+ * id, or mismatched question).  A server streaming such frames while a query
+ * is pending would otherwise keep process_read() spinning indefinitely while
+ * holding channel->lock.  Once the limit is exceeded, return ARES_EBADRESP so
+ * read_answers() tears down the connection.  Mirrors
+ * ARES_TLS_MAX_NONAPP_RECORDS for TLS records. */
+static ares_status_t tcp_note_unsolicited(ares_conn_t *conn)
+{
+  if (!(conn->flags & ARES_CONN_FLAG_TCP)) {
+    return ARES_SUCCESS;
+  }
+
+  conn->unsolicited_tcp_frames++;
+  if (conn->unsolicited_tcp_frames > ARES_MAX_TCP_UNSOLICITED_FRAMES) {
+    return ARES_EBADRESP;
+  }
+
+  return ARES_SUCCESS;
+}
+
 /* Handle an answer from a server. This must NEVER cleanup the
  * server connection! Return something other than ARES_SUCCESS to cause
  * the connection to be terminated after this call. */
@@ -1346,10 +1396,11 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_status_t      status;
   ares_bool_t        is_cached = ARES_FALSE;
 
-  /* A TCP frame can have a length of 0, drop it to the ground.  An empty UDP
-   * datagram was already dropped by the caller. */
+  /* A TCP frame can have a length of 0; drop it, but bound consecutive
+   * zero-length frames so a misbehaving peer cannot spin the read loop.  An
+   * empty UDP datagram was already dropped by the caller. */
   if (alen == 0) {
-    return ARES_SUCCESS;
+    return tcp_note_unsolicited(conn);
   }
 
   /* Parse the response */
@@ -1372,7 +1423,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    * own query reflected back, which would otherwise be taken and cached as an
    * empty NOERROR answer).  Drop it like an unknown query id. */
   if (!(ares_dns_record_get_flags(rdnsrec) & ARES_FLAG_QR)) {
-    status = ARES_SUCCESS;
+    status = tcp_note_unsolicited(conn);
     goto cleanup;
   }
 
@@ -1383,7 +1434,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
                                       ares_dns_record_get_id(rdnsrec));
   if (!query) {
     /* We may have stopped listening for this query, that's ok */
-    status = ARES_SUCCESS;
+    status = tcp_note_unsolicited(conn);
     goto cleanup;
   }
 
@@ -1391,7 +1442,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    * replies that aren't for the same query as this is considered invalid. */
   if (!same_questions(query, rdnsrec, uses_dns0x20(query))) {
     /* Possible qid conflict due to delayed response, that's ok */
-    status = ARES_SUCCESS;
+    status = tcp_note_unsolicited(conn);
 
     /* If only the case of the name differs, either the answer is spoofed or the
      * server doesn't preserve the case.  Such a server would do the same on
@@ -1417,17 +1468,18 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    * (query->conn == NULL) never matches.  This also drops a late answer from
    * a server tried before a retry. */
   if (query->conn != conn) {
-    status = ARES_SUCCESS;
+    status = tcp_note_unsolicited(conn);
     goto cleanup;
   }
 
   /* Validate DNS cookie in response. This function may need to requeue the
-   * query. */
+   * query.  Count rejected frames on TCP/DoT as unsolicited so a peer cannot
+   * reset the consecutive unsolicited-frame counter using malformed cookies. */
   status = ares_cookie_validate(query, rdnsrec, conn, now, requeue);
   if (status != ARES_SUCCESS) {
     /* Drop response and return */
     if (status != ARES_ENOMEM) {
-      status = ARES_SUCCESS;
+      status = tcp_note_unsolicited(conn);
     }
     goto cleanup;
   }
@@ -1439,6 +1491,10 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   if (status != ARES_SUCCESS) {
     goto cleanup; /* LCOV_EXCL_LINE: OutOfMemory */
   }
+
+  /* A matched, validated response arrived on this connection; reset the
+   * consecutive unsolicited-frame counter. */
+  conn->unsolicited_tcp_frames = 0;
 
   /* At this point we know we've received an answer for this query, so we should
    * remove it from the connection's queue so we can possibly invalidate the

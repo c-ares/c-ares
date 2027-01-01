@@ -2381,6 +2381,90 @@ INSTANTIATE_TEST_SUITE_P(
     return std::string(info.param.name);
   });
 
+/* A DoT peer streaming zero-length or unsolicited frames while a query is in
+ * flight must be disconnected promptly rather than spinning process_read(). */
+TEST_F(MockDoTServerTest, UnsolicitedFrameFloodFailsPromptly)
+{
+  DNSPacket unsolicited;
+  unsolicited.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("other.example", T_A))
+    .add_answer(new DNSARR("other.example", 100, { 9, 9, 9, 9 }));
+
+  EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A))
+    .WillRepeatedly([&](const std::string &, int) {
+      for (int i = 0; i < 33; i++) {
+        server_.SendUnsolicited(&unsolicited, 0xFFFF);
+      }
+    });
+
+  ExpectPromptFailure(kDoTTimeoutMs);
+}
+
+TEST_F(MockDoTServerTest, ZeroLengthFrameFloodFailsPromptly)
+{
+  EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A))
+    .WillRepeatedly([&](const std::string &, int) {
+      for (int i = 0; i < 33; i++) {
+        server_.SendEmptyTCPFrame();
+      }
+    });
+
+  ExpectPromptFailure(kDoTTimeoutMs);
+}
+
+/* A DoT peer trickling a response across more than
+ * ARES_MAX_READ_ITERS_PER_EVENT (256) tiny TLS records must not keep
+ * process_read() looping indefinitely on one read event; the remaining records
+ * complete on the next read event. */
+TEST_F(MockDoTQueuedAnswersTest, TrickledRecordsBoundedPerEvent)
+{
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  /* Build a valid DNS response longer than 260 bytes and send it one byte per
+   * TLS record so it spans > 256 TLS reads. */
+  std::string pad(250, 'x');
+  EXPECT_CALL(server_, OnRequest("trickle.test", T_TXT))
+    .WillOnce([&](const std::string &, int) {
+      const std::vector<byte> &req = server_.LastRequest();
+      ASSERT_GE(req.size(), (size_t)2);
+      unsigned short qid =
+        (unsigned short)(((unsigned short)req[0] << 8) | req[1]);
+
+      DNSPacket pkt;
+      pkt.set_qid(qid)
+        .set_response()
+        .set_aa()
+        .add_question(new DNSQuestion("trickle.test", T_TXT))
+        .add_answer(new DNSTxtRR("trickle.test", 100, { pad }));
+      std::vector<byte> wire = pkt.data();
+      std::vector<byte> framed;
+      framed.push_back((byte)((wire.size() >> 8) & 0xFF));
+      framed.push_back((byte)(wire.size() & 0xFF));
+      framed.insert(framed.end(), wire.begin(), wire.end());
+      ASSERT_GT(framed.size(), (size_t)270);
+
+      for (size_t i = 0; i < framed.size(); i++) {
+        server_.SendRawTCP({ framed[i] });
+      }
+    });
+
+  QueryResult result;
+  ares_query_dnsrec(channel_, "trickle.test", ARES_CLASS_IN, ARES_REC_TYPE_TXT,
+                    QueryCallback, &result, NULL);
+  Serve();
+
+  /* First read event must stop at ARES_MAX_READ_ITERS_PER_EVENT (256) */
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_FALSE(result.done_);
+
+  /* Next event finishes reading the remaining records and completes cleanly */
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
 }  // namespace test
 }  // namespace ares
 

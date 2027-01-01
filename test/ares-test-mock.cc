@@ -10124,6 +10124,325 @@ TEST_P(MockTCPSurplusAnswersTest, DuplicatedAnswerKeepsConnection)
   EXPECT_EQ(1, sock_cb_count);
 }
 
+// A valid matched answer resets the consecutive unsolicited-frame counter on
+// TCP, so bursts under the limit separated by real answers keep the connection.
+TEST_P(MockTCPSurplusAnswersTest, UnsolicitedResetOnMatchedAnswer)
+{
+  DNSPacket reply;
+
+  FillReply(&reply, "other.example");
+  Lookup("first.example", [&](unsigned short qid) {
+    for (int i = 0; i < 20; i++) {
+      server_.SendUnsolicited(&reply, (unsigned short)(qid + 1));
+    }
+  });
+  Lookup("second.example", [&](unsigned short qid) {
+    for (int i = 0; i < 20; i++) {
+      server_.SendUnsolicited(&reply, (unsigned short)(qid + 1));
+    }
+  });
+  EXPECT_EQ(1, sock_cb_count);
+}
+
+// Streaming more than ARES_MAX_TCP_UNSOLICITED_FRAMES consecutive zero-length
+// frames tears down the TCP connection instead of spinning indefinitely.
+TEST_P(MockTCPSurplusAnswersTest, ZeroLengthFrameFloodClosesConnection)
+{
+  EXPECT_CALL(server_, OnRequest("flood.example", T_A))
+    .WillRepeatedly([&](const std::string &, int) {
+      for (int i = 0; i < 33; i++) {
+        server_.SendEmptyTCPFrame();
+      }
+    });
+
+  HostResult result;
+  ares_gethostbyname(channel_, "flood.example", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+}
+
+// Streaming more than ARES_MAX_TCP_UNSOLICITED_FRAMES consecutive reflected
+// queries (QR clear) tears down the TCP connection.
+TEST_P(MockTCPSurplusAnswersTest, ReflectedQueryFloodClosesConnection)
+{
+  DNSPacket query;
+  query.add_question(new DNSQuestion("flood.example", T_A));
+
+  EXPECT_CALL(server_, OnRequest("flood.example", T_A))
+    .WillRepeatedly([&](const std::string &, int) {
+      for (int i = 0; i < 33; i++) {
+        server_.SendUnsolicited(&query, 0x1234);
+      }
+    });
+
+  HostResult result;
+  ares_gethostbyname(channel_, "flood.example", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+}
+
+// Streaming more than ARES_MAX_TCP_UNSOLICITED_FRAMES consecutive mismatched-
+// question replies with a live QID tears down the TCP connection.
+TEST_P(MockTCPSurplusAnswersTest, MismatchedQuestionFloodClosesConnection)
+{
+  DNSPacket wrong_q;
+  FillReply(&wrong_q, "other.example");
+
+  EXPECT_CALL(server_, OnRequest("flood.example", T_A))
+    .WillRepeatedly([&](const std::string &, int) {
+      const std::vector<byte> &req = server_.LastRequest();
+      ASSERT_GE(req.size(), (size_t)2);
+      unsigned short qid =
+        (unsigned short)(((unsigned short)req[0] << 8) | req[1]);
+      for (int i = 0; i < 33; i++) {
+        server_.SendUnsolicited(&wrong_q, qid);
+      }
+    });
+
+  HostResult result;
+  ares_gethostbyname(channel_, "flood.example", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+}
+
+// A response with a live QID and matching question but a malformed EDNS cookie
+// option is dropped by ares_cookie_validate() and must NOT reset the
+// unsolicited-frame counter.
+TEST_P(MockTCPSurplusAnswersTest, MalformedCookieDoesNotResetUnsolicited)
+{
+  DNSPacket bad_cookie;
+  FillReply(&bad_cookie, "flood.example");
+  /* 1-byte invalid EDNS cookie option (code 10, len 1 < 8) */
+  DNSOptRR *opt = new DNSOptRR(0, 0, 0, 4096, {}, {}, false);
+  opt->opts_.push_back({ 10, { 0x42 } });
+  bad_cookie.add_additional(opt);
+
+  EXPECT_CALL(server_, OnRequest("flood.example", T_A))
+    .WillRepeatedly([&](const std::string &, int) {
+      const std::vector<byte> &req = server_.LastRequest();
+      ASSERT_GE(req.size(), (size_t)2);
+      unsigned short qid =
+        (unsigned short)(((unsigned short)req[0] << 8) | req[1]);
+      for (int i = 0; i < 32; i++) {
+        server_.SendEmptyTCPFrame();
+      }
+      server_.SendUnsolicited(&bad_cookie, qid);
+    });
+
+  HostResult result;
+  ares_gethostbyname(channel_, "flood.example", AF_INET, HostCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+}
+
+// A continuous non-blocking UDP or TCP flood must not keep read_conn_packets()
+// looping until OOM or starving channel->lock; each read event is bounded by
+// iteration count and buffer size.
+struct FloodFakeSockData {
+  FakeSockData       base;
+  size_t             recv_calls;
+  size_t             chunk_len;
+  struct sockaddr_in peer;
+};
+
+static ares_ssize_t FloodFakeRecvfrom(ares_socket_t s, void *buf, size_t len,
+                                      int flags, struct sockaddr *addr,
+                                      ares_socklen_t *alen, void *user_data)
+{
+  FloodFakeSockData *ctx = (FloodFakeSockData *)user_data;
+  size_t             n;
+  (void)s;
+  (void)flags;
+
+  ctx->recv_calls++;
+  if (ctx->recv_calls > 1000) {
+    /* Safety valve so an unbounded loop fails the assertion instead of OOM */
+    FakeSockSetErrno(true);
+    return -1;
+  }
+  if (addr != nullptr && alen != nullptr &&
+      *alen >= (ares_socklen_t)sizeof(ctx->peer)) {
+    memcpy(addr, &ctx->peer, sizeof(ctx->peer));
+    *alen = (ares_socklen_t)sizeof(ctx->peer);
+  }
+  n = ctx->chunk_len < len ? ctx->chunk_len : len;
+  /* Zero bytes: valid 12-byte UDP header (mismatched ID) or 0-length TCP
+   * frames; for TCP chunk_len tests we fill with 0xFF so frames are partial
+   * and stay buffered in conn->in_buf across reads. */
+  memset(buf, ctx->chunk_len > 12 ? 0xFF : 0x00, n);
+  return (ares_ssize_t)n;
+}
+
+TEST_F(LibraryTest, UdpReadLoopBoundedPerEvent)
+{
+  ares_channel_t                 *chan = nullptr;
+  FloodFakeSockData               data;
+  struct ares_socket_functions_ex funcs;
+  ares_socket_t                   socks[ARES_GETSOCK_MAXNUM];
+  int                             bitmask;
+
+  memset(&data, 0, sizeof(data));
+  data.chunk_len            = 12;
+  data.peer.sin_family      = AF_INET;
+  data.peer.sin_port        = htons(53);
+  data.peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  FakeSockInit(&chan, &data.base, 0, ARES_SOCKFUNC_FLAG_NONBLOCKING, false);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53"));
+  FakeSockMakeFuncs(&funcs, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  funcs.arecvfrom = FloodFakeRecvfrom;
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &data));
+
+  HostResult result;
+  ares_gethostbyname(chan, "flood.example", AF_INET, HostCallback, &result);
+
+  bitmask = ares_getsock(chan, socks, ARES_GETSOCK_MAXNUM);
+  ASSERT_NE(0, bitmask);
+  ASSERT_TRUE(ARES_GETSOCK_READABLE(bitmask, 0));
+
+  ares_process_fd(chan, socks[0], ARES_SOCKET_BAD);
+  EXPECT_EQ((size_t)256, data.recv_calls);
+
+  ares_destroy(chan);
+}
+
+TEST_F(LibraryTest, TcpReadLoopBoundedPerEvent)
+{
+  ares_channel_t                 *chan = nullptr;
+  FloodFakeSockData               data;
+  struct ares_socket_functions_ex funcs;
+  ares_socket_t                   socks[ARES_GETSOCK_MAXNUM];
+  int                             bitmask;
+
+  memset(&data, 0, sizeof(data));
+  /* 65535-byte chunks of 0xFF: read_conn_packets() reads full chunks and
+   * must stop once conn->in_buf reaches ARES_MAX_IN_BUF_BYTES (256 KiB). */
+  data.chunk_len = 65535;
+
+  FakeSockInit(&chan, &data.base, ARES_FLAG_USEVC,
+               ARES_SOCKFUNC_FLAG_NONBLOCKING, false);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53"));
+  FakeSockMakeFuncs(&funcs, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  funcs.arecvfrom = FloodFakeRecvfrom;
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &data));
+
+  HostResult result;
+  ares_gethostbyname(chan, "flood.example", AF_INET, HostCallback, &result);
+
+  bitmask = ares_getsock(chan, socks, ARES_GETSOCK_MAXNUM);
+  ASSERT_NE(0, bitmask);
+  ASSERT_TRUE(ARES_GETSOCK_READABLE(bitmask, 0));
+
+  ares_process_fd(chan, socks[0], ARES_SOCKET_BAD);
+  EXPECT_LE(data.recv_calls, (size_t)5);
+  EXPECT_GT(data.recv_calls, (size_t)0);
+
+  ares_destroy(chan);
+}
+
+// A legitimate pipelined TCP burst exceeding ARES_MAX_IN_BUF_BYTES (256 KiB)
+// must still complete in a single read event so edge-triggered external event
+// loops (EPOLLET/EV_CLEAR) do not stall, while read_answers() drains in_buf
+// between batches.
+struct BurstFakeSockData {
+  FakeSockData      base;
+  std::vector<byte> stream;
+  size_t            offset;
+  size_t            recv_calls;
+};
+
+static ares_ssize_t BurstFakeRecvfrom(ares_socket_t s, void *buf, size_t len,
+                                      int flags, struct sockaddr *addr,
+                                      ares_socklen_t *alen, void *user_data)
+{
+  BurstFakeSockData *ctx = (BurstFakeSockData *)user_data;
+  size_t             avail;
+  size_t             n;
+  (void)s;
+  (void)flags;
+  (void)addr;
+  (void)alen;
+
+  ctx->recv_calls++;
+  if (ctx->offset >= ctx->stream.size()) {
+    FakeSockSetErrno(true);
+    return -1;
+  }
+  avail = ctx->stream.size() - ctx->offset;
+  n     = avail < len ? avail : len;
+  memcpy(buf, ctx->stream.data() + ctx->offset, n);
+  ctx->offset += n;
+  return (ares_ssize_t)n;
+}
+
+TEST_F(LibraryTest, TcpPipelinedBurstOverInBufCap)
+{
+  const size_t                    nqueries = 8;
+  ares_channel_t                 *chan     = nullptr;
+  BurstFakeSockData               data;
+  struct ares_socket_functions_ex funcs;
+  ares_socket_t                   socks[ARES_GETSOCK_MAXNUM];
+  int                             bitmask;
+  QueryResult                     results[nqueries];
+  unsigned short                  qids[nqueries] = { 0 };
+
+  memset(&data.base, 0, sizeof(data.base));
+  data.offset     = 0;
+  data.recv_calls = 0;
+
+  FakeSockInit(&chan, &data.base, ARES_FLAG_USEVC,
+               ARES_SOCKFUNC_FLAG_NONBLOCKING, false);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53"));
+  FakeSockMakeFuncs(&funcs, ARES_SOCKFUNC_FLAG_NONBLOCKING);
+  funcs.arecvfrom = BurstFakeRecvfrom;
+  EXPECT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(chan, &funcs, &data));
+
+  /* Queue 8 TCP queries and build 8 ~50 KiB responses (~400 KiB total > 256
+   * KiB) */
+  std::string pad(200, 'a');
+  for (size_t i = 0; i < nqueries; i++) {
+    std::string name = "burst" + std::to_string(i) + ".example";
+    ares_query_dnsrec(chan, name.c_str(), ARES_CLASS_IN, ARES_REC_TYPE_TXT,
+                      QueryCallback, &results[i], &qids[i]);
+
+    DNSPacket pkt;
+    pkt.set_qid(qids[i]).set_response().set_aa().add_question(
+      new DNSQuestion(name, T_TXT));
+    for (int j = 0; j < 240; j++) {
+      pkt.add_answer(new DNSTxtRR(name, 100, { pad }));
+    }
+    std::vector<byte> wire = pkt.data();
+    ASSERT_GT(wire.size(), (size_t)45000);
+    ASSERT_LE(wire.size(), (size_t)65535);
+    data.stream.push_back((byte)((wire.size() >> 8) & 0xFF));
+    data.stream.push_back((byte)(wire.size() & 0xFF));
+    data.stream.insert(data.stream.end(), wire.begin(), wire.end());
+  }
+  ASSERT_GT(data.stream.size(), (size_t)(256 * 1024));
+
+  bitmask = ares_getsock(chan, socks, ARES_GETSOCK_MAXNUM);
+  ASSERT_NE(0, bitmask);
+  ASSERT_TRUE(ARES_GETSOCK_READABLE(bitmask, 0));
+
+  /* Single read event must drain all 8 responses across multiple batches */
+  ares_process_fd(chan, socks[0], ARES_SOCKET_BAD);
+  for (size_t i = 0; i < nqueries; i++) {
+    EXPECT_TRUE(results[i].done_) << "query " << i;
+    EXPECT_EQ(ARES_SUCCESS, results[i].status_) << "query " << i;
+  }
+  EXPECT_EQ(data.stream.size(), data.offset);
+
+  ares_destroy(chan);
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPSurplusAnswersTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);
