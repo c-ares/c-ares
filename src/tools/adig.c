@@ -58,8 +58,8 @@ struct SocketIFace *ISocket = NULL;
 #include "ares_dns.h"
 #include "ares_getopt.h"
 #include "ares_mem.h"
-#include "ares_private.h" /* ARES_UNSAFE_BUFFERS() */
 #include "ares_str.h"
+#include "ares_unsafe_buffers.h"
 
 #include "limits.h"
 
