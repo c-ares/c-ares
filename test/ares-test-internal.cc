@@ -290,6 +290,24 @@ TEST_F(LibraryTest, StrCharacterChecks)
   EXPECT_TRUE(ares_str_isalnum("azAZ09"));
   EXPECT_FALSE(ares_str_isalnum("az-"));
 
+  EXPECT_TRUE(ares_str_is_ipv4_form("10.1.1.1"));
+  EXPECT_TRUE(ares_str_is_ipv4_form("999.1.1.1"));
+  EXPECT_TRUE(ares_str_is_ipv4_form("10.1"));
+  EXPECT_TRUE(ares_str_is_ipv4_form("167837953"));
+  EXPECT_TRUE(ares_str_is_ipv4_form("0x0a.01.0X1.1"));
+  EXPECT_TRUE(ares_str_is_ipv4_form("0xA010101"));
+  EXPECT_FALSE(ares_str_is_ipv4_form(nullptr));
+  EXPECT_FALSE(ares_str_is_ipv4_form(""));
+  EXPECT_FALSE(ares_str_is_ipv4_form("."));
+  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.1."));
+  EXPECT_FALSE(ares_str_is_ipv4_form("10..1.1"));
+  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.1.1"));
+  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.1a"));
+  EXPECT_FALSE(ares_str_is_ipv4_form("a.1.1.1"));
+  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.example"));
+  EXPECT_FALSE(ares_str_is_ipv4_form("10-1-1-1.example.com"));
+  EXPECT_FALSE(ares_str_is_ipv4_form("1.1.1.10.in-addr.arpa"));
+
   EXPECT_TRUE(ares_is_hostname("_a-b.example*"));
   EXPECT_FALSE(ares_is_hostname("a b"));
   EXPECT_FALSE(ares_is_hostname("example\x7F"));

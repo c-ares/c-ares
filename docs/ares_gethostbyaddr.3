@@ -77,7 +77,9 @@ On successful completion of the query, the callback argument
 .I hostent
 points to a
 .B struct hostent
-containing the name of the host returned by the query.  The callback
+containing the name of the host returned by the query.  Names from the DNS that
+have the form of an IPv4 address are ignored, see \fIares_getnameinfo(3)\fP.
+The callback
 need not and should not attempt to free the memory pointed to by
 .IR hostent ;
 the ares library will free it when the callback returns.  The callback

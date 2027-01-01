@@ -100,6 +100,7 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
 
   /* Cycle through answers */
   for (i = 0; i < ancount; i++) {
+    const char          *target;
     const ares_dns_rr_t *rr =
       ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, i);
 
@@ -145,15 +146,26 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
      * }
      */
 
-    /* Save most recent PTR record as the hostname */
-    hostname = ares_dns_rr_get_str(rr, ARES_RR_PTR_DNAME);
+    target = ares_dns_rr_get_str(rr, ARES_RR_PTR_DNAME);
     /* The target is returned to the application as a hostname. Reject
      * characters outside the hostname set so a malicious response cannot
      * inject them (CVE-2021-3672); see ares_is_hostnamech(). */
-    if (hostname == NULL || !ares_is_hostname(hostname)) {
+    if (target == NULL || !ares_is_hostname(target)) {
       status = ARES_EBADRESP;
       goto done;
     }
+
+    /* Whoever controls the reverse zone of an address chooses this name.  If
+     * it has the form of an IPv4 address, an application would take it for the
+     * address of the peer, e.g. in the node returned by ares_getnameinfo(),
+     * which is also where the real address goes if there is no name.  It can't
+     * be a hostname (RFC 1123 section 2.1), so ignore the record. */
+    if (ares_str_is_ipv4_form(target)) {
+      continue;
+    }
+
+    /* Save most recent PTR record as the hostname */
+    hostname = target;
 
     /* Append as an alias */
     alias = ares_strdup(hostname);

@@ -51,7 +51,8 @@ The response was malformatted, or contained a hostname with characters that
 are not valid in a hostname.
 .TP 15
 .B ARES_ENODATA
-The response did not contain an answer to the query.
+The response did not contain an answer to the query.  Records whose name has
+the form of an IPv4 address are ignored, see \fIares_getnameinfo(3)\fP.
 .TP 15
 .B ARES_ENOMEM
 Memory was exhausted.

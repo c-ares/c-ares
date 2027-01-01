@@ -408,6 +408,42 @@ ares_bool_t ares_is_hostname(const char *str)
   return ARES_TRUE;
 }
 
+ares_bool_t ares_str_is_ipv4_form(const char *str)
+{
+  size_t i       = 0;
+  size_t numbers = 0;
+
+  if (str == NULL) {
+    return ARES_FALSE;
+  }
+
+  while (ares_isdigit(str[i])) {
+    unsigned int val;
+
+    numbers++;
+    if (str[i] == '0' && (str[i + 1] == 'x' || str[i + 1] == 'X')) {
+      i += 2;
+      while (ares_xdigit_val((unsigned char)str[i], &val)) {
+        i++;
+      }
+    } else {
+      while (ares_isdigit(str[i])) {
+        i++;
+      }
+    }
+
+    if (str[i] == 0) {
+      return numbers <= 4 ? ARES_TRUE : ARES_FALSE;
+    }
+    if (str[i] != '.') {
+      return ARES_FALSE;
+    }
+    i++;
+  }
+
+  return ARES_FALSE;
+}
+
 ares_bool_t ares_str_isprint(const char *str, size_t len)
 {
   size_t i;
