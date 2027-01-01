@@ -979,8 +979,17 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
 
   sess = ares_tls_session_get(crypto_ctx->crypto, conn);
   if (sess != NULL) {
-    /* An unusable session just means a full handshake */
-    (void)SSL_set_session(state->ssl, sess);
+    /* Use a copy: the connection the session came from may not have been freed
+     * yet, and if it was lost rather than shut down, freeing it marks its
+     * session non-resumable.  That must not happen during this handshake.  No
+     * copy or an unusable session just means a full handshake. */
+    SSL_SESSION *copy = SSL_SESSION_dup(sess);
+    if (copy != NULL) {
+      (void)SSL_set_session(state->ssl, copy);
+      SSL_SESSION_free(copy);
+    } else {
+      ERR_clear_error(); /* LCOV_EXCL_LINE: OutOfMemory */
+    }
     /* Single use (RFC 8446 appendix C.4).  Not SSL_CTX_remove_session(),
      * which would also mark the session non-resumable. */
     ares_tls_session_remove(crypto_ctx->crypto, sess);
