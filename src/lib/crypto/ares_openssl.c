@@ -987,6 +987,8 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
     if (copy != NULL) {
       (void)SSL_set_session(state->ssl, copy);
       SSL_SESSION_free(copy);
+    } else {
+      ERR_clear_error(); /* LCOV_EXCL_LINE: OutOfMemory */
     }
     /* Single use (RFC 8446 appendix C.4).  Not SSL_CTX_remove_session(),
      * which would also mark the session non-resumable. */
