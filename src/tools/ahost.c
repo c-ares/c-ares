@@ -53,6 +53,7 @@ struct SocketIFace *ISocket = NULL;
 #include "ares_getopt.h"
 #include "ares_ipv6.h"
 
+#include "ares_mem.h"
 #include "ares_str.h"
 #include "ares_unsafe_buffers.h"
 
@@ -108,6 +109,7 @@ int main(int argc, char **argv)
   ares_getopt_state_t  state;
   char                *servers = NULL;
   ares_array_t        *domains = NULL;
+  size_t               ndomains = 0;
 
 #ifdef USE_WINSOCK
   WORD    wVersionRequested = MAKEWORD(USE_WINSOCK, USE_WINSOCK);
@@ -193,13 +195,15 @@ int main(int argc, char **argv)
     usage();
   }
 
-  options.domains  = ares_array_first(domains);
-  options.ndomains = (int)ares_array_len(domains);
+  /* Takes over the strings and frees the container; NULL when no -D was
+   * given */
+  options.domains  = ares_array_finish(domains, &ndomains);
+  options.ndomains = (int)ndomains;
 
   status = ares_init_options(&channel, &options, optmask);
 
   /* ares_init_options() copies the options, so free the domains now. */
-  ares_array_destroy(domains);
+  ares_free_array(options.domains, ndomains, ares_free);
 
   if (status != ARES_SUCCESS) {
     free(servers);
@@ -282,7 +286,8 @@ static void callback(void *arg, int status, int timeouts, struct hostent *host)
     return;
   }
 
-  /* The list ends with a NULL entry, so only step past entries that are not */
+  /* h_addr_list ends with a NULL entry, and the loop stops before stepping past
+   * it */
   for (p = host->h_addr_list; *p; ARES_UNSAFE_BUFFERS(p++)) {
     char addr_buf[46] = "??";
 
