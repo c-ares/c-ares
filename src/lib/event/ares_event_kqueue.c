@@ -121,7 +121,8 @@ static ares_bool_t ares_evsys_kqueue_init(ares_event_thread_t *e)
 static void ares_evsys_kqueue_enqueue(ares_evsys_kqueue_t *kq, int fd,
                                       int16_t filter, uint16_t flags)
 {
-  size_t idx;
+  size_t         idx;
+  struct kevent *change;
 
   if (kq == NULL) {
     return;
@@ -154,7 +155,9 @@ static void ares_evsys_kqueue_enqueue(ares_evsys_kqueue_t *kq, int fd,
 
   kq->nchanges++;
 
-  EV_SET(&kq->changelist[idx], fd, filter, flags, 0, 0, 0);
+  /* idx is below nchanges_alloc, the number of entries allocated */
+  change = ARES_UNSAFE_BUFFERS(&kq->changelist[idx]);
+  EV_SET(change, fd, filter, flags, 0, 0, 0);
 }
 
 static void ares_evsys_kqueue_event_process(ares_event_t      *event,
@@ -237,11 +240,13 @@ static size_t ares_evsys_kqueue_wait(ares_event_thread_t *e,
   nevents      = (size_t)rv;
 
   for (i = 0; i < nevents; i++) {
-    ares_event_t      *ev;
-    ares_event_flags_t flags = 0;
+    /* kevent() fills at most nchanges_alloc entries, the size of eventlist */
+    const struct kevent *kev = ARES_UNSAFE_BUFFERS(&kq->eventlist[i]);
+    ares_event_t        *ev;
+    ares_event_flags_t   flags = 0;
 
     ev = ares_htable_asvp_get_direct(e->ev_sock_handles,
-                                     (ares_socket_t)kq->eventlist[i].ident);
+                                     (ares_socket_t)kev->ident);
     if (ev == NULL || ev->cb == NULL) {
       continue;
     }
@@ -250,15 +255,13 @@ static size_t ares_evsys_kqueue_wait(ares_event_thread_t *e,
      * close() removed them.  The number may now belong to a new socket, which
      * must not see this as an event.  The flags can't tell a failed delete
      * apart: some systems overwrite them with EV_ERROR. */
-    if (kq->eventlist[i].flags & EV_ERROR &&
-        (kq->eventlist[i].data == ENOENT || kq->eventlist[i].data == EBADF)) {
+    if (kev->flags & EV_ERROR && (kev->data == ENOENT || kev->data == EBADF)) {
       continue;
     }
 
     cnt++;
 
-    if (kq->eventlist[i].filter == EVFILT_READ ||
-        kq->eventlist[i].flags & (EV_EOF | EV_ERROR)) {
+    if (kev->filter == EVFILT_READ || kev->flags & (EV_EOF | EV_ERROR)) {
       flags |= ARES_EVENT_FLAG_READ;
     } else {
       flags |= ARES_EVENT_FLAG_WRITE;

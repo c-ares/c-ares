@@ -101,7 +101,8 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
   }
 
   for (i = 0; i < count4; i++) {
-    struct sockaddr_in *addr_in = &(res->nsaddr_list[i]);
+    /* count4 is no more than the number of entries in nsaddr_list */
+    struct sockaddr_in *addr_in = ARES_UNSAFE_BUFFERS(&res->nsaddr_list[i]);
     ares_sconfig_t      sc;
 
     memset(&sc, 0, sizeof(sc));
@@ -118,8 +119,10 @@ static ares_status_t ares_init_sysconfig_mvs(const ares_channel_t *channel,
   }
 
   for (i = 0; i < count6; i++) {
-    struct sockaddr_in6 *addr_in = &(v6->__stat_nsaddr_list[i]);
-    ares_sconfig_t       sc;
+    /* count6 is no more than the number of entries in __stat_nsaddr_list */
+    struct sockaddr_in6 *addr_in =
+      ARES_UNSAFE_BUFFERS(&v6->__stat_nsaddr_list[i]);
+    ares_sconfig_t sc;
 
     memset(&sc, 0, sizeof(sc));
     sc.addr.family = AF_INET6;
@@ -150,29 +153,9 @@ static ares_status_t ares_init_sysconfig_riscos(const ares_channel_t *channel,
      system variable Inet$Resolvers, space separated. */
   line = ares_getenv("Inet$Resolvers");
   if (line) {
-    char *resolvers = ares_strdup(line);
-    char *pos;
-    char *space;
-
-    if (!resolvers) {
-      return ARES_ENOMEM;
-    }
-
-    pos = resolvers;
-    do {
-      space = strchr(pos, ' ');
-      if (space) {
-        *space = '\0';
-      }
-      status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, pos,
-                                           ARES_TRUE);
-      if (status != ARES_SUCCESS) {
-        break;
-      }
-      pos = space + 1;
-    } while (space);
-
-    ares_free(resolvers);
+    /* Splits on spaces (and commas), skipping entries it can't parse */
+    status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, line,
+                                         ARES_TRUE);
   }
 
   return status;
@@ -244,12 +227,13 @@ static ares_status_t ares_init_sysconfig_watt32(const ares_channel_t *channel,
 
   sock_init();
 
-  for (i = 0; def_nameservers[i]; i++) {
+  /* def_nameservers ends with a 0 entry */
+  for (i = 0; ARES_UNSAFE_BUFFERS(def_nameservers[i]); i++) {
     ares_sconfig_t sc;
 
     memset(&sc, 0, sizeof(sc));
     sc.addr.family            = AF_INET;
-    sc.addr.addr.addr4.s_addr = htonl(def_nameservers[i]);
+    sc.addr.addr.addr4.s_addr = htonl(ARES_UNSAFE_BUFFERS(def_nameservers[i]));
 
     status = ares_sconfig_append(channel, &sysconfig->sconfig, &sc);
 
@@ -281,15 +265,17 @@ static ares_status_t ares_init_sysconfig_android(const ares_channel_t *channel,
    * is Java only. */
   dns_servers = ares_get_android_server_list(MAX_DNS_PROPERTIES, &num_servers);
   if (dns_servers != NULL) {
+    /* dns_servers has num_servers entries */
     for (i = 0; i < num_servers; i++) {
       status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig,
-                                           dns_servers[i], ARES_TRUE);
+                                           ARES_UNSAFE_BUFFERS(dns_servers[i]),
+                                           ARES_TRUE);
       if (status != ARES_SUCCESS) {
         break;
       }
     }
     for (i = 0; i < num_servers; i++) {
-      ares_free(dns_servers[i]);
+      ares_free(ARES_UNSAFE_BUFFERS(dns_servers[i]));
     }
     ares_free(dns_servers);
     if (status != ARES_SUCCESS) {
@@ -464,19 +450,21 @@ static ares_status_t
   nscount = res_getservers(&res, addr, MAXNS);
 
   for (i = 0; i < (size_t)nscount; ++i) {
-    char           ipaddr[INET6_ADDRSTRLEN] = "";
-    char          *ipstr                    = NULL;
-    unsigned short port                     = 0;
-    unsigned int   ll_scope                 = 0;
+    /* res_getservers() returned no more than MAXNS entries */
+    const union res_sockaddr_union *sa = ARES_UNSAFE_BUFFERS(&addr[i]);
+    char                            ipaddr[INET6_ADDRSTRLEN] = "";
+    char                           *ipstr                    = NULL;
+    unsigned short                  port                     = 0;
+    unsigned int                    ll_scope                 = 0;
 
-    sa_family_t    family = addr[i].sin.sin_family;
+    sa_family_t                     family = sa->sin.sin_family;
     if (family == AF_INET) {
-      ares_inet_ntop(family, &addr[i].sin.sin_addr, ipaddr, sizeof(ipaddr));
-      port = ntohs(addr[i].sin.sin_port);
+      ares_inet_ntop(family, &sa->sin.sin_addr, ipaddr, sizeof(ipaddr));
+      port = ntohs(sa->sin.sin_port);
     } else if (family == AF_INET6) {
-      ares_inet_ntop(family, &addr[i].sin6.sin6_addr, ipaddr, sizeof(ipaddr));
-      port     = ntohs(addr[i].sin6.sin6_port);
-      ll_scope = addr[i].sin6.sin6_scope_id;
+      ares_inet_ntop(family, &sa->sin6.sin6_addr, ipaddr, sizeof(ipaddr));
+      port     = ntohs(sa->sin6.sin6_port);
+      ll_scope = sa->sin6.sin6_scope_id;
     } else {
       continue;
     }
@@ -542,8 +530,10 @@ static ares_status_t
     }
   }
 
-  for (i = 0; i < MAXDNSRCH && res.dnsrch[i] != NULL; i++) {
-    status = ares_array_append_str(&sysconfig->domains, res.dnsrch[i]);
+  for (i = 0; i < MAXDNSRCH && ARES_UNSAFE_BUFFERS(res.dnsrch[i]) != NULL;
+       i++) {
+    status = ares_array_append_str(&sysconfig->domains,
+                                   ARES_UNSAFE_BUFFERS(res.dnsrch[i]));
     if (status != ARES_SUCCESS) {
       goto done;
     }
@@ -665,12 +655,35 @@ static void ares_sysconfig_free(ares_sysconfig_t *sysconfig)
   memset(sysconfig, 0, sizeof(*sysconfig));
 }
 
+/* "options trust-ad" is for all servers of the system configuration.  They are
+ * only marked if the channel clears the AD bit of the other ones.  Otherwise
+ * the mark has no effect, but would change what ares_get_servers_csv() returns
+ * on every system with this option, for example those with systemd-resolved. */
+static void ares_sysconfig_trust_servers(const ares_channel_t   *channel,
+                                         const ares_sysconfig_t *sysconfig)
+{
+  ares_llist_node_t *node;
+
+  if (!sysconfig->trust_ad ||
+      !(channel->flags & ARES_FLAG_CLEAR_UNTRUSTED_AD)) {
+    return;
+  }
+
+  for (node = ares_llist_node_first(sysconfig->sconfig); node != NULL;
+       node = ares_llist_node_next(node)) {
+    ares_sconfig_t *sconfig = ares_llist_node_val(node);
+
+    sconfig->trust_ad = ARES_TRUE;
+  }
+}
+
 static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
                                           ares_sysconfig_t *sysconfig)
 {
   ares_status_t status;
 
   if (sysconfig->sconfig && !(channel->optmask & ARES_OPT_SERVERS)) {
+    ares_sysconfig_trust_servers(channel, sysconfig);
     status = ares_servers_update(channel, sysconfig->sconfig, ARES_FALSE);
     if (status != ARES_SUCCESS) {
       return status;

@@ -212,7 +212,9 @@ DNS Header Flags:
 .br
 .B ARES_FLAG_AD
 - RFC 2065. Authentic Data bit indicates in a response that the data included
-has been verified by the server providing it
+has been verified by the server providing it.  See
+\fIARES_FLAG_CLEAR_UNTRUSTED_AD\fP in \fIares_init_options(3)\fP before relying
+on it
 .br
 .B ARES_FLAG_CD
 - RFC 2065. Checking Disabled bit indicates in a query that non-verified data

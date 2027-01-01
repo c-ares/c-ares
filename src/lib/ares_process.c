@@ -1151,6 +1151,17 @@ done:
   return status;
 }
 
+/* RFC 4035 section 4.9.3: the AD bit only means something if the server and the
+ * path to it are trusted.  With ARES_FLAG_CLEAR_UNTRUSTED_AD, the application
+ * or the administrator has to say so for each server. */
+static ares_bool_t has_untrusted_ad(const ares_server_t *server)
+{
+  return ((server->channel->flags & ARES_FLAG_CLEAR_UNTRUSTED_AD) &&
+          !server->trust_ad)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
 static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
                                        const ares_dns_record_t *rsp)
 {
@@ -1194,6 +1205,22 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
   }
 
   return ARES_FALSE;
+}
+
+/* The question of the answer has the random case of the query name (DNS 0x20),
+ * and so has every name that the server compressed with a pointer into it.
+ * Give them the case that the caller asked for. */
+static ares_status_t undo_dns0x20(const ares_query_t *query,
+                                  ares_dns_record_t  *dnsrec)
+{
+  const char *sent_name = NULL;
+
+  if (query->orig_name == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  ares_dns_record_query_get(query->query, 0, &sent_name, NULL, NULL);
+  return ares_dns_record_restore_case(dnsrec, sent_name, query->orig_name);
 }
 
 /* A UDP datagram that ares_dns_parse() rejected.  RFC 5452 section 9.1: a
@@ -1365,12 +1392,26 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     goto cleanup;
   }
 
+  /* Restore the case of the query name (DNS 0x20) while the query is still on
+   * the connection's queue: if this fails, closing the connection requeues the
+   * query, as for the cookie check above. */
+  status = undo_dns0x20(query, rdnsrec);
+  if (status != ARES_SUCCESS) {
+    goto cleanup; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   /* At this point we know we've received an answer for this query, so we should
    * remove it from the connection's queue so we can possibly invalidate the
    * connection. Delay cleaning up the connection though as we may enqueue
    * something new.  */
   ares_llist_node_destroy(query->node_queries_to_conn);
   query->node_queries_to_conn = NULL;
+
+  if (has_untrusted_ad(server)) {
+    ares_dns_record_set_flags(
+      rdnsrec, (unsigned short)(ares_dns_record_get_flags(rdnsrec) &
+                                ~((unsigned short)ARES_FLAG_AD)));
+  }
 
   /* There are old servers that don't understand EDNS at all, then some servers
    * that have non-compliant implementations.  Lets try to detect this sort
@@ -2220,6 +2261,7 @@ void ares_free_query(ares_query_t *query)
   /* Deallocate the memory associated with the query */
   ares_dns_record_destroy(query->query);
   ares_free(query->qcache_key);
+  ares_free(query->orig_name);
 
   ares_free(query);
 }

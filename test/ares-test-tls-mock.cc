@@ -586,6 +586,273 @@ INSTANTIATE_TEST_SUITE_P(Flags, MockDoTEnvCATest,
                          });
 #  endif
 
+/* A CA that did not issue any certificate (its key was not kept) */
+static const char * const kOtherCA =
+  "-----BEGIN CERTIFICATE-----\n"
+  "MIIBrjCCAVOgAwIBAgIUJiZyWhhksZNlYd1efdpKOfO/7tQwCgYIKoZIzj0EAwIw\n"
+  "IzEhMB8GA1UEAwwYYy1hcmVzIHVucmVsYXRlZCB0ZXN0IENBMCAXDTI2MTIzMDA1\n"
+  "MjAwMFoYDzIxMjYxMjA2MDUyMDAwWjAjMSEwHwYDVQQDDBhjLWFyZXMgdW5yZWxh\n"
+  "dGVkIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQkHn/pOpg5Clfu\n"
+  "jPbBw0pRcHFOTjm5f2ZbOxdk5M16EVmXpf1+4aZ7q0GVvBZ6vdLIgzHXlWtFgDTZ\n"
+  "vyMP60Rwo2MwYTAdBgNVHQ4EFgQUJazqREWr6ccpuh1A0ZyjTF3NcF0wHwYDVR0j\n"
+  "BBgwFoAUJazqREWr6ccpuh1A0ZyjTF3NcF0wDwYDVR0TAQH/BAUwAwEB/zAOBgNV\n"
+  "HQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAJzAnk6kxe2+iqDZxIUgR3UL\n"
+  "jF30Hf6jGnE0K3+pq/i0AiEA5VXJNz8fkn6xAxFlQznp7EVMFFjn4maLQ8lHzjmd\n"
+  "Vbw=\n"
+  "-----END CERTIFICATE-----\n";
+
+/* The server's CA is not trusted until ares_set_tls_cadata() is called */
+class MockDoTSetCATest : public MockDoTServerTest {
+public:
+  MockDoTSetCATest(int flags = ARES_FLAG_EDNS)
+    : MockDoTServerTest(kTlsCertValid, false, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, flags)
+  {
+  }
+
+  ares_status_t SetCA(const std::string &pem, unsigned int flags = 0)
+  {
+    return ares_set_tls_cadata(
+      channel_, reinterpret_cast<const unsigned char *>(pem.data()), pem.size(),
+      flags);
+  }
+
+  /* The certificate of the server must not verify */
+  void ExpectRefused()
+  {
+    HostResult result;
+    Query(&result);
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  }
+};
+
+TEST_F(MockDoTSetCATest, Trusted)
+{
+  ReplyA(kMockDoTHostname);
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTSetCATest, Exclusive)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS,
+            SetCA(kOtherCA + tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+}
+
+/* Each call replaces the certificates of the previous one.  The server resumes
+ * sessions, which must not carry the trust in its certificate over: OpenSSL
+ * doesn't verify it again in that case, so they are not resumed.  Schannel has
+ * its own session cache, but the certificate is verified in any case. */
+TEST_F(MockDoTSetCATest, Replaced)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  /* Back to the certificates of the system */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cadata(channel_, nullptr, 0, 0));
+  ExpectRefused();
+#  if defined(CARES_CRYPTO_OPENSSL)
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
+
+/* A failed call leaves the trusted certificates as they are */
+TEST_F(MockDoTSetCATest, Invalid)
+{
+  std::string ca = tls_ctx_->CaPEM();
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(ca, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EBADSTR, SetCA("not a certificate"));
+  EXPECT_EQ(ARES_EBADSTR,
+            SetCA("not a certificate", ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR, SetCA(""));
+  EXPECT_EQ(ARES_EFORMERR, SetCA(kOtherCA, 1u << 31));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_cadata(channel_, nullptr, 0,
+                                               ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cadata(
+              nullptr, reinterpret_cast<const unsigned char *>(ca.data()),
+              ca.size(), 0));
+  QueryA(kMockDoTHostname);
+}
+
+/* Certificates that can't be decoded are skipped.  The query only succeeds if
+ * the last certificate was loaded. */
+TEST_F(MockDoTSetCATest, SkipsBadCertificates)
+{
+  const std::string begin      = "-----BEGIN CERTIFICATE-----\n";
+  const std::string end        = "-----END CERTIFICATE-----\n";
+  const std::string bad_base64 = begin + "!!!!\n" + end;
+  const std::string bad_der    = begin + "AAAA\n" + end;
+  const std::string bad        = bad_base64 + bad_der + begin + end;
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_EBADSTR, SetCA(bad, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_SUCCESS,
+            SetCA(bad + tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA + bad + "text\n" + tls_ctx_->CaPEM(),
+                                ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+}
+
+/* The same with the certificates in a file */
+TEST_F(MockDoTSetCATest, File)
+{
+  TempFile ca(tls_ctx_->CaPEM());
+  TempFile other(kOtherCA);
+
+  ReplyA(kMockDoTHostname);
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(), 0));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, other.filename(),
+                                              ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(),
+                                              ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+
+  /* Back to the certificates of the system */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, nullptr, 0));
+  ExpectRefused();
+}
+
+/* A failed call leaves the trusted certificates as they are.  An empty file
+ * must not bring the certificates of the system back. */
+TEST_F(MockDoTSetCATest, InvalidFile)
+{
+  TempFile    ca(tls_ctx_->CaPEM());
+  TempFile    text("not a certificate");
+  TempFile    empty("");
+  std::string missing = std::string(ca.filename()) + ".missing";
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(), 0));
+  EXPECT_EQ(ARES_EFILE, ares_set_tls_cafile(channel_, missing.c_str(), 0));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_tls_cafile(channel_, text.filename(), 0));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_tls_cafile(channel_, empty.filename(), 0));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cafile(channel_, ca.filename(), 1u << 31));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cafile(channel_, nullptr, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_cafile(nullptr, ca.filename(), 0));
+  QueryA(kMockDoTHostname);
+}
+
+/* A query in flight finishes on its connection, later ones use a new one.  With
+ * OpenSSL it doesn't resume the session, see above. */
+TEST_F(MockDoTSetCATest, QueryInFlight)
+{
+  HostResult result;
+
+  ReplyA(kMockDoTHostname);
+  ReplyA("again.test");
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  EXPECT_FALSE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+
+  QueryA("again.test");
+  EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+#  if defined(CARES_CRYPTO_OPENSSL)
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
+
+/* ares_dup() copies the certificates */
+TEST_F(MockDoTSetCATest, Dup)
+{
+  ares_channel_t *copy = nullptr;
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  std::swap(copy, channel_);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+  std::swap(copy, channel_);
+  ares_destroy(copy);
+  QueryA(kMockDoTHostname);
+}
+
+class MockDoTSetCAStayOpenTest : public MockDoTSetCATest {
+public:
+  MockDoTSetCAStayOpenTest()
+    : MockDoTSetCATest(ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+};
+
+/* An idle connection is closed */
+TEST_F(MockDoTSetCAStayOpenTest, IdleConnection)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+}
+
+#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32) && !defined(__APPLE__)
+/* The server's CA is one of the certificates of the system.  Other
+ * certificates are trusted in addition to it, unless they are exclusive. */
+TEST_F(MockDoTSetCATest, SystemCertificates)
+{
+  TempFile bundle(tls_ctx_->CaPEM());
+  EnvValue env("SSL_CERT_FILE", bundle.filename());
+
+  ReplyA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+
+  /* The certificates of the system are loaded again */
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cadata(channel_, nullptr, 0, 0));
+  QueryA(kMockDoTHostname);
+}
+#  endif
+
 /* The channel's send function before DoTFailEstablishedSendto() replaced it
  * (the default one, which ignores its user data) */
 static decltype(ares_socket_functions_ex::asendto) dot_orig_asendto = nullptr;
@@ -965,9 +1232,11 @@ TEST_F(MockDoTStayOpenTest, KeyUpdateBlockedWaitsForWriteOnly)
   ASSERT_TRUE(ARES_GETSOCK_READABLE(bits, 0));
   EXPECT_FALSE(ARES_GETSOCK_WRITABLE(bits, 0));
 
-  /* The second one stays in the socket, unread */
+  /* OpenSSL only sends the reply to a KeyUpdate once it processes another
+   * handshake record, so send two, in one write: if the client's read only
+   * found the first one, it would rightly go on waiting to read */
   dot_send_full = true;
-  if (!server_.RequestKeyUpdate() || !server_.RequestKeyUpdate()) {
+  if (!server_.RequestKeyUpdate(2)) {
     dot_send_full = false;
     GTEST_SKIP() << "no KeyUpdate for this crypto build";
   }

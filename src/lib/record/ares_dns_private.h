@@ -63,6 +63,66 @@ ares_bool_t ares_dns_class_isvalid(ares_dns_class_t    qclass,
                                    ares_dns_rec_type_t type,
                                    ares_bool_t         is_query);
 ares_bool_t ares_dns_section_isvalid(ares_dns_section_t sect);
+
+/*! Check the ALPN list of an SVCB or HTTPS record.
+ *  \param[in] rr Record to inspect
+ *  \param[in] protocol Protocol ID (case sensitive)
+ *  \param[out] found True for a match, false if absent
+ *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
+ *          data or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_svcb_alpn(const ares_dns_rr_t *rr, const char *protocol,
+                                 ares_bool_t *found);
+
+/*! Read the port of an SVCB or HTTPS record.
+ *  \param[in] rr Record to inspect
+ *  \param[out] port Port in host byte order, unchanged if absent
+ *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
+ *          data or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_svcb_port(const ares_dns_rr_t *rr, unsigned short *port);
+
+/*! Validate and search the address hint of an SVCB or HTTPS record for the
+ *  family of an address.
+ *  \param[in] rr Record to inspect
+ *  \param[in] addr IPv4 or IPv6 address to match
+ *  \param[out] found True for a match, false if absent
+ *  \return ARES_SUCCESS, ARES_ENODATA if the family's hint is absent,
+ *          ARES_EBADRESP for malformed data, ARES_EFORMERR for an invalid
+ *          address or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t ares_dns_svcb_hint(const ares_dns_rr_t    *rr,
+                                 const struct ares_addr *addr,
+                                 ares_bool_t            *found);
+
+/*! Check the mandatory keys of an SVCB or HTTPS record.
+ *  \param[in] rr Record to inspect
+ *  \param[in] is_supported Whether the caller supports a key
+ *  \param[out] supported False if any mandatory key is unsupported
+ *  \return ARES_SUCCESS, ARES_ENODATA if absent, ARES_EBADRESP for malformed
+ *          data or ARES_ENOMEM on allocation failure.
+ */
+ares_status_t
+  ares_dns_svcb_mandatory(const ares_dns_rr_t *rr,
+                          ares_bool_t (*is_supported)(unsigned short key),
+                          ares_bool_t *supported);
+
+/*! Undo the case randomization of the query name (DNS 0x20) in an answer, see
+ *  ares_dns_name_restore_case().  This changes the question, the owner names,
+ *  and the names in the record data that a server may compress.  Nothing is
+ *  changed if one of the two query names is NULL or not valid, or if they
+ *  differ in more than their case.
+ *
+ *  \param[in,out] dnsrec    DNS record object to modify
+ *  \param[in]     sent_name Query name as it was sent
+ *  \param[in]     orig_name Query name as it was requested
+ *  \return ARES_SUCCESS, or ARES_ENOMEM on allocation failure, which can leave
+ *          the case of some names restored.
+ */
+ares_status_t ares_dns_record_restore_case(ares_dns_record_t *dnsrec,
+                                           const char        *sent_name,
+                                           const char        *orig_name);
+
 ares_status_t ares_dns_rr_set_str_own(ares_dns_rr_t    *dns_rr,
                                       ares_dns_rr_key_t key, char *val);
 ares_status_t ares_dns_rr_set_bin_own(ares_dns_rr_t    *dns_rr,
@@ -88,6 +148,13 @@ ares_status_t ares_dns_record_rr_prealloc(ares_dns_record_t *dnsrec,
                                           ares_dns_section_t sect, size_t cnt);
 ares_dns_rr_t *ares_dns_get_opt_rr(ares_dns_record_t *rec);
 const ares_dns_rr_t *ares_dns_get_opt_rr_const(const ares_dns_record_t *rec);
+
+/*! Replace the flags in the header of a DNS message.
+ *
+ *  \param[in,out] dnsrec DNS record object to modify
+ *  \param[in]     flags  One or more ares_dns_flags_t
+ */
+void ares_dns_record_set_flags(ares_dns_record_t *dnsrec, unsigned short flags);
 
 /*! Age a message: reduce the TTL of every resource record, stopping at zero.
  *  OPT records are left alone, as their TTL field does not hold a TTL.

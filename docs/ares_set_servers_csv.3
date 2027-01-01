@@ -105,16 +105,28 @@ must present that certificate without one. Fail the connection otherwise),
 \fIdefault\fP (strict when a hostname is configured, opportunistic otherwise).
 Defaults to \fIdefault\fP.
 
-\fIdomain\fP - Not yet implemented; currently parsed but ignored. When
-implemented, this will mark the server as a domain-specific server so that
-queries for the given domain are routed to it.
+\fItrust-ad\fP - The only value is \fI1\fP. Trust the AD (Authentic Data) bit
+in responses of this server, with which it says that it has validated the data
+with DNSSEC. The path to the server must be trusted, too. Without
+\fIARES_FLAG_CLEAR_UNTRUSTED_AD\fP (see \fIares_init_options(3)\fP) this has no
+effect, with it the bit is cleared for all servers without this parameter,
+unless the \fItrust-ad\fP option of the system configuration marks them. Any
+other value, or none, is rejected with \fIARES_EBADSTR\fP. This parameter was
+added in c-ares 1.35.0.
+
+\fIdomain\fP - Domain-specific routing is not yet implemented.  For
+\fIdns://\fP, this parameter is rejected with \fIARES_EBADSTR\fP, with or
+without a value.  For \fIdns+tls://\fP, a nonempty value is accepted but ignored.
 .RE
 
 .PP
 For \fIdns+tls://\fP, any query parameter other than \fIhostname\fP,
-\fIverify\fP and \fIdomain\fP, or one of those given without a value, is
-rejected with \fIARES_EBADSTR\fP rather than ignored, so a misspelled
+\fIverify\fP, \fItrust-ad\fP and \fIdomain\fP, or one of those given without a
+value, is rejected with \fIARES_EBADSTR\fP rather than ignored, so a misspelled
 parameter cannot silently weaken certificate verification.
+For \fIdns://\fP, \fIhostname\fP and \fIverify\fP are rejected with
+\fIARES_EBADSTR\fP, with or without a value, so a missing \fI+tls\fP cannot
+silently turn a verified server into a plaintext one.
 
 \fIURI\fP format Examples:
 .nf
@@ -124,17 +136,17 @@ dns://[2001:4860:4860::8888]
 dns://[fe80::b542:84df:1719:65e3%en0]
 dns://192.168.1.1:55
 dns://192.168.1.1?tcpport=1153
+dns://192.168.1.1?trust-ad=1
 dns+tls://8.8.8.8?hostname=dns.google
 dns+tls://1.1.1.1?hostname=one.one.one.one&verify=strict
+dns+tls://192.168.1.1?hostname=dns.example&trust-ad=1
 
 .fi
 
 \fBNOTE\fP: DNS over TLS (\fIdns+tls://\fP) is implemented when c-ares is built
 with crypto support; without it a \fIdns+tls://\fP server is rejected with
 \fIARES_ENOTIMP\fP.  DNS over HTTPS (\fIdns+https://\fP) is not yet
-implemented and will result in an error if used.  The \fIdomain\fP parameter
-for domain-specific servers is likewise not yet implemented; it is currently
-parsed but silently ignored rather than erroring.
+implemented and will result in an error if used.
 
 Queries are only sent to the servers with the best protection in the list,
 whatever their order is: \fIdns+tls://\fP servers with verification
@@ -210,7 +222,8 @@ returns a string representing the servers configured which must be freed with
 .IR channel
 is NULL or on an out of memory condition.
 .SH SEE ALSO
-.BR ares_set_servers (3)
+.BR ares_set_servers (3),
+.BR ares_set_tls_cadata (3)
 .SH AVAILABILITY
 \fBares_set_servers_csv\fP was added in c-ares 1.7.2
 \fBares_set_servers_ports_csv\fP was added in c-ares 1.11.0.

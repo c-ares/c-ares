@@ -26,6 +26,11 @@
 #include "ares_private.h"
 #include "ares_array.h"
 
+/* ares_array is the bounds-checked dynamic array that the rest of the library
+ * uses instead of raw arrays, so its implementation does the raw element
+ * access, checked against the element counts it keeps. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 #define ARES__ARRAY_MIN 4
 
 struct ares_array {
@@ -94,6 +99,37 @@ ares_status_t ares_array_sort(ares_array_t *arr, ares_array_cmp_t cmp)
   qsort((unsigned char *)arr->arr + (arr->offset * arr->member_size), arr->cnt,
         arr->member_size, cmp);
   return ARES_SUCCESS;
+}
+
+const void *ares_bsearch(const void *key, const void *base, size_t nmemb,
+                         size_t size, ares_bsearch_cmp_t cmp)
+{
+  const unsigned char *members = base;
+  size_t               lo      = 0;
+  size_t               hi      = nmemb;
+
+  if (key == NULL || base == NULL || size == 0 || cmp == NULL) {
+    return NULL;
+  }
+
+  /* Search [lo, hi).  mid < nmemb, so mid * size is within the array and
+   * can't overflow. */
+  while (lo < hi) {
+    size_t               mid    = lo + (hi - lo) / 2;
+    const unsigned char *member = members + (mid * size);
+    int                  rv     = cmp(key, member);
+
+    if (rv == 0) {
+      return member;
+    }
+    if (rv < 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  return NULL;
 }
 
 void ares_array_destroy(ares_array_t *arr)
@@ -488,3 +524,5 @@ ares_status_t ares_array_strsplit(const char *in, const char *delms,
 
   return ARES_SUCCESS;
 }
+
+ARES_UNSAFE_BUFFERS_END

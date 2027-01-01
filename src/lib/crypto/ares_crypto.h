@@ -165,21 +165,51 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
  */
 ares_tls_verify_t ares_tls_effective_verify(const struct ares_conn *conn);
 
-/*! Add trusted CA certificate(s) in PEM form.  They supplement the system
- *  roots on every backend -- a server certificate is accepted if it chains to
- *  either -- they never replace them.  May be called more than once; each call
- *  adds to the certificates already supplied.  Currently used only by the
- *  test suite.
+/*! Set the CA certificate(s) in PEM form that are trusted in addition to, or
+ *  instead of, the system roots.  They replace the certificates of an earlier
+ *  call.
+ *
+ *  Cached sessions are dropped, since their servers were verified with the
+ *  previous certificates.  The caller retires open connections, see
+ *  ares_set_tls_cadata().
  *
  *  \param[in] crypto_ctx Channel crypto context
- *  \param[in] pem        PEM data containing one or more certificates
+ *  \param[in] pem        PEM data containing one or more certificates, or NULL
+ *                        to trust the system roots only
  *  \param[in] len        Length of pem data in bytes
- *  \return ARES_SUCCESS if at least one certificate was added,
- *          ARES_EBADSTR if none could be parsed, otherwise an ares_status_t
- *          error
+ *  \param[in] flags      Bitmask of ares_tls_cadata_flags_t
+ *  \return ARES_SUCCESS if at least one certificate was found in pem or pem is
+ *          NULL, ARES_EBADSTR if none could be parsed, otherwise an
+ *          ares_status_t error
  */
 ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
-                                  const unsigned char *pem, size_t len);
+                                  const unsigned char *pem, size_t len,
+                                  unsigned int flags);
+
+/*! Find the next certificate in PEM data.  Text around the certificates and
+ * other kinds of PEM blocks are skipped.  Both backends use this and decode one
+ * block at a time, so a certificate that can't be decoded doesn't hide the ones
+ * after it.
+ *
+ *  \param[in]  buf      PEM data, consumed up to the end of the certificate
+ *  \param[out] cert     Start of the certificate, at its BEGIN marker.  Points
+ *                       into buf.
+ *  \param[out] cert_len Length of the certificate, up to and including its END
+ *                       marker
+ *  \return ARES_TRUE if there is another certificate, otherwise ARES_FALSE
+ */
+ares_bool_t ares_tls_pem_next_cert(ares_buf_t *buf, const unsigned char **cert,
+                                   size_t *cert_len);
+
+/*! Copy the certificates set with ares_tls_set_cadata() to another channel.
+ *
+ *  \param[in] dest Crypto context of the new channel
+ *  \param[in] src  Crypto context to copy from
+ *  \return ARES_SUCCESS, also if there is nothing to copy, otherwise an
+ *          ares_status_t error
+ */
+ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
+                                  const ares_crypto_ctx_t *src);
 
 /*! Cache a resumable TLS session for a connection, keyed by the connection's
  *  server identity (address/port + auth name + verify mode), replacing any
@@ -233,6 +263,23 @@ ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
                                      const char *files, const char *dirs);
 #endif
 
+#if defined(CARES_CRYPTO_OPENSSL) && defined(_WIN32)
+/*! Load trust anchors into the channel's certificate store from a Windows
+ *  certificate store, the way they are loaded from the system's.  Those that
+ *  Windows doesn't trust for TLS servers are skipped: roots limited to other
+ *  purposes, and roots that Microsoft disabled.  Exposed so the test suite can
+ *  use a store of its own.
+ *
+ *  \param[in] crypto_ctx Channel crypto context
+ *  \param[in] hstore     HCERTSTORE to read, which stays open.  Its type is
+ *                        spelled out as void * to not need wincrypt.h here.
+ *  \return ARES_SUCCESS if at least one certificate was loaded,
+ *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error
+ */
+ares_status_t ares_tls_load_ca_store(ares_crypto_ctx_t *crypto_ctx,
+                                     void              *hstore);
+#endif
+
 
 /*! \addtogroup ares_crypto_provider Cryptographic Provider Implementation
  *
@@ -275,21 +322,26 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx);
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
 
 #ifdef CARES_USE_CRYPTO
-/*! Add trusted CA certificate(s) in PEM form to the backend trust store, in
- *  addition to the system roots.  Not needed (and not provided) without
- *  crypto support.  ares_tls_set_cadata() validates the arguments and maps
- *  no certificate added to ARES_EBADSTR.
+/*! Set the CA certificate(s) in PEM form that the backend trusts, replacing
+ *  those of an earlier call.  Not needed (and not provided) without crypto
+ *  support.  ares_tls_set_cadata() validates the arguments and maps no
+ *  certificate added to ARES_EBADSTR.  The trusted certificates are unchanged
+ *  if no certificate could be parsed.
  *
- *  \param[in]  ctx   Backend crypto context
- *  \param[in]  pem   PEM data containing one or more certificates, non-NULL
- *  \param[in]  len   Length of pem data in bytes, non-zero
- *  \param[out] count Number of certificates added
+ *  \param[in]  ctx       Backend crypto context
+ *  \param[in]  pem       PEM data containing one or more certificates, or NULL
+ *                        for the system roots only
+ *  \param[in]  len       Length of pem data in bytes, non-zero unless pem is
+ *                        NULL
+ *  \param[in]  exclusive Don't trust the system roots; ARES_FALSE if pem is
+ *                        NULL
+ *  \param[out] count     Number of certificates added
  *  \return ARES_SUCCESS (even if none could be parsed), otherwise an
  *          ares_status_t error
  */
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len,
-                                     size_t *count);
+                                     ares_bool_t exclusive, size_t *count);
 #endif
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 /*! OpenSSL backend implementation of ares_tls_load_ca_paths().
@@ -302,6 +354,17 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
  */
 ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
                                         const char *files, const char *dirs);
+#endif
+#if defined(CARES_CRYPTO_OPENSSL) && defined(_WIN32)
+/*! OpenSSL backend implementation of ares_tls_load_ca_store().
+ *
+ *  \param[in] ctx    Backend crypto context
+ *  \param[in] hstore HCERTSTORE to read
+ *  \return ARES_SUCCESS if at least one certificate was loaded,
+ *          ARES_ENOTFOUND if none was, otherwise an ares_status_t error
+ */
+ares_status_t ares_tlsimp_load_ca_store(ares_cryptoimp_ctx_t *ctx,
+                                        void                 *hstore);
 #endif
 
 /*! Create a backend TLS session object for a connection, configured for the
@@ -377,6 +440,14 @@ void ares_tlsimp_destroy(ares_tls_t *tls);
 ares_conn_err_t ares_tlsimp_earlydata_write(ares_tls_t          *tls,
                                             const unsigned char *buf,
                                             size_t              *buf_len);
+
+/*! Most bytes accepted from the server before the handshake completes.  Until
+ *  then it is not authenticated, and TLS 1.2 lets it send HelloRequest messages
+ *  at any time, which are ignored during a handshake (RFC 5246 section 7.4.1.1)
+ *  and not limited in number.  OpenSSL skips them this way, as of 4.1 only once
+ *  the ServerHello has selected TLS 1.2.  Certificate chains are a few KiB, and
+ *  OpenSSL accepts at most 100 KiB. */
+#define ARES_TLS_MAX_HANDSHAKE_BYTES (256 * 1024)
 
 /*! Most records in a row accepted on a connection without any application data
  *  in them, however many ares_tlsimp_read() calls they arrive in.  TLS 1.3

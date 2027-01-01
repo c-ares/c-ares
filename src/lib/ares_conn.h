@@ -60,7 +60,10 @@ typedef enum {
    *  ares_close_connection() on a dead connection does nothing. */
   ARES_CONN_FLAG_DEAD = 1 << 4,
   /*! Connection uses TLS */
-  ARES_CONN_FLAG_TLS = 1 << 5
+  ARES_CONN_FLAG_TLS = 1 << 5,
+  /*! The TLS sessions of the connection are not cached for resumption: the
+   *  trusted CA certificates have been changed since it was opened */
+  ARES_CONN_FLAG_NOSESSION = 1 << 6
 } ares_conn_flags_t;
 
 typedef enum {
@@ -183,6 +186,9 @@ struct ares_server {
   unsigned int          ll_scope;        /* IPv6 Link Local Scope */
 
   ares_tls_config_t     tls; /* DNS-over-TLS (RFC 7858) configuration */
+
+  ares_bool_t           trust_ad; /* The AD bit in responses can be relied on,
+                                   * see ARES_FLAG_CLEAR_UNTRUSTED_AD */
 
   size_t                consec_failures; /* Consecutive query failure count
                                           * can be hard errors or timeouts
