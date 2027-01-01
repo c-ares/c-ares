@@ -28,6 +28,7 @@
 
 #ifdef CARES_USE_CRYPTO
 
+#  include <cstddef>
 #  include <cstring>
 
 namespace ares {
@@ -408,6 +409,7 @@ public:
     if (ctx_ == nullptr) {
       return false;
     }
+    SSL_CTX_set_alpn_select_cb(ctx_, Select, this);
     ca_pem_ = pki_.CaPEM();
     return !ca_pem_.empty();
   }
@@ -429,6 +431,23 @@ public:
   }
 
 private:
+  static int Select(SSL *, const unsigned char **out, unsigned char *len,
+                    const unsigned char *in, unsigned int size, void *arg)
+  {
+    auto ctx = static_cast<OpenSSLServerCtx *>(arg);
+    if (ctx->alpn == None) {
+      return SSL_TLSEXT_ERR_NOACK;
+    }
+    if (size != 4 || memcmp(in, "\003dot", 4) != 0) {
+      return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    ctx->negotiated_dot = ctx->alpn == Dot;
+    *out = reinterpret_cast<const unsigned char *>(ctx->negotiated_dot ? "dot"
+                                                                       : "doq");
+    *len = 3;
+    return SSL_TLSEXT_ERR_OK;
+  }
+
   TlsTestPki  pki_;
   SSL_CTX    *ctx_ = nullptr;
   std::string ca_pem_;
@@ -520,6 +539,11 @@ std::unique_ptr<TlsServerCtx> TlsServerCtx::Create(TlsCertKind kind)
 #    include <security.h>
 #    include <sspi.h>
 #    include <schannel.h>
+
+#    if defined(SECBUFFER_APPLICATION_PROTOCOLS) && \
+      defined(SECPKG_ATTR_APPLICATION_PROTOCOL)
+#      define CARES_TEST_SCHANNEL_ALPN
+#    endif
 
 #    define ARES_SCHAN_ASC_FLAGS                          \
       (ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |  \
@@ -647,7 +671,8 @@ PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
 
 class SchannelServerConn : public TlsServerConn {
 public:
-  explicit SchannelServerConn(CredHandle *cred) : cred_(cred)
+  SchannelServerConn(CredHandle *cred, TlsServerCtx *ctx)
+    : cred_(cred), ctx_(ctx)
   {
   }
 
@@ -749,7 +774,7 @@ public:
     if (!have_sizes_) {
       return false;
     }
-    while (off < len) {
+    do {
       size_t                     chunk = len - off;
       std::vector<unsigned char> buf;
       SecBuffer                  bufs[4];
@@ -787,8 +812,14 @@ public:
               (size_t)bufs[2].cbBuffer;
       enc_out_.insert(enc_out_.end(), buf.data(), buf.data() + total);
       off += chunk;
-    }
+    } while (off < len);
     return true;
+  }
+
+  bool WriteEmptyRecord() override
+  {
+    const unsigned char none = 0;
+    return WritePlain(&none, 0);
   }
 
   bool WasResumed() override
@@ -842,7 +873,7 @@ private:
   {
     *fatal = false;
     for (;;) {
-      SecBuffer       inbuf[2];
+      SecBuffer       inbuf[3];
       SecBuffer       outbuf[1];
       SecBufferDesc   indesc;
       SecBufferDesc   outdesc;
@@ -860,6 +891,35 @@ private:
       indesc.cBuffers     = 2;
       indesc.pBuffers     = inbuf;
 
+#    ifdef CARES_TEST_SCHANNEL_ALPN
+      /* SEC_APPLICATION_PROTOCOLS with one length-prefixed protocol. */
+      struct {
+        /*! List header and protocol bytes, excluding padding. */
+        ULONG                                    size;
+        /*! Negotiation mechanism. */
+        SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT extension;
+        /*! Protocol list length. */
+        USHORT                                   len;
+        /*! Length-prefixed protocol selected by the mock. */
+        unsigned char                            protocol[4];
+      } protocols = {
+        offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList) + 4,
+        SecApplicationProtocolNegotiationExt_ALPN,
+        4,
+        { 3, 'd', 'o', 't' }
+      };
+
+      if (!have_ctxt_ && ctx_->alpn != TlsServerCtx::None) {
+        if (ctx_->alpn == TlsServerCtx::Other) {
+          protocols.protocol[3] = 'q';
+        }
+        inbuf[2].cbBuffer   = (ULONG)sizeof(protocols.size) + protocols.size;
+        inbuf[2].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+        inbuf[2].pvBuffer   = &protocols;
+        indesc.cBuffers     = 3;
+      }
+#    endif
+
       outbuf[0].BufferType = SECBUFFER_TOKEN;
       outbuf[0].pvBuffer   = NULL;
       outbuf[0].cbBuffer   = 0;
@@ -870,7 +930,10 @@ private:
       ss = AcceptSecurityContext(cred_, have_ctxt_ ? &ctxt_ : NULL, &indesc,
                                  ARES_SCHAN_ASC_FLAGS, 0, &ctxt_, &outdesc,
                                  &ret_flags, &ts);
-      have_ctxt_ = true;
+      /* A failed initial handshake can leave the context handle invalid. */
+      if (ss == SEC_E_OK || ss == SEC_I_CONTINUE_NEEDED) {
+        have_ctxt_ = true;
+      }
 
       if (outbuf[0].cbBuffer != 0 && outbuf[0].pvBuffer != NULL) {
         const unsigned char *p = (const unsigned char *)outbuf[0].pvBuffer;
@@ -893,6 +956,15 @@ private:
 
         if (ss == SEC_E_OK) {
           if (!reneg) {
+#    ifdef CARES_TEST_SCHANNEL_ALPN
+            SecPkgContext_ApplicationProtocol proto = {};
+            if (ctx_->alpn != TlsServerCtx::None &&
+                QueryContextAttributes(&ctxt_, SECPKG_ATTR_APPLICATION_PROTOCOL,
+                                       &proto) == SEC_E_OK) {
+              ctx_->negotiated_dot = proto.ProtocolIdSize == 3 &&
+                                     memcmp(proto.ProtocolId, "dot", 3) == 0;
+            }
+#    endif
             QueryContextAttributes(&ctxt_, SECPKG_ATTR_STREAM_SIZES, &sizes_);
             have_sizes_  = true;
             established_ = true;
@@ -912,6 +984,8 @@ private:
   }
 
   CredHandle                *cred_;
+  /*! ALPN selection and observation for this server. */
+  TlsServerCtx              *ctx_;
   CtxtHandle                 ctxt_;
   bool                       have_ctxt_   = false;
   bool                       established_ = false;
@@ -939,6 +1013,9 @@ public:
     SECURITY_STATUS ss;
     TimeStamp       ts;
 
+#    ifndef CARES_TEST_SCHANNEL_ALPN
+    alpn = Unavailable;
+#    endif
     cert_ = MakeSelfSignedCert(kind);
     if (cert_ == NULL) {
       return false;
@@ -964,7 +1041,7 @@ public:
 
   std::unique_ptr<TlsServerConn> NewConn() override
   {
-    return std::unique_ptr<TlsServerConn>(new SchannelServerConn(&cred_));
+    return std::unique_ptr<TlsServerConn>(new SchannelServerConn(&cred_, this));
   }
 
   std::string CaPEM() const override

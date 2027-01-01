@@ -117,11 +117,11 @@ AC_ARG_ENABLE(relro,
   [], [enable_relro=yes])
 
 AC_ARG_ENABLE(stack-protector,
-  AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
+  AS_HELP_STRING([--disable-stack-protector], [Disable strong stack protection for the library on Linux and Apple platforms]),
   [], [enable_stack_protector=yes])
 
 AC_ARG_ENABLE(auto-var-init,
-  AS_HELP_STRING([--disable-auto-var-init], [Disable zeroing of uninitialized local variables in the library on Linux]),
+  AS_HELP_STRING([--disable-auto-var-init], [Disable zeroing of uninitialized local variables in the library on Linux and Apple platforms]),
   [], [enable_auto_var_init=yes])
 
 AC_ARG_ENABLE(tests,
@@ -334,8 +334,8 @@ esac
 AC_SUBST(CARES_RELRO_LDFLAG)
 
 CARES_STACK_PROTECTOR_CFLAG=""
-case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in
-  yes:linux*:clang|yes:linux*:gnu)
+case "$enable_stack_protector:$host_vendor:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:*:linux*:clang|yes:*:linux*:gnu|yes:apple:*:clang|yes:apple:*:gnu)
     dnl Keep the buffer's address visible even when the compiler optimizes the test.
     AX_CHECK_LINK_FLAG([-fstack-protector-strong],
       [CARES_STACK_PROTECTOR_CFLAG="-fstack-protector-strong"], [], [],
@@ -345,8 +345,8 @@ esac
 AC_SUBST(CARES_STACK_PROTECTOR_CFLAG)
 
 CARES_AUTO_VAR_INIT_CFLAG=""
-case "$enable_auto_var_init:$host_os:$ax_cv_c_compiler_vendor" in
-  yes:linux*:clang|yes:linux*:gnu)
+case "$enable_auto_var_init:$host_vendor:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:*:linux*:clang|yes:*:linux*:gnu|yes:apple:*:clang|yes:apple:*:gnu)
     dnl MemorySanitizer can't report variables which the compiler has initialized.
     AX_CHECK_COMPILE_FLAG([-ftrivial-auto-var-init=zero],
       [CARES_AUTO_VAR_INIT_CFLAG="-ftrivial-auto-var-init=zero"], [], [],

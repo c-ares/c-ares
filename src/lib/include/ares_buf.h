@@ -778,6 +778,17 @@ CARES_EXTERN ares_bool_t ares_buf_begins_with_ci(const ares_buf_t    *buf,
 CARES_EXTERN ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf,
                                              const ares_buf_t *other);
 
+/*! Like ares_buf_peek_equal(), but the case of ASCII letters is ignored.
+ *
+ *  \param[in] buf    Initialized buffer object
+ *  \param[in] other  Initialized buffer object to compare against
+ *  \return ARES_TRUE if both buffers have the same length of unprocessed data
+ *          (including both having none) and the same bytes apart from the case,
+ *          ARES_FALSE otherwise or if either buffer is NULL.
+ */
+CARES_EXTERN ares_bool_t ares_buf_peek_equal_ci(const ares_buf_t *buf,
+                                                const ares_buf_t *other);
+
 
 /*! Size of unprocessed remaining data length
  *

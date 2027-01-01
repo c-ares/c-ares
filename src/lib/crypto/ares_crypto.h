@@ -156,30 +156,92 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 
 #ifdef CARES_USE_CRYPTO
 
-/*! Return a connection's effective verification mode: its server's
- *  configured mode passed through ares_tls_verify_resolve_default().  Only
- *  built with crypto support.
+/* RFC 9460 section 7.1.2: offer the supported protocol for this transport. */
+#  define ARES_TLS_ALPN_DOT "dot"
+
+/*! Append one ALPN (Application-Layer Protocol Negotiation) protocol name to
+ *  a protocol name list (RFC 7301 section 3.1): a one-byte length followed by
+ *  the name.
  *
- *  \param[in] conn  Connection to a dns+tls:// server
+ *  \param[in,out] out    Buffer holding the list being built
+ *  \param[in]     proto  Protocol name, 1 to 255 bytes
+ *  \return ARES_SUCCESS, ARES_EBADSTR for an empty name or one over 255 bytes,
+ *          or ARES_ENOMEM
+ */
+ares_status_t ares_tls_alpn_append(ares_buf_t *out, const char *proto);
+
+/*! Check the negotiated protocol for a designated DoT connection.
+ *  \param[in] protocol  Selected protocol, or NULL if none
+ *  \param[in] len  Protocol length, zero if none
+ *  \return ARES_TRUE if the server selected dot or did not negotiate ALPN
+ */
+ares_bool_t ares_tls_alpn_valid(const unsigned char *protocol, size_t len);
+
+/*! Return the name to use for SNI and certificate verification.
+ *  \param[in] conn  TLS connection
+ *  \return Authentication name or NULL for an unnamed or designated server
+ */
+const char *ares_tls_conn_auth_name(const struct ares_conn *conn);
+
+/*! Return a connection's effective verification mode. Designated resolvers
+ *  always use strict verification.
+ *
+ *  \param[in] conn  TLS connection
  *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
  */
 ares_tls_verify_t ares_tls_effective_verify(const struct ares_conn *conn);
 
-/*! Add trusted CA certificate(s) in PEM form.  They supplement the system
- *  roots on every backend -- a server certificate is accepted if it chains to
- *  either -- they never replace them.  May be called more than once; each call
- *  adds to the certificates already supplied.  Currently used only by the
- *  test suite.
+/*! Build the TLS session cache key for a connection.
+ *  \param[in] conn  TLS connection
+ *  \return Key to release with ares_free(), or NULL on allocation failure.
+ */
+char *ares_tls_session_key(const struct ares_conn *conn);
+
+/*! Set the CA certificate(s) in PEM form that are trusted in addition to, or
+ *  instead of, the system roots.  They replace the certificates of an earlier
+ *  call.
+ *
+ *  Cached sessions are dropped, since their servers were verified with the
+ *  previous certificates.  The caller retires open connections, see
+ *  ares_set_tls_cadata().
  *
  *  \param[in] crypto_ctx Channel crypto context
- *  \param[in] pem        PEM data containing one or more certificates
+ *  \param[in] pem        PEM data containing one or more certificates, or NULL
+ *                        to trust the system roots only
  *  \param[in] len        Length of pem data in bytes
- *  \return ARES_SUCCESS if at least one certificate was added,
- *          ARES_EBADSTR if none could be parsed, otherwise an ares_status_t
- *          error
+ *  \param[in] flags      Bitmask of ares_tls_cadata_flags_t
+ *  \return ARES_SUCCESS if at least one certificate was found in pem or pem is
+ *          NULL, ARES_EBADSTR if none could be parsed, otherwise an
+ *          ares_status_t error
  */
 ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
-                                  const unsigned char *pem, size_t len);
+                                  const unsigned char *pem, size_t len,
+                                  unsigned int flags);
+
+/*! Find the next certificate in PEM data.  Text around the certificates and
+ * other kinds of PEM blocks are skipped.  Both backends use this and decode one
+ * block at a time, so a certificate that can't be decoded doesn't hide the ones
+ * after it.
+ *
+ *  \param[in]  buf      PEM data, consumed up to the end of the certificate
+ *  \param[out] cert     Start of the certificate, at its BEGIN marker.  Points
+ *                       into buf.
+ *  \param[out] cert_len Length of the certificate, up to and including its END
+ *                       marker
+ *  \return ARES_TRUE if there is another certificate, otherwise ARES_FALSE
+ */
+ares_bool_t ares_tls_pem_next_cert(ares_buf_t *buf, const unsigned char **cert,
+                                   size_t *cert_len);
+
+/*! Copy the certificates set with ares_tls_set_cadata() to another channel.
+ *
+ *  \param[in] dest Crypto context of the new channel
+ *  \param[in] src  Crypto context to copy from
+ *  \return ARES_SUCCESS, also if there is nothing to copy, otherwise an
+ *          ares_status_t error
+ */
+ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
+                                  const ares_crypto_ctx_t *src);
 
 /*! Cache a resumable TLS session for a connection, keyed by the connection's
  *  server identity (address/port + auth name + verify mode), replacing any
@@ -292,21 +354,26 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx);
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
 
 #ifdef CARES_USE_CRYPTO
-/*! Add trusted CA certificate(s) in PEM form to the backend trust store, in
- *  addition to the system roots.  Not needed (and not provided) without
- *  crypto support.  ares_tls_set_cadata() validates the arguments and maps
- *  no certificate added to ARES_EBADSTR.
+/*! Set the CA certificate(s) in PEM form that the backend trusts, replacing
+ *  those of an earlier call.  Not needed (and not provided) without crypto
+ *  support.  ares_tls_set_cadata() validates the arguments and maps no
+ *  certificate added to ARES_EBADSTR.  The trusted certificates are unchanged
+ *  if no certificate could be parsed.
  *
- *  \param[in]  ctx   Backend crypto context
- *  \param[in]  pem   PEM data containing one or more certificates, non-NULL
- *  \param[in]  len   Length of pem data in bytes, non-zero
- *  \param[out] count Number of certificates added
+ *  \param[in]  ctx       Backend crypto context
+ *  \param[in]  pem       PEM data containing one or more certificates, or NULL
+ *                        for the system roots only
+ *  \param[in]  len       Length of pem data in bytes, non-zero unless pem is
+ *                        NULL
+ *  \param[in]  exclusive Don't trust the system roots; ARES_FALSE if pem is
+ *                        NULL
+ *  \param[out] count     Number of certificates added
  *  \return ARES_SUCCESS (even if none could be parsed), otherwise an
  *          ares_status_t error
  */
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len,
-                                     size_t *count);
+                                     ares_bool_t exclusive, size_t *count);
 #endif
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 /*! OpenSSL backend implementation of ares_tls_load_ca_paths().
@@ -378,9 +445,10 @@ size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls);
 ares_bool_t ares_tlsimp_earlydata_accepted(ares_tls_t *tls);
 
 /*! Whether decrypted data or complete TLS records are buffered inside the
- *  TLS backend, readable without the socket becoming readable again.  When
- *  ARES_TRUE the caller must keep reading instead of waiting on socket
- *  events.
+ *  TLS backend, readable without the socket becoming readable again, or the
+ *  backend found a close or an error behind the data it returned, which the
+ *  next read reports.  When ARES_TRUE the caller must keep reading instead of
+ *  waiting on socket events.
  *
  *  \param[in] tls TLS session object
  *  \return ARES_TRUE if data is pending, ARES_FALSE otherwise

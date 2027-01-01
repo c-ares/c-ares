@@ -284,6 +284,20 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   EXPECT_NE(nullptr, strstr(csv4, "hostname=one.example"));
   EXPECT_NE(nullptr, strstr(csv4, "verify=strict"));
   ares_free_string(csv4);
+
+  /* trust-ad=1 is also for dns+tls:// */
+  const std::string trusted =
+    "dns+tls://5.6.7.8:853?hostname=one.example&trust-ad=1";
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, trusted.c_str()));
+  char *csv5 = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv5);
+  EXPECT_EQ(trusted, ServersCsvSortQuery(csv5));
+  ares_free_string(csv5);
+  for (const char *param : { "trust-ad", "trust-ad=", "trust-ad=0" }) {
+    const std::string csv =
+      std::string("dns+tls://5.6.7.8?hostname=one.example&") + param;
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv.c_str())) << csv;
+  }
 #else
   /* Without crypto support, TLS server configuration is rejected up front */
   EXPECT_EQ(ARES_ENOTIMP, ares_set_servers_csv(channel, "dns+tls://1.2.3.4"));
@@ -292,10 +306,8 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   ares_destroy(channel);
 }
 
-/* A TLS parameter on a dns:// server asks for a protection that plaintext DNS
- * can't provide, so it is an error on every build, and the servers that were
- * set before are kept */
-TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
+/* Reject unsupported parameters without changing the configured servers. */
+TEST_F(LibraryTest, PlainDNSRejectsUnsupportedParameters)
 {
   ares_channel_t *channel = nullptr;
   ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
@@ -312,10 +324,18 @@ TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
     "dns://1.2.3.4?verify=strict&verify=",
     "dns://1.2.3.4?tcpport=5353&verify=strict",
     "dns://[2001:db8::1]:853?hostname=one.example",
-    "9.9.9.9,dns://1.2.3.4?verify=strict"
+    "9.9.9.9,dns://1.2.3.4?verify=strict",
+    "dns://1.2.3.4?domain=example",
+    "dns://1.2.3.4?domain",
+    "dns://1.2.3.4?domain=",
+    "dns://1.2.3.4?DOMAIN=example",
+    "dns://1.2.3.4?%64omain=example",
+    "dns://1.2.3.4?domain=example&domain",
+    "9.9.9.9,dns://[2001:db8::1]?tcpport=54&domain=example"
   };
   for (const char *csv : bad) {
     EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv)) << csv;
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_ports_csv(channel, csv)) << csv;
     char *out = ares_get_servers_csv(channel);
     ASSERT_NE(nullptr, out);
     EXPECT_STREQ("dns://5.6.7.8:53?tcpport=5353", out) << csv;
@@ -323,8 +343,6 @@ TEST_F(LibraryTest, TLSParametersNeedTLSScheme)
   }
 
   /* Other parameters of dns:// are not affected */
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_set_servers_csv(channel, "dns://1.2.3.4?domain=example"));
   EXPECT_EQ(ARES_SUCCESS,
             ares_set_servers_csv(channel, "dns://1.2.3.4?tcpport"));
 
@@ -555,7 +573,7 @@ TEST_F(LibraryTest, CryptoManyContexts)
        * connection takes).  The data holds no certificate, so success of the
        * backend init shows as ARES_EBADSTR rather than ARES_ENOMEM. */
       EXPECT_EQ(ARES_EBADSTR,
-                ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1))
+                ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 0))
         << "context " << j;
     }
 
@@ -588,11 +606,18 @@ TEST_F(LibraryTest, CryptoContextAPI)
   /* Backend creation fails cleanly when out of memory, and is retried by the
    * next caller */
   SetAllocFail(1);
-  EXPECT_EQ(ARES_ENOMEM, ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1));
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 0));
   ClearFails();
-  EXPECT_EQ(ARES_EBADSTR, ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, nullptr, 0));
-  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, notpem, 0));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_tls_set_cadata(ctx, nullptr, 0, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, nullptr, 1, 0));
+  EXPECT_EQ(ARES_EFORMERR, ares_tls_set_cadata(ctx, notpem, 0, 0));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_tls_set_cadata(ctx, nullptr, 0, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_tls_set_cadata(ctx, notpem, sizeof(notpem) - 1, 1u << 31));
   ares_crypto_thread_cleanup(ctx);
 
   ares_crypto_ctx_destroy(ctx);
@@ -668,8 +693,8 @@ public:
     if (trust_ca) {
       std::string pem = pki_.CaPEM();
       if (ares_tls_set_cadata(channel_->crypto_ctx,
-                              (const unsigned char *)pem.data(),
-                              pem.size()) != ARES_SUCCESS) {
+                              (const unsigned char *)pem.data(), pem.size(),
+                              0) != ARES_SUCCESS) {
         return false;
       }
     }
@@ -698,6 +723,7 @@ public:
 
     memset(&conn_, 0, sizeof(conn_));
     conn_.server = &server_;
+    conn_.port   = server_.tcp_port;
     conn_.fd     = sv_[0];
     conn_.flags  = (ares_conn_flags_t)(ARES_CONN_FLAG_TCP | ARES_CONN_FLAG_TLS);
     conn_.state_flags = ARES_CONN_STATE_CONNECTED;

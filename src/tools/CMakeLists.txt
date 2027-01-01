@@ -61,6 +61,14 @@ IF (CARES_BUILD_TOOLS)
 	TARGET_COMPILE_DEFINITIONS (adig PRIVATE HAVE_CONFIG_H=1 CARES_NO_DEPRECATED)
 	TARGET_LINK_LIBRARIES (adig PRIVATE ${PROJECT_NAME})
 
+	# Safe Buffers: adig decodes option values that the server sent, so hold it
+	# to the same check as the library sources (see src/lib/CMakeLists.txt).
+	IF (CARES_HAVE_UNSAFE_BUFFER_PRAGMA)
+		SET_SOURCE_FILES_PROPERTIES (adig.c PROPERTIES
+			COMPILE_FLAGS "-Wunsafe-buffer-usage -DCARES_HAVE_UNSAFE_BUFFER_PRAGMA")
+		cares_set_werror (adig)
+	ENDIF ()
+
 	# Avoid "fatal error C1041: cannot open program database" due to multiple
 	# targets trying to use the same PDB.  /FS does NOT resolve this issue.
 	SET_TARGET_PROPERTIES(adig PROPERTIES COMPILE_PDB_NAME adig.pdb)

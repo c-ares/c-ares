@@ -263,15 +263,15 @@ static ares_bool_t ares_ossl_store_add_der(X509_STORE          *store,
 #  endif
 
 #  if defined(ARES_OSSL_APPLE_ANCHORS)
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
-                                            ares_bool_t ignore_env)
+static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
+                                            OSSL_LIB_CTX *libctx,
+                                            ares_bool_t   ignore_env)
 {
   CFArrayRef  anchors;
   OSStatus    ret;
   CFIndex     i;
   CFIndex     num;
   size_t      count = 0;
-  X509_STORE *store;
 
   (void)ignore_env; /* The system store does not depend on it */
 
@@ -280,8 +280,7 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
     return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
-  store = SSL_CTX_get_cert_store(ctx);
-  num   = CFArrayGetCount(anchors);
+  num = CFArrayGetCount(anchors);
   for (i = 0; i < num; i++) {
     const void       *ptr = CFArrayGetValueAtIndex(anchors, i);
     /* CFArrayGetValueAtIndex() returns const void * because CoreFoundation
@@ -437,8 +436,9 @@ ares_status_t ares_tlsimp_load_ca_store(ares_cryptoimp_ctx_t *ctx, void *hstore)
                                  ctx->libctx, hstore);
 }
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
-                                            ares_bool_t ignore_env)
+static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
+                                            OSSL_LIB_CTX *libctx,
+                                            ares_bool_t   ignore_env)
 {
   HCERTSTORE    hStore;
   ares_status_t status;
@@ -450,7 +450,7 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
     return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
-  status = ares_ossl_load_ca_store(SSL_CTX_get_cert_store(ctx), libctx, hStore);
+  status = ares_ossl_load_ca_store(store, libctx, hStore);
   CertCloseStore(hStore, 0);
   return status;
 }
@@ -478,8 +478,9 @@ static size_t ares_ossl_store_count(X509_STORE *store)
   return cnt > 0 ? (size_t)cnt : 0;
 }
 
-static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
-                                            ares_bool_t ignore_env)
+static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
+                                            OSSL_LIB_CTX *libctx,
+                                            ares_bool_t   ignore_env)
 {
   /* CA bundles, tried in order; the first one that yields certificates
    * wins.  A bundle is a single file with the complete set, so it is far
@@ -502,8 +503,7 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
     "/etc/ssl/certs"
     ":/apex/com.android.conscrypt/cacerts" /* Android 14+ (updatable) */
     ":/system/etc/security/cacerts";       /* Android before 14 */
-  X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-  size_t      before;
+  size_t before;
 
   /* OpenSSL's own defaults first (SSL_CERT_FILE and SSL_CERT_DIR, which
    * ARES_FLAG_NOENV turns off, and OPENSSLDIR).
@@ -535,46 +535,87 @@ static ares_status_t ares_ossl_load_caroots(SSL_CTX *ctx, OSSL_LIB_CTX *libctx,
 }
 #  endif
 
-ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
-                                     const unsigned char *pem, size_t len,
-                                     size_t *count)
+/*! Add the PEM certificates to the store.  Sets count to the number added. */
+static ares_status_t ares_ossl_store_add_pem(X509_STORE          *store,
+                                             OSSL_LIB_CTX        *libctx,
+                                             const unsigned char *pem,
+                                             size_t len, size_t *count)
 {
-  BIO        *bio;
-  X509_STORE *store = SSL_CTX_get_cert_store(ctx->sslctx);
-
-  *count = 0;
+  ares_buf_t          *buf;
+  const unsigned char *block     = NULL;
+  size_t               block_len = 0;
+  ares_status_t        status    = ARES_SUCCESS;
 
   /* A memory BIO takes an int length */
   if (len > INT_MAX) {
     return ARES_EFORMERR;
   }
 
-  bio = BIO_new_mem_buf(pem, (int)len);
-  if (bio == NULL) {
+  buf = ares_buf_create_const(pem, len);
+  if (buf == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  while (1) {
+  while (ares_tls_pem_next_cert(buf, &block, &block_len)) {
     /* Allocated first so the certificate belongs to the private library
-     * context.  A failed decode frees it and clears the pointer; reaching the
-     * end of the data leaves it allocated. */
-    X509 *x509 = X509_new_ex(ctx->libctx, NULL);
-    if (x509 == NULL) {
-      BIO_free(bio);      /* LCOV_EXCL_LINE: OutOfMemory */
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+     * context.  A failed decode frees it and clears the pointer. */
+    X509 *x509 = X509_new_ex(libctx, NULL);
+    BIO  *bio  = BIO_new_mem_buf(block, (int)block_len);
+
+    if (x509 == NULL || bio == NULL) {
+      X509_free(x509);      /* LCOV_EXCL_LINE: OutOfMemory */
+      BIO_free(bio);        /* LCOV_EXCL_LINE: OutOfMemory */
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      break;                /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    if (PEM_read_bio_X509(bio, &x509, NULL, NULL) == NULL) {
-      /* End of data, or an undecodable remainder */
-      X509_free(x509);
-      ERR_clear_error();
-      break;
-    }
-    if (X509_STORE_add_cert(store, x509)) {
-      (*count)++;
+    if (PEM_read_bio_X509(bio, &x509, NULL, NULL) != NULL) {
+      if (X509_STORE_add_cert(store, x509)) {
+        (*count)++;
+      }
     }
     X509_free(x509);
+    BIO_free(bio);
   }
-  BIO_free(bio);
+  ERR_clear_error();
+  ares_buf_destroy(buf);
+
+  return status;
+}
+
+ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
+                                     const unsigned char *pem, size_t len,
+                                     ares_bool_t exclusive, size_t *count)
+{
+  ares_status_t status;
+  X509_STORE   *store;
+
+  *count = 0;
+
+  /* Certificates can't be taken out of a store.  Fill a new one and replace the
+   * current one when nothing can fail any more, so that a failed call doesn't
+   * change anything. */
+  store = X509_STORE_new();
+  if (store == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (pem != NULL) {
+    status = ares_ossl_store_add_pem(store, ctx->libctx, pem, len, count);
+    if (status != ARES_SUCCESS || *count == 0) {
+      /* Keep the current store */
+      X509_STORE_free(store);
+      return status;
+    }
+  }
+
+  if (!exclusive) {
+    /* Missing system roots are not fatal, see ares_cryptoimp_ctx_init() */
+    (void)ares_ossl_load_caroots(store, ctx->libctx,
+                                 ares_crypto_ctx_get_ignore_env(ctx->crypto));
+  }
+
+  /* Takes ownership of the new store and releases the previous one */
+  SSL_CTX_set_cert_store(ctx->sslctx, store);
 
   return ARES_SUCCESS;
 }
@@ -753,7 +794,8 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
 
   /* Missing trust anchors are not fatal (minimal containers often have none):
    * a connection that needs verification fails at connect time instead */
-  (void)ares_ossl_load_caroots((*ctx)->sslctx, (*ctx)->libctx,
+  (void)ares_ossl_load_caroots(SSL_CTX_get_cert_store((*ctx)->sslctx),
+                               (*ctx)->libctx,
                                ares_crypto_ctx_get_ignore_env(crypto));
 
   SSL_CTX_set_app_data((*ctx)->sslctx, *ctx);
@@ -826,6 +868,34 @@ static int ares_ossl_set_peer_dnsname(SSL *ssl, const char *name)
 #  endif
 }
 
+/*! Offer DNS over TLS as the only ALPN protocol. */
+static ares_status_t ares_ossl_offer_alpn(SSL *ssl)
+{
+  ares_buf_t          *buf = ares_buf_create();
+  const unsigned char *list;
+  size_t               len = 0;
+  ares_status_t        status;
+
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_tls_alpn_append(buf, ARES_TLS_ALPN_DOT);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Copies the list.  Unlike most of the API it returns 0 on success. */
+  list = ares_buf_peek(buf, &len);
+  if (SSL_set_alpn_protos(ssl, list, (unsigned int)len) != 0) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+done:
+  ares_buf_destroy(buf);
+  return status;
+}
+
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
                                  ares_conn_t          *conn)
@@ -861,12 +931,19 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* SSL object owns the bio (both directions) from here on */
   SSL_set_bio(state->ssl, bio, bio);
 
+  if (conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+    status = ares_ossl_offer_alpn(state->ssl);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
   /* SNI and peer identity verification.  When an authentication name is
    * configured it is sent as SNI and matched against SAN dNSName entries;
    * otherwise strict mode matches the server's IP against SAN iPAddress
    * entries (RFC 9525 section 6.4) without sending SNI, which can only carry
    * names (RFC 9525 section 7.4, RFC 6066 section 3). */
-  auth_name = ares_tls_auth_name(&conn->server->tls);
+  auth_name = ares_tls_conn_auth_name(conn);
   if (auth_name != NULL) {
     /* Match SAN dNSName entries only, never the CN (RFC 6125, RFC 8310), and
      * no partial wildcards such as "d*.example.com" (RFC 9525 section 6.3) */
@@ -975,6 +1052,15 @@ ares_conn_err_t ares_tlsimp_connect(ares_tls_t *tls)
   ERR_clear_error();
   rv = SSL_connect(tls->ssl);
   if (rv == 1) {
+    if (tls->conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+      const unsigned char *protocol;
+      unsigned int         len;
+      SSL_get0_alpn_selected(tls->ssl, &protocol, &len);
+      if (!ares_tls_alpn_valid(protocol, len)) {
+        tls->state = ARES_TLS_STATE_ERROR;
+        return ARES_CONN_ERR_SECURITY;
+      }
+    }
     tls->state = ARES_TLS_STATE_ESTABLISHED;
     return ARES_CONN_ERR_SUCCESS;
   }

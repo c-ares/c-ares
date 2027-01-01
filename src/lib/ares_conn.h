@@ -60,7 +60,12 @@ typedef enum {
    *  ares_close_connection() on a dead connection does nothing. */
   ARES_CONN_FLAG_DEAD = 1 << 4,
   /*! Connection uses TLS */
-  ARES_CONN_FLAG_TLS = 1 << 5
+  ARES_CONN_FLAG_TLS = 1 << 5,
+  /*! The TLS sessions of the connection are not cached for resumption: the
+   *  trusted CA certificates have been changed since it was opened */
+  ARES_CONN_FLAG_NOSESSION = 1 << 6,
+  /*! Verified discovery (RFC 9462 section 4.2), using the resolver's IP. */
+  ARES_CONN_FLAG_DESIGNATED = 1 << 7
 } ares_conn_flags_t;
 
 typedef enum {
@@ -80,6 +85,8 @@ typedef enum {
 struct ares_conn {
   ares_server_t          *server;
   ares_socket_t           fd;
+  /*! Destination port in host byte order, fixed when the connection opens. */
+  unsigned short          port;
   struct ares_addr        self_ip;
   ares_conn_flags_t       flags;
   ares_conn_state_flags_t state_flags;
@@ -184,6 +191,9 @@ struct ares_server {
 
   ares_tls_config_t     tls; /* DNS-over-TLS (RFC 7858) configuration */
 
+  ares_bool_t           trust_ad; /* The AD bit in responses can be relied on,
+                                   * see ARES_FLAG_CLEAR_UNTRUSTED_AD */
+
   size_t                consec_failures; /* Consecutive query failure count
                                           * can be hard errors or timeouts
                                           */
@@ -214,9 +224,20 @@ void ares_close_sockets(ares_server_t *server);
 void ares_check_cleanup_conns(const ares_channel_t *channel);
 
 void ares_destroy_servers_state(ares_channel_t *channel);
+
+/*! Open a connection to a server.
+ *  \param[out] conn_out  New connection, or NULL on failure
+ *  \param[in] channel  Owning channel
+ *  \param[in] server  Configured server
+ *  \param[in] is_tcp  Use TCP for a configured server
+ *  \param[in] designated_port  Designated DoT port in host byte order,
+ *                              or zero to use the configured transport
+ *  \return ARES_SUCCESS or an error opening the connection
+ */
 ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
-                                   ares_server_t *server, ares_bool_t is_tcp);
+                                   ares_server_t *server, ares_bool_t is_tcp,
+                                   unsigned short designated_port);
 
 /*! Write data to a connection, through the TLS layer when the connection
  *  uses TLS.

@@ -504,6 +504,8 @@ static ares_status_t process_option(ares_sysconfig_t *sysconfig,
     sysconfig->rotate = ARES_TRUE;
   } else if (ares_streq(key, "use-vc") || ares_streq(key, "usevc")) {
     sysconfig->usevc = ARES_TRUE;
+  } else if (ares_streq(key, "trust-ad")) {
+    sysconfig->trust_ad = ARES_TRUE;
   }
 
 done:
@@ -614,6 +616,8 @@ ares_status_t ares_init_by_environment(ares_sysconfig_t *sysconfig)
  *        - attempts:n (retry:n) - number of times resolver will send query
  *        - rotate - round-robin selection of name servers
  *        - use-vc / usevc - force tcp
+ *        - trust-ad - the name servers are trusted to validate with DNSSEC,
+ *          see ARES_FLAG_CLEAR_UNTRUSTED_AD
  *  /etc/nsswitch.conf
  *    - Modern Linux, FreeBSD, HP-UX, Solaris
  *    - Search order set via:

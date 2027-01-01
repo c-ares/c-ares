@@ -114,6 +114,14 @@ unsigned short ares_dns_record_get_flags(const ares_dns_record_t *dnsrec)
   return dnsrec->flags;
 }
 
+void ares_dns_record_set_flags(ares_dns_record_t *dnsrec, unsigned short flags)
+{
+  if (dnsrec == NULL) {
+    return;
+  }
+  dnsrec->flags = flags;
+}
+
 ares_dns_opcode_t ares_dns_record_get_opcode(const ares_dns_record_t *dnsrec)
 {
   if (dnsrec == NULL) {
@@ -1510,6 +1518,147 @@ ares_status_t ares_dns_rr_set_str(ares_dns_rr_t *dns_rr, ares_dns_rr_key_t key,
     ares_free(temp);
   }
 
+  return status;
+}
+
+static ares_status_t ares_dns_rr_key_restore_case(ares_dns_rr_t    *rr,
+                                                  ares_dns_rr_key_t key,
+                                                  ares_buf_t       *orig_wire)
+{
+  char         *name = NULL;
+  ares_status_t status;
+
+  status =
+    ares_dns_name_restore_case(ares_dns_rr_get_str(rr, key), orig_wire, &name);
+  if (status != ARES_SUCCESS || name == NULL) {
+    return status;
+  }
+
+  status = ares_dns_rr_set_str_own(rr, key, name);
+  if (status != ARES_SUCCESS) {
+    ares_free(name); /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  return status;
+}
+
+static ares_status_t ares_dns_rr_restore_case(ares_dns_rr_t *rr,
+                                              ares_buf_t    *orig_wire)
+{
+  char             *name = NULL;
+  ares_dns_rr_key_t key;
+  ares_status_t     status;
+
+  status = ares_dns_name_restore_case(rr->name, orig_wire, &name);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (name != NULL) {
+    ares_free(rr->name);
+    rr->name = name;
+  }
+
+  /* The names in the data can also have the case of this question, or of an
+   * earlier one from the cache of the server.  A new type with a name needs to
+   * be added here.  RRSIG and NSEC are left out on purpose: the case of their
+   * names can matter for DNSSEC. */
+  switch (rr->type) {
+    case ARES_REC_TYPE_NS:
+      key = ARES_RR_NS_NSDNAME;
+      break;
+    case ARES_REC_TYPE_CNAME:
+      key = ARES_RR_CNAME_CNAME;
+      break;
+    case ARES_REC_TYPE_SOA:
+      status = ares_dns_rr_key_restore_case(rr, ARES_RR_SOA_MNAME, orig_wire);
+      if (status != ARES_SUCCESS) {
+        return status; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      key = ARES_RR_SOA_RNAME;
+      break;
+    case ARES_REC_TYPE_PTR:
+      key = ARES_RR_PTR_DNAME;
+      break;
+    case ARES_REC_TYPE_MX:
+      key = ARES_RR_MX_EXCHANGE;
+      break;
+    case ARES_REC_TYPE_SIG:
+      key = ARES_RR_SIG_SIGNERS_NAME;
+      break;
+    case ARES_REC_TYPE_SRV:
+      key = ARES_RR_SRV_TARGET;
+      break;
+    case ARES_REC_TYPE_NAPTR:
+      key = ARES_RR_NAPTR_REPLACEMENT;
+      break;
+    case ARES_REC_TYPE_SVCB:
+      key = ARES_RR_SVCB_TARGET;
+      break;
+    case ARES_REC_TYPE_HTTPS:
+      key = ARES_RR_HTTPS_TARGET;
+      break;
+    default:
+      return ARES_SUCCESS;
+  }
+
+  return ares_dns_rr_key_restore_case(rr, key, orig_wire);
+}
+
+ares_status_t ares_dns_record_restore_case(ares_dns_record_t *dnsrec,
+                                           const char        *orig_name)
+{
+  ares_buf_t        *orig_wire = NULL;
+  ares_dns_section_t sect;
+  ares_status_t      status;
+  size_t             i;
+
+  if (orig_name == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  orig_wire = ares_buf_create();
+  if (orig_wire == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_name_to_wire(orig_wire, ARES_DNS_NAME_CHARS_ANY, orig_name);
+  if (status == ARES_EBADNAME) {
+    /* It can't have been sent */
+    status = ARES_SUCCESS;
+    goto done;
+  }
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (i = 0; i < ares_dns_record_query_cnt(dnsrec); i++) {
+    const char *qname = NULL;
+    char       *name  = NULL;
+
+    status = ares_dns_record_query_get(dnsrec, i, &qname, NULL, NULL);
+    if (status == ARES_SUCCESS) {
+      status = ares_dns_name_restore_case(qname, orig_wire, &name);
+    }
+    if (status == ARES_SUCCESS && name != NULL) {
+      status = ares_dns_record_query_set_name(dnsrec, i, name);
+    }
+    ares_free(name);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  for (sect = ARES_SECTION_ANSWER; sect <= ARES_SECTION_ADDITIONAL; sect++) {
+    for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, sect); i++) {
+      status = ares_dns_rr_restore_case(ares_dns_record_rr_get(dnsrec, sect, i),
+                                        orig_wire);
+      if (status != ARES_SUCCESS) {
+        goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+    }
+  }
+
+done:
+  ares_buf_destroy(orig_wire);
   return status;
 }
 

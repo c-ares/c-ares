@@ -722,6 +722,10 @@ void MockServer::ProcessFD(ares_socket_t fd) {
     auto tls_it = tls_conns_.find(fd);
     if (tls_it != tls_conns_.end()) {
       test::TlsServerConn *conn = tls_it->second.get();
+      if (tls_ctx_->capture_handshake && !conn->Established()) {
+        tls_ctx_->handshake.insert(tls_ctx_->handshake.end(), buffer,
+                                   buffer + len);
+      }
       conn->FeedCipher(buffer, (size_t)len);
 
       /* Test-injected server misbehavior during the handshake */
@@ -1143,9 +1147,9 @@ void MockChannelOptsTest::ConfigureDoTServers(int                  family,
 
   if (tls.trust) {
     std::string ca = tls_ctx_->CaPEM();
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel_->crypto_ctx,
-                                  (const unsigned char *)ca.data(), ca.size()));
+    EXPECT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
+                              channel_->crypto_ctx,
+                              (const unsigned char *)ca.data(), ca.size(), 0));
   }
   EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.str().c_str()));
 #else

@@ -30,6 +30,8 @@ jobs:
           TEST_DEBUGGER: lldb
         run: |
           ./ci/build.sh
+          grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
+          grep -qF -- '-ftrivial-auto-var-init=zero' cmakebld/build.ninja
           ./ci/test.sh
       # Reuses the build above (the next step replaces cmakebld) rather than
       # building the same configuration a second time.
@@ -78,6 +80,8 @@ jobs:
           TEST_DEBUGGER: lldb
         run: |
           ./ci/build.sh
+          grep -qF 'libcares_la_CFLAGS_EXTRA = -fstack-protector-strong' atoolsbld/src/lib/Makefile
+          grep -A1 '^libcares_la_CFLAGS_EXTRA = ' atoolsbld/src/lib/Makefile | grep -qF -- '-ftrivial-auto-var-init=zero'
           ./ci/test.sh
       - name: "CMake: UBSAN: build and test c-ares"
         env:
@@ -132,6 +136,8 @@ jobs:
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=OFF"
         run: |
           ./ci/build.sh
+          grep -qF -- '-fstack-protector-strong' cmakebld/build.ninja
+          grep -qF -- '-ftrivial-auto-var-init=zero' cmakebld/build.ninja
       - name: "iOS Autotools: build c-ares"
         env:
           DIST: "iOS"
@@ -140,6 +146,8 @@ jobs:
           CONFIG_OPTS: "--host=arm-apple-darwin10 --disable-tests"
         run: |
           ./ci/build.sh
+          grep -qF 'libcares_la_CFLAGS_EXTRA = -fstack-protector-strong' atoolsbld/src/lib/Makefile
+          grep -A1 '^libcares_la_CFLAGS_EXTRA = ' atoolsbld/src/lib/Makefile | grep -qF -- '-ftrivial-auto-var-init=zero'
       - name: "iOS CMake: Static Analyzer: build c-ares"
         env:
           DIST: "iOS"

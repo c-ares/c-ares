@@ -114,6 +114,13 @@ public:
     return false;
   }
 
+  /* Send an application data record without any data in it (RFC 8446 section
+   * 5.1 allows them).  Returns false if the backend can't. */
+  virtual bool WriteEmptyRecord()
+  {
+    return false;
+  }
+
   /* Whether this connection's handshake resumed a prior TLS session (rather
    * than performing a full handshake).  Only meaningful once established. */
   virtual bool WasResumed() = 0;
@@ -128,6 +135,22 @@ public:
 
 class TlsServerCtx {
 public:
+  enum Alpn {
+    None,
+    Dot,
+    Other,
+    Unavailable
+  };
+
+  /*! Protocol the mock server should select, if offered ALPN. */
+  Alpn                       alpn = None;
+  /*! Whether the server negotiated dot. */
+  bool                       negotiated_dot = false;
+  /*! Collect the client handshake for extension checks when requested. */
+  bool                       capture_handshake = false;
+  /*! Client handshake bytes received by the mock server. */
+  std::vector<unsigned char> handshake;
+
   virtual ~TlsServerCtx()
   {
   }

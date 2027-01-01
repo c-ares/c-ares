@@ -587,17 +587,19 @@ static void handle_conn_read_error(ares_conn_t *conn)
 }
 
 static ares_status_t read_conn_packets(ares_conn_t *conn,
-                                       ares_bool_t *conn_error)
+                                       ares_bool_t *conn_error,
+                                       ares_bool_t *more)
 {
   ares_bool_t           read_again;
   ares_conn_err_t       err;
   const ares_channel_t *channel = conn->server->channel;
 
-  if (conn_error == NULL) {
+  if (conn_error == NULL || more == NULL) {
     return ARES_EFORMERR;
   }
 
   *conn_error = ARES_FALSE;
+  *more       = ARES_FALSE;
 
   do {
     size_t         count;
@@ -637,12 +639,12 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     ares_buf_append_finish(conn->in_buf, count);
 
     /* Only loop if sockets support non-blocking operation, and are using UDP
-     * or are using TCP and read the maximum buffer size */
+     * or are using TCP and read the maximum buffer size.  With TLS a shorter
+     * read doesn't mean that the socket is drained, so process_read() decides
+     * whether to go on. */
     read_again = ARES_FALSE;
     if (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
-        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len ||
-         (conn->flags & ARES_CONN_FLAG_TLS &&
-          ares_conn_tls_read_pending(conn)))) {
+        (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len)) {
       read_again = ARES_TRUE;
     }
 
@@ -670,6 +672,10 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     }
 
     *conn_error = ARES_TRUE;
+  }
+
+  if (err == ARES_CONN_ERR_SUCCESS) {
+    *more = ARES_TRUE;
   }
 
   return ARES_SUCCESS;
@@ -1022,19 +1028,16 @@ cleanup:
   return status;
 }
 
-static ares_status_t process_read(ares_channel_t       *channel,
-                                  ares_socket_t         read_fd,
-                                  const ares_timeval_t *now)
+/* Read from a connection and process the answers that were read.  Sets more
+ * unless the last read failed or would have blocked. */
+static ares_status_t process_conn_read(ares_conn_t          *conn,
+                                       const ares_timeval_t *now,
+                                       ares_bool_t          *more)
 {
-  ares_conn_t  *conn = ares_conn_from_fd(channel, read_fd);
   ares_bool_t   conn_error;
   ares_status_t status;
 
-  if (conn == NULL) {
-    return ARES_SUCCESS;
-  }
-
-  status = read_conn_packets(conn, &conn_error);
+  status = read_conn_packets(conn, &conn_error, more);
 
   if (status != ARES_SUCCESS) {
     return status;
@@ -1072,6 +1075,59 @@ static ares_status_t process_read(ares_channel_t       *channel,
   }
 
   return ARES_SUCCESS;
+}
+
+/* Number of queries sent on a connection that don't wait on it anymore */
+static size_t conn_queries_done(const ares_conn_t *conn)
+{
+  return conn->total_queries - ares_llist_len(conn->queries_to_conn);
+}
+
+static ares_status_t process_read(ares_channel_t       *channel,
+                                  ares_socket_t         read_fd,
+                                  const ares_timeval_t *now)
+{
+  ares_conn_t  *conn = ares_conn_from_fd(channel, read_fd);
+  size_t        queries_sent;
+  ares_bool_t   more;
+  ares_status_t status;
+
+  if (conn == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  queries_sent = conn->total_queries;
+
+  while (1) {
+    status = process_conn_read(conn, now, &more);
+    if (status != ARES_SUCCESS || !more || conn->flags & ARES_CONN_FLAG_DEAD ||
+        !(conn->flags & ARES_CONN_FLAG_TLS)) {
+      break;
+    }
+
+    /* What the TLS layer already took from the socket never causes another
+     * read event, be it data or the end of the session.  It is read whatever
+     * the socket functions are, as that doesn't have to wait for the socket. */
+    if (ares_conn_tls_read_pending(conn)) {
+      continue;
+    }
+
+    /* The rest may still be in the socket, and an edge-triggered event loop
+     * reports it only when more data arrives.  Read on, but only if the socket
+     * is non-blocking, and stop once as many queries are done as were sent
+     * before this call.  The answers to later ones arrive after the event that
+     * is processed here, so they cause another one, and an application that
+     * sends a query from each callback would keep this going.  The server may
+     * also have closed the connection after its last answer.  Nothing needs to
+     * find that out here, and OpenSSL 3.5 drops the session of a connection
+     * that ends without a close_notify. */
+    if (!(channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING) ||
+        conn_queries_done(conn) >= queries_sent) {
+      break;
+    }
+  }
+
+  return status;
 }
 
 /* If any queries have timed out, note the timeout and move them on. */
@@ -1149,6 +1205,17 @@ static ares_status_t rewrite_without_edns(ares_query_t *query)
 
 done:
   return status;
+}
+
+/* RFC 4035 section 4.9.3: the AD bit only means something if the server and the
+ * path to it are trusted.  With ARES_FLAG_CLEAR_UNTRUSTED_AD, the application
+ * or the administrator has to say so for each server. */
+static ares_bool_t has_untrusted_ad(const ares_server_t *server)
+{
+  return ((server->channel->flags & ARES_FLAG_CLEAR_UNTRUSTED_AD) &&
+          !server->trust_ad)
+           ? ARES_TRUE
+           : ARES_FALSE;
 }
 
 static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
@@ -1365,12 +1432,26 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     goto cleanup;
   }
 
+  /* Restore the case of the query name (DNS 0x20) while the query is still on
+   * the connection's queue: if this fails, closing the connection requeues the
+   * query, as for the cookie check above. */
+  status = ares_dns_record_restore_case(rdnsrec, query->orig_name);
+  if (status != ARES_SUCCESS) {
+    goto cleanup; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   /* At this point we know we've received an answer for this query, so we should
    * remove it from the connection's queue so we can possibly invalidate the
    * connection. Delay cleaning up the connection though as we may enqueue
    * something new.  */
   ares_llist_node_destroy(query->node_queries_to_conn);
   query->node_queries_to_conn = NULL;
+
+  if (has_untrusted_ad(server)) {
+    ares_dns_record_set_flags(
+      rdnsrec, (unsigned short)(ares_dns_record_get_flags(rdnsrec) &
+                                ~((unsigned short)ARES_FLAG_AD)));
+  }
 
   /* There are old servers that don't understand EDNS at all, then some servers
    * that have non-compliant implementations.  Lets try to detect this sort
@@ -1940,7 +2021,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
 
   conn = ares_fetch_connection(channel, server, query);
   if (conn == NULL) {
-    status = ares_open_connection(&conn, channel, server, query->using_tcp);
+    status = ares_open_connection(&conn, channel, server, query->using_tcp, 0);
 
     /* Opening a connection runs application code -- the socket-open function
      * from ares_set_socket_functions_ex(), and the ares_set_socket_callback()
@@ -2220,6 +2301,7 @@ void ares_free_query(ares_query_t *query)
   /* Deallocate the memory associated with the query */
   ares_dns_record_destroy(query->query);
   ares_free(query->qcache_key);
+  ares_free(query->orig_name);
 
   ares_free(query);
 }

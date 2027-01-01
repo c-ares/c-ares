@@ -96,19 +96,6 @@ static ares_status_t ares_nameoffset_create(ares_array_t **list,
   return ARES_SUCCESS;
 }
 
-/* Which characters a name converted by ares_dns_name_to_wire() may hold */
-typedef enum {
-  /* Any octet, as written or escaped */
-  ARES_DNS_NAME_CHARS_ANY,
-  /* Characters accepted by ares_is_hostnamech() */
-  ARES_DNS_NAME_CHARS_HOSTNAME,
-  /* A hostname in the LDH syntax of RFC 952 as updated by RFC 1123 section
-   * 2.1: ASCII letters, digits and hyphens only, no escape sequences, no
-   * label beginning or ending with a hyphen, no trailing '.', and at most 253
-   * characters */
-  ARES_DNS_NAME_CHARS_LDH
-} ares_dns_name_chars_t;
-
 static ares_bool_t ares_dns_name_char_ok(ares_dns_name_chars_t chars,
                                          unsigned char         c)
 {
@@ -197,17 +184,9 @@ static ares_status_t ares_dns_name_flush_label(ares_buf_t *wire,
   return ares_buf_fetch_bytes_into_buf(label, wire, len);
 }
 
-/* Parse the escaped presentation form of `name` (RFC 1035 5.1) and append its
- * wire form to `wire`: length-prefixed labels without the terminating zero
- * octet (RFC 1035 3.1).  The root name, "" or ".", has an empty wire form.  A
- * single trailing "." is permitted; any other empty label is rejected, as are
- * labels over 63 octets and names over ARES_MAX_NAME_PRESENTATION_LEN
- * unescaped characters.  `chars` restricts the characters the name may hold;
- * ARES_DNS_NAME_CHARS_LDH also applies the other LDH hostname rules listed
- * with it. */
-static ares_status_t ares_dns_name_to_wire(ares_buf_t           *wire,
-                                           ares_dns_name_chars_t chars,
-                                           const char           *name)
+ares_status_t ares_dns_name_to_wire(ares_buf_t           *wire,
+                                    ares_dns_name_chars_t chars,
+                                    const char           *name)
 {
   ares_status_t status;
   ares_buf_t   *namebuf = NULL;
@@ -314,6 +293,20 @@ done:
   return status;
 }
 
+/* Move past the first label of a name in wire form */
+static ares_status_t ares_dns_name_skip_label(ares_buf_t *wire)
+{
+  unsigned char len;
+  ares_status_t status;
+
+  status = ares_buf_fetch_bytes(wire, &len, 1);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  return ares_buf_consume(wire, len);
+}
+
 /* Find the longest previously written name that equals a suffix of whole
  * labels of the name whose wire form is in `wire`, which must be positioned at
  * its start.  The wire form is walked one length-prefixed label at a time, so
@@ -336,7 +329,6 @@ static ares_status_t ares_nameoffset_find(const ares_array_t       *list,
 
   while (ares_buf_len(wire) > 0) {
     size_t        i;
-    unsigned char label_len;
     ares_status_t status;
 
     for (i = 0; i < ares_array_len(list); i++) {
@@ -348,11 +340,7 @@ static ares_status_t ares_nameoffset_find(const ares_array_t       *list,
       }
     }
 
-    /* Skip past this label's length octet and data */
-    status = ares_buf_fetch_bytes(wire, &label_len, 1);
-    if (status == ARES_SUCCESS) {
-      status = ares_buf_consume(wire, label_len);
-    }
+    status = ares_dns_name_skip_label(wire);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
@@ -558,6 +546,88 @@ ares_status_t ares_dns_name_validate_ldh_hostname(const char *name,
 
 done:
   ares_buf_destroy(wire);
+  return status;
+}
+
+ares_status_t ares_dns_name_restore_case(const char *name,
+                                         ares_buf_t *orig_wire, char **restored)
+{
+  ares_buf_t   *wire = NULL;
+  ares_buf_t   *out  = NULL;
+  ares_status_t status;
+
+  if (orig_wire == NULL || restored == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  *restored = NULL;
+
+  if (name == NULL) {
+    return ARES_SUCCESS;
+  }
+
+  ares_buf_tag(orig_wire);
+
+  wire = ares_buf_create();
+  out  = ares_buf_create();
+  if (wire == NULL || out == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_name_to_wire(wire, ARES_DNS_NAME_CHARS_ANY, name);
+  if (status == ARES_EBADNAME) {
+    /* It can't have been on the wire */
+    status = ARES_SUCCESS;
+    goto done;
+  }
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Skip labels from the front until the rest of the name and the rest of the
+   * query name only differ in their case.  Such rests have the same length, so
+   * skip one in the longer name, or in both.  The lengths of the labels are
+   * below the ASCII letters, so ignoring the case doesn't change them. */
+  ares_buf_tag(wire);
+  while (!ares_buf_peek_equal_ci(wire, orig_wire)) {
+    size_t len      = ares_buf_len(wire);
+    size_t orig_len = ares_buf_len(orig_wire);
+
+    if (len >= orig_len) {
+      status = ares_dns_name_skip_label(wire);
+    }
+    if (status == ARES_SUCCESS && orig_len >= len) {
+      status = ares_dns_name_skip_label(orig_wire);
+    }
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+  }
+
+  /* No label in common */
+  if (ares_buf_len(wire) == 0) {
+    goto done;
+  }
+
+  /* The labels that were skipped, and the rest from the query name */
+  status = ares_buf_tag_fetch_into_buf(wire, out);
+  if (status == ARES_SUCCESS) {
+    status =
+      ares_buf_fetch_bytes_into_buf(orig_wire, out, ares_buf_len(orig_wire));
+  }
+  if (status == ARES_SUCCESS) {
+    status = ares_buf_append_byte(out, 0);
+  }
+  if (status == ARES_SUCCESS) {
+    status = ares_dns_name_parse(out, restored, ARES_FALSE, ARES_FALSE);
+  }
+
+done:
+  /* Back to the start for the next name */
+  ares_buf_tag_rollback(orig_wire);
+  ares_buf_destroy(wire);
+  ares_buf_destroy(out);
   return status;
 }
 

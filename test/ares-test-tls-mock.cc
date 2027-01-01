@@ -50,6 +50,7 @@ extern "C" {
  * POSIX-only: runs anywhere the mock server's TLS termination is available. */
 #if defined(CARES_USE_CRYPTO) && !defined(CARES_SYMBOL_HIDING)
 
+#  include <functional>
 #  include <memory>
 #  include <sstream>
 #  include <vector>
@@ -586,6 +587,273 @@ INSTANTIATE_TEST_SUITE_P(Flags, MockDoTEnvCATest,
                          });
 #  endif
 
+/* A CA that did not issue any certificate (its key was not kept) */
+static const char * const kOtherCA =
+  "-----BEGIN CERTIFICATE-----\n"
+  "MIIBrjCCAVOgAwIBAgIUJiZyWhhksZNlYd1efdpKOfO/7tQwCgYIKoZIzj0EAwIw\n"
+  "IzEhMB8GA1UEAwwYYy1hcmVzIHVucmVsYXRlZCB0ZXN0IENBMCAXDTI2MTIzMDA1\n"
+  "MjAwMFoYDzIxMjYxMjA2MDUyMDAwWjAjMSEwHwYDVQQDDBhjLWFyZXMgdW5yZWxh\n"
+  "dGVkIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQkHn/pOpg5Clfu\n"
+  "jPbBw0pRcHFOTjm5f2ZbOxdk5M16EVmXpf1+4aZ7q0GVvBZ6vdLIgzHXlWtFgDTZ\n"
+  "vyMP60Rwo2MwYTAdBgNVHQ4EFgQUJazqREWr6ccpuh1A0ZyjTF3NcF0wHwYDVR0j\n"
+  "BBgwFoAUJazqREWr6ccpuh1A0ZyjTF3NcF0wDwYDVR0TAQH/BAUwAwEB/zAOBgNV\n"
+  "HQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAJzAnk6kxe2+iqDZxIUgR3UL\n"
+  "jF30Hf6jGnE0K3+pq/i0AiEA5VXJNz8fkn6xAxFlQznp7EVMFFjn4maLQ8lHzjmd\n"
+  "Vbw=\n"
+  "-----END CERTIFICATE-----\n";
+
+/* The server's CA is not trusted until ares_set_tls_cadata() is called */
+class MockDoTSetCATest : public MockDoTServerTest {
+public:
+  MockDoTSetCATest(int flags = ARES_FLAG_EDNS)
+    : MockDoTServerTest(kTlsCertValid, false, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, flags)
+  {
+  }
+
+  ares_status_t SetCA(const std::string &pem, unsigned int flags = 0)
+  {
+    return ares_set_tls_cadata(
+      channel_, reinterpret_cast<const unsigned char *>(pem.data()), pem.size(),
+      flags);
+  }
+
+  /* The certificate of the server must not verify */
+  void ExpectRefused()
+  {
+    HostResult result;
+    Query(&result);
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  }
+};
+
+TEST_F(MockDoTSetCATest, Trusted)
+{
+  ReplyA(kMockDoTHostname);
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTSetCATest, Exclusive)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS,
+            SetCA(kOtherCA + tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+}
+
+/* Each call replaces the certificates of the previous one.  The server resumes
+ * sessions, which must not carry the trust in its certificate over: OpenSSL
+ * doesn't verify it again in that case, so they are not resumed.  Schannel has
+ * its own session cache, but the certificate is verified in any case. */
+TEST_F(MockDoTSetCATest, Replaced)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+
+  /* Back to the certificates of the system */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cadata(channel_, nullptr, 0, 0));
+  ExpectRefused();
+#  if defined(CARES_CRYPTO_OPENSSL)
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
+
+/* A failed call leaves the trusted certificates as they are */
+TEST_F(MockDoTSetCATest, Invalid)
+{
+  std::string ca = tls_ctx_->CaPEM();
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(ca, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EBADSTR, SetCA("not a certificate"));
+  EXPECT_EQ(ARES_EBADSTR,
+            SetCA("not a certificate", ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR, SetCA(""));
+  EXPECT_EQ(ARES_EFORMERR, SetCA(kOtherCA, 1u << 31));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_cadata(channel_, nullptr, 0,
+                                               ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cadata(
+              nullptr, reinterpret_cast<const unsigned char *>(ca.data()),
+              ca.size(), 0));
+  QueryA(kMockDoTHostname);
+}
+
+/* Certificates that can't be decoded are skipped.  The query only succeeds if
+ * the last certificate was loaded. */
+TEST_F(MockDoTSetCATest, SkipsBadCertificates)
+{
+  const std::string begin      = "-----BEGIN CERTIFICATE-----\n";
+  const std::string end        = "-----END CERTIFICATE-----\n";
+  const std::string bad_base64 = begin + "!!!!\n" + end;
+  const std::string bad_der    = begin + "AAAA\n" + end;
+  const std::string bad        = bad_base64 + bad_der + begin + end;
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_EBADSTR, SetCA(bad, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_SUCCESS,
+            SetCA(bad + tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA + bad + "text\n" + tls_ctx_->CaPEM(),
+                                ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+}
+
+/* The same with the certificates in a file */
+TEST_F(MockDoTSetCATest, File)
+{
+  TempFile ca(tls_ctx_->CaPEM());
+  TempFile other(kOtherCA);
+
+  ReplyA(kMockDoTHostname);
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(), 0));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, other.filename(),
+                                              ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(),
+                                              ARES_TLS_CADATA_EXCLUSIVE));
+  QueryA(kMockDoTHostname);
+
+  /* Back to the certificates of the system */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, nullptr, 0));
+  ExpectRefused();
+}
+
+/* A failed call leaves the trusted certificates as they are.  An empty file
+ * must not bring the certificates of the system back. */
+TEST_F(MockDoTSetCATest, InvalidFile)
+{
+  TempFile    ca(tls_ctx_->CaPEM());
+  TempFile    text("not a certificate");
+  TempFile    empty("");
+  std::string missing = std::string(ca.filename()) + ".missing";
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cafile(channel_, ca.filename(), 0));
+  EXPECT_EQ(ARES_EFILE, ares_set_tls_cafile(channel_, missing.c_str(), 0));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_tls_cafile(channel_, text.filename(), 0));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_tls_cafile(channel_, empty.filename(), 0));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cafile(channel_, ca.filename(), 1u << 31));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_cafile(channel_, nullptr, ARES_TLS_CADATA_EXCLUSIVE));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_cafile(nullptr, ca.filename(), 0));
+  QueryA(kMockDoTHostname);
+}
+
+/* A query in flight finishes on its connection, later ones use a new one.  With
+ * OpenSSL it doesn't resume the session, see above. */
+TEST_F(MockDoTSetCATest, QueryInFlight)
+{
+  HostResult result;
+
+  ReplyA(kMockDoTHostname);
+  ReplyA("again.test");
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  EXPECT_FALSE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+
+  QueryA("again.test");
+  EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+#  if defined(CARES_CRYPTO_OPENSSL)
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
+
+/* ares_dup() copies the certificates */
+TEST_F(MockDoTSetCATest, Dup)
+{
+  ares_channel_t *copy = nullptr;
+
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM(), ARES_TLS_CADATA_EXCLUSIVE));
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  std::swap(copy, channel_);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+  std::swap(copy, channel_);
+  ares_destroy(copy);
+  QueryA(kMockDoTHostname);
+}
+
+class MockDoTSetCAStayOpenTest : public MockDoTSetCATest {
+public:
+  MockDoTSetCAStayOpenTest()
+    : MockDoTSetCATest(ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+};
+
+/* An idle connection is closed */
+TEST_F(MockDoTSetCAStayOpenTest, IdleConnection)
+{
+  ReplyA(kMockDoTHostname);
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  QueryA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  ExpectRefused();
+}
+
+#  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32) && !defined(__APPLE__)
+/* The server's CA is one of the certificates of the system.  Other
+ * certificates are trusted in addition to it, unless they are exclusive. */
+TEST_F(MockDoTSetCATest, SystemCertificates)
+{
+  TempFile bundle(tls_ctx_->CaPEM());
+  EnvValue env("SSL_CERT_FILE", bundle.filename());
+
+  ReplyA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+
+  /* The certificates of the system are loaded again */
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA));
+  QueryA(kMockDoTHostname);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(kOtherCA, ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_cadata(channel_, nullptr, 0, 0));
+  QueryA(kMockDoTHostname);
+}
+#  endif
+
 /* The channel's send function before DoTFailEstablishedSendto() replaced it
  * (the default one, which ignores its user data) */
 static decltype(ares_socket_functions_ex::asendto) dot_orig_asendto = nullptr;
@@ -722,6 +990,294 @@ TEST_F(MockDoTServerTest, ConnectionReuse)
   EXPECT_EQ(0, server_.TLSResumedHandshakes());
 }
 
+/* A STAYOPEN connection, for data that waits in the client's socket */
+class MockDoTQueuedAnswersTest : public MockDoTServerTest {
+public:
+  MockDoTQueuedAnswersTest()
+    : MockDoTServerTest(kTlsCertValid, true, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+
+  /* Establish the connection.  Returns the client's socket, or
+   * ARES_SOCKET_BAD. */
+  ares_socket_t Connect()
+  {
+    ReplyA("warmup.test");
+    QueryA("warmup.test");
+
+    ares_socket_t fds[ARES_GETSOCK_MAXNUM];
+    if (ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM) == 0) {
+      return ARES_SOCKET_BAD;
+    }
+    return fds[0];
+  }
+
+  /* Run the server alone until it has nothing more to read, so that all it
+   * has to send is in the client's socket */
+  void Serve()
+  {
+    for (;;) {
+      fd_set                  readers;
+      ares_socket_t           maxfd = 0;
+      struct timeval          tv;
+      std::set<ares_socket_t> sfds = server_.fds();
+
+      FD_ZERO(&readers);
+      for (ares_socket_t f : sfds) {
+        FD_SET(f, &readers);
+        maxfd = f > maxfd ? f : maxfd;
+      }
+      tv.tv_sec  = 0;
+      tv.tv_usec = 200 * 1000;
+      if (select((int)maxfd + 1, &readers, nullptr, nullptr, &tv) <= 0) {
+        break;
+      }
+      for (ares_socket_t f : sfds) {
+        if (FD_ISSET(f, &readers)) {
+          server_.ProcessFD(f);
+        }
+      }
+    }
+  }
+
+  /* Send two queries on an established connection and have the server answer
+   * both before the client reads.  Returns the client's socket, or
+   * ARES_SOCKET_BAD. */
+  ares_socket_t SendTwoQueries(HostResult *result1, HostResult *result2)
+  {
+    ares_socket_t fd = Connect();
+
+    ReplyA("first.test");
+    ReplyA("second.test");
+    ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, result1);
+    ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, result2);
+    Serve();
+    return fd;
+  }
+
+  /* Run the client alone until it has no connection left */
+  void ProcessUntilClosed()
+  {
+    for (int i = 0; i < 50; i++) {
+      fd_set         readers;
+      fd_set         writers;
+      struct timeval tv;
+      int            nfds;
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      if (nfds == 0) {
+        return;
+      }
+      tv.tv_sec  = 0;
+      tv.tv_usec = 100 * 1000;
+      if (select(nfds, &readers, &writers, nullptr, &tv) > 0) {
+        ares_process(channel_, &readers, &writers);
+      }
+    }
+    ADD_FAILURE() << "the connection is still open";
+  }
+};
+
+/* An edge-triggered event loop reports the socket as readable once for
+ * everything that arrived, so all of it must be read then: each answer is in a
+ * TLS record of its own, and the ones left in the socket would only be noticed
+ * when more data arrives, or never. */
+TEST_F(MockDoTQueuedAnswersTest, OneReadEventReadsAllRecords)
+{
+  HostResult    result1;
+  HostResult    result2;
+  ares_socket_t fd = SendTwoQueries(&result1, &result2);
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  EXPECT_FALSE(result1.done_);
+  EXPECT_FALSE(result2.done_);
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+
+  /* Don't leave a query behind that refers to the results above */
+  Process();
+}
+
+/* When the server closes the connection after its last answer, that must not
+ * be read together with the answers: the mock server sends no close_notify,
+ * and OpenSSL 3.5 would drop the session. */
+TEST_F(MockDoTQueuedAnswersTest, StopsReadingAfterTheLastAnswer)
+{
+  HostResult    result1;
+  HostResult    result2;
+  ares_socket_t fd = SendTwoQueries(&result1, &result2);
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+  server_.Disconnect();
+
+  /* Without STAYOPEN the client closes the connection after the last answer */
+  channel_->flags &= ~((unsigned int)ARES_FLAG_STAYOPEN);
+  ProcessUntilClosed();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+
+  /* The next connection resumes the session */
+  ReplyA("third.test");
+  QueryA("third.test");
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+}
+
+/* Socket functions that aren't known to be non-blocking are only called once
+ * per read event for plain TCP.  What the TLS layer took from the socket in
+ * that call must still be used up: no event will follow for it, not even in a
+ * level-triggered loop. */
+TEST_F(MockDoTQueuedAnswersTest, BufferedRecordsReadWithLegacySocketFunctions)
+{
+  /* None given, so the default ones are used.  The channel refers to this. */
+  static const struct ares_socket_functions funcs = {};
+  ares_set_socket_functions(channel_, &funcs, nullptr);
+  ASSERT_EQ((unsigned int)0, channel_->sock_funcs.flags);
+
+  HostResult    result1;
+  HostResult    result2;
+  ares_socket_t fd = SendTwoQueries(&result1, &result2);
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_EQ(0, result1.timeouts_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
+static ares_ssize_t CountingRecvfrom(ares_socket_t fd, void *data, size_t len,
+                                     int flags, struct sockaddr *addr,
+                                     ares_socklen_t *addrlen, void *calls)
+{
+  (*static_cast<int *>(calls))++;
+  return (ares_ssize_t)recvfrom(fd, static_cast<char *>(data),
+                                (RECVFROM_TYPE_ARG3)len, flags, addr, addrlen);
+}
+
+/* The same with records without data between and behind the answers.  The
+ * second answer must not be left for an event that won't come, and the last
+ * record must not cause another call of a receive function that may block. */
+TEST_F(MockDoTQueuedAnswersTest, BufferedRecordsWithoutData)
+{
+  static struct ares_socket_functions funcs = {};
+  static int                          calls;
+
+  funcs.arecvfrom = CountingRecvfrom;
+  ares_set_socket_functions(channel_, &funcs, &calls);
+
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+  if (!server_.SendEmptyRecord()) {
+    GTEST_SKIP() << "no empty records for this crypto build";
+  }
+
+  HostResult result1;
+  HostResult result2;
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, &result1);
+  Serve();
+  EXPECT_TRUE(server_.SendEmptyRecord());
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  Serve();
+  EXPECT_TRUE(server_.SendEmptyRecord());
+
+  calls = 0;
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_EQ(1, calls);
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+
+  /* Don't leave a query behind that refers to the results above */
+  Process();
+}
+
+/* A failure that the TLS layer finds behind an answer is neither lost nor in
+ * the way of the answer, also if no event will follow */
+TEST_F(MockDoTQueuedAnswersTest, TamperedRecordBehindAnswer)
+{
+  static const struct ares_socket_functions funcs = {};
+  ares_set_socket_functions(channel_, &funcs, nullptr);
+
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  HostResult result1;
+  HostResult result2;
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, &result1);
+  Serve();
+  server_.SetTLSCorruptAppData();
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  Serve();
+
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  /* It is tampered with on every attempt */
+  EXPECT_TRUE(result2.done_);
+  EXPECT_NE(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
+/* A lookup that runs a function when it was answered */
+struct ChainedLookup {
+  HostResult            result;
+  std::function<void()> next;
+};
+
+static void ChainedCallback(void *data, int status, int timeouts,
+                            struct hostent *hostent)
+{
+  ChainedLookup *lookup = static_cast<ChainedLookup *>(data);
+  HostCallback(&lookup->result, status, timeouts, hostent);
+  if (status == ARES_SUCCESS) {
+    lookup->next();
+  }
+}
+
+/* A query sent from a callback isn't waited for in the same call, even if its
+ * answer is there already.  An application that starts a lookup whenever one
+ * ends would not get back to its event loop otherwise. */
+TEST_F(MockDoTQueuedAnswersTest, LeavesQueriesSentMeanwhileForLater)
+{
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+  ReplyA("first.test");
+  ReplyA("second.test");
+
+  ChainedLookup first;
+  HostResult    second;
+  first.next = [&]() {
+    ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &second);
+    Serve();
+  };
+  ares_gethostbyname(channel_, "first.test", AF_INET, ChainedCallback, &first);
+  Serve();
+
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_TRUE(first.result.done_);
+  EXPECT_EQ(ARES_SUCCESS, first.result.status_);
+  EXPECT_FALSE(second.done_);
+
+  Process();
+  EXPECT_TRUE(second.done_);
+  EXPECT_EQ(ARES_SUCCESS, second.status_);
+  EXPECT_EQ(0, second.timeouts_);
+}
+
 /* A tampered application-data record must fail the query promptly, not hang
  * or be misclassified as a retriable transport error. */
 TEST_F(MockDoTServerTest, TamperedRecord)
@@ -826,6 +1382,109 @@ TEST_F(MockDoTServerTest, HandshakeNoBusySpin)
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+
+/* A connect that fails, on a system where that makes the socket readable only
+ * (kqueue reports it as an end of file, for example) */
+static int DoTRefusedConnect(ares_socket_t s, const struct sockaddr *addr,
+                             ares_socklen_t addr_len, unsigned int flags,
+                             void *user_data)
+{
+  (void)s;
+  (void)addr;
+  (void)addr_len;
+  (void)flags;
+  (void)user_data;
+#  ifdef USE_WINSOCK
+  WSASetLastError(WSAEWOULDBLOCK);
+#  else
+  errno = EINPROGRESS;
+#  endif
+  return -1;
+}
+
+static void DoTSetConnRefused(void)
+{
+#  ifdef USE_WINSOCK
+  WSASetLastError(WSAECONNREFUSED);
+#  else
+  errno = ECONNREFUSED;
+#  endif
+}
+
+static ares_ssize_t DoTRefusedSendto(ares_socket_t s, const void *buf,
+                                     size_t len, int flags,
+                                     const struct sockaddr *addr,
+                                     ares_socklen_t addr_len, void *user_data)
+{
+  (void)s;
+  (void)buf;
+  (void)len;
+  (void)flags;
+  (void)addr;
+  (void)addr_len;
+  (void)user_data;
+  DoTSetConnRefused();
+  return -1;
+}
+
+static ares_ssize_t DoTRefusedRecvfrom(ares_socket_t s, void *buf, size_t len,
+                                       int flags, struct sockaddr *addr,
+                                       ares_socklen_t *addr_len,
+                                       void           *user_data)
+{
+  (void)s;
+  (void)buf;
+  (void)len;
+  (void)flags;
+  (void)addr;
+  (void)addr_len;
+  (void)user_data;
+  DoTSetConnRefused();
+  return -1;
+}
+
+static int DoTNoTfoSetsockopt(ares_socket_t s, ares_socket_opt_t opt,
+                              const void *val, ares_socklen_t val_size,
+                              void *user_data)
+{
+  (void)s;
+  (void)val;
+  (void)val_size;
+  (void)user_data;
+  return opt == ARES_SOCKET_OPT_TCP_FASTOPEN ? -1 : 0;
+}
+
+/* A failed connect must be noticed when it is reported as a read event alone.
+ * Otherwise the event is dropped and stays pending, so an event loop spins
+ * until the query times out. */
+TEST_F(MockDoTServerTest, FailedConnectReportedAsReadable)
+{
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  funcs.aconnect                        = DoTRefusedConnect;
+  funcs.asendto                         = DoTRefusedSendto;
+  funcs.arecvfrom                       = DoTRefusedRecvfrom;
+  funcs.asetsockopt                     = DoTNoTfoSetsockopt;
+  funcs.agetsockname                    = nullptr; /* Never connected */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel_, &funcs, nullptr));
+
+  HostResult result;
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+
+  /* One event for each of the two tries */
+  for (int i = 0; i < 2; i++) {
+    ares_socket_t fds[ARES_GETSOCK_MAXNUM];
+    EXPECT_FALSE(result.done_);
+    ASSERT_NE(0, ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM));
+    ares_process_fd(channel_, fds[0], ARES_SOCKET_BAD);
+  }
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+
+  /* Don't leave a query behind that refers to the result above */
+  ares_cancel(channel_);
 }
 
 /* The channel's receive function before DoTRecvWouldBlock() replaced it (the
