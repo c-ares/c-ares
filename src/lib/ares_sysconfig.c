@@ -763,6 +763,10 @@ static ares_status_t ares_sysconfig_apply(ares_channel_t   *channel,
     channel->flags |= ARES_FLAG_USEVC;
   }
 
+  /* Not done by clearing the flag, which would not come back on a reinit
+   * without the option */
+  channel->no_dns0x20 = sysconfig->no_dns0x20;
+
   return ARES_SUCCESS;
 }
 

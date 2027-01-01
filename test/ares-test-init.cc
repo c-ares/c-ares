@@ -968,6 +968,41 @@ TEST_F(LibraryTest, ResolvConfTrustAD)
   ares_destroy(channel);
 }
 
+#  ifndef CARES_SYMBOL_HIDING
+// "options no-dns0x20" applies whether or not the application passes flags,
+// doesn't change them, and removing it takes effect on reinit
+TEST_F(LibraryTest, EnvInitNoDNS0x20)
+{
+  struct ares_options opts;
+  const int           optmasks[] = { 0, ARES_OPT_FLAGS };
+
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_DNS0x20;
+
+  for (const int optmask : optmasks) {
+    EnvValue            v1("RES_OPTIONS", "options no-dns0x20");
+    ares_channel_t     *channel = nullptr;
+    struct ares_options saved;
+    int                 saved_mask = 0;
+
+    ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+    EXPECT_TRUE(channel->no_dns0x20);
+    memset(&saved, 0, sizeof(saved));
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_mask));
+    EXPECT_EQ(optmask, saved_mask & ARES_OPT_FLAGS);
+    if (optmask & ARES_OPT_FLAGS) {
+      EXPECT_EQ(ARES_FLAG_DNS0x20, saved.flags);
+    }
+    ares_destroy_options(&saved);
+
+    EnvValue v2("RES_OPTIONS", "options ndots:1");
+    ReinitAndWait(channel);
+    EXPECT_FALSE(channel->no_dns0x20);
+    ares_destroy(channel);
+  }
+}
+#  endif
+
 // ARES_OPT_DOMAINS passed by the application is preserved across reinit even
 // when the system configuration has different search domains or none.
 TEST_F(LibraryTest, EnvInitOptionDomainsPreservedOnReinit)

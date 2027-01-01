@@ -583,6 +583,54 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
                ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
 }
 
+/* RES_OPTIONS has to be set before the channel is created */
+class SysconfigNoDNS0x20MockTest : private EnvValue,
+                                   public MockChannelOptsTest,
+                                   public ::testing::WithParamInterface<int> {
+public:
+  SysconfigNoDNS0x20MockTest()
+    : EnvValue("RES_OPTIONS", "options no-dns0x20"),
+      MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->flags = ARES_FLAG_EDNS | ARES_FLAG_DNS0x20;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+// The system configuration can turn DNS 0x20 off, also if the application set
+// the flag
+TEST_P(SysconfigNoDNS0x20MockTest, SendsNameAsIs)
+{
+  const char *name = "www.SomeLongDomainnameBecausePRNG.com";
+  std::string sent;
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.somelongdomainnamebecauseprng.com", T_A))
+    .add_answer(new DNSCopyRR("", "a.", &sent));
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .WillOnce(SetReply(&server_, &reply));
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                              QueryCallback, &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_EQ(name, sent);
+}
+
 // If the case can't be restored because memory runs out, the query must not be
 // left behind on a connection that gets closed
 TEST_P(MockUDPChannelTest, DNS0x20AllocFail)
@@ -9629,6 +9677,10 @@ std::string PrintFamily(const testing::TestParamInfo<int> &info)
 }
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, NoDNS0x20MockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, SysconfigNoDNS0x20MockTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockChannelTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
