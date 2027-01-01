@@ -59,6 +59,8 @@ struct MergeResult {
   /* ID of the response, which is the query ID the query had on the wire */
   unsigned short           id      = 0;
   size_t                   answers = 0;
+  /* Name in the question of the response, in the case the callback got */
+  std::string              question;
   /* Run from the callback, after the fields above are filled in */
   std::function<void()>    on_done;
 };
@@ -78,6 +80,12 @@ void MergeCallback(void *arg, ares_status_t status, size_t timeouts,
   if (dnsrec != nullptr) {
     result->id      = ares_dns_record_get_id(dnsrec);
     result->answers = ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
+
+    const char *name = nullptr;
+    if (ares_dns_record_query_get(dnsrec, 0, &name, nullptr, nullptr) ==
+        ARES_SUCCESS) {
+      result->question = name;
+    }
   }
   if (on_done) {
     on_done();
@@ -315,6 +323,74 @@ TEST_P(MergeTest, IdenticalQueriesShareOneTransaction)
     EXPECT_EQ(results[0].timeouts, results[i].timeouts);
     EXPECT_NE(nullptr, results[i].dnsrec);
     EXPECT_EQ(results[0].dnsrec, results[i].dnsrec);
+  }
+}
+
+/* DNS 0x20 randomizes the case of the name once for the shared transaction, and
+ * every caller gets the name back in the case it asked for, also when the
+ * transaction is sent again. */
+TEST_P(MergeTest, SharedAnswerHasTheCaseThatWasAskedFor)
+{
+  const std::string asked = "Www.SomeLongDomainnameBecausePRNG.example";
+  const std::string lower = "www.somelongdomainnamebecauseprng.example";
+
+  for (int drop : { 0, 1 }) {
+    SCOPED_TRACE(drop);
+    Wire        wire(&server_);
+    DNSPacket   reply;
+    MergeResult results[3];
+
+    SetAnswer(&reply, lower);
+    wire.Reply(lower, T_A, &reply, drop);
+    testing::Mock::VerifyAndClearExpectations(&server_);
+    Route(&wire);
+
+    for (MergeResult &result : results) {
+      EXPECT_EQ(ARES_SUCCESS, Query(asked, &result));
+    }
+    Process();
+
+    EXPECT_EQ(1 + drop, wire.Count(lower, T_A));
+    for (const MergeResult &result : results) {
+      EXPECT_EQ(1, result.calls);
+      EXPECT_EQ(ARES_SUCCESS, result.status);
+      EXPECT_EQ(asked, result.question);
+    }
+  }
+}
+
+/* Lookups whose names differ only in case do not share a transaction, so each
+ * gets the name back in its own case. */
+TEST_P(MergeTest, NamesThatDifferInCaseStaySeparate)
+{
+  const std::string lower    = "www.somelongdomainnamebecauseprng.example";
+  const std::string asked[4] = { "Www.SomeLongDomainnameBecausePRNG.example",
+                                 lower,
+                                 "Www.SomeLongDomainnameBecausePRNG.example",
+                                 lower };
+  Wire              wire(&server_);
+  DNSPacket         reply;
+  MergeResult       results[4];
+  unsigned short    qids[4] = { 0, 0, 0, 0 };
+
+  SetAnswer(&reply, lower);
+  wire.Reply(lower, T_A, &reply);
+  Route(&wire);
+
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_EQ(ARES_SUCCESS, Query(asked[i], &results[i], &qids[i]));
+  }
+  Process();
+
+  EXPECT_EQ(qids[0], qids[2]);
+  EXPECT_EQ(qids[1], qids[3]);
+  EXPECT_NE(qids[0], qids[1]);
+  EXPECT_EQ(2, wire.Count(lower, T_A));
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_EQ(1, results[i].calls) << i;
+    EXPECT_EQ(ARES_SUCCESS, results[i].status) << i;
+    EXPECT_EQ(qids[i], results[i].id) << i;
+    EXPECT_EQ(asked[i], results[i].question) << i;
   }
 }
 
