@@ -70,7 +70,7 @@ jobs:
       - name: "OpenWatcom: setup"
         id: watcom-setup
         if: ${{ !cancelled() }}
-        uses: open-watcom/setup-watcom@f0c24a936512429598af01e37fb4a96e8faece74 # v1
+        uses: open-watcom/setup-watcom@d96259486e4f079c6e67674c26db53f72c50b5ed # v1
       - name: "OpenWatcom: checkout c-ares"
         id: watcom-checkout
         if: ${{ !cancelled() }}
