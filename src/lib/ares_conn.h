@@ -187,6 +187,9 @@ struct ares_server {
 
   ares_tls_config_t     tls; /* DNS-over-TLS (RFC 7858) configuration */
 
+  ares_bool_t           trust_ad; /* The AD bit in responses can be relied on,
+                                   * see ARES_FLAG_CLEAR_UNTRUSTED_AD */
+
   size_t                consec_failures; /* Consecutive query failure count
                                           * can be hard errors or timeouts
                                           */

@@ -293,6 +293,9 @@ static ares_status_t ares_sconfig_tls_query_keys_known(const ares_uri_t *uri)
   if (ares_strlen(ares_uri_get_query_key(uri, "domain")) != 0) {
     known++;
   }
+  if (ares_strlen(ares_uri_get_query_key(uri, "trust-ad")) != 0) {
+    known++;
+  }
 
   return ares_uri_num_query_keys(uri) == known ? ARES_SUCCESS : ARES_EBADSTR;
 }
@@ -303,6 +306,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   ares_uri_t   *uri    = NULL;
   ares_status_t status = ARES_SUCCESS;
   const char   *port;
+  const char   *trust_ad;
   char         *ll_scope;
   char          hoststr[256];
   size_t        addrlen;
@@ -361,6 +365,16 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       status = ARES_EBADSTR;
       goto done;
     }
+  }
+
+  trust_ad = ares_uri_get_query_key(uri, "trust-ad");
+  if (trust_ad != NULL) {
+    /* Refuse anything else instead of silently clearing the AD bit */
+    if (!ares_streq(trust_ad, "1")) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+    sconfig->trust_ad = ARES_TRUE;
   }
 
   if (sconfig->tls.use_tls) {
@@ -923,6 +937,8 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
   /* Copy over DNS-over-TLS settings */
   server->tls = sconfig->tls;
 
+  server->trust_ad = sconfig->trust_ad;
+
   server->connections = ares_llist_create(NULL);
   if (server->connections == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1070,6 +1086,12 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
        * changed if the interface was recreated under the same name. */
       if (ares_strlen(sconfig->ll_iface)) {
         server->ll_scope = sconfig->ll_scope;
+      }
+
+      if (server->trust_ad != sconfig->trust_ad) {
+        server->trust_ad = sconfig->trust_ad;
+        /* The AD bit in cached answers belongs to the old setting */
+        list_changed = ARES_TRUE;
       }
 
       if (server->idx != idx) {
@@ -1269,11 +1291,11 @@ fail:
 static ares_bool_t ares_server_use_uri(const ares_server_t *server)
 {
   /* The URI format is needed if the udp and tcp ports differ, or the server
-   * carries TLS settings */
+   * carries settings that only exist as URI parameters */
   if (server->tcp_port != server->udp_port) {
     return ARES_TRUE;
   }
-  if (server->tls.use_tls) {
+  if (server->tls.use_tls || server->trust_ad) {
     return ARES_TRUE;
   }
   return ARES_FALSE;
@@ -1368,6 +1390,13 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
       if (status != ARES_SUCCESS) {
         goto done;
       }
+    }
+  }
+
+  if (server->trust_ad) {
+    status = ares_uri_set_query_key(uri, "trust-ad", "1");
+    if (status != ARES_SUCCESS) {
+      goto done;
     }
   }
 

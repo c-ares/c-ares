@@ -930,6 +930,44 @@ TEST_F(LibraryTest, ResolvConfSearchRemovedClearsOnReinit)
   }
 }
 
+// "options trust-ad" marks the servers of resolv.conf, and removing it takes
+// effect on reinit.  Without the flag the server list looks as before.
+TEST_F(LibraryTest, ResolvConfTrustAD)
+{
+  TempFile            resolvconf("nameserver 1.2.3.4\noptions trust-ad\n");
+  struct ares_options opts;
+  ares_channel_t     *channel = nullptr;
+  const int           optmask = ARES_OPT_RESOLVCONF | ARES_OPT_FLAGS;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.resolvconf_path = (char *)resolvconf.filename();
+  opts.flags           = ARES_FLAG_NOENV;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  const std::string without_flag = GetNameServers(channel);
+  ares_destroy(channel);
+  if (without_flag.find("1.2.3.4") == std::string::npos) {
+    GTEST_SKIP() << "resolv.conf is not used on this platform";
+  }
+  EXPECT_EQ("1.2.3.4:53", without_flag);
+
+  opts.flags |= ARES_FLAG_CLEAR_UNTRUSTED_AD;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  EXPECT_EQ("dns://1.2.3.4:53?trust-ad=1", GetNameServers(channel));
+
+#  ifndef CARES_SYMBOL_HIDING
+  const std::string updated = "nameserver 1.2.3.4\n"
+                              "nameserver dns://2.3.4.5?trust-ad=1\n";
+  FILE             *fp      = fopen(resolvconf.filename(), "w");
+  ASSERT_NE(nullptr, fp);
+  ASSERT_EQ(updated.size(), fwrite(updated.data(), 1, updated.size(), fp));
+  ASSERT_EQ(0, fclose(fp));
+  ReinitAndWait(channel);
+  EXPECT_EQ("1.2.3.4:53,dns://2.3.4.5:53?trust-ad=1", GetNameServers(channel));
+#  endif
+
+  ares_destroy(channel);
+}
+
 // ARES_OPT_DOMAINS passed by the application is preserved across reinit even
 // when the system configuration has different search domains or none.
 TEST_F(LibraryTest, EnvInitOptionDomainsPreservedOnReinit)
