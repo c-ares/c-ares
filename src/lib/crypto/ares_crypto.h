@@ -129,6 +129,17 @@ void ares_crypto_ctx_destroy(ares_crypto_ctx_t *ctx);
  */
 void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx);
 
+/*! Reset snapshot-sensitive crypto state after a process or VM restore:
+ *  evicts c-ares' TLS session cache (RFC 8446 appendix C.4, used by the
+ *  OpenSSL backend) and, when the backend has been initialized, reseeds its
+ *  random number generator from the reinitialized channel random state.
+ *
+ *  \param[in] ctx        Channel crypto context
+ *  \param[in] rand_state Channel random state, already reinitialized
+ */
+void ares_crypto_reinit_after_restore(ares_crypto_ctx_t *ctx,
+                                      ares_rand_state   *rand_state);
+
 /*! Whether a TLS session was ever created from this context.  The backend is
  *  only initialized on first TLS use and then kept, so ARES_FALSE means no
  *  TLS connection can exist (always the case without crypto support).
@@ -275,6 +286,20 @@ void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx,
                            struct ares_conn  *conn);
 #endif /* CARES_USE_CRYPTO */
 
+#if defined(CARES_CRYPTO_OPENSSL)
+/*! Return the primary DRBG's reseed counter for this channel's private
+ *  OpenSSL library context.  Exposed so the test suite can verify that
+ *  ares_reinit_after_restore() actually reseeds the backend DRBG.
+ *
+ *  \param[in]  crypto_ctx Channel crypto context
+ *  \param[out] counter    Current reseed counter
+ *  \return ARES_TRUE if the backend is initialized and the counter was read,
+ *          otherwise ARES_FALSE
+ */
+ares_bool_t ares_tls_drbg_reseed_counter(const ares_crypto_ctx_t *crypto_ctx,
+                                         unsigned int            *counter);
+#endif
+
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 /*! Load trust anchors into the channel's certificate store from file and
  *  directory search lists, the way system trust anchors are located on
@@ -353,6 +378,18 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx);
  */
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
 
+/*! Reseed backend random state after a snapshot or checkpoint restore (see
+ *  ares_crypto_reinit_after_restore()); a no-op for backends whose randomness
+ *  comes directly from the OS.
+ *
+ *  \param[in] ctx      Backend crypto context
+ *  \param[in] seed     Additional entropy drawn after restore
+ *  \param[in] seed_len Length of \p seed in bytes
+ */
+void ares_cryptoimp_reinit_after_restore(ares_cryptoimp_ctx_t *ctx,
+                                         const unsigned char  *seed,
+                                         size_t                seed_len);
+
 #ifdef CARES_USE_CRYPTO
 /*! Set the CA certificate(s) in PEM form that the backend trusts, replacing
  *  those of an earlier call.  Not needed (and not provided) without crypto
@@ -374,6 +411,16 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len,
                                      ares_bool_t exclusive, size_t *count);
+#endif
+#if defined(CARES_CRYPTO_OPENSSL)
+/*! OpenSSL backend implementation of ares_tls_drbg_reseed_counter().
+ *
+ *  \param[in]  ctx     Backend crypto context
+ *  \param[out] counter Current primary DRBG reseed counter
+ *  \return ARES_TRUE if read, otherwise ARES_FALSE
+ */
+ares_bool_t ares_tlsimp_drbg_reseed_counter(const ares_cryptoimp_ctx_t *ctx,
+                                            unsigned int *counter);
 #endif
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 /*! OpenSSL backend implementation of ares_tls_load_ca_paths().

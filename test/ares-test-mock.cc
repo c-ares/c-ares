@@ -3140,6 +3140,33 @@ TEST_P(CacheQueriesTest, SearchDomainsCache) {
   EXPECT_EQ("{'www.third.gov' aliases=[] addrs=[2.3.4.5]}", sscache.str());
 }
 
+TEST_P(CacheQueriesTest, ReInitAfterRestoreFlushesCache)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 600, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReply(&server_, &rsp));
+
+  HostResult r1;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &r1);
+  Process();
+  EXPECT_TRUE(r1.done_);
+  EXPECT_EQ(ARES_SUCCESS, r1.status_);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+
+  /* Must query the server again rather than serving the pre-restore entry */
+  HostResult r2;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &r2);
+  Process();
+  EXPECT_TRUE(r2.done_);
+  EXPECT_EQ(ARES_SUCCESS, r2.status_);
+}
+
 // Relies on retries so is UDP-only
 TEST_P(MockUDPChannelTest, SearchDomainsWithResentReply) {
   DNSPacket nofirst;

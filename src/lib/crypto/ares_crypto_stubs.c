@@ -47,6 +47,15 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
   (void)ctx;
 }
 
+void ares_cryptoimp_reinit_after_restore(ares_cryptoimp_ctx_t *ctx,
+                                         const unsigned char  *seed,
+                                         size_t                seed_len)
+{
+  (void)ctx;
+  (void)seed;
+  (void)seed_len;
+}
+
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
                                  ares_conn_t          *conn)

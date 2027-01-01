@@ -33,6 +33,10 @@
 #  include <openssl/bio.h>
 #  include <openssl/pem.h>
 #  include <openssl/err.h>
+#  include <openssl/evp.h>
+#  include <openssl/rand.h>
+#  include <openssl/core_names.h>
+#  include <openssl/params.h>
 #  include <openssl/x509v3.h> /* X509_CHECK_FLAG_NEVER_CHECK_SUBJECT */
 
 /* The Security framework's trust-anchor enumeration
@@ -639,6 +643,49 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
   /* Per-thread state tied to a non-default OSSL_LIB_CTX is not released
    * automatically on thread exit */
   OPENSSL_thread_stop_ex(ctx->libctx);
+}
+
+void ares_cryptoimp_reinit_after_restore(ares_cryptoimp_ctx_t *ctx,
+                                         const unsigned char  *seed,
+                                         size_t                seed_len)
+{
+  EVP_RAND_CTX *primary;
+
+  /* A VM or checkpoint restore keeps the same PID, so OpenSSL's fork
+   * detection does not fire on this private OSSL_LIB_CTX.  Best-effort reseed
+   * of the primary DRBG pulls fresh OS entropy, mixes in the caller's
+   * post-restore seed, and advances its reseed counter so every thread's
+   * public and private child DRBGs reseed before their next generate call.
+   * Bracket with ERR_set_mark()/ERR_pop_to_mark() so host application errors
+   * on the calling thread are preserved. */
+  ERR_set_mark();
+  primary = RAND_get0_primary(ctx->libctx);
+  if (primary != NULL) {
+    (void)EVP_RAND_reseed(primary, 0, NULL, 0, seed, seed_len);
+  }
+  ERR_pop_to_mark();
+}
+
+ares_bool_t ares_tlsimp_drbg_reseed_counter(const ares_cryptoimp_ctx_t *ctx,
+                                            unsigned int               *counter)
+{
+  EVP_RAND_CTX *primary;
+  OSSL_PARAM    params[2];
+  unsigned int  val = 0;
+  ares_bool_t   ok  = ARES_FALSE;
+
+  ERR_set_mark();
+  primary = RAND_get0_primary(ctx->libctx);
+  if (primary != NULL) {
+    params[0] = OSSL_PARAM_construct_uint(OSSL_DRBG_PARAM_RESEED_COUNTER, &val);
+    params[1] = OSSL_PARAM_construct_end();
+    if (EVP_RAND_CTX_get_params(primary, params) == 1) {
+      *counter = val;
+      ok       = ARES_TRUE;
+    }
+  }
+  ERR_pop_to_mark();
+  return ok;
 }
 
 static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,

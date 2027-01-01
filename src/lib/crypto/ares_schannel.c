@@ -508,6 +508,18 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
   (void)ctx;
 }
 
+void ares_cryptoimp_reinit_after_restore(ares_cryptoimp_ctx_t *ctx,
+                                         const unsigned char  *seed,
+                                         size_t                seed_len)
+{
+  /* Schannel draws handshake randomness from the OS CNG CSPRNG rather than a
+   * per-context userspace DRBG, and its credential handle may still be
+   * referenced by retired connections finishing an in-flight handshake. */
+  (void)ctx;
+  (void)seed;
+  (void)seed_len;
+}
+
 /* Replace the supplied CAs, taking ownership of store (NULL for none) */
 static void schan_set_ca_store(ares_cryptoimp_ctx_t *ctx, HCERTSTORE store,
                                ares_bool_t exclusive)
