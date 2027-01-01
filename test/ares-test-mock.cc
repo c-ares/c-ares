@@ -183,6 +183,10 @@ static ares_ssize_t QueryIdExhaustionSendv(ares_socket_t       sock,
 
 TEST_P(MockUDPChannelTest, QueryIdExhaustion)
 {
+  /* Every query must hold a query ID of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   const size_t             max_queries = 65536;
   std::vector<QueryResult> pending(max_queries);
   ares_socket_functions    sock_funcs = {};
@@ -673,6 +677,10 @@ TEST_P(MockUDPChannelTest, DNS0x20EscapedLongName) {
 
 // UDP only so mock server doesn't get confused by concatenated requests
 TEST_P(MockUDPChannelTest, GetHostByNameParallelLookups) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp1;
   rsp1.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -1213,6 +1221,10 @@ class MockUDPMaxQueriesTest
 };
 
 TEST_P(MockUDPMaxQueriesTest, GetHostByNameParallelLookups) {
+  /* Counts the sockets the queries rotate through, so every query must go on
+   * the wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -1268,6 +1280,10 @@ class MockUDPTransientFailureTest
 };
 
 TEST_P(MockUDPTransientFailureTest, NoSocketExplosionOnTimeout) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   // Configure the server to never reply, so every query times out (a
   // transient failure).  No SetReply() means ProcessRequest() drops the
   // packet; the AnyNumber() expectation just silences uninteresting-call
@@ -1419,6 +1435,10 @@ TEST_P(CacheQueriesTest, ReentrantFlushInCallbackNoUseAfterFree) {
  * answered; only a request that needs the network fails with ARES_ENOMEM. */
 TEST_P(CacheQueriesTest, QueryIdExhaustionCacheHit)
 {
+  /* Every query must hold a query ID of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   const size_t             max_queries = 65536;
   std::vector<QueryResult> pending(max_queries);
   ares_socket_functions    sock_funcs = {};
@@ -1975,8 +1995,8 @@ TEST_P(CacheQueriesTest, EdnsSectionCannotBeImitatedByName) {
   ares_dns_record_destroy(req2);
 }
 
-// Concurrent identical queries are not merged, so the same cache key can be
-// inserted twice.  The hashtable holds no value destructor -- the expire list
+// With merging switched off, concurrent identical queries can insert the same
+// cache key twice.  The hashtable holds no value destructor -- the expire list
 // owns the entries -- so the second insert used to replace the slot and leave
 // the first entry unreachable but still retained.  Worse, when that orphan
 // later expired it removed the slot by key, evicting the *newer* entry that
@@ -1986,6 +2006,10 @@ TEST_P(CacheQueriesTest, EdnsSectionCannotBeImitatedByName) {
 // expires first and takes the long-lived entry with it, so a later lookup that
 // should have been a cache hit goes back to the server.
 TEST_P(CacheQueriesTest, DuplicateInsertDoesNotEvictNewerEntry) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket shortttl;
   shortttl.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -2325,6 +2349,10 @@ TEST_P(MockChannelTest, SearchEmptyRawAnswer)
 
 #define TCPPARALLELLOOKUPS 32
 TEST_P(MockTCPChannelTest, GetHostByNameParallelLookups) {
+  /* Every lookup must send a query of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   DNSPacket rsp;
   rsp.set_response().set_aa()
     .add_question(new DNSQuestion("www.google.com", T_A))
@@ -4727,8 +4755,8 @@ TEST_F(LibraryTest, NewQueryInDestroyCallbackIsRefusedAndNotified) {
 // request is refused without a further notification, and hands nothing back.
 // Whatever the library allocated for that request before the refusal must not
 // be leaked.  Each entry point below allocates a different wrapper before it
-// reaches ares_send_nolock(); ARES_ENOSERVER, ARES_ENOMEM and the like are not
-// involved.  SendDnsrec allocates no wrapper and is the control.
+// reaches ares_request_start(); ARES_ENOSERVER, ARES_ENOMEM and the like are
+// not involved.  SendDnsrec allocates no wrapper and is the control.
 enum DestroyRetryKind {
   kRetryQueryDnsrec,
   kRetryQueryLegacy,
@@ -4904,7 +4932,7 @@ static void DestroyRetryStart(DestroyRetryData *data) {
       DestroyRetryAddrInfo(data, AF_INET6);
       break;
     case kRetryGetAddrInfoUnspec:
-      // Starts an A and an AAAA query, both refused.
+      // One request for both families, refused before any query exists.
       DestroyRetryAddrInfo(data, AF_UNSPEC);
       break;
     case kRetryGetHostByName:
@@ -5487,12 +5515,15 @@ TEST_P(MockUDPSingleTryTest, CancelInSiblingCallbackConnErrorNoUseAfterFree) {
                     QueryCallback, &result, NULL);
 
   /* The write failure above tears the connection down, which ends the first
-   * query, whose callback cancels the channel and frees this one. */
+   * query.  Its callback cancels the channel. */
   EXPECT_TRUE(data.done);
-  /* The sibling is cancelled from the first query's callback rather than
-   * requeued; pin that rather than leaving it unstated. */
+  EXPECT_EQ((size_t)1, data.cbs);
+  /* Callbacks no longer run in the middle of the send: the first query's
+   * callback runs only once ares_query_dnsrec() unwinds, by which time the
+   * sibling has ended on its own failed write.  The cancel finds nothing
+   * left to cancel. */
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ECANCELLED, result.status_);
+  EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
 }
 
 // The socket-state callback -- registered with ARES_OPT_SOCK_STATE_CB, the
@@ -6431,7 +6462,7 @@ static void FakeSockMakeFuncs(struct ares_socket_functions_ex *funcs,
 
 static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
                          int extra_flags, unsigned int sockfunc_flags,
-                         bool sock_state = true)
+                         bool sock_state = true, int tries = 0)
 {
   struct ares_options             opts;
   int                             optmask = 0;
@@ -6446,6 +6477,10 @@ static void FakeSockInit(ares_channel_t **chan, FakeSockData *data,
     opts.sock_state_cb       = FakeSockStateCallback;
     opts.sock_state_cb_data  = data;
     optmask                 |= ARES_OPT_SOCK_STATE_CB;
+  }
+  if (tries > 0) {
+    opts.tries  = tries;
+    optmask    |= ARES_OPT_TRIES;
   }
   ASSERT_EQ(ARES_SUCCESS, ares_init_options(chan, &opts, optmask));
   ASSERT_NE(nullptr, *chan);
@@ -6562,6 +6597,125 @@ TEST_F(LibraryTest, SocketFunctionsRefusedUntilDeferredClose)
 
   ares_destroy(chan);
   EXPECT_EQ((size_t)0, b.close_calls);
+}
+
+// A lookup callback that removes the server every other lookup is sent to,
+// which closes their connection, and then tries to replace the socket
+// functions.  Only the first call removes the server.
+struct SockSwapInCallbackData {
+  ares_channel_t                 *channel;
+  FakeSockData                    next; /* user data of the new functions */
+  struct ares_socket_functions_ex funcs;
+  std::vector<int>                swap_status;
+};
+
+static void SockSwapInCallback(void *arg, ares_status_t status, size_t timeouts,
+                               const ares_dns_record_t *dnsrec)
+{
+  SockSwapInCallbackData *d = static_cast<SockSwapInCallbackData *>(arg);
+  (void)status;
+  (void)timeouts;
+  (void)dnsrec;
+  if (d->swap_status.empty()) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_set_servers_csv(d->channel, ARES_TEST_DEAD_SERVER2));
+  }
+  d->swap_status.push_back(
+    ares_set_socket_functions_ex(d->channel, &d->funcs, &d->next));
+}
+
+// No socket-state callback, so closing a connection closes its descriptor at
+// once and only the outstanding lookups can refuse the swap.
+static void SockSwapInCallbackInit(SockSwapInCallbackData *d,
+                                   FakeSockData *data, int tries)
+{
+  memset(data, 0, sizeof(*data));
+  memset(&d->next, 0, sizeof(d->next));
+  d->next.next_fd = 200;
+  FakeSockMakeFuncs(&d->funcs, 0);
+  FakeSockInit(&d->channel, data, 0, 0, false, tries);
+}
+
+// The removed server was the only try of the other lookup, so it has ended,
+// but its callback has not run yet.  The swap is refused until the last
+// callback, which has no other lookup to wait for.
+TEST_F(LibraryTest, SocketFunctionsRefusedUntilLastCallback)
+{
+  FakeSockData           data;
+  SockSwapInCallbackData swap;
+
+  SockSwapInCallbackInit(&swap, &data, 1);
+  ares_query_dnsrec(swap.channel, "a.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    SockSwapInCallback, &swap, NULL);
+  ares_query_dnsrec(swap.channel, "b.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    SockSwapInCallback, &swap, NULL);
+
+  data.recv_answer = true;
+  ares_process_fd(swap.channel, 100, ARES_SOCKET_BAD);
+
+  EXPECT_EQ(std::vector<int>({ ARES_EFORMERR, ARES_SUCCESS }),
+            swap.swap_status);
+  EXPECT_EQ((size_t)1, data.close_calls);
+
+  ares_destroy(swap.channel);
+  EXPECT_EQ((size_t)0, swap.next.close_calls);
+}
+
+// The query of the other lookup has ended with a step still to run, so the
+// lookup is outstanding without a query on the wire.
+TEST_F(LibraryTest, SocketFunctionsRefusedWithStepToRun)
+{
+  FakeSockData               data;
+  SockSwapInCallbackData     swap;
+  struct ares_addrinfo_hints hints;
+  AddrInfoResult             other;
+
+  SockSwapInCallbackInit(&swap, &data, 1);
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_flags  = ARES_AI_NOSORT;
+  ares_getaddrinfo(swap.channel, "b.example.", NULL, &hints, AddrInfoCallback,
+                   &other);
+  ares_query_dnsrec(swap.channel, "a.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    SockSwapInCallback, &swap, NULL);
+
+  data.recv_answer = true;
+  ares_process_fd(swap.channel, 100, ARES_SOCKET_BAD);
+
+  EXPECT_EQ(std::vector<int>({ ARES_EFORMERR }), swap.swap_status);
+  EXPECT_TRUE(other.done_);
+
+  ares_destroy(swap.channel);
+  EXPECT_EQ((size_t)0, swap.next.close_calls);
+}
+
+// The other lookup has tries left, so removing its server makes it wait to be
+// sent again to the new one.
+TEST_F(LibraryTest, SocketFunctionsRefusedWithRetryPending)
+{
+  FakeSockData           data;
+  SockSwapInCallbackData swap;
+  QueryResult            other;
+
+  SockSwapInCallbackInit(&swap, &data, 0);
+  ares_query_dnsrec(swap.channel, "b.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &other, NULL);
+  ares_query_dnsrec(swap.channel, "a.example", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    SockSwapInCallback, &swap, NULL);
+  EXPECT_EQ((size_t)2, data.send_calls);
+
+  data.recv_answer = true;
+  ares_process_fd(swap.channel, 100, ARES_SOCKET_BAD);
+
+  EXPECT_EQ(std::vector<int>({ ARES_EFORMERR }), swap.swap_status);
+  /* The retry went out through the functions still installed */
+  EXPECT_FALSE(other.done_);
+  EXPECT_EQ((size_t)3, data.send_calls);
+  EXPECT_EQ((size_t)0, swap.next.send_calls);
+
+  ares_destroy(swap.channel);
+  EXPECT_TRUE(other.done_);
+  EXPECT_EQ((size_t)0, swap.next.close_calls);
 }
 
 struct LegacySockCounts {
@@ -7156,6 +7310,10 @@ static void TcpFrameSetup(ares_channel_t **chan, TcpFrameData *d,
   d->sock.stream = s;
   FakeSockInit(chan, &d->sock, ARES_FLAG_USEVC, 0, false);
   ASSERT_NE(nullptr, *chan);
+  /* Every query must go on the wire as its own frame: identical queries would
+   * otherwise share one. */
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(*chan, 0, 0, ARES_FALSE));
 
   for (i = 0; i < nqueries; i++) {
     ares_query_dnsrec(*chan, "www.google.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
@@ -9282,6 +9440,11 @@ TEST_P(ServerRecoveryMultiMockTest, ProbeAfterQueryIdExhaustion)
     GTEST_SKIP() << "Saturation relies on the UDP send override.";
   }
 
+  /* Every query must hold a query ID of its own: identical queries would
+   * otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
+
   const size_t             max_queries = 65536;
   std::vector<QueryResult> pending(max_queries);
   bool                     fail_send  = false;
@@ -9918,6 +10081,10 @@ TEST_P(MockUDPSurplusAnswersTest, ForgedAnswersRetireConnection)
 // are never more of them than queries sent, so the connection stays in use.
 TEST_P(MockUDPSurplusAnswersTest, LateAnswersKeepConnection)
 {
+  /* Counts one answer for each query sent, so every query must go on the
+   * wire: identical queries would otherwise share one. */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_query_queue_options(channel_, 0, 0, ARES_FALSE));
   const size_t   nqueries      = 4;
   size_t         nrequests     = 0;
   unsigned short qid[nqueries] = { 0 };

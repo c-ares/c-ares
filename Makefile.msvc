@@ -276,7 +276,12 @@ RC_CMD       = $(RC_CMD_DBG)
 
 !IF "$(VALID_CFGSET)" == "TRUE"
 
-!IF [ECHO CARES_OBJS=^$(CARES_OBJDIR)\$(CSOURCES: = $(CARES_OBJDIR^)\) > .\cares_objs.inc] == 0
+# The ECHO command below repeats this macro name for each source file.  When
+# the command reached about 4 KB, NMAKE left the escapes (^) in the list, so
+# keep the name short.
+O = $(CARES_OBJDIR)
+
+!IF [ECHO CARES_OBJS=^$(O)\$(CSOURCES: = $(O^)\) > .\cares_objs.inc] == 0
 !INCLUDE .\cares_objs.inc
 !IF [DEL .\cares_objs.inc]
 !ENDIF

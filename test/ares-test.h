@@ -562,6 +562,23 @@ protected:
   std::set<ares_socket_t>                              fds() const;
   void                   ProcessFD(ares_socket_t fd);
 
+  // Run the servers, and let the channel connect and write but not read, until
+  // done() holds.  Gives up after 5 seconds and returns false.
+  bool ServeWithoutReading(const std::function<bool()> &done);
+
+  // Number of complete answers the channel can read right now.  A UDP socket
+  // counts once, however many datagrams it holds: a test that needs to see each
+  // answer sets udp_max_queries to 1.  Not for DNS over TLS.
+  size_t AnswersWaiting() const;
+
+  // One ares_process() over every socket that is ready, so all the answers that
+  // wait are handled in the same pass.
+  void ReadOnce();
+
+  // Let the servers handle what reaches them, until nothing has for 50 ms.
+  // Only to check that nothing more was sent: a query that is late is missed.
+  void DrainServers();
+
   static NiceMockServers BuildServers(int count, int family,
                                       unsigned short base_port);
 

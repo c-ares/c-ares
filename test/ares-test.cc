@@ -1169,6 +1169,134 @@ void MockChannelOptsTest::ProcessFD(ares_socket_t fd) {
   }
 }
 
+bool MockChannelOptsTest::ServeWithoutReading(const std::function<bool()> &done)
+{
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+  while (!done()) {
+    std::set<ares_socket_t> serverfds = fds();
+    fd_set                  unused;
+    fd_set                  readers;
+    fd_set                  writers;
+    struct timeval          tv = { 0, 10000 };
+    int                     nfds;
+    int                     ready;
+
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+
+    FD_ZERO(&unused);
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds = ares_fds(channel_, &unused, &writers);
+    for (ares_socket_t fd : serverfds) {
+      FD_SET(fd, &readers);
+      nfds = (std::max)(nfds, (int)fd + 1);
+    }
+
+    ready = select(nfds, &readers, &writers, nullptr, &tv);
+    if (ready <= 0) {
+      continue;
+    }
+    for (ares_socket_t fd : serverfds) {
+      if (FD_ISSET(fd, &readers)) {
+        ProcessFD(fd);
+        ready--;
+      }
+    }
+
+    /* The rest are sockets of the channel.  Only those select() reports: a
+     * write before the TCP connection is established fails with ENOTCONN on
+     * some systems, which ends the query. */
+    if (ready > 0) {
+      ares_process(channel_, nullptr, &writers);
+    }
+  }
+  return true;
+}
+
+size_t MockChannelOptsTest::AnswersWaiting() const
+{
+  ares_socket_t socks[ARES_GETSOCK_MAXNUM];
+  int           bitmask = ares_getsock(channel_, socks, ARES_GETSOCK_MAXNUM);
+  size_t        answers = 0;
+
+  for (size_t i = 0; i < ARES_GETSOCK_MAXNUM; i++) {
+    fd_set         readers;
+    struct timeval tv      = { 0, 0 };
+    int            type    = 0;
+    socklen_t      typelen = sizeof(type);
+    byte           data[4096];
+    ares_ssize_t   len;
+
+    if (!ARES_GETSOCK_READABLE(bitmask, i)) {
+      continue;
+    }
+    FD_ZERO(&readers);
+    FD_SET(socks[i], &readers);
+    if (select((int)socks[i] + 1, &readers, nullptr, nullptr, &tv) <= 0) {
+      continue;
+    }
+
+    EXPECT_EQ(0, getsockopt(socks[i], SOL_SOCKET, SO_TYPE,
+                            reinterpret_cast<char *>(&type), &typelen));
+    if (type != SOCK_STREAM) {
+      answers++;
+      continue;
+    }
+
+    /* Each message has a two-byte length in front, RFC 1035 section 4.2.2 */
+    len = (ares_ssize_t)recv(socks[i], BYTE_CAST data, sizeof(data), MSG_PEEK);
+    for (ares_ssize_t pos = 0; pos + 2 <= len;) {
+      pos += 2 + ((data[pos] << 8) | data[pos + 1]);
+      if (pos <= len) {
+        answers++;
+      }
+    }
+  }
+  return answers;
+}
+
+void MockChannelOptsTest::ReadOnce()
+{
+  fd_set         readers;
+  fd_set         writers;
+  struct timeval tv = { 0, 50000 };
+  int            nfds;
+
+  FD_ZERO(&readers);
+  FD_ZERO(&writers);
+  nfds = ares_fds(channel_, &readers, &writers);
+  ASSERT_GT(nfds, 0);
+  ASSERT_GT(select(nfds, &readers, &writers, nullptr, &tv), 0);
+  ares_process(channel_, &readers, &writers);
+}
+
+void MockChannelOptsTest::DrainServers()
+{
+  for (;;) {
+    std::set<ares_socket_t> serverfds = fds();
+    fd_set                  readers;
+    struct timeval          tv   = { 0, 50000 };
+    int                     nfds = 0;
+
+    FD_ZERO(&readers);
+    for (ares_socket_t fd : serverfds) {
+      FD_SET(fd, &readers);
+      nfds = (std::max)(nfds, (int)fd + 1);
+    }
+    if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
+      return;
+    }
+    for (ares_socket_t fd : serverfds) {
+      if (FD_ISSET(fd, &readers)) {
+        ProcessFD(fd);
+      }
+    }
+  }
+}
+
 void MockChannelOptsTest::ProcessAltChannel(ares_channel_t *chan, unsigned int cancel_ms) {
   using namespace std::placeholders;
   ProcessWork(chan,
@@ -1221,7 +1349,12 @@ void MockEventThreadOptsTest::Process(unsigned int cancel_ms)
     tv_cancel += std::chrono::milliseconds(cancel_ms);
   }
 
-  while (ares_queue_active_queries(channel_)) {
+  /* Recovery probes are not counted as outstanding lookups, but a test
+   * expects their answers to be read before the next step, as when a lookup
+   * is processed with ares_process().  A probe on the wire has a timeout. */
+  struct timeval probe_tv;
+  while (ares_queue_active_queries(channel_) != 0 ||
+         ares_timeout(channel_, NULL, &probe_tv) != NULL) {
     //if (verbose) std::cerr << "pending queries: " << ares_queue_active_queries(channel_) << std::endl;
 
     struct timeval  tv;

@@ -33,37 +33,22 @@
  */
 void ares_cancel(ares_channel_t *channel)
 {
+  ares_llist_node_t *node;
+
   if (channel == NULL) {
     return;
   }
 
+  /* End every outstanding request.  Their callbacks run when the region is
+   * left, after all of them have ended, so no callback can find a request
+   * that is part-way through being torn down.  A request started from one of
+   * those callbacks is not in this loop, and so is not cancelled. */
   ares_channel_lock_notify(channel);
-
-  if (ares_llist_len(channel->all_queries) > 0) {
-    ares_llist_node_t *node = NULL;
-
-    /* Move the current queries to the cancellation list, so that only those
-     * queries which were present on entry into this function are cancelled.
-     * New queries added by callbacks of queries being cancelled will not be
-     * cancelled themselves unless a callback calls ares_cancel() again.
-     */
-    while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
-      ares_llist_node_mvparent_last(node, channel->queries_being_cancelled);
-    }
-
-    /* Re-read the head each iteration rather than caching the next node: a
-     * callback below may cause other queries in this same list to be ended
-     * and their nodes destroyed. */
-    while ((node = ares_llist_node_first(channel->queries_being_cancelled)) !=
-           NULL) {
-      /* NOTE: its possible this may enqueue new queries */
-      ares_finish_query(ares_llist_node_val(node), ARES_ECANCELLED, 0, NULL);
-    }
+  while ((node = ares_llist_node_first(channel->requests)) != NULL) {
+    ares_request_complete(ares_llist_node_val(node), ARES_ECANCELLED, 0, NULL);
   }
 
-  /* See if the connections should be cleaned up */
-  ares_check_cleanup_conns(channel);
-
-  ares_queue_notify_empty(channel);
+  /* See if the connections should be cleaned up, once the callbacks have run */
+  channel->conn_cleanup_pending = ARES_TRUE;
   ares_channel_unlock_notify(channel);
 }

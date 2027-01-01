@@ -1292,8 +1292,12 @@ CARES_EXTERN int ares_inet_pton(int af, const char *src, void *dst);
 CARES_EXTERN ares_bool_t ares_threadsafety(void);
 
 
-/*! Block until notified that there are no longer any queries in queue, or
- *  the specified timeout has expired.
+/*! Block until no lookup that the application started is outstanding, or the
+ *  specified timeout has expired.  It does not return between two queries of a
+ *  lookup that sends them one after the other, such as one for each search
+ *  domain, but only after the last callback has returned.  It does not wait
+ *  for the probes c-ares sends to failed servers, so
+ *  ares_queue_active_queries() can still return more than 0 afterwards.
  *
  *  \param[in] channel    Initialized ares channel
  *  \param[in] timeout_ms Number of milliseconds to wait for the queue to be
@@ -1307,12 +1311,49 @@ CARES_EXTERN ares_status_t ares_queue_wait_empty(ares_channel_t *channel,
 
 /*! Retrieve the total number of active queries pending answers from servers.
  *  Some c-ares requests may spawn multiple queries, such as ares_getaddrinfo()
- *  when using AF_UNSPEC, which will be reflected in this number.
+ *  when using AF_UNSPEC, which will be reflected in this number.  Queries that
+ *  wait for a slot count, and queries that share one query on the wire each
+ *  count, see ares_set_query_queue_options().
  *
  *  \param[in] channel Initialized ares channel
  *  \return Number of active queries to servers
  */
 CARES_EXTERN size_t ares_queue_active_queries(const ares_channel_t *channel);
+
+/*! Set the limits of the channel's request queue and whether identical
+ *  queries are merged.  The options can only be changed while the channel is
+ *  idle.  ares_dup() copies them.
+ *
+ *  \param[in] channel      Initialized ares channel
+ *  \param[in] max_active   Maximum number of queries on the wire.  0 means
+ *                          unlimited, the default.
+ *  \param[in] max_pending  Maximum number of queries waiting for a slot.  0
+ *                          means unlimited, the default.  Must be 0 if
+ *                          max_active is 0.
+ *  \param[in] merge        ARES_TRUE, the default, to let identical queries
+ *                          share one transaction, ARES_FALSE for one each.
+ *  \return ARES_SUCCESS, or ARES_EFORMERR for a NULL channel, a pending limit
+ *          without an active limit, or a channel that is not idle.  A change
+ *          that fails leaves the options as they were.
+ */
+CARES_EXTERN ares_status_t ares_set_query_queue_options(ares_channel_t *channel,
+                                                        size_t      max_active,
+                                                        size_t      max_pending,
+                                                        ares_bool_t merge);
+
+/*! Read the options of the channel's request queue.
+ *
+ *  \param[in]  channel      Initialized ares channel
+ *  \param[out] max_active   Maximum number of queries on the wire, 0 for
+ *                           unlimited.
+ *  \param[out] max_pending  Maximum number of queries waiting for a slot, 0
+ *                           for unlimited.
+ *  \param[out] merge        Whether identical queries are merged.
+ *  \return ARES_SUCCESS, or ARES_EFORMERR if any argument is NULL.
+ */
+CARES_EXTERN ares_status_t ares_get_query_queue_options(
+  const ares_channel_t *channel, size_t *max_active, size_t *max_pending,
+  ares_bool_t *merge);
 
 #ifdef __cplusplus
 }

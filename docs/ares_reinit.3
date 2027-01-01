@@ -20,6 +20,9 @@ never override user-provided settings such as provided via
 Any existing queries will be automatically requeued if the server they are
 currently assigned to is removed from the system configuration.
 
+A query started after this call never shares a query on the wire with one
+started before it, see \fBares_set_query_queue_options(3)\fP.
+
 This function may cause additional file descriptors to be created, and existing
 ones to be destroyed if server configuration has changed.
 

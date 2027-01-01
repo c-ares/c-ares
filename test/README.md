@@ -31,9 +31,14 @@ Test types
  - `ares-test-internal.cc` — unit tests of internal helpers (buffers,
    strings, data structures, DNS record internals).
  - `ares-test-mock.cc`, `ares-test-mock-et.cc` (event thread),
-   `ares-test-mock-ai.cc` (getaddrinfo) — integration tests against a
-   mock DNS server with crafted responses; `dns-proto.h` provides C++
-   packet-builder helpers.
+   `ares-test-mock-ai.cc` (getaddrinfo), `ares-test-mock-queue.cc`
+   (request queue limits), `ares-test-mock-merge.cc` (merging of identical
+   queries), `ares-test-mock-counts.cc` (outstanding work and follow-up
+   priority), `ares-test-mock-retry.cc` (retries, failover and requeue),
+   `ares-test-mock-request.cc` (request objects and callback delivery),
+   `ares-test-mock-entry.cc` (one request for each lookup entry point) —
+   integration tests against a mock DNS server with crafted responses;
+   `dns-proto.h` provides C++ packet-builder helpers.
  - `ares-test-init.cc` — configuration/init, including the container
    tests.
  - `ares-test-parse-*.cc` — legacy `ares_parse_*_reply` API tests.
