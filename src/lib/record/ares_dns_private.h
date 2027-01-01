@@ -109,18 +109,15 @@ ares_status_t
 
 /*! Undo the case randomization of the query name (DNS 0x20) in an answer, see
  *  ares_dns_name_restore_case().  This changes the question, the owner names,
- *  and the names in the record data that a server may compress.  Nothing is
- *  changed if one of the two query names is NULL or not valid, or if they
- *  differ in more than their case.
+ *  and the names in the record data except for RRSIG and NSEC.  Nothing is
+ *  changed if the query name is NULL or not valid.
  *
  *  \param[in,out] dnsrec    DNS record object to modify
- *  \param[in]     sent_name Query name as it was sent
  *  \param[in]     orig_name Query name as it was requested
  *  \return ARES_SUCCESS, or ARES_ENOMEM on allocation failure, which can leave
  *          the case of some names restored.
  */
 ares_status_t ares_dns_record_restore_case(ares_dns_record_t *dnsrec,
-                                           const char        *sent_name,
                                            const char        *orig_name);
 
 ares_status_t ares_dns_rr_set_str_own(ares_dns_rr_t    *dns_rr,
