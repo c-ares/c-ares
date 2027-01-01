@@ -57,6 +57,10 @@ enum TlsCertKind {
   kTlsCertNotYetValid,     /* notBefore in the future */
   kTlsCertCNOnly,          /* kMockDoTHostname as subject CN only, no SAN */
   kTlsCertPartialWildcard, /* SAN "*ot.example.com" (partial wildcard) */
+  kTlsCertPartialWildEnd,  /* SAN "d*.example.com" (partial wildcard) */
+  kTlsCertWildcard,        /* SAN "*.example.com": valid */
+  kTlsCertWildcardParent,  /* SAN "*.com": "*" is only one label */
+  kTlsCertMultiSANLastDNS, /* multiple SANs, kMockDoTHostname last: valid */
   kTlsCertIPv4,            /* SAN iPAddress 127.0.0.1 */
   kTlsCertIPv6,            /* SAN iPAddress ::1 */
   kTlsCertIPv4Wrong,       /* SAN iPAddress 127.0.0.2 */
