@@ -1,0 +1,307 @@
+# Copyright (C) The c-ares project and its contributors
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+# Single entry point for every pull request / push check.  Each build, test
+# and lint workflow is a reusable ('on: workflow_call:') workflow called from
+# here, and the final "All Checks" job needs all of them: it is the one status
+# the "PR required" ruleset requires.  Because it is an ordinary 'needs' job,
+# it gets no runner until every other job has finished (unlike a job polling
+# the checks API, which holds a runner for the whole CI run).
+#
+# Adding a workflow: make it 'on: workflow_call:', add a job here calling it
+# with 'needs: prechecks', and add that job to "All Checks" needs.  The
+# "Workflow lint" step of the prechecks job enforces all four
+# (.github/scripts/check-workflows.sh).
+#
+# Workflows that are not PR checks stay standalone (backport, Dependabot
+# auto-merge, coverity, sonarcloud, qnx, package): they have other triggers,
+# need secrets that fork PRs do not get, or need write permissions.
+
+on:
+  push:
+    branches:
+      - main
+      - 'v*'
+  pull_request:
+
+# One run per PR (or branch, for pushes); a new push cancels the old run.  The
+# called workflows have no concurrency groups of their own: inside a called
+# workflow github.workflow is this workflow's name, so a matching group there
+# would cancel this run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Called workflows inherit this and can only lower it.  None needs more.
+permissions:
+  contents: read
+
+jobs:
+  # The light checks (workflow lint, REUSE, codespell, clang-format) share one
+  # ubuntu-slim runner instead of one each.  Every check step runs even when an
+  # earlier one failed ('!cancelled()'), so one failure does not hide the
+  # others, and the job fails if any step failed.
+  prechecks:
+    name: Prechecks
+    runs-on: ubuntu-slim
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Depth 2 so the PR merge commit's first parent (the current base
+          # branch tip) is available as the diff base.
+          fetch-depth: 2
+
+      # Path filters for codespell and clang-format (the former 'paths:'
+      # triggers of their workflows, plus ci.yml).  A failure here fails the
+      # job and skips both, rather than letting them pass unchecked.
+      - name: Changed files
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "${EVENT}" = "pull_request" ]; then
+            base="HEAD^1"
+          elif [ -n "${BEFORE}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] &&
+               git fetch -q --depth=1 origin "${BEFORE}"; then
+            base="${BEFORE}"
+          fi
+
+          clang_format=false
+          codespell=false
+          if [ -z "${base}" ]; then
+            # New branch or unreachable "before": run everything.
+            clang_format=true
+            codespell=true
+          else
+            # Capture first: a failing command in '< <(...)' would not trip
+            # errexit, leaving every output false (skipped steps pass).
+            files=$(git diff --name-only --no-color "${base}" HEAD)
+            while IFS= read -r f; do
+              case "${f}" in
+                *.c|*.h|.clang-format|.github/workflows/ci.yml)
+                  clang_format=true ;;
+              esac
+              case "${f}" in
+                src/*|include/*)
+                  codespell=true ;;
+                .github/workflows/ci.yml)
+                  [ "${EVENT}" = "pull_request" ] && codespell=true ;;
+              esac
+            done <<<"${files}"
+          fi
+          echo "clang-format=${clang_format}" | tee -a "${GITHUB_OUTPUT}"
+          echo "codespell=${codespell}" | tee -a "${GITHUB_OUTPUT}"
+
+      # Checks every PR check is gated by "All Checks".
+      - name: Workflow lint
+        if: ${{ !cancelled() }}
+        run: .github/scripts/check-workflows.sh
+
+      # fsfe/reuse-action is a Docker container action, which ubuntu-slim (an
+      # unprivileged container) cannot run.  Run the same tool directly: the
+      # action ran "reuse lint" from the fsfe/reuse:6 image, which uses
+      # libmagic for encoding detection (installed on ubuntu-slim by the
+      # "file" package).
+      - name: REUSE
+        if: ${{ !cancelled() }}
+        run: pipx run --spec reuse==6.3.0 reuse lint
+
+      - name: Install codespell
+        id: codespell-install
+        if: ${{ !cancelled() && steps.filter.outputs.codespell == 'true' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install codespell
+
+      - name: codespell
+        if: ${{ !cancelled() && steps.codespell-install.outcome == 'success' }}
+        run: codespell -I .github/scripts/codespell-ignore.txt --skip="src/lib/thirdparty" include src
+
+      # Validates formatting of the lines the PR changes (via
+      # clang-format-diff) against the repository .clang-format rules, so PR
+      # only.  Uses the latest stable clang-format from apt.llvm.org,
+      # discovered at runtime from the llvm.sh installer script.  Our
+      # configuration requires at least clang-format 20
+      # (AlignFunctionDeclarations).
+      - name: Install clang-format
+        id: clang-format-install
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.filter.outputs.clang-format == 'true' }}
+        run: |
+          wget -qO "${RUNNER_TEMP}/llvm.sh" https://apt.llvm.org/llvm.sh
+          LLVM_VER=$(sed -n 's/^CURRENT_LLVM_STABLE=\([0-9]*\).*/\1/p' "${RUNNER_TEMP}/llvm.sh")
+          echo "Latest stable LLVM version: ${LLVM_VER}"
+          CODENAME=$(. /etc/os-release && echo "${VERSION_CODENAME}")
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | \
+            sudo tee /etc/apt/trusted.gpg.d/apt-llvm-org.asc >/dev/null
+          echo "deb http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-${LLVM_VER} main" | \
+            sudo tee /etc/apt/sources.list.d/apt-llvm-org.list
+          sudo apt-get update
+          sudo apt-get install -y "clang-format-${LLVM_VER}"
+          "clang-format-${LLVM_VER}" --version
+          echo "LLVM_VER=${LLVM_VER}" >> "${GITHUB_ENV}"
+
+      - name: clang-format
+        if: ${{ !cancelled() && steps.clang-format-install.outcome == 'success' }}
+        run: |
+          # HEAD is the PR merge commit, so HEAD^1 is the current base branch
+          # tip and the diff below is exactly the lines this PR changes.  Do
+          # NOT use github.event.pull_request.base.sha here: it is pinned to
+          # the base tip at the time the PR was opened, so on an older branch
+          # it also sweeps in unrelated base-branch changes and flags lines
+          # the PR never touched (evaluated against the current .clang-format
+          # rather than the rules they were written under).
+          # Only check files that are not already whole-file clang-format clean.
+          # A whole-file-clean file is clean on its changed lines by definition,
+          # and skipping it avoids clang-format-diff false positives where a
+          # changed line's alignment is anchored by an untouched neighbor (e.g.
+          # a bulk reformat, where clang-format-diff cannot see the neighbor).
+          dirty=()
+          while IFS= read -r f; do
+            [ -n "${f}" ] || continue
+            if ! "clang-format-${LLVM_VER}" --dry-run -Werror "${f}" \
+                >/dev/null 2>&1; then
+              dirty+=("${f}")
+            fi
+          done < <(git diff --name-only --no-color HEAD^1 HEAD -- \
+              '*.c' '*.h' ':!src/lib/thirdparty')
+
+          if [ "${#dirty[@]}" -eq 0 ]; then
+            echo "All changed .c/.h files are clang-format clean"
+            exit 0
+          fi
+
+          patch="${RUNNER_TEMP}/clang-format.patch"
+          git diff -U0 --no-color HEAD^1 HEAD -- "${dirty[@]}" | \
+            "clang-format-diff-${LLVM_VER}" -p1 \
+              -binary "clang-format-${LLVM_VER}" > "${patch}" || true
+          if [ -s "${patch}" ]; then
+            echo "::error::Changed lines are not clang-format clean.  Run 'git clang-format' (clang-format >= 20 required) or apply the patch below."
+            cat "${patch}"
+            {
+              echo '### clang-format suggested changes'
+              echo '```diff'
+              cat "${patch}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+          echo "All changed lines are clang-format clean"
+
+  # Every build and test job waits for prechecks, so a format, spelling,
+  # REUSE or workflow-lint failure starts no builds.  Those jobs are then
+  # skipped, which "All Checks" counts as passing, but prechecks itself is
+  # in its needs and failed, so "All Checks" still fails.
+  alpine-latest:
+    needs: prechecks
+    uses: ./.github/workflows/alpine-latest.yml
+
+  android:
+    needs: prechecks
+    uses: ./.github/workflows/android.yml
+
+  centos7:
+    needs: prechecks
+    uses: ./.github/workflows/centos7.yml
+
+  dos:
+    needs: prechecks
+    uses: ./.github/workflows/dos.yml
+
+  fedora-latest:
+    needs: prechecks
+    uses: ./.github/workflows/fedora-latest.yml
+
+  freebsd:
+    needs: prechecks
+    uses: ./.github/workflows/freebsd.yml
+
+  macos:
+    needs: prechecks
+    uses: ./.github/workflows/macos.yml
+
+  msys2:
+    needs: prechecks
+    uses: ./.github/workflows/msys2.yml
+
+  netbsd:
+    needs: prechecks
+    uses: ./.github/workflows/netbsd.yml
+
+  openbsd:
+    needs: prechecks
+    uses: ./.github/workflows/openbsd.yml
+
+  solaris:
+    needs: prechecks
+    uses: ./.github/workflows/solaris.yml
+
+  ubuntu-2004:
+    needs: prechecks
+    uses: ./.github/workflows/ubuntu-2004.yml
+
+  ubuntu-latest:
+    needs: prechecks
+    uses: ./.github/workflows/ubuntu-latest.yml
+
+  uwp:
+    needs: prechecks
+    uses: ./.github/workflows/uwp.yml
+
+  watt32:
+    needs: prechecks
+    uses: ./.github/workflows/watt32.yml
+
+  windows:
+    needs: prechecks
+    uses: ./.github/workflows/windows.yml
+
+  # Informational only: coverage uploads flake intermittently, so this is
+  # deliberately not in "All Checks" needs.
+  coveralls:
+    uses: ./.github/workflows/coveralls.yml
+
+  all-checks:
+    name: All Checks
+    # always(), not !cancelled(): a skipped required check counts as passing,
+    # so this must run (and fail) even when the run is cancelled.
+    if: always()
+    needs:
+      - prechecks
+      - alpine-latest
+      - android
+      - centos7
+      - dos
+      - fedora-latest
+      - freebsd
+      - macos
+      - msys2
+      - netbsd
+      - openbsd
+      - solaris
+      - ubuntu-2004
+      - ubuntu-latest
+      - uwp
+      - watt32
+      - windows
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have succeeded or been skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"${NEEDS}"
+          bad=$(jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key) (\(.value.result))"] | join(", ")' <<<"${NEEDS}")
+          if [ -n "${bad}" ]; then
+            echo "::error::Not passed: ${bad}"
+            exit 1
+          fi

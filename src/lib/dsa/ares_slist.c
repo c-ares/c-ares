@@ -26,6 +26,11 @@
 #include "ares_private.h"
 #include "ares_slist.h"
 
+/* ares_slist is the skip list primitive the rest of the library uses for
+ * sorted collections.  Its implementation indexes the per-node arrays of
+ * forward and backward links below the level count of each node. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 /* SkipList implementation */
 
 #define ARES__SLIST_START_LEVELS 4
@@ -476,3 +481,5 @@ void ares_slist_destroy(ares_slist_t *list)
   ares_free(list->head);
   ares_free(list);
 }
+
+ARES_UNSAFE_BUFFERS_END

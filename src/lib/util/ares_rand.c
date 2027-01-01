@@ -37,6 +37,10 @@
 #  include <sys/random.h>
 #endif
 
+/* ares_rand is the random number primitive.  Its implementation works on the
+ * fixed size RC4 state and cache of random bytes, and fills caller buffers of
+ * a length passed with them. */
+ARES_UNSAFE_BUFFERS_BEGIN
 
 typedef enum {
   ARES_RAND_OS   = 1 << 0, /* OS-provided such as RtlGenRandom or arc4random */
@@ -48,8 +52,8 @@ typedef enum {
 
 typedef struct ares_rand_rc4 {
   unsigned char S[256];
-  size_t        i;
-  size_t        j;
+  unsigned char i;
+  unsigned char j;
 } ares_rand_rc4;
 
 static unsigned int ares_u32_from_ptr(void *addr)
@@ -145,16 +149,18 @@ static void ares_rc4_prng(ares_rand_rc4 *rc4_state, unsigned char *buf,
 {
   /* LCOV_EXCL_START: FallbackCode */
   unsigned char *S = rc4_state->S;
-  size_t         i = rc4_state->i;
-  size_t         j = rc4_state->j;
+  unsigned char  i = rc4_state->i;
+  unsigned char  j = rc4_state->j;
   size_t         cnt;
 
+  /* The indexes are unsigned char, so the RC4 "mod 256" arithmetic is the
+   * natural wrap of the type and every index is within the 256 byte state */
   for (cnt = 0; cnt < len; cnt++) {
-    i = (i + 1) % 256;
-    j = (j + S[i]) % 256;
+    i = (unsigned char)(i + 1);
+    j = (unsigned char)(j + S[i]);
 
     ARES_SWAP_BYTE(&S[i], &S[j]);
-    buf[cnt] = S[(S[i] + S[j]) % 256];
+    buf[cnt] = S[(unsigned char)(S[i] + S[j])];
   }
 
   rc4_state->i = i;
@@ -391,3 +397,5 @@ unsigned short ares_generate_new_id(ares_rand_state *state)
   ares_rand_bytes(state, (unsigned char *)&r, sizeof(r));
   return r;
 }
+
+ARES_UNSAFE_BUFFERS_END

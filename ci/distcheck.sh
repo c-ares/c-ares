@@ -4,6 +4,7 @@
 set -e -x
 
 OS=`uname -s || true`
+CIDIR=$(cd "$(dirname "$0")" && pwd)
 
 if [ "$OS" = "Linux" ]; then
     # Make distribution tarball.  Configure out-of-tree so the source tree is
@@ -25,7 +26,7 @@ if [ "$OS" = "Linux" ]; then
     ../configure --disable-symbol-hiding --enable-expose-statics --enable-maintainer-mode --enable-debug
     make
     cd test
-    $TEST_WRAP ./arestest -4 -v $TEST_FILTER
+    TEST_DEBUGGER=none "${CIDIR}/arestest.sh" -4 -v $TEST_FILTER
     cd ../..
     # Build CMake
     mkdir build-cmake
@@ -33,6 +34,6 @@ if [ "$OS" = "Linux" ]; then
     cmake -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_BUILD_TESTS=ON ..
     make
     cd bin
-    $TEST_WRAP ./arestest -4 -v $TEST_FILTER
+    TEST_DEBUGGER=none "${CIDIR}/arestest.sh" -4 -v $TEST_FILTER
     cd ../..
 fi

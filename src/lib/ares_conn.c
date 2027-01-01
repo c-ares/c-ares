@@ -605,20 +605,18 @@ done:
   if (status == ARES_SUCCESS) {
     ares_conn_state_flags_t flags = ARES_CONN_STATE_READ;
 
-    /* When using TFO, the we need to enabling waiting on a write event to
-     * be notified of when a connection is actually established */
-    if (tfo) {
-      flags |= ARES_CONN_STATE_WRITE;
-    }
-
     if (conn->flags & ARES_CONN_FLAG_TLS) {
-      if (ares_conn_tls_want_write(conn)) {
-        flags |= ARES_CONN_STATE_WRITE;
-      }
+      flags = ares_conn_tls_wait_flags(conn);
     } else if (ares_buf_len(conn->out_buf)) {
       /* If data remains queued (a partial TCP write or a UDP datagram the
        * socket reported as would-block), we need to also wait on a write
        * event */
+      flags |= ARES_CONN_STATE_WRITE;
+    }
+
+    /* When using TFO, the we need to enabling waiting on a write event to
+     * be notified of when a connection is actually established */
+    if (tfo) {
       flags |= ARES_CONN_STATE_WRITE;
     }
 

@@ -226,17 +226,16 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
      */
 #ifdef HAVE_GETHOSTNAME
     if (niquery->flags & ARES_NI_NOFQDN) {
-      char                 buf[255] = "";
-      const unsigned char *domain;
+      char        buf[255] = "";
+      const char *domain;
       if (gethostname(buf, (GETHOSTNAME_TYPE_ARG2)sizeof(buf)) != 0) {
         buf[0] = '\0';
       }
-      buf[sizeof(buf) - 1] = '\0';
+      ARES_UNSAFE_BUFFERS(buf[sizeof(buf) - 1]) = '\0';
       /* Our domain is everything from the first dot of our own name on */
-      domain = ares_memmem((const unsigned char *)buf, ares_strlen(buf),
-                           (const unsigned char *)".", 1);
+      domain = ares_strchr(buf, '.');
       if (domain != NULL) {
-        ares_str_casestrip_suffix(host->h_name, (const char *)domain);
+        ares_str_casestrip_suffix(host->h_name, domain);
       }
     }
 #endif
@@ -371,8 +370,8 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
   char scope[IF_NAMESIZE + 1];
 
 #  ifdef HAVE_IF_INDEXTONAME
-  is_ll   = IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr);
-  is_mcll = IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr);
+  is_ll   = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr));
+  is_mcll = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr));
   if ((flags & ARES_NI_NUMERICSCOPE) || (!is_ll && !is_mcll)) {
     snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   } else {
@@ -385,7 +384,7 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
   snprintf(scope, sizeof(scope), "%lu", (unsigned long)addr6->sin6_scope_id);
   (void)flags;
 #  endif
-  scope[IF_NAMESIZE] = '\0';
+  ARES_UNSAFE_BUFFERS(scope[IF_NAMESIZE]) = '\0';
 
   ares_str_append(tmpbuf, scope, sizeof(tmpbuf));
   /* Only append the scope id if all of it fits in the target buffer */
@@ -408,8 +407,7 @@ ares_status_t ares_is_onion_domain(const char *name, ares_bool_t *is_onion)
   /* An escape can change how the name splits into labels, e.g. "x.\111nion"
    * is sent as "x.onion" while "x\.onion" is the single label "x.onion".  So
    * a name with an escape is judged only by its decoded form. */
-  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
-                  (const unsigned char *)"\\", 1) != NULL) {
+  if (ares_strchr(name, '\\') != NULL) {
     return ares_dns_name_in_tld(name, "onion", ARES_FALSE, is_onion);
   }
 

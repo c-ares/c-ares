@@ -35,6 +35,12 @@
 #  include <stdint.h>
 #endif
 
+/* ares_str implements the string and character primitives that the rest of the
+ * library uses instead of walking raw strings, so it walks them itself: up to
+ * the terminator, a length passed with the string, or within fixed lookup
+ * tables. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 size_t ares_strnlen(const char *str, size_t maxlen)
 {
   const char *p = NULL;
@@ -143,10 +149,13 @@ ares_bool_t ares_str_parse_uint(const char *str, unsigned long max,
   }
 
   /* out is unsigned int, so a max above UINT_MAX would let strtoul's result
-   * truncate silently on assignment.  Cap it. */
+   * truncate silently on assignment.  Cap it.  Only needed where unsigned long
+   * is wider than unsigned int; elsewhere the comparison is always false. */
+#if ULONG_MAX > UINT_MAX
   if (max > UINT_MAX) {
     max = UINT_MAX;
   }
+#endif
 
   errno = 0;
   val   = strtoul(str, &end, 10);
@@ -216,26 +225,25 @@ void ares_str_rtrim(char *str)
 
 void ares_str_ltrim(char *str)
 {
-  size_t i;
-  size_t len;
+  const char *start = str;
+  size_t      len;
 
   if (str == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; str[i] != 0 && ares_isspace(str[i]); i++) {
-    /* Do nothing */
+  /* ares_isspace() is false for the terminator */
+  while (ares_isspace(*start)) {
+    start++;
   }
 
-  if (i == 0) {
+  if (start == str) {
     return;
   }
 
-  len = ares_strlen(str);
-  if (i != len) {
-    memmove(str, str + i, len - i);
-  }
-  str[len - i] = 0;
+  /* Move the terminator too */
+  len = ares_strlen(start);
+  memmove(str, start, len + 1);
 }
 
 void ares_str_trim(char *str)
@@ -272,6 +280,48 @@ static const unsigned char ares_tolower_lookup[] = {
 unsigned char ares_tolower(unsigned char c)
 {
   return ares_tolower_lookup[c];
+}
+
+const char *ares_strchr(const char *str, char c)
+{
+  unsigned char ch = (unsigned char)c;
+
+  if (str == NULL || c == '\0') {
+    return NULL;
+  }
+
+  return (const char *)ares_memmem((const unsigned char *)str, ares_strlen(str),
+                                   &ch, 1);
+}
+
+char *ares_strchr_mut(char *str, char c)
+{
+  unsigned char ch = (unsigned char)c;
+
+  if (str == NULL || c == '\0') {
+    return NULL;
+  }
+
+  return (char *)ares_memmem((const unsigned char *)str, ares_strlen(str), &ch,
+                             1);
+}
+
+ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val)
+{
+  if (val == NULL) {
+    return ARES_FALSE;
+  }
+
+  if (ares_isdigit(c)) {
+    *val = (unsigned int)(c - '0');
+  } else if (c >= 'a' && c <= 'f') {
+    *val = (unsigned int)(c - 'a') + 10;
+  } else if (c >= 'A' && c <= 'F') {
+    *val = (unsigned int)(c - 'A') + 10;
+  } else {
+    return ARES_FALSE;
+  }
+  return ARES_TRUE;
 }
 
 void ares_str_lower(char *str)
@@ -606,3 +656,5 @@ void ares_free_str_member(void *member)
   char **str = member;
   ares_free(*str);
 }
+
+ARES_UNSAFE_BUFFERS_END

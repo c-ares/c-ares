@@ -52,11 +52,25 @@ static const char * const kMockDoTHostname = "dot.example.com";
  * kTlsCertValid is a certificate strict verification must reject even though
  * it chains to the trusted test CA. */
 enum TlsCertKind {
-  kTlsCertValid,          /* SAN dNSName kMockDoTHostname, currently valid */
-  kTlsCertExpired,        /* notAfter in the past */
-  kTlsCertNotYetValid,    /* notBefore in the future */
-  kTlsCertCNOnly,         /* kMockDoTHostname as subject CN only, no SAN */
-  kTlsCertPartialWildcard /* SAN "*ot.example.com" (partial wildcard) */
+  kTlsCertValid,           /* SAN dNSName kMockDoTHostname, currently valid */
+  kTlsCertExpired,         /* notAfter in the past */
+  kTlsCertNotYetValid,     /* notBefore in the future */
+  kTlsCertCNOnly,          /* kMockDoTHostname as subject CN only, no SAN */
+  kTlsCertPartialWildcard, /* SAN "*ot.example.com" (partial wildcard) */
+  kTlsCertIPv4,            /* SAN iPAddress 127.0.0.1 */
+  kTlsCertIPv6,            /* SAN iPAddress ::1 */
+  kTlsCertIPv4Wrong,       /* SAN iPAddress 127.0.0.2 */
+  kTlsCertIPv6Wrong,       /* SAN iPAddress ::2 */
+  kTlsCertNoSAN,           /* no SAN extension at all */
+  kTlsCertIPv4InCN,        /* CN=127.0.0.1, no SAN */
+  kTlsCertIPv6InCN,        /* CN=::1, no SAN */
+  kTlsCertIPv4InDNS,       /* SAN dNSName "127.0.0.1" (text, not IP) */
+  kTlsCertIPv6InDNS,       /* SAN dNSName "::1" (text, not IP) */
+  kTlsCertIPv4Mapped,      /* SAN iPAddress ::ffff:127.0.0.1 (16 bytes) */
+  kTlsCertIPv6PrefixIPv4, /* SAN iPAddress 7f00:1:: (16 bytes, 127.0.0.1 prefix)
+                           */
+  kTlsCertMultiSANLastIPv4, /* multiple SANs, IP 127.0.0.1 last */
+  kTlsCertMultiSANLastIPv6  /* multiple SANs, IP ::1 last */
 };
 
 /* Server-side TLS termination for the mock DoT server.
@@ -92,6 +106,13 @@ public:
   /* Encrypt application plaintext; the ciphertext becomes available via
    * DrainCipher(). */
   virtual bool WritePlain(const unsigned char *data, size_t len) = 0;
+
+  /* Send a TLS 1.3 KeyUpdate that requests one in return (RFC 8446 section
+   * 4.6.3).  Returns false if the backend or the connection can't. */
+  virtual bool RequestKeyUpdate()
+  {
+    return false;
+  }
 
   /* Whether this connection's handshake resumed a prior TLS session (rather
    * than performing a full handshake).  Only meaningful once established. */

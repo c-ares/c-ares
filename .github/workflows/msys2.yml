@@ -1,16 +1,9 @@
 # Copyright (C) The c-ares project and its contributors
 # SPDX-License-Identifier: MIT
 name: MSYS2 (Windows)
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.ref }}-msys2
-  cancel-in-progress: true
+  workflow_call:
 
 env:
   TEST_FILTER: "-4 --gtest_filter=-*LiveSearchTXT*:*LiveSearchANY*:*LiveSearchNS*:*LiveGetLocalhostByAddr*"
@@ -27,8 +20,11 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - { msystem: CLANG64, env: clang-x86_64, extra_packages: "mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-clang-analyzer" }
-          - { msystem: UCRT64,  env: ucrt-x86_64,  extra_packages: "mingw-w64-ucrt-x86_64-gcc"                                          }
+          # crypto_backend is the backend of the CMake crypto/DoT step.  CLANG64
+          # uses Schannel, the only clang build of it with -Wunsafe-buffer-usage;
+          # its UBSAN and ASAN steps cover OpenSSL under clang.
+          - { msystem: CLANG64, env: clang-x86_64, crypto_backend: schannel, extra_packages: "mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-clang-analyzer" }
+          - { msystem: UCRT64,  env: ucrt-x86_64,  crypto_backend: openssl,  extra_packages: "mingw-w64-ucrt-x86_64-gcc"                                          }
     defaults:
       run:
         shell: msys2 {0}
@@ -65,9 +61,9 @@ jobs:
       - name: "CMake: (crypto/DoT) build and test c-ares"
         env:
           BUILD_TYPE: CMAKE
-          # OpenSSL backend under GCC/Clang (Windows defaults to Schannel, which
-          # the MSVC workflow covers)
-          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCMAKE_INSTALL_PREFIX=C:/projects/build-cares/test_install -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=openssl -G Ninja"
+          # Schannel under clang (CLANG64), OpenSSL under GCC (UCRT64); see
+          # crypto_backend in the matrix
+          CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCMAKE_INSTALL_PREFIX=C:/projects/build-cares/test_install -DCARES_STATIC_PIC=ON -DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=${{ matrix.crypto_backend }} -G Ninja"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
           TEST_DEBUGGER: ${{ ( matrix.msystem == 'CLANG32' || matrix.msystem == 'CLANG64' ) && 'lldb' || 'gdb' }}
         run: |
@@ -76,7 +72,8 @@ jobs:
       - name: "Autotools: (crypto/DoT) build and test c-ares"
         env:
           BUILD_TYPE: autotools
-          # Static autotools+OpenSSL link under GCC/Clang on mingw
+          # Static autotools link under GCC/Clang on mingw; configure picks
+          # the Schannel backend on Windows
           CONFIG_OPTS: "--disable-shared --enable-cares-crypto"
           TEST_DEBUGGER: ${{ ( matrix.msystem == 'CLANG32' || matrix.msystem == 'CLANG64' ) && 'lldb' || 'gdb' }}
         run: |

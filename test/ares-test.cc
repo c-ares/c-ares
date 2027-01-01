@@ -939,6 +939,8 @@ void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,
 
   arestest_strtolower(lower_name, name, sizeof(lower_name));
 
+  last_request_ = req;
+
   // Remember the requester so SendUnsolicited() can reach it.
   last_fd_ = fd;
   memcpy(&last_addr_, addr, sizeof(last_addr_));
@@ -1119,17 +1121,22 @@ void MockChannelOptsTest::ConfigureDoTServers(int                  family,
       csv << ",";
     }
     csv << "dns+tls://" << (family == AF_INET ? "127.0.0.1" : "[::1]") << ":"
-        << server->tcpport() << "?verify=" << tls.verify;
-    if (tls.hostname != nullptr) {
-      csv << "&hostname=" << tls.hostname;
+        << server->tcpport();
+    if (tls.verify != nullptr) {
+      csv << "?verify=" << tls.verify;
+      if (tls.hostname != nullptr) {
+        csv << "&hostname=" << tls.hostname;
+      }
+    } else if (tls.hostname != nullptr) {
+      csv << "?hostname=" << tls.hostname;
     }
   }
 
   if (tls.trust) {
     std::string ca = tls_ctx_->CaPEM();
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel_->crypto_ctx,
-                                  (const unsigned char *)ca.data(), ca.size()));
+    EXPECT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
+                              channel_->crypto_ctx,
+                              (const unsigned char *)ca.data(), ca.size(), 0));
   }
   EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.str().c_str()));
 #else

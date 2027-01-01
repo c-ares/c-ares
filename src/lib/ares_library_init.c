@@ -98,7 +98,8 @@ void *ares_realloc_zero(void *ptr, size_t orig_size, size_t new_size)
   }
 
   if (new_size > orig_size) {
-    memset((unsigned char *)p + orig_size, 0, new_size - orig_size);
+    memset(ARES_UNSAFE_BUFFERS((unsigned char *)p + orig_size), 0,
+           new_size - orig_size);
   }
 
   return p;

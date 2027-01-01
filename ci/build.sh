@@ -31,7 +31,12 @@ if [ "$BUILD_TYPE" = "autotools" -o "$BUILD_TYPE" = "coverage" ]; then
         CONFIG_OPTS="${CONFIG_OPTS} --disable-symbol-hiding"
     fi
     $SCAN_WRAP ../configure --enable-maintainer-mode $CONFIG_OPTS
-    $SCAN_WRAP make
+    # Every platform building autotools here uses GNU make, which takes -j.
+    NCPU=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-1}")
+    case "$NCPU" in
+        ''|*[!0-9]*|0) NCPU=1 ;;
+    esac
+    $SCAN_WRAP make -j"$NCPU"
     cd ..
 else
     # Use cmake for everything else

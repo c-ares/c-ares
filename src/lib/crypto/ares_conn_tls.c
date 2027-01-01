@@ -45,6 +45,19 @@ const char *ares_tls_auth_name(const ares_tls_config_t *cfg)
   return cfg->hostname[0] != 0 ? cfg->hostname : NULL;
 }
 
+ares_tls_tier_t ares_tls_tier(const ares_tls_config_t *cfg)
+{
+  if (!cfg->use_tls) {
+    return ARES_TLS_TIER_PLAINTEXT;
+  }
+  if (ares_tls_verify_resolve_default(cfg->verify,
+                                      ares_tls_auth_name(cfg) != NULL) ==
+      ARES_TLS_VERIFY_STRICT) {
+    return ARES_TLS_TIER_AUTHENTICATED;
+  }
+  return ARES_TLS_TIER_UNAUTHENTICATED;
+}
+
 ares_bool_t ares_tls_config_match(const ares_tls_config_t *a,
                                   const ares_tls_config_t *b)
 {
@@ -220,12 +233,23 @@ ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
     if (ed_len > conn->tls_earlydata_sent) {
       size_t ew = ed_len - conn->tls_earlydata_sent;
 
+      /* When only the flush of a write blocked, OpenSSL has already taken its
+       * data: the retry just finishes the flush, but reports the length it is
+       * given as written.  A query queued in the meantime would be taken as
+       * sent and lost, so offer the same length again.  The rest is sent once
+       * the handshake completes. */
+      if (conn->tls_earlydata_blocked > 0) {
+        ew = conn->tls_earlydata_blocked;
+      }
+      conn->tls_earlydata_blocked = ew;
+
       err = ares_tlsimp_earlydata_write(
         conn->tls, ares_conn_tls_peek_at(buf, conn->tls_earlydata_sent), &ew);
       if (err != ARES_CONN_ERR_SUCCESS) {
         return err;
       }
-      conn->tls_earlydata_sent += ew;
+      conn->tls_earlydata_blocked  = 0;
+      conn->tls_earlydata_sent    += ew;
     }
   }
 
@@ -263,29 +287,54 @@ ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
   return ARES_CONN_ERR_SUCCESS;
 }
 
-ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
+/*! Whether the write event is needed.  Decided from the TLS layer's state
+ *  rather than from queued data alone, which would busy-spin a level-triggered
+ *  event loop while TLS waits to read. */
+static ares_bool_t ares_conn_tls_want_write(const ares_conn_t *conn)
 {
   ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
 
-  /* Queued data alone is the wrong signal for TLS: arming WRITE while TLS
+  /* Queued data alone is the wrong signal for TLS: arming WRITE while a write
    * waits for a readable socket (handshake, post-handshake messages)
    * busy-spins a level-triggered loop on the writable fd.  Arm it when
    * TLS wants to write, or once established for a partial write that set
-   * no want-flag.  process_read() flushes after a handshake completes. */
+   * no want-flag.  A read that waits for more data doesn't hold that up.
+   * process_read() flushes after a handshake completes. */
   if (sf & (ARES_TLS_SF_READ_WANTWRITE | ARES_TLS_SF_WRITE_WANTWRITE)) {
     return ARES_TRUE;
   }
   if (ares_tlsimp_get_state(conn->tls) == ARES_TLS_STATE_ESTABLISHED &&
-      ares_buf_len(conn->out_buf) > 0 &&
-      !(sf & (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD))) {
+      ares_buf_len(conn->out_buf) > 0 && !(sf & ARES_TLS_SF_WRITE_WANTREAD)) {
     return ARES_TRUE;
   }
   return ARES_FALSE;
 }
 
+ares_conn_state_flags_t ares_conn_tls_wait_flags(const ares_conn_t *conn)
+{
+  ares_tls_stateflag_t sf = ares_tlsimp_get_stateflag(conn->tls);
+
+  /* While a read is blocked until the socket is writable (the reply to a
+   * KeyUpdate, or a handshake flight, didn't fit in the send buffer), a read
+   * event is of no use and is dropped by ares_conn_tls_interpret_event().
+   * Waiting for it too would busy-spin a level-triggered loop for as long as
+   * there is unread data in the socket. */
+  if (sf & ARES_TLS_SF_READ_WANTWRITE &&
+      !(sf & (ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD))) {
+    return ARES_CONN_STATE_WRITE;
+  }
+
+  if (ares_conn_tls_want_write(conn)) {
+    return ARES_CONN_STATE_READ | ARES_CONN_STATE_WRITE;
+  }
+  return ARES_CONN_STATE_READ;
+}
+
 ares_status_t ares_conn_tls_flush_after_read(ares_conn_t *conn)
 {
   if (ares_buf_len(conn->out_buf) == 0) {
+    /* The read may have changed what the TLS layer waits for */
+    ares_conn_sock_state_cb_update(conn, ares_conn_tls_wait_flags(conn));
     return ARES_SUCCESS;
   }
   return ares_conn_flush(conn);

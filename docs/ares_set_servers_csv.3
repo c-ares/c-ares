@@ -92,19 +92,22 @@ underscore or other characters; internationalized names in their \fIxn--\fP
 form). A single trailing dot is accepted and removed (the name is used without
 it). Case is preserved; matching is case-insensitive. Otherwise
 \fIARES_EBADSTR\fP is returned.
-Recommended (and required for \fIverify=strict\fP). May not be combined
+Recommended when a hostname is known. May not be combined
 with \fIverify=opportunistic\fP, which never authenticates the name.
 
-\fIverify\fP - Only for \fIdns+tls://\fP. Certificate verification mode, per
-RFC 8310. One of \fIstrict\fP (verify the certificate chain and the
-authentication name given by \fIhostname\fP, which is required; fail the
-connection otherwise), \fIopportunistic\fP (encrypt but perform no certificate
-verification), or \fIdefault\fP (strict when a hostname is configured,
-opportunistic otherwise). Defaults to \fIdefault\fP.
+\fIverify\fP - Only for \fIdns+tls://\fP. Certificate verification mode. One
+of \fIstrict\fP (verify the certificate chain and the authentication name
+given by \fIhostname\fP, per RFC 8310; or, when \fIhostname\fP is omitted,
+verify the chain and require the server's IP address in a certificate SAN
+iPAddress entry, per RFC 9525 section 6.4. No SNI is sent then, so the server
+must present that certificate without one. Fail the connection otherwise),
+\fIopportunistic\fP (encrypt but perform no certificate verification), or
+\fIdefault\fP (strict when a hostname is configured, opportunistic otherwise).
+Defaults to \fIdefault\fP.
 
-\fIdomain\fP - Not yet implemented; currently parsed but ignored. When
-implemented, this will mark the server as a domain-specific server so that
-queries for the given domain are routed to it.
+\fIdomain\fP - Domain-specific routing is not yet implemented.  For
+\fIdns://\fP, this parameter is rejected with \fIARES_EBADSTR\fP, with or
+without a value.  For \fIdns+tls://\fP, a nonempty value is accepted but ignored.
 .RE
 
 .PP
@@ -112,6 +115,9 @@ For \fIdns+tls://\fP, any query parameter other than \fIhostname\fP,
 \fIverify\fP and \fIdomain\fP, or one of those given without a value, is
 rejected with \fIARES_EBADSTR\fP rather than ignored, so a misspelled
 parameter cannot silently weaken certificate verification.
+For \fIdns://\fP, \fIhostname\fP and \fIverify\fP are rejected with
+\fIARES_EBADSTR\fP, with or without a value, so a missing \fI+tls\fP cannot
+silently turn a verified server into a plaintext one.
 
 \fIURI\fP format Examples:
 .nf
@@ -129,9 +135,15 @@ dns+tls://1.1.1.1?hostname=one.one.one.one&verify=strict
 \fBNOTE\fP: DNS over TLS (\fIdns+tls://\fP) is implemented when c-ares is built
 with crypto support; without it a \fIdns+tls://\fP server is rejected with
 \fIARES_ENOTIMP\fP.  DNS over HTTPS (\fIdns+https://\fP) is not yet
-implemented and will result in an error if used.  The \fIdomain\fP parameter
-for domain-specific servers is likewise not yet implemented; it is currently
-parsed but silently ignored rather than erroring.
+implemented and will result in an error if used.
+
+Queries are only sent to the servers with the best protection in the list,
+whatever their order is: \fIdns+tls://\fP servers with verification
+(\fIstrict\fP, or \fIdefault\fP with a \fIhostname\fP), otherwise
+\fIdns+tls://\fP servers without it, otherwise \fIdns://\fP servers.  If none
+of them answers, the query fails like it does without the other servers in the
+list.  Set \fIARES_FLAG_DNS_ALLOW_DOWNGRADE\fP (see \fIares_init_options(3)\fP)
+to use the other servers while the better ones are failing.
 
 On some systems, once many channels using DNS over TLS exist at the same
 time, the DNS over TLS queries of further channels can end with
@@ -199,7 +211,8 @@ returns a string representing the servers configured which must be freed with
 .IR channel
 is NULL or on an out of memory condition.
 .SH SEE ALSO
-.BR ares_set_servers (3)
+.BR ares_set_servers (3),
+.BR ares_set_tls_cadata (3)
 .SH AVAILABILITY
 \fBares_set_servers_csv\fP was added in c-ares 1.7.2
 \fBares_set_servers_ports_csv\fP was added in c-ares 1.11.0.

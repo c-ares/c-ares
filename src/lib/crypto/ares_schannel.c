@@ -44,6 +44,7 @@
  * without it schannel.h fails to parse on recent SDKs. */
 #  include <winternl.h>
 #  include <wincrypt.h>
+#  include <bcrypt.h>
 #  include <security.h>
 #  include <sspi.h>
 #  include <schannel.h>
@@ -65,6 +66,7 @@ struct ares_cryptoimp_ctx {
   CredHandle  cred;      /* Client credential handle */
   ares_bool_t have_cred; /* Whether cred was acquired */
   HCERTSTORE  ca_store;  /* Custom CA store (set_cadata), or NULL */
+  ares_bool_t ca_exclusive; /* Only ca_store is trusted, not the system roots */
 };
 
 struct ares_tls {
@@ -75,6 +77,11 @@ struct ares_tls {
   ares_tls_state_t          state;
   ares_tls_stateflag_t      flags;
   ares_conn_err_t           last_io_error;
+  /* Records without application data in a row, see ares_tlsimp_read() */
+  size_t                    nonapp_records;
+  /* Bytes received before the session was established, see
+   * ARES_TLS_MAX_HANDSHAKE_BYTES */
+  size_t                    handshake_bytes;
   ares_tls_verify_t         verify; /* Resolved verification mode */
 
   SecPkgContext_StreamSizes sizes;
@@ -163,7 +170,10 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
     tls->enc_in_alloc = newalloc;
   }
 
-  err = ares_conn_read_raw(tls->conn, tls->enc_in + tls->enc_in_len,
+  /* enc_in is a raw buffer because DecryptMessage() decrypts it in place (see
+   * struct ares_tls).  enc_in_len is at most enc_in_alloc. */
+  err = ares_conn_read_raw(tls->conn,
+                           ARES_UNSAFE_BUFFERS(tls->enc_in + tls->enc_in_len),
                            tls->enc_in_alloc - tls->enc_in_len, &got);
   if (err != ARES_CONN_ERR_SUCCESS) {
     if (err != ARES_CONN_ERR_WOULDBLOCK) {
@@ -194,9 +204,24 @@ static ares_conn_err_t schan_hs_flush(ares_tls_t *tls)
 
 static ares_conn_err_t schan_hs_fill(ares_tls_t *tls)
 {
-  ares_conn_err_t err = schan_fill(tls);
+  size_t          before = tls->enc_in_len;
+  ares_conn_err_t err;
+
+  /* Only the initial handshake is limited here: a post-handshake flight is
+   * limited by ares_tlsimp_read() */
+  if (tls->state != ARES_TLS_STATE_ESTABLISHED &&
+      tls->handshake_bytes >= ARES_TLS_MAX_HANDSHAKE_BYTES) {
+    tls->state = ARES_TLS_STATE_ERROR;
+    return ARES_CONN_ERR_CONNRESET;
+  }
+
+  err = schan_fill(tls);
   if (err == ARES_CONN_ERR_WOULDBLOCK) {
     tls->flags |= ARES_TLS_SF_READ_WANTREAD | ARES_TLS_SF_WRITE_WANTREAD;
+  }
+  if (err == ARES_CONN_ERR_SUCCESS &&
+      tls->state != ARES_TLS_STATE_ESTABLISHED) {
+    tls->handshake_bytes += tls->enc_in_len - before;
   }
   return err;
 }
@@ -235,7 +260,11 @@ static ares_bool_t schan_queue_output(ares_tls_t *tls, const SecBuffer *sb)
 static void schan_enc_in_keep_tail(ares_tls_t *tls, size_t extra)
 {
   if (extra < tls->enc_in_len) {
-    memmove(tls->enc_in, tls->enc_in + (tls->enc_in_len - extra), extra);
+    /* enc_in is a raw buffer because DecryptMessage() decrypts it in place
+     * (see struct ares_tls).  The tail starts within the enc_in_len bytes. */
+    memmove(tls->enc_in,
+            ARES_UNSAFE_BUFFERS(tls->enc_in + (tls->enc_in_len - extra)),
+            extra);
     tls->enc_in_len = extra;
   }
 }
@@ -247,8 +276,10 @@ static SecBuffer *schan_find_secbuf(SecBuffer *bufs, size_t cnt,
   size_t i;
 
   for (i = 0; i < cnt; i++) {
-    if (bufs[i].BufferType == type) {
-      return &bufs[i];
+    /* bufs has cnt entries */
+    SecBuffer *sb = ARES_UNSAFE_BUFFERS(&bufs[i]);
+    if (sb->BufferType == type) {
+      return sb;
     }
   }
   return NULL;
@@ -314,16 +345,33 @@ static ares_conn_err_t schan_map_error(ares_tls_t *tls, SECURITY_STATUS ss)
      SCH_USE_STRONG_CRYPTO)
 
 #  ifdef SCH_CREDENTIALS_VERSION
+/* Point a UNICODE_STRING at a NUL-terminated array of size bytes */
+static void schan_set_ustr(UNICODE_STRING *ustr, WCHAR *str, size_t size)
+{
+  ustr->Buffer        = str;
+  ustr->MaximumLength = (USHORT)size;
+  ustr->Length        = (USHORT)(size - sizeof(*str));
+}
+
 /* Modern credentials (SCH_CREDENTIALS), the only way to get TLS 1.3 from
  * Schannel.  Only Windows 10 1809 / Server 2019 and later accept them. */
 static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
 {
+  static WCHAR    alg_rsa[]  = BCRYPT_RSA_ALGORITHM;
+  static WCHAR    alg_dh[]   = BCRYPT_DH_ALGORITHM;
+  static WCHAR    alg_aes[]  = BCRYPT_AES_ALGORITHM;
+  static WCHAR    mode_cbc[] = BCRYPT_CHAIN_MODE_CBC;
+  /* AcquireCredentialsHandleA() takes a non-const package name */
+  static SEC_CHAR package[] = UNISP_NAME_A;
   SCH_CREDENTIALS creds;
   TLS_PARAMETERS  tls_params;
+  CRYPTO_SETTINGS disabled[3];
+  UNICODE_STRING  cbc;
   TimeStamp       expiry;
 
   memset(&creds, 0, sizeof(creds));
   memset(&tls_params, 0, sizeof(tls_params));
+  memset(disabled, 0, sizeof(disabled));
   creds.dwVersion = SCH_CREDENTIALS_VERSION;
   creds.dwFlags   = ARES_SCHAN_CRED_FLAGS;
   /* TLS 1.2 minimum (RFC 8310, BCP 195): SCH_USE_STRONG_CRYPTO only restricts
@@ -331,20 +379,37 @@ static SECURITY_STATUS schan_acquire_cred_modern(ares_cryptoimp_ctx_t *ctx)
   tls_params.grbitDisabledProtocols =
     (DWORD)(SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT | SP_PROT_TLS1_0_CLIENT |
             SP_PROT_TLS1_1_CLIENT);
-  creds.cTlsParameters = 1;
-  creds.pTlsParameters = &tls_params;
+  /* TLS 1.2 only with ECDHE and authenticated encryption, the same policy as
+   * the OpenSSL backend: no RSA key transport, finite-field DHE or CBC, which
+   * SCH_USE_STRONG_CRYPTO keeps enabled */
+  disabled[0].eAlgorithmUsage = TlsParametersCngAlgUsageKeyExchange;
+  schan_set_ustr(&disabled[0].strCngAlgId, alg_rsa, sizeof(alg_rsa));
+  disabled[1].eAlgorithmUsage = TlsParametersCngAlgUsageKeyExchange;
+  schan_set_ustr(&disabled[1].strCngAlgId, alg_dh, sizeof(alg_dh));
+  disabled[2].eAlgorithmUsage = TlsParametersCngAlgUsageCipher;
+  schan_set_ustr(&disabled[2].strCngAlgId, alg_aes, sizeof(alg_aes));
+  schan_set_ustr(&cbc, mode_cbc, sizeof(mode_cbc));
+  disabled[2].cChainingModes     = 1;
+  disabled[2].rgstrChainingModes = &cbc;
+  tls_params.cDisabledCrypto     = sizeof(disabled) / sizeof(*disabled);
+  tls_params.pDisabledCrypto     = disabled;
+  creds.cTlsParameters           = 1;
+  creds.pTlsParameters           = &tls_params;
 
-  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
-                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
-                                   NULL, &ctx->cred, &expiry);
+  return AcquireCredentialsHandleA(NULL, package, SECPKG_CRED_OUTBOUND, NULL,
+                                   &creds, NULL, NULL, &ctx->cred, &expiry);
 }
 #  endif
 
 /* Legacy credentials (SCHANNEL_CRED), accepted by every supported Windows
  * version but limited to TLS 1.2 here: allowlist TLS 1.2 to enforce the same
- * 1.2 minimum as the modern path. */
+ * 1.2 minimum as the modern path.  The algorithm list allows only ECDHE key
+ * exchange; it has no way to tell CBC from GCM, so CBC suites remain. */
 static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
 {
+  static ALG_ID algs[] = { CALG_ECDH_EPHEM };
+  /* AcquireCredentialsHandleA() takes a non-const package name */
+  static SEC_CHAR package[] = UNISP_NAME_A;
   SCHANNEL_CRED creds;
   TimeStamp     expiry;
 
@@ -352,10 +417,11 @@ static SECURITY_STATUS schan_acquire_cred_legacy(ares_cryptoimp_ctx_t *ctx)
   creds.dwVersion             = SCHANNEL_CRED_VERSION;
   creds.dwFlags               = ARES_SCHAN_CRED_FLAGS;
   creds.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+  creds.cSupportedAlgs        = sizeof(algs) / sizeof(*algs);
+  creds.palgSupportedAlgs     = algs;
 
-  return AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A,
-                                   SECPKG_CRED_OUTBOUND, NULL, &creds, NULL,
-                                   NULL, &ctx->cred, &expiry);
+  return AcquireCredentialsHandleA(NULL, package, SECPKG_CRED_OUTBOUND, NULL,
+                                   &creds, NULL, NULL, &ctx->cred, &expiry);
 }
 
 static ares_status_t schan_acquire_cred(ares_cryptoimp_ctx_t *ctx)
@@ -425,52 +491,53 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
   (void)ctx;
 }
 
+/* Replace the supplied CAs, taking ownership of store (NULL for none) */
+static void schan_set_ca_store(ares_cryptoimp_ctx_t *ctx, HCERTSTORE store,
+                               ares_bool_t exclusive)
+{
+  if (ctx->ca_store != NULL) {
+    CertCloseStore(ctx->ca_store, 0);
+  }
+  ctx->ca_store     = store;
+  ctx->ca_exclusive = exclusive;
+}
+
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len,
-                                     size_t *count)
+                                     ares_bool_t exclusive, size_t *count)
 {
   /* Custom CAs are provided as PEM; convert each certificate to DER and add
    * it to an in-memory store, which certificate verification trusts in
-   * addition to the system roots (see schan_verify_cert()). */
-  static const char begin_marker[] = "-----BEGIN CERTIFICATE-----";
-  static const char end_marker[]   = "-----END CERTIFICATE-----";
-  ares_buf_t       *buf;
+   * addition to, or instead of, the system roots (see schan_verify_cert()).
+   * It is a new store, so that a failure keeps the current one. */
+  ares_buf_t          *buf;
+  HCERTSTORE           store;
+  const unsigned char *block     = NULL;
+  size_t               block_len = 0;
 
   *count = 0;
 
-  if (ctx->ca_store == NULL) {
-    ctx->ca_store =
-      CertOpenStore(CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0, 0, NULL);
-    if (ctx->ca_store == NULL) {
-      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
+  if (pem == NULL) {
+    schan_set_ca_store(ctx, NULL, exclusive);
+    return ARES_SUCCESS;
+  }
+
+  store =
+    CertOpenStore(CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0, 0, NULL);
+  if (store == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   buf = ares_buf_create_const(pem, len);
   if (buf == NULL) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    CertCloseStore(store, 0); /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM;       /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Each block runs from a BEGIN marker through the next END marker; text
-   * outside the blocks (comments, other PEM types) is skipped */
-  while (ares_buf_consume_until_seq(buf, (const unsigned char *)begin_marker,
-                                    sizeof(begin_marker) - 1,
-                                    ARES_TRUE) != SIZE_MAX) {
-    const unsigned char *block;
-    size_t               block_len = 0;
-    DWORD                derlen    = 0;
-    unsigned char       *der;
+  while (ares_tls_pem_next_cert(buf, &block, &block_len)) {
+    DWORD          derlen = 0;
+    unsigned char *der;
 
-    ares_buf_tag(buf);
-    if (ares_buf_consume(buf, sizeof(begin_marker) - 1) != ARES_SUCCESS ||
-        ares_buf_consume_until_seq(buf, (const unsigned char *)end_marker,
-                                   sizeof(end_marker) - 1,
-                                   ARES_TRUE) == SIZE_MAX ||
-        ares_buf_consume(buf, sizeof(end_marker) - 1) != ARES_SUCCESS) {
-      break; /* Unterminated block: nothing more to decode */
-    }
-
-    block = ares_buf_tag_fetch(buf, &block_len);
     if ((size_t)((DWORD)block_len) != block_len) {
       break; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
@@ -485,14 +552,15 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
     }
     der = ares_malloc(derlen);
     if (der == NULL) {
-      ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
-      return ARES_ENOMEM;    /* LCOV_EXCL_LINE: OutOfMemory */
+      ares_buf_destroy(buf);    /* LCOV_EXCL_LINE: OutOfMemory */
+      CertCloseStore(store, 0); /* LCOV_EXCL_LINE: OutOfMemory */
+      return ARES_ENOMEM;       /* LCOV_EXCL_LINE: OutOfMemory */
     }
     if (CryptStringToBinaryA((LPCSTR)block, (DWORD)block_len,
                              CRYPT_STRING_BASE64HEADER, der, &derlen, NULL,
                              NULL)) {
       if (CertAddEncodedCertificateToStore(
-            ctx->ca_store, X509_ASN_ENCODING, der, derlen,
+            store, X509_ASN_ENCODING, der, derlen,
             CERT_STORE_ADD_REPLACE_EXISTING, NULL)) {
         (*count)++;
       }
@@ -501,6 +569,12 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   }
   ares_buf_destroy(buf);
 
+  if (*count == 0) {
+    CertCloseStore(store, 0);
+    return ARES_SUCCESS;
+  }
+
+  schan_set_ca_store(ctx, store, exclusive);
   return ARES_SUCCESS;
 }
 
@@ -519,14 +593,16 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
   CERT_CHAIN_POLICY_PARA           polpara;
   CERT_CHAIN_POLICY_STATUS         polstatus;
   SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslpara;
-  LPCSTR                           usage = szOID_PKIX_KP_SERVER_AUTH;
+  /* rgpszUsageIdentifier is an array of non-const strings */
+  static CHAR                      server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+  LPSTR                            usage         = server_auth;
   ares_bool_t                      ok    = ARES_FALSE;
 
   memset(&chainpara, 0, sizeof(chainpara));
   chainpara.cbSize                                    = sizeof(chainpara);
   chainpara.RequestedUsage.dwType                     = USAGE_MATCH_TYPE_AND;
   chainpara.RequestedUsage.Usage.cUsageIdentifier     = 1;
-  chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)&usage;
+  chainpara.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
 
   /* Verification never does network I/O: CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
    * keeps chain building from fetching missing intermediates (AIA) or roots
@@ -566,6 +642,55 @@ done:
   return ok;
 }
 
+/* Match the server's binary IP address against the certificate's
+ * subjectAltName iPAddress entries (RFC 9525 sections 6.4 and 7.4): exact
+ * 4-byte IPv4 or 16-byte IPv6 match only.  Fails closed on a missing extension
+ * or decode error. */
+static ares_bool_t schan_cert_matches_ip(PCCERT_CONTEXT          cert,
+                                         const struct ares_addr *addr)
+{
+  const unsigned char *ip;
+  size_t               iplen;
+  PCERT_EXTENSION      ext;
+  CERT_ALT_NAME_INFO  *alt     = NULL;
+  DWORD                alt_len = 0;
+  DWORD                i;
+  ares_bool_t          matched = ARES_FALSE;
+
+  ip = ares_addr_bytes(addr, &iplen);
+  if (ip == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  ext = CertFindExtension(szOID_SUBJECT_ALT_NAME2, cert->pCertInfo->cExtension,
+                          cert->pCertInfo->rgExtension);
+  if (ext == NULL) {
+    return ARES_FALSE;
+  }
+
+  if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME,
+                           ext->Value.pbData, ext->Value.cbData,
+                           CRYPT_DECODE_ALLOC_FLAG, NULL, &alt, &alt_len) ||
+      alt == NULL) {
+    return ARES_FALSE;
+  }
+
+  for (i = 0; i < alt->cAltEntry; i++) {
+    /* rgAltEntry has cAltEntry entries */
+    const CERT_ALT_NAME_ENTRY *e = ARES_UNSAFE_BUFFERS(&alt->rgAltEntry[i]);
+
+    if (e->dwAltNameChoice == CERT_ALT_NAME_IP_ADDRESS &&
+        e->IPAddress.pbData != NULL && (size_t)e->IPAddress.cbData == iplen &&
+        memcmp(e->IPAddress.pbData, ip, iplen) == 0) {
+      matched = ARES_TRUE;
+      break;
+    }
+  }
+
+  LocalFree(alt);
+  return matched;
+}
+
 static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
 {
   SECURITY_STATUS  ss;
@@ -595,16 +720,21 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
       rv = ARES_CONN_ERR_SECURITY;
       goto done;
     }
+  } else if (!schan_cert_matches_ip(cert, &tls->conn->server->addr)) {
+    /* Strict without hostname: require an exact SAN iPAddress match before
+     * running chain validation with pwszServerName = NULL */
+    rv = ARES_CONN_ERR_SECURITY;
+    goto done;
   }
 
   /* System roots first, through the default chain engine (roots already in
    * the store only: see schan_verify_chain()) */
-  if (schan_verify_chain(cert, NULL, wname)) {
+  if (!tls->ctx->ca_exclusive && schan_verify_chain(cert, NULL, wname)) {
     rv = ARES_CONN_ERR_SUCCESS;
     goto done;
   }
 
-  /* Supplied CAs are trusted in addition to the system roots.  One engine
+  /* Supplied CAs may be trusted in addition to the system roots.  One engine
    * can't do both (hExclusiveRoot is the only trust; rghAdditionalStore never
    * supplies trust), so try a second engine whose exclusive roots they are. */
   if (tls->ctx->ca_store != NULL) {
@@ -1034,6 +1164,15 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       SecBuffer      *pextra;
       ares_conn_err_t herr;
 
+      /* Read on past records without application data, as the socket is always
+       * drained, but give up on a server that sends nothing else: nothing on
+       * the channel, including timeouts, is processed until this returns.
+       * Counted across calls, so sending them slowly does not help. */
+      if (tls->nonapp_records > ARES_TLS_MAX_NONAPP_RECORDS) {
+        tls->state = ARES_TLS_STATE_ERROR;
+        return ARES_CONN_ERR_CONNRESET;
+      }
+
       if (tls->enc_in_len == 0) {
         ares_conn_err_t rerr = schan_read_fill(tls);
         if (rerr != ARES_CONN_ERR_SUCCESS) {
@@ -1045,9 +1184,11 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       bufs[0].pvBuffer   = tls->enc_in;
       bufs[0].cbBuffer   = (unsigned long)tls->enc_in_len;
       for (i = 1; i < 4; i++) {
-        bufs[i].BufferType = SECBUFFER_EMPTY;
-        bufs[i].pvBuffer   = NULL;
-        bufs[i].cbBuffer   = 0;
+        /* bufs has 4 entries */
+        SecBuffer *sb  = ARES_UNSAFE_BUFFERS(&bufs[i]);
+        sb->BufferType = SECBUFFER_EMPTY;
+        sb->pvBuffer   = NULL;
+        sb->cbBuffer   = 0;
       }
       desc.ulVersion = SECBUFFER_VERSION;
       desc.cBuffers  = 4;
@@ -1079,6 +1220,7 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
         pextra = schan_find_secbuf(&bufs[1], 3, SECBUFFER_EXTRA);
         schan_enc_in_keep_tail(tls,
                                pextra != NULL ? (size_t)pextra->cbBuffer : 0);
+        tls->nonapp_records++;
         herr = schan_post_handshake(tls);
         if (herr != ARES_CONN_ERR_SUCCESS) {
           return herr;
@@ -1108,9 +1250,11 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
                              pextra != NULL ? (size_t)pextra->cbBuffer : 0);
 
       if (ares_buf_len(tls->dec_in) > 0) {
+        tls->nonapp_records = 0;
         break; /* have plaintext to return */
       }
       /* Zero-length app record (e.g. a lone ticket already consumed); loop */
+      tls->nonapp_records++;
     }
   }
 
@@ -1169,16 +1313,19 @@ ares_conn_err_t ares_tlsimp_write(ares_tls_t *tls, const unsigned char *buf,
     if (rec == NULL) {
       return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    memcpy(rec + tls->sizes.cbHeader, buf + consumed, chunk);
+    /* rec has room for avail bytes, and consumed + chunk is at most *buf_len,
+     * the length of buf */
+    memcpy(ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader),
+           ARES_UNSAFE_BUFFERS(buf + consumed), chunk);
 
     bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
     bufs[0].pvBuffer   = rec;
     bufs[0].cbBuffer   = tls->sizes.cbHeader;
     bufs[1].BufferType = SECBUFFER_DATA;
-    bufs[1].pvBuffer   = rec + tls->sizes.cbHeader;
+    bufs[1].pvBuffer   = ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader);
     bufs[1].cbBuffer   = (unsigned long)chunk;
     bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
-    bufs[2].pvBuffer   = rec + tls->sizes.cbHeader + chunk;
+    bufs[2].pvBuffer   = ARES_UNSAFE_BUFFERS(rec + tls->sizes.cbHeader + chunk);
     bufs[2].cbBuffer   = tls->sizes.cbTrailer;
     bufs[3].BufferType = SECBUFFER_EMPTY;
     bufs[3].pvBuffer   = NULL;
