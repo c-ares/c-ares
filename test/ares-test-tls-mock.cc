@@ -1685,6 +1685,56 @@ TEST_F(MockDoTServerTest, EarlyData)
   EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
 }
 
+/* Send function that reports a connection reset once dot_send_reset is set, for
+ * a single call */
+static bool dot_send_reset = false;
+
+static ares_ssize_t DoTSendReset(ares_socket_t s, const void *buf, size_t len,
+                                 int flags, const struct sockaddr *addr,
+                                 ares_socklen_t addr_len, void *user_data)
+{
+  (void)user_data;
+  if (dot_send_reset) {
+    dot_send_reset = false;
+#  ifdef USE_WINSOCK
+    WSASetLastError(WSAECONNRESET);
+#  else
+    errno = ECONNRESET;
+#  endif
+    return -1;
+  }
+  return dot_orig_asendto(s, buf, len, flags, addr, addr_len, NULL);
+}
+
+/* The idle connection turns out to be lost when the next query is sent on it.
+ * The query moves to a new connection, which takes over the session before the
+ * old connection is freed: that must not make the session unusable. */
+TEST_F(MockDoTStayOpenTest, EarlyDataAfterLostConnection)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data for this crypto build";
+  }
+  struct ares_socket_functions_ex funcs = channel_->sock_funcs;
+  dot_orig_asendto                      = funcs.asendto;
+  dot_send_reset                        = false;
+  funcs.asendto                         = DoTSendReset;
+  ASSERT_EQ(ARES_SUCCESS, ares_set_socket_functions_ex(channel_, &funcs, NULL));
+
+  ReplyA("first.test");
+  ReplyA("second.test");
+  EXPECT_CALL(server_, OnRequest("first.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest("second.test", T_A)).Times(1);
+
+  QueryA("first.test");
+  dot_send_reset = true;
+  QueryA("second.test");
+
+  EXPECT_FALSE(dot_send_reset);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
+}
+
 /* The server refuses 0-RTT on the resuming connection: the client must re-send
  * the query in the normal stream, neither dropping nor duplicating it */
 TEST_F(MockDoTServerTest, EarlyDataReject)
