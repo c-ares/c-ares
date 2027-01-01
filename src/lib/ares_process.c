@@ -639,8 +639,9 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
     ares_buf_append_finish(conn->in_buf, count);
 
     /* Only loop if sockets support non-blocking operation, and are using UDP
-     * or are using TCP and read the maximum buffer size.  With TLS each read
-     * returns at most one record, process_read() decides whether to go on. */
+     * or are using TCP and read the maximum buffer size.  With TLS a shorter
+     * read doesn't mean that the socket is drained, so process_read() decides
+     * whether to go on. */
     read_again = ARES_FALSE;
     if (channel->sock_funcs.flags & ARES_SOCKFUNC_FLAG_NONBLOCKING &&
         (!(conn->flags & ARES_CONN_FLAG_TCP) || count == len)) {
@@ -1104,9 +1105,9 @@ static ares_status_t process_read(ares_channel_t       *channel,
       break;
     }
 
-    /* A complete record that the TLS layer already took from the socket never
-     * causes another read event.  It is read whatever the socket functions
-     * are, as that doesn't have to wait for the socket. */
+    /* What the TLS layer already took from the socket never causes another
+     * read event, be it data or the end of the session.  It is read whatever
+     * the socket functions are, as that doesn't have to wait for the socket. */
     if (ares_conn_tls_read_pending(conn)) {
       continue;
     }
