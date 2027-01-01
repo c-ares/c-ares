@@ -413,9 +413,10 @@ size_t ares_tlsimp_get_earlydata_size(ares_tls_t *tls);
 ares_bool_t ares_tlsimp_earlydata_accepted(ares_tls_t *tls);
 
 /*! Whether decrypted data or complete TLS records are buffered inside the
- *  TLS backend, readable without the socket becoming readable again.  When
- *  ARES_TRUE the caller must keep reading instead of waiting on socket
- *  events.
+ *  TLS backend, readable without the socket becoming readable again, or the
+ *  backend found a close or an error behind the data it returned, which the
+ *  next read reports.  When ARES_TRUE the caller must keep reading instead of
+ *  waiting on socket events.
  *
  *  \param[in] tls TLS session object
  *  \return ARES_TRUE if data is pending, ARES_FALSE otherwise

@@ -50,6 +50,7 @@ extern "C" {
  * POSIX-only: runs anywhere the mock server's TLS termination is available. */
 #if defined(CARES_USE_CRYPTO) && !defined(CARES_SYMBOL_HIDING)
 
+#  include <functional>
 #  include <memory>
 #  include <sstream>
 #  include <vector>
@@ -987,6 +988,294 @@ TEST_F(MockDoTServerTest, ConnectionReuse)
   EXPECT_EQ(ARES_SUCCESS, r2.status_);
   EXPECT_EQ(1, server_.TLSFullHandshakes());
   EXPECT_EQ(0, server_.TLSResumedHandshakes());
+}
+
+/* A STAYOPEN connection, for data that waits in the client's socket */
+class MockDoTQueuedAnswersTest : public MockDoTServerTest {
+public:
+  MockDoTQueuedAnswersTest()
+    : MockDoTServerTest(kTlsCertValid, true, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+
+  /* Establish the connection.  Returns the client's socket, or
+   * ARES_SOCKET_BAD. */
+  ares_socket_t Connect()
+  {
+    ReplyA("warmup.test");
+    QueryA("warmup.test");
+
+    ares_socket_t fds[ARES_GETSOCK_MAXNUM];
+    if (ares_getsock(channel_, fds, ARES_GETSOCK_MAXNUM) == 0) {
+      return ARES_SOCKET_BAD;
+    }
+    return fds[0];
+  }
+
+  /* Run the server alone until it has nothing more to read, so that all it
+   * has to send is in the client's socket */
+  void Serve()
+  {
+    for (;;) {
+      fd_set                  readers;
+      ares_socket_t           maxfd = 0;
+      struct timeval          tv;
+      std::set<ares_socket_t> sfds = server_.fds();
+
+      FD_ZERO(&readers);
+      for (ares_socket_t f : sfds) {
+        FD_SET(f, &readers);
+        maxfd = f > maxfd ? f : maxfd;
+      }
+      tv.tv_sec  = 0;
+      tv.tv_usec = 200 * 1000;
+      if (select((int)maxfd + 1, &readers, nullptr, nullptr, &tv) <= 0) {
+        break;
+      }
+      for (ares_socket_t f : sfds) {
+        if (FD_ISSET(f, &readers)) {
+          server_.ProcessFD(f);
+        }
+      }
+    }
+  }
+
+  /* Send two queries on an established connection and have the server answer
+   * both before the client reads.  Returns the client's socket, or
+   * ARES_SOCKET_BAD. */
+  ares_socket_t SendTwoQueries(HostResult *result1, HostResult *result2)
+  {
+    ares_socket_t fd = Connect();
+
+    ReplyA("first.test");
+    ReplyA("second.test");
+    ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, result1);
+    ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, result2);
+    Serve();
+    return fd;
+  }
+
+  /* Run the client alone until it has no connection left */
+  void ProcessUntilClosed()
+  {
+    for (int i = 0; i < 50; i++) {
+      fd_set         readers;
+      fd_set         writers;
+      struct timeval tv;
+      int            nfds;
+
+      FD_ZERO(&readers);
+      FD_ZERO(&writers);
+      nfds = ares_fds(channel_, &readers, &writers);
+      if (nfds == 0) {
+        return;
+      }
+      tv.tv_sec  = 0;
+      tv.tv_usec = 100 * 1000;
+      if (select(nfds, &readers, &writers, nullptr, &tv) > 0) {
+        ares_process(channel_, &readers, &writers);
+      }
+    }
+    ADD_FAILURE() << "the connection is still open";
+  }
+};
+
+/* An edge-triggered event loop reports the socket as readable once for
+ * everything that arrived, so all of it must be read then: each answer is in a
+ * TLS record of its own, and the ones left in the socket would only be noticed
+ * when more data arrives, or never. */
+TEST_F(MockDoTQueuedAnswersTest, OneReadEventReadsAllRecords)
+{
+  HostResult    result1;
+  HostResult    result2;
+  ares_socket_t fd = SendTwoQueries(&result1, &result2);
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  EXPECT_FALSE(result1.done_);
+  EXPECT_FALSE(result2.done_);
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+
+  /* Don't leave a query behind that refers to the results above */
+  Process();
+}
+
+/* When the server closes the connection after its last answer, that must not
+ * be read together with the answers: the mock server sends no close_notify,
+ * and OpenSSL 3.5 would drop the session. */
+TEST_F(MockDoTQueuedAnswersTest, StopsReadingAfterTheLastAnswer)
+{
+  HostResult    result1;
+  HostResult    result2;
+  ares_socket_t fd = SendTwoQueries(&result1, &result2);
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+  server_.Disconnect();
+
+  /* Without STAYOPEN the client closes the connection after the last answer */
+  channel_->flags &= ~((unsigned int)ARES_FLAG_STAYOPEN);
+  ProcessUntilClosed();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+
+  /* The next connection resumes the session */
+  ReplyA("third.test");
+  QueryA("third.test");
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+}
+
+/* Socket functions that aren't known to be non-blocking are only called once
+ * per read event for plain TCP.  What the TLS layer took from the socket in
+ * that call must still be used up: no event will follow for it, not even in a
+ * level-triggered loop. */
+TEST_F(MockDoTQueuedAnswersTest, BufferedRecordsReadWithLegacySocketFunctions)
+{
+  /* None given, so the default ones are used.  The channel refers to this. */
+  static const struct ares_socket_functions funcs = {};
+  ares_set_socket_functions(channel_, &funcs, nullptr);
+  ASSERT_EQ((unsigned int)0, channel_->sock_funcs.flags);
+
+  HostResult    result1;
+  HostResult    result2;
+  ares_socket_t fd = SendTwoQueries(&result1, &result2);
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_EQ(0, result1.timeouts_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
+static ares_ssize_t CountingRecvfrom(ares_socket_t fd, void *data, size_t len,
+                                     int flags, struct sockaddr *addr,
+                                     ares_socklen_t *addrlen, void *calls)
+{
+  (*static_cast<int *>(calls))++;
+  return (ares_ssize_t)recvfrom(fd, static_cast<char *>(data),
+                                (RECVFROM_TYPE_ARG3)len, flags, addr, addrlen);
+}
+
+/* The same with records without data between and behind the answers.  The
+ * second answer must not be left for an event that won't come, and the last
+ * record must not cause another call of a receive function that may block. */
+TEST_F(MockDoTQueuedAnswersTest, BufferedRecordsWithoutData)
+{
+  static struct ares_socket_functions funcs = {};
+  static int                          calls;
+
+  funcs.arecvfrom = CountingRecvfrom;
+  ares_set_socket_functions(channel_, &funcs, &calls);
+
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+  if (!server_.SendEmptyRecord()) {
+    GTEST_SKIP() << "no empty records for this crypto build";
+  }
+
+  HostResult result1;
+  HostResult result2;
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, &result1);
+  Serve();
+  EXPECT_TRUE(server_.SendEmptyRecord());
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  Serve();
+  EXPECT_TRUE(server_.SendEmptyRecord());
+
+  calls = 0;
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_EQ(1, calls);
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+
+  /* Don't leave a query behind that refers to the results above */
+  Process();
+}
+
+/* A failure that the TLS layer finds behind an answer is neither lost nor in
+ * the way of the answer, also if no event will follow */
+TEST_F(MockDoTQueuedAnswersTest, TamperedRecordBehindAnswer)
+{
+  static const struct ares_socket_functions funcs = {};
+  ares_set_socket_functions(channel_, &funcs, nullptr);
+
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  HostResult result1;
+  HostResult result2;
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, &result1);
+  Serve();
+  server_.SetTLSCorruptAppData();
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  Serve();
+
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  /* It is tampered with on every attempt */
+  EXPECT_TRUE(result2.done_);
+  EXPECT_NE(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
+/* A lookup that runs a function when it was answered */
+struct ChainedLookup {
+  HostResult            result;
+  std::function<void()> next;
+};
+
+static void ChainedCallback(void *data, int status, int timeouts,
+                            struct hostent *hostent)
+{
+  ChainedLookup *lookup = static_cast<ChainedLookup *>(data);
+  HostCallback(&lookup->result, status, timeouts, hostent);
+  if (status == ARES_SUCCESS) {
+    lookup->next();
+  }
+}
+
+/* A query sent from a callback isn't waited for in the same call, even if its
+ * answer is there already.  An application that starts a lookup whenever one
+ * ends would not get back to its event loop otherwise. */
+TEST_F(MockDoTQueuedAnswersTest, LeavesQueriesSentMeanwhileForLater)
+{
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+  ReplyA("first.test");
+  ReplyA("second.test");
+
+  ChainedLookup first;
+  HostResult    second;
+  first.next = [&]() {
+    ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &second);
+    Serve();
+  };
+  ares_gethostbyname(channel_, "first.test", AF_INET, ChainedCallback, &first);
+  Serve();
+
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_TRUE(first.result.done_);
+  EXPECT_EQ(ARES_SUCCESS, first.result.status_);
+  EXPECT_FALSE(second.done_);
+
+  Process();
+  EXPECT_TRUE(second.done_);
+  EXPECT_EQ(ARES_SUCCESS, second.status_);
+  EXPECT_EQ(0, second.timeouts_);
 }
 
 /* A tampered application-data record must fail the query promptly, not hang

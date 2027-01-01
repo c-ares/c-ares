@@ -749,7 +749,7 @@ public:
     if (!have_sizes_) {
       return false;
     }
-    while (off < len) {
+    do {
       size_t                     chunk = len - off;
       std::vector<unsigned char> buf;
       SecBuffer                  bufs[4];
@@ -787,8 +787,14 @@ public:
               (size_t)bufs[2].cbBuffer;
       enc_out_.insert(enc_out_.end(), buf.data(), buf.data() + total);
       off += chunk;
-    }
+    } while (off < len);
     return true;
+  }
+
+  bool WriteEmptyRecord() override
+  {
+    const unsigned char none = 0;
+    return WritePlain(&none, 0);
   }
 
   bool WasResumed() override

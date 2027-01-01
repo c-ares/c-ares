@@ -114,6 +114,13 @@ public:
     return false;
   }
 
+  /* Send an application data record without any data in it (RFC 8446 section
+   * 5.1 allows them).  Returns false if the backend can't. */
+  virtual bool WriteEmptyRecord()
+  {
+    return false;
+  }
+
   /* Whether this connection's handshake resumed a prior TLS session (rather
    * than performing a full handshake).  Only meaningful once established. */
   virtual bool WasResumed() = 0;

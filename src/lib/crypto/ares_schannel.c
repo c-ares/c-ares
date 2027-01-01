@@ -118,6 +118,10 @@ struct ares_tls {
 
   /* Decrypted plaintext ready to hand to the caller */
   ares_buf_t    *dec_in;
+
+  /* The close or error found behind the plaintext in dec_in, reported by the
+   * first read after all of that was handed out */
+  ares_conn_err_t read_err;
 };
 
 /* Write as much pending outbound ciphertext to the socket as possible.
@@ -157,6 +161,12 @@ static ares_conn_err_t schan_fill(ares_tls_t *tls)
 {
   size_t          got = 0;
   ares_conn_err_t err;
+
+  /* Plaintext that is ready goes to the caller first: the receive function of
+   * an application may block, and would hold it up */
+  if (ares_buf_len(tls->dec_in) > 0) {
+    return ARES_CONN_ERR_WOULDBLOCK;
+  }
 
   /* Read straight into enc_in, with room for a whole chunk.  enc_in only
    * holds an incomplete record (at most ~16k) plus one chunk. */
@@ -232,8 +242,6 @@ static ares_conn_err_t schan_read_fill(ares_tls_t *tls)
   ares_conn_err_t err = schan_fill(tls);
   if (err == ARES_CONN_ERR_WOULDBLOCK) {
     tls->flags |= ARES_TLS_SF_READ_WANTREAD;
-  } else if (err == ARES_CONN_ERR_CONNCLOSED) {
-    tls->state = ARES_TLS_STATE_DISCONNECTED;
   }
   return err;
 }
@@ -1141,42 +1149,42 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
 {
   size_t want;
 
-  tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
-
-  /* Resume any in-flight post-handshake negotiation before touching app
-   * data */
-  if (tls->in_post_handshake) {
-    ares_conn_err_t herr = schan_post_handshake(tls);
-    if (herr != ARES_CONN_ERR_SUCCESS) {
-      return herr;
-    }
-  }
-
   /* Serve buffered plaintext first */
   if (ares_buf_len(tls->dec_in) == 0) {
-    /* Need to decrypt more */
-    for (;;) {
+    ares_conn_err_t err = tls->read_err;
+
+    tls->flags &= ~((unsigned int)ARES_TLS_SF_READ);
+
+    /* Resume any in-flight post-handshake negotiation before touching app
+     * data */
+    if (err == ARES_CONN_ERR_SUCCESS && tls->in_post_handshake) {
+      err = schan_post_handshake(tls);
+    }
+
+    /* Decrypt all the complete records in enc_in, not only up to the first
+     * plaintext: no read event will follow for the others.  Ends with
+     * WOULDBLOCK once the next one has to come from the socket. */
+    while (err == ARES_CONN_ERR_SUCCESS) {
       SecBuffer       bufs[4];
       SecBufferDesc   desc;
       SECURITY_STATUS ss;
       size_t          i;
       SecBuffer      *pdata;
       SecBuffer      *pextra;
-      ares_conn_err_t herr;
 
       /* Read on past records without application data, as the socket is always
        * drained, but give up on a server that sends nothing else: nothing on
        * the channel, including timeouts, is processed until this returns.
        * Counted across calls, so sending them slowly does not help. */
       if (tls->nonapp_records > ARES_TLS_MAX_NONAPP_RECORDS) {
-        tls->state = ARES_TLS_STATE_ERROR;
-        return ARES_CONN_ERR_CONNRESET;
+        err = ARES_CONN_ERR_CONNRESET;
+        break;
       }
 
       if (tls->enc_in_len == 0) {
-        ares_conn_err_t rerr = schan_read_fill(tls);
-        if (rerr != ARES_CONN_ERR_SUCCESS) {
-          return rerr;
+        err = schan_read_fill(tls);
+        if (err != ARES_CONN_ERR_SUCCESS) {
+          break;
         }
       }
 
@@ -1197,40 +1205,34 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       ss = DecryptMessage(&tls->ctxt, &desc, 0, NULL);
 
       if (ss == SEC_E_INCOMPLETE_MESSAGE) {
-        ares_conn_err_t rerr = schan_read_fill(tls);
-        if (rerr != ARES_CONN_ERR_SUCCESS) {
-          return rerr;
-        }
+        err = schan_read_fill(tls);
         continue;
       }
 
       if (ss == SEC_I_CONTEXT_EXPIRED) {
         /* Peer sent close_notify */
-        tls->state = ARES_TLS_STATE_DISCONNECTED;
-        return ARES_CONN_ERR_CONNCLOSED;
+        err = ARES_CONN_ERR_CONNCLOSED;
+        break;
       }
 
       if (ss == SEC_I_RENEGOTIATE) {
         /* Both a TLS 1.3 post-handshake message and a pre-1.3 renegotiation,
          * which a DoT client never needs and refuses fail-closed */
         if (schan_reneg_must_refuse(tls)) {
-          tls->state = ARES_TLS_STATE_ERROR;
-          return ARES_CONN_ERR_SECURITY;
+          err = ARES_CONN_ERR_SECURITY;
+          break;
         }
         pextra = schan_find_secbuf(&bufs[1], 3, SECBUFFER_EXTRA);
         schan_enc_in_keep_tail(tls,
                                pextra != NULL ? (size_t)pextra->cbBuffer : 0);
         tls->nonapp_records++;
-        herr = schan_post_handshake(tls);
-        if (herr != ARES_CONN_ERR_SUCCESS) {
-          return herr;
-        }
+        err = schan_post_handshake(tls);
         continue;
       }
 
       if (ss != SEC_E_OK) {
-        tls->state = ARES_TLS_STATE_ERROR;
-        return schan_map_error(tls, ss);
+        err = schan_map_error(tls, ss);
+        break;
       }
 
       /* Locate decrypted data and any leftover ciphertext */
@@ -1242,19 +1244,35 @@ ares_conn_err_t ares_tlsimp_read(ares_tls_t *tls, unsigned char *buf,
       if (pdata != NULL && pdata->cbBuffer > 0 &&
           ares_buf_append(tls->dec_in, pdata->pvBuffer,
                           (size_t)pdata->cbBuffer) != ARES_SUCCESS) {
-        return ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+        err = ARES_CONN_ERR_NOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+        break;                     /* LCOV_EXCL_LINE: OutOfMemory */
       }
 
       /* The leftover ciphertext is the tail of enc_in */
       schan_enc_in_keep_tail(tls,
                              pextra != NULL ? (size_t)pextra->cbBuffer : 0);
 
-      if (ares_buf_len(tls->dec_in) > 0) {
+      if (pdata != NULL && pdata->cbBuffer > 0) {
         tls->nonapp_records = 0;
-        break; /* have plaintext to return */
+      } else {
+        /* Zero-length app record (e.g. a lone ticket already consumed) */
+        tls->nonapp_records++;
       }
-      /* Zero-length app record (e.g. a lone ticket already consumed); loop */
-      tls->nonapp_records++;
+    }
+
+    if (ares_buf_len(tls->dec_in) == 0) {
+      if (err == ARES_CONN_ERR_CONNCLOSED) {
+        tls->state = ARES_TLS_STATE_DISCONNECTED;
+      } else if (err != ARES_CONN_ERR_WOULDBLOCK) {
+        tls->state = ARES_TLS_STATE_ERROR;
+      }
+      return err;
+    }
+
+    /* The plaintext came before a close or an error, so it is still good.  The
+     * next call reports that instead of decrypting on. */
+    if (err != ARES_CONN_ERR_WOULDBLOCK) {
+      tls->read_err = err;
     }
   }
 
@@ -1419,8 +1437,11 @@ ares_conn_err_t ares_tlsimp_shutdown(ares_tls_t *tls)
 
 ares_bool_t ares_tlsimp_get_read_pending(ares_tls_t *tls)
 {
-  return (ares_buf_len(tls->dec_in) > 0 || tls->enc_in_len > 0 ||
-          tls->in_post_handshake)
+  /* Not enc_in: ares_tlsimp_read() decrypts it until the next record is
+   * incomplete or a post-handshake flight is stalled, and going on with either
+   * of these needs the socket */
+  return (ares_buf_len(tls->dec_in) > 0 ||
+          tls->read_err != ARES_CONN_ERR_SUCCESS)
            ? ARES_TRUE
            : ARES_FALSE;
 }

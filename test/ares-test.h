@@ -449,6 +449,20 @@ public:
     return n;
   }
 
+  // Send a record without data in it on every established TLS connection.
+  // Returns false if there is none or the TLS backend can't.
+  bool SendEmptyRecord()
+  {
+    bool sent = false;
+    for (auto &it : tls_conns_) {
+      if (it.second->Established() && it.second->WriteEmptyRecord()) {
+        FlushTLS(it.first, it.second.get());
+        sent = true;
+      }
+    }
+    return sent;
+  }
+
   // Count of completed TLS handshakes that were full vs. resumed sessions.
   int TLSFullHandshakes() const
   {
