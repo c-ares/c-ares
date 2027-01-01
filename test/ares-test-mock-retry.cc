@@ -1219,6 +1219,41 @@ TEST_P(RetryUDPTest, ReplacedTransactionIsNotResent)
   EXPECT_EQ(1, script_.Count("c.example"));
 }
 
+/* A query that waits to be sent again still counts as active.  Two queries lose
+ * their connection in the same pass, and the first resend runs the
+ * application's connect function while the second still waits. */
+TEST_P(RetryUDPTest, QueriesWaitingForResendCount)
+{
+  SockLog     log;
+  RetryResult a;
+  RetryResult b;
+  size_t      seen = 0;
+
+  script_.Add("a.example", T_A, { Ok("a.example") });
+  script_.Add("b.example", T_A, { Ok("b.example") });
+  InstallSockLog(&log);
+
+  EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
+  EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
+  ServeAll();
+
+  log.fail_recv_at = log.recvs + 1;
+  log.on_connect   = [this, &seen]() {
+    seen = ares_queue_active_queries(channel_);
+  };
+  ReadOnce();
+  EXPECT_FALSE(log.on_connect) << log.Joined();
+  EXPECT_EQ(size_t{ 2 }, seen);
+  EXPECT_EQ(size_t{ 2 }, ares_queue_active_queries(channel_));
+  Process();
+
+  EXPECT_EQ(1, a.calls);
+  EXPECT_EQ(ARES_SUCCESS, a.status);
+  EXPECT_EQ(1, b.calls);
+  EXPECT_EQ(ARES_SUCCESS, b.status);
+  EXPECT_EQ(size_t{ 0 }, ares_queue_active_queries(channel_));
+}
+
 /* AC5: a server list change while retries are pending.  Two transactions are
  * told to retry to the same server (the EDNS fallback) in one pass.  Sending
  * the first runs the application's send function, which removes that server.

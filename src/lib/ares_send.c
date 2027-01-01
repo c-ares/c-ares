@@ -715,9 +715,11 @@ size_t ares_queue_active_queries(const ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
-  /* Requests, not transactions: a composite lookup counts once, whichever of
-   * its transactions are on the wire, waiting or between steps. */
-  len = ares_request_num_app(channel);
+  /* A query leaves all_queries while it waits to be sent again or for its
+   * continuation, and when its request ends before the callback has run. */
+  len = ares_llist_len(channel->all_queries) +
+        ares_llist_len(channel->retries) + ares_llist_len(channel->steps) +
+        channel->num_undelivered;
 
   ares_channel_unlock(channel);
 

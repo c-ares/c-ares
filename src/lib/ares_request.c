@@ -162,6 +162,29 @@ static void ares_response_release(ares_dns_record_t  *dnsrec,
   ares_free(share);
 }
 
+/* Queries of a request that ends which ares_queue_active_queries() goes on
+ * counting until the callback of the request runs.  Callbacks run after all
+ * processing is done, so without this a callback would not see the queries
+ * whose results are still to be delivered. */
+static size_t ares_request_num_undelivered(const ares_request_t *request,
+                                           ares_status_t         status)
+{
+  /* ares_cancel() ends every query before the first callback runs */
+  if (status == ARES_ECANCELLED) {
+    return 0;
+  }
+
+  /* ares_destroy() ends the queries one lookup at a time.  A lookup refused
+   * during it has none. */
+  if (status == ARES_EDESTRUCTION) {
+    return ares_llist_len(request->queries);
+  }
+
+  /* The query that decided the result.  A lookup that never sent a query, such
+   * as one answered from the cache, has none. */
+  return (request->active || request->probe) ? 1 : 0;
+}
+
 /* See ares_request_complete().  The response is owned by the request, or, if
  * share is set, borrowed from the share, whose reference the request takes. */
 static void ares_request_finish(ares_request_t *request, ares_status_t status,
@@ -181,6 +204,9 @@ static void ares_request_finish(ares_request_t *request, ares_status_t status,
    * by ID cannot evict a different request.  Removed now rather than when the
    * callback runs: the request has ended, so a lookup of its ID is a miss. */
   ares_htable_u64vp_remove(channel->requests_by_id, request->id);
+
+  request->num_undelivered  = ares_request_num_undelivered(request, status);
+  channel->num_undelivered += request->num_undelivered;
 
   /* Nothing reads the transactions after this point, so none outlives the
    * request.  Freeing one also unlinks it from every lookup structure, so
@@ -624,7 +650,8 @@ void ares_request_dispatch(ares_channel_t *channel)
       ares_request_promote(channel);
       continue;
     }
-    request = ares_llist_node_claim(node);
+    request                   = ares_llist_node_claim(node);
+    channel->num_undelivered -= request->num_undelivered;
     if (request->probe) {
       channel->num_probe_requests--;
     }

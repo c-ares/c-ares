@@ -298,6 +298,9 @@ struct ares_request {
    *  ares_channel_t.queries_followup, ahead of the transactions of requests
    *  that have not started. */
   ares_bool_t          active;
+  /*! Set when the request ends: what it adds to
+   *  ares_channel_t.num_undelivered until its callback runs. */
+  size_t               num_undelivered;
 };
 
 /* State to represent a DNS query */
@@ -497,6 +500,9 @@ struct ares_channeldata {
    *  request, so the requests an application started are the keys of that
    *  table plus the completions minus these.  See ares_request_num_app(). */
   size_t               num_probe_requests;
+  /*! Queries of the requests in completions that ares_queue_active_queries()
+   *  still counts: they have ended, but the callback has not run yet. */
+  size_t               num_undelivered;
 
   /*! Outstanding requests bucketed by ID. */
   ares_htable_u64vp_t *requests_by_id;

@@ -119,6 +119,7 @@ void ares_destroy(ares_channel_t *channel)
   assert(ares_llist_len(channel->queries_followup) == 0);
   assert(channel->num_probes == 0);
   assert(channel->num_probe_requests == 0);
+  assert(channel->num_undelivered == 0);
   assert(ares_slist_len(channel->queries_by_timeout) == 0);
 #endif
 

@@ -24,9 +24,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Outstanding work counts requests, not transactions:
- * ares_queue_active_queries() and ares_queue_wait_empty() across the steps of
- * composite lookups, and the priority of the next transaction of a lookup in
+/* Outstanding work: ares_queue_active_queries() counts queries, and
+ * ares_queue_wait_empty() waits for whole lookups, across the steps of
+ * composite ones.  Also the priority of the next transaction of a lookup in
  * progress under the active limit. */
 
 #include "ares-test.h"
@@ -41,6 +41,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+extern "C" {
+#include "ares_private.h"
+}
 
 namespace ares {
 namespace test {
@@ -121,8 +125,9 @@ void SetQueueLimits(ares_channel_t *channel, size_t max_active,
                                                        max_pending, merge));
 }
 
-/* ares_queue_wait_empty() wakes on the same condition as the count reaching
- * 0.  With no time to wait it only reports that condition. */
+/* Between calls, the count is 0 exactly when ares_queue_wait_empty() has
+ * nothing to wait for, as no test here has a recovery probe.  With no time to
+ * wait it only reports that. */
 void ExpectIdle(ares_channel_t *channel, bool idle)
 {
   EXPECT_EQ(idle, ares_queue_active_queries(channel) == 0);
@@ -131,6 +136,32 @@ void ExpectIdle(ares_channel_t *channel, bool idle)
               ares_queue_wait_empty(channel, 0));
   }
 }
+
+/* What a callback sees of the outstanding work */
+struct Seen {
+  std::vector<size_t> queries;
+  /* Lookups that ares_queue_wait_empty() would wait for */
+  std::vector<size_t> lookups;
+
+  void Record(ares_channel_t *channel)
+  {
+    queries.push_back(ares_queue_active_queries(channel));
+#ifndef CARES_SYMBOL_HIDING
+    lookups.push_back(ares_request_num_app(channel));
+#endif
+  }
+
+  void Expect(const std::vector<size_t> &want_queries,
+              const std::vector<size_t> &want_lookups) const
+  {
+    EXPECT_EQ(want_queries, queries);
+#ifndef CARES_SYMBOL_HIDING
+    EXPECT_EQ(want_lookups, lookups);
+#else
+    (void)want_lookups;
+#endif
+  }
+};
 
 /* Answers each query by script and records the order in which queries reach
  * the server, as "name/TYPE".  A query without a script gets an answer. */
@@ -331,6 +362,64 @@ protected:
     }
   }
 
+  /* Let the server answer everything sent to it so far, without letting the
+   * library read any answer.  Returns once nothing has arrived for a while, so
+   * the answers have reached the library's socket. */
+  void ServeAll()
+  {
+    for (;;) {
+      std::set<ares_socket_t> serverfds = fds();
+      fd_set                  readers;
+      struct timeval          tv   = { 0, 50000 };
+      int                     nfds = 0;
+
+      FD_ZERO(&readers);
+      for (ares_socket_t fd : serverfds) {
+        FD_SET(fd, &readers);
+        if ((int)fd >= nfds) {
+          nfds = (int)fd + 1;
+        }
+      }
+      if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
+        return;
+      }
+      for (ares_socket_t fd : serverfds) {
+        if (FD_ISSET(fd, &readers)) {
+          ProcessFD(fd);
+        }
+      }
+    }
+  }
+
+  /* Send what still waits for its connection to be ready, and read nothing */
+  void WriteOnly()
+  {
+    fd_set readers;
+    fd_set writers;
+
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    ares_fds(channel_, &readers, &writers);
+    ares_process(channel_, NULL, &writers);
+  }
+
+  /* One ares_process() over every socket that is ready, so all the answers
+   * that have arrived are handled in the same pass. */
+  void ReadOnce()
+  {
+    fd_set         readers;
+    fd_set         writers;
+    struct timeval tv = { 0, 50000 };
+    int            nfds;
+
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds = ares_fds(channel_, &readers, &writers);
+    ASSERT_GT(nfds, 0);
+    ASSERT_GT(select(nfds, &readers, &writers, nullptr, &tv), 0);
+    ares_process(channel_, &readers, &writers);
+  }
+
   Wire wire_;
 
 private:
@@ -352,9 +441,8 @@ public:
   }
 };
 
-/* AC1: a getaddrinfo() with its A and AAAA queries on the wire is one
- * outstanding request. */
-TEST_P(CountsTest, GetAddrInfoWithBothQueriesInFlightCountsOnce)
+/* AC1: a getaddrinfo() with its A and AAAA queries on the wire counts both. */
+TEST_P(CountsTest, GetAddrInfoWithBothQueriesInFlightCountsBoth)
 {
   Outcome                    outcome;
   struct ares_addrinfo_hints hints = {};
@@ -365,33 +453,30 @@ TEST_P(CountsTest, GetAddrInfoWithBothQueriesInFlightCountsOnce)
   hints.ai_family = AF_UNSPEC;
   ares_getaddrinfo(channel_, "host.example", NULL, &hints, AddrInfoCb,
                    &outcome);
-  EXPECT_EQ(size_t{ 1 }, ares_queue_active_queries(channel_));
+  EXPECT_EQ(size_t{ 2 }, ares_queue_active_queries(channel_));
 
   ServeUntil([this]() { return wire_.log.size() >= 2; });
   ASSERT_EQ(size_t{ 2 }, wire_.log.size());
   EXPECT_EQ(0, outcome.calls);
   ExpectIdle(channel_, false);
-  EXPECT_EQ(size_t{ 1 }, ares_queue_active_queries(channel_));
+  EXPECT_EQ(size_t{ 2 }, ares_queue_active_queries(channel_));
 
   ares_cancel(channel_);
   ExpectOutcome(outcome, ARES_ECANCELLED);
   ExpectIdle(channel_, true);
 }
 
-/* AC2: a request whose transactions all wait counts once, and a request whose
- * callback has not run yet still counts.  ares_cancel() ends all three
- * requests before it delivers any callback, so each callback sees the ones
- * still to come.  The request whose callback is running does not count. */
+/* AC2: queries that wait for a slot count.  ares_cancel() ends every query
+ * before it delivers any callback, so no callback sees one.  The lookups still
+ * to be delivered are outstanding for ares_queue_wait_empty(). */
 TEST_P(CountsTest, WaitingAndUndeliveredRequestsCount)
 {
   Outcome                    hold;
   Outcome                    addrinfo;
   Outcome                    search;
-  std::vector<size_t>        seen;
-  struct ares_addrinfo_hints hints  = {};
-  auto                       record = [this, &seen]() {
-    seen.push_back(ares_queue_active_queries(channel_));
-  };
+  Seen                       seen;
+  struct ares_addrinfo_hints hints = {};
+  auto record                      = [this, &seen]() { seen.Record(channel_); };
 
   SetQueueLimits(channel_, 1, 0);
   wire_.Script("hold.example/A", { Wire::SILENT });
@@ -408,10 +493,10 @@ TEST_P(CountsTest, WaitingAndUndeliveredRequestsCount)
   hints.ai_family = AF_UNSPEC;
   ares_getaddrinfo(channel_, "waiting.example", NULL, &hints, AddrInfoCb,
                    &addrinfo);
-  EXPECT_EQ(size_t{ 2 }, ares_queue_active_queries(channel_));
+  EXPECT_EQ(size_t{ 3 }, ares_queue_active_queries(channel_));
 
   ares_search(channel_, "www", C_IN, T_A, SearchCb, &search);
-  EXPECT_EQ(size_t{ 3 }, ares_queue_active_queries(channel_));
+  EXPECT_EQ(size_t{ 4 }, ares_queue_active_queries(channel_));
 
   ServeUntil([this]() { return !wire_.log.empty(); });
   EXPECT_EQ(std::vector<std::string>({ "hold.example/A" }), wire_.log);
@@ -421,32 +506,98 @@ TEST_P(CountsTest, WaitingAndUndeliveredRequestsCount)
   ExpectOutcome(hold, ARES_ECANCELLED);
   ExpectOutcome(addrinfo, ARES_ECANCELLED);
   ExpectOutcome(search, ARES_ECANCELLED);
-  EXPECT_EQ(std::vector<size_t>({ 2, 1, 0 }), seen);
+  seen.Expect({ 0, 0, 0 }, { 2, 1, 0 });
   ExpectIdle(channel_, true);
 }
 
-/* AC2: requests that a callback starts and that end at once, such as numeric
- * lookups, count until their own callbacks run, in the same delivery loop. */
-TEST_P(CountsTest, CompletionsStartedFromCallbackCountUntilDelivered)
+/* Queries answered in the same pass count until their callbacks run, so each
+ * callback sees the ones still to be delivered.  Its own query does not
+ * count. */
+TEST_P(CountsTest, AnsweredQueriesCountUntilDelivered)
+{
+  static const char *names[] = { "a.example", "b.example", "c.example" };
+  Outcome            outcomes[3];
+  Seen               seen;
+
+  for (size_t i = 0; i < 3; i++) {
+    outcomes[i].on_done = [this, &seen]() { seen.Record(channel_); };
+    EXPECT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, names[i], ARES_CLASS_IN,
+                                              ARES_REC_TYPE_A, DnsrecCallback,
+                                              &outcomes[i], NULL));
+    /* One at a time: the server handles one TCP request for each read */
+    WriteOnly();
+    ServeAll();
+  }
+  ASSERT_EQ(size_t{ 3 }, wire_.log.size());
+  ReadOnce();
+
+  for (const Outcome &outcome : outcomes) {
+    ExpectOutcome(outcome, ARES_SUCCESS);
+  }
+  seen.Expect({ 2, 1, 0 }, { 2, 1, 0 });
+  ExpectIdle(channel_, true);
+}
+
+/* ares_destroy() ends lookups one at a time, so each callback sees the queries
+ * of the lookups after it: both of the getaddrinfo(), and those that wait for
+ * a slot. */
+TEST_P(CountsTest, DestroyCallbacksSeeQueriesOfLaterLookups)
+{
+  Outcome                    hold;
+  Outcome                    addrinfo;
+  Outcome                    query;
+  Seen                       seen;
+  ares_channel_t            *channel = channel_;
+  struct ares_addrinfo_hints hints   = {};
+  auto record = [channel, &seen]() { seen.Record(channel); };
+
+  SetQueueLimits(channel_, 2, 0);
+  hold.on_done     = record;
+  addrinfo.on_done = record;
+  query.on_done    = record;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "hold.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DnsrecCallback, &hold, NULL));
+  hints.ai_family = AF_UNSPEC;
+  ares_getaddrinfo(channel_, "host.example", NULL, &hints, AddrInfoCb,
+                   &addrinfo);
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "waiting.example", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, DnsrecCallback, &query, NULL));
+  EXPECT_EQ(size_t{ 4 }, ares_queue_active_queries(channel_));
+
+  ares_destroy(channel_);
+  channel_ = nullptr; /* destroyed here, don't let the fixture repeat it */
+
+  ExpectOutcome(hold, ARES_EDESTRUCTION);
+  ExpectOutcome(addrinfo, ARES_EDESTRUCTION);
+  ExpectOutcome(query, ARES_EDESTRUCTION);
+  seen.Expect({ 3, 1, 0 }, { 2, 1, 0 });
+}
+
+/* AC2: lookups that a callback starts and that end without a query, such as
+ * numeric ones, never count as queries.  They are outstanding for
+ * ares_queue_wait_empty() until their own callbacks run, in the same delivery
+ * loop. */
+TEST_P(CountsTest, CompletionsStartedFromCallbackAreOutstanding)
 {
   Outcome                    outer;
   Outcome                    inner[2];
-  std::vector<size_t>        seen;
+  Seen                       seen;
   struct ares_addrinfo_hints hints = {};
 
   hints.ai_family = AF_INET;
   outer.on_done   = [&]() {
-    seen.push_back(ares_queue_active_queries(channel_));
+    seen.Record(channel_);
     for (Outcome &outcome : inner) {
       ares_getaddrinfo(channel_, "192.0.2.1", NULL, &hints, AddrInfoCb,
                        &outcome);
     }
-    seen.push_back(ares_queue_active_queries(channel_));
+    seen.Record(channel_);
   };
   for (Outcome &outcome : inner) {
-    outcome.on_done = [&]() {
-      seen.push_back(ares_queue_active_queries(channel_));
-    };
+    outcome.on_done = [&]() { seen.Record(channel_); };
   }
 
   ares_getaddrinfo(channel_, "192.0.2.1", NULL, &hints, AddrInfoCb, &outer);
@@ -454,7 +605,7 @@ TEST_P(CountsTest, CompletionsStartedFromCallbackCountUntilDelivered)
   ExpectOutcome(outer, ARES_SUCCESS);
   ExpectOutcome(inner[0], ARES_SUCCESS);
   ExpectOutcome(inner[1], ARES_SUCCESS);
-  EXPECT_EQ(std::vector<size_t>({ 0, 2, 1, 0 }), seen);
+  seen.Expect({ 0, 0, 0, 0 }, { 0, 2, 1, 0 });
   EXPECT_TRUE(wire_.log.empty());
   ExpectIdle(channel_, true);
 }
@@ -510,7 +661,7 @@ TEST_P(CountsTest, GetAddrInfoNextNameGoesAheadOfWaitingRequests)
   EXPECT_EQ(ARES_SUCCESS,
             ares_query_dnsrec(channel_, "q1.example", ARES_CLASS_IN,
                               ARES_REC_TYPE_A, DnsrecCallback, &query, NULL));
-  EXPECT_EQ(size_t{ 2 }, ares_queue_active_queries(channel_));
+  EXPECT_EQ(size_t{ 3 }, ares_queue_active_queries(channel_));
   Process();
 
   ExpectOutcome(addrinfo, ARES_SUCCESS);
@@ -557,17 +708,16 @@ TEST_P(CountsTwoSourcesTest, NextGetHostByAddrSourceGoesAheadOfWaitingRequests)
   ExpectIdle(channel_, true);
 }
 
-/* Callers that share one transaction each count as one request, and when the
- * answer ends them all at once, each callback sees the ones still to come. */
+/* The query of each caller counts, although they share one transaction, and
+ * when the answer ends them all at once, each callback sees the ones still to
+ * come. */
 TEST_P(CountsTest, MergedCallersCountEach)
 {
-  Outcome             outcomes[3];
-  std::vector<size_t> seen;
+  Outcome outcomes[3];
+  Seen    seen;
 
   for (Outcome &outcome : outcomes) {
-    outcome.on_done = [this, &seen]() {
-      seen.push_back(ares_queue_active_queries(channel_));
-    };
+    outcome.on_done = [this, &seen]() { seen.Record(channel_); };
     EXPECT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, "same.example",
                                               ARES_CLASS_IN, ARES_REC_TYPE_A,
                                               DnsrecCallback, &outcome, NULL));
@@ -579,7 +729,7 @@ TEST_P(CountsTest, MergedCallersCountEach)
     ExpectOutcome(outcome, ARES_SUCCESS);
   }
   EXPECT_EQ(std::vector<std::string>({ "same.example/A" }), wire_.log);
-  EXPECT_EQ(std::vector<size_t>({ 2, 1, 0 }), seen);
+  seen.Expect({ 2, 1, 0 }, { 2, 1, 0 });
   ExpectIdle(channel_, true);
 }
 
@@ -685,7 +835,7 @@ TEST_P(CountsTest, FollowUpJoinMovesWaitingTransactionAhead)
 #ifdef CARES_THREADS
 /* Starts a search over both domains and the name as given, which only the
  * last answers.  Between two of its queries, the waiter must still be
- * waiting and the search must count once.  It must wake only once the
+ * waiting and only the new query must count.  It must wake only once the
  * callback has returned. */
 static void ExpectWaitAcrossSearchDomains(ares_channel_t *channel, Wire *wire,
                                           const std::function<void()> &process)

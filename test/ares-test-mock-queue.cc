@@ -1067,7 +1067,7 @@ TEST_P(QueueProbeTest, FailedServerRecoversWhileRequestsWait)
   EXPECT_EQ(0, states.failures);
   ExpectResult(limited, ARES_ECANCELLED);
   ExpectResult(pending, ARES_ECANCELLED);
-  /* The answered probe was never counted, so the count is back to 0 */
+  /* The answered probe is gone too */
   EXPECT_EQ(size_t{ 0 }, ares_queue_active_queries(channel_));
 
   /* Recovered: the first server is the first choice again */
@@ -1081,8 +1081,9 @@ TEST_P(QueueProbeTest, FailedServerRecoversWhileRequestsWait)
 }
 
 /* AC2: a recovery probe is c-ares' own request, not one the application
- * started.  With the probe still on the wire and every lookup done, the channel
- * is idle and the options can change. */
+ * started.  With the probe still on the wire and every lookup done, its query
+ * still counts as active, but the channel is idle: ares_queue_wait_empty()
+ * returns and the options can change. */
 TEST_P(QueueProbeTest, RecoveryProbeDoesNotMakeTheChannelBusy)
 {
   DNSPacket   servfail;
@@ -1151,9 +1152,7 @@ TEST_P(QueueProbeTest, RecoveryProbeDoesNotMakeTheChannelBusy)
 
   ExpectResult(after, ARES_SUCCESS);
   EXPECT_TRUE(probe_seen);
-  /* Nor does it count as outstanding, or keep ares_queue_wait_empty() from
-   * returning */
-  EXPECT_EQ(size_t{ 0 }, ares_queue_active_queries(channel_));
+  EXPECT_EQ(size_t{ 1 }, ares_queue_active_queries(channel_));
   if (ares_threadsafety()) {
     EXPECT_EQ(ARES_SUCCESS, ares_queue_wait_empty(channel_, 0));
   }
