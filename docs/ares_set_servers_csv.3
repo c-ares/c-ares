@@ -118,6 +118,9 @@ parameter cannot silently weaken certificate verification.
 For \fIdns://\fP, \fIhostname\fP and \fIverify\fP are rejected with
 \fIARES_EBADSTR\fP, with or without a value, so a missing \fI+tls\fP cannot
 silently turn a verified server into a plaintext one.
+A URI carrying a fragment is rejected with \fIARES_EBADSTR\fP for the same
+reason: everything after the \fI#\fP is dropped before the query parameters are
+read, so a query written as \fI#?verify=strict\fP would otherwise be ignored.
 
 \fIURI\fP format Examples:
 .nf
