@@ -108,7 +108,7 @@ int main(int argc, char **argv)
   struct ares_in6_addr addr6;
   ares_getopt_state_t  state;
   char                *servers = NULL;
-  ares_array_t        *domains = NULL;
+  ares_array_t        *domains  = NULL;
   size_t               ndomains = 0;
 
 #ifdef USE_WINSOCK
