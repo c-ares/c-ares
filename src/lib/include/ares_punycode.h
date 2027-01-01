@@ -41,7 +41,8 @@
  *  \param[in,out] outbuf Output punycode encoded domain.  On error may
  *                        contain a partially-encoded name.
  *  \return ARES_SUCCESS on success, ARES_EBADNAME if an encoded label
- *          exceeds the DNS label length limit or the delta arithmetic would
+ *          exceeds the DNS label length limit, begins with "xn--" while
+ *          containing non-ASCII characters, or the delta arithmetic would
  *          overflow, or otherwise an ares_status_t error.
  */
 CARES_EXTERN ares_status_t ares_punycode_encode_domain_buf(ares_buf_t *inbuf,
@@ -72,8 +73,9 @@ CARES_EXTERN ares_status_t ares_punycode_encode_domain(const char *domain,
  *  \param[in,out] outbuf Output punycode decoded domain.  On error may
  *                        contain a partially-decoded name.
  *  \return ARES_SUCCESS on success, ARES_EBADNAME if an encoded label is
- *          not printable ASCII, exceeds the DNS label length limit, or is
- *          not valid punycode, or otherwise an ares_status_t error.
+ *          not valid LDH ASCII, encodes no non-ASCII code points, exceeds the
+ *          DNS label length limit, or is not valid punycode, or otherwise an
+ *          ares_status_t error.
  */
 CARES_EXTERN ares_status_t ares_punycode_decode_domain_buf(ares_buf_t *inbuf,
                                                            ares_buf_t *outbuf);

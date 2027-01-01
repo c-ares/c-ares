@@ -116,6 +116,13 @@ static ares_status_t encode_var_int(const size_t bias, const size_t delta,
   return ares_buf_append_byte(buf, encode_digit(q));
 }
 
+/*! The ACE prefix "xn--" is case-insensitive as per RFC 5890 Section
+ *  2.3.2.1 */
+static ares_bool_t ares_buf_begins_with_ace_prefix(const ares_buf_t *buf)
+{
+  return ares_buf_begins_with_ci(buf, (const unsigned char *)"xn--", 4);
+}
+
 static ares_status_t punycode_encode(ares_buf_t *inbuf, ares_buf_t *buf)
 {
   ares_status_t status = ARES_SUCCESS;
@@ -140,6 +147,14 @@ static ares_status_t punycode_encode(ares_buf_t *inbuf, ares_buf_t *buf)
     size_t               len;
     const unsigned char *ptr = ares_buf_peek(inbuf, &len);
     return ares_buf_append(buf, ptr, len);
+  }
+
+  /* RFC 5891 section 4.2.3.1 / 4.2.3.2: a U-label containing non-ASCII
+   * characters must not begin with the "xn--" ACE prefix (which would
+   * otherwise double-encode as "xn--xn--...").  Pure-ASCII A-labels already
+   * returned above untouched. */
+  if (ares_buf_begins_with_ace_prefix(inbuf)) {
+    return ARES_EBADNAME;
   }
 
   /* A non-ASCII label encodes to the "xn--" prefix plus at least one output
@@ -347,13 +362,6 @@ done:
   return status;
 }
 
-/*! The ACE prefix "xn--" is case-insensitive as per RFC 5890 Section
- *  2.3.2.1 */
-static ares_bool_t ares_buf_begins_with_ace_prefix(const ares_buf_t *buf)
-{
-  return ares_buf_begins_with_ci(buf, (const unsigned char *)"xn--", 4);
-}
-
 static size_t decode_digit(unsigned char v)
 {
   if (ares_isdigit(v)) {
@@ -443,6 +451,14 @@ static ares_status_t punycode_decode(ares_buf_t *inbuf, ares_buf_t *outbuf)
         goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
       }
 
+      /* RFC 5890 section 2.3.1: A-labels must obey the LDH rule
+       * ([A-Za-z0-9-]); reject spaces, slashes, backslashes, or other
+       * non-LDH ASCII in the basic codepoint prefix. */
+      if (!ares_isalpha(ch) && !ares_isdigit(ch) && ch != '-') {
+        status = ARES_EBADNAME;
+        goto done;
+      }
+
       status = ares_array_insert_last((void **)&cp, codepoints);
       if (status != ARES_SUCCESS) {
         goto done;
@@ -454,6 +470,14 @@ static ares_status_t punycode_decode(ares_buf_t *inbuf, ares_buf_t *outbuf)
   }
 
   ares_buf_tag_clear(inbuf);
+
+  /* RFC 5891 section 5.4: a valid A-label must encode at least one non-ASCII
+   * codepoint.  Reject empty "xn--" and ASCII-only "xn--foo-" labels, which
+   * would otherwise decode to an empty label or spoof a plain ASCII label. */
+  if (ares_buf_len(inbuf) == 0) {
+    status = ARES_EBADNAME;
+    goto done;
+  }
 
   i    = 0;
   n    = INITIAL_N;
@@ -544,6 +568,9 @@ static ares_status_t punycode_decode(ares_buf_t *inbuf, ares_buf_t *outbuf)
 
     status = ares_buf_append_codepoint(outbuf, *cp);
     if (status != ARES_SUCCESS) {
+      if (status != ARES_ENOMEM) {
+        status = ARES_EBADNAME;
+      }
       goto done;
     }
   }

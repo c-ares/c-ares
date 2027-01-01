@@ -247,14 +247,17 @@ while i < len(codepoints):
     else:
         i+=1
 
-# UTS #46 performs validation AFTER mapping, so a codepoint whose mapping
-# target is itself disallowed (possible here because we reinterpret the
-# non-normative NV8/XV8 IDNA2008 exclusions as disallowed, e.g. U+2152 VULGAR
-# FRACTION ONE TENTH maps to '1/10' using U+2044 FRACTION SLASH which is NV8)
-# must be rejected.  Resolve that at generation time by flipping such entries
-# to disallowed so the runtime mapper never needs a second validation pass.
-# ASCII targets are exempt: the runtime passes ASCII through without
-# consulting the table and hostname validity is enforced at query-write time.
+# UTS #46 performs validation AFTER mapping, so a non-ASCII codepoint whose
+# mapping target is itself disallowed (possible both because we reinterpret
+# the non-normative NV8/XV8 IDNA2008 exclusions as disallowed, e.g. U+2152
+# VULGAR FRACTION ONE TENTH -> '1/10' with U+2044 FRACTION SLASH, and because
+# fullwidth/compatibility characters map to non-LDH ASCII such as U+FF3C -> '\',
+# U+FF0F -> '/', U+00A0 -> ' ') must be rejected.  Resolve that at generation
+# time by flipping such non-ASCII entries to disallowed so the runtime mapper
+# never needs a second validation pass.  UTS #46 label separators (U+3002,
+# U+FF0E, U+FF61 -> '.') remain mapped because U+002E '.' is valid.  Literal
+# ASCII inputs bypass the table at runtime (preserving DNS names such as
+# _dmarc), so ASCII entries themselves are left untouched.
 def find_status(cp):
     for entry in codepoints:
         if entry["code_min"] <= cp <= entry["code_max"]:
@@ -270,10 +273,10 @@ changed = True
 while changed:
     changed = False
     for entry in codepoints:
-        if entry["status"] != 3:
+        if entry["status"] != 3 or entry["code_min"] < 0x80:
             continue
         for cp in entry["mapping"]:
-            if cp >= 0x80 and find_status(cp) == 1:
+            if find_status(cp) == 1:
                 entry["status"] = 1
                 entry["mapping"] = []
                 changed = True

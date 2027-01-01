@@ -2215,34 +2215,60 @@ TEST_F(LibraryTest, PUNYCODE) {
     const char *input;
     const char *descr;
   } invalid_puny[] = {
-    { "xn--999999999",   "overflow"                          },
-    { "xn--a-b!c",       "invalid punycode digit"            },
-    { "xn--a-rc4g",      "decodes to a UTF-16 surrogate half" },
-    { "xn--9",           "truncated variable-length integer" },
+    { "xn--999999999",                                                    "overflow"                               },
+    { "xn--a-b!c",                                                        "invalid punycode digit"                 },
+    { "xn--a-rc4g",                                                       "decodes to a UTF-16 surrogate half"     },
+    { "xn--9",                                                            "truncated variable-length integer"      },
     /* RFC 3492 Section 6.2: the delimiter is only consumed when more than
      * zero basic codepoints precede it; a leading '-' is part of the
      * extended string and is not a valid digit */
-    { "xn---baa",        "leading delimiter, no basic codepoints" },
+    { "xn---baa",                                                         "leading delimiter, no basic codepoints" },
     /* An encoded label longer than the 63 octet DNS limit is rejected
      * before any decode work is performed */
     { "xn--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "encoded label exceeds 63 octets" },
-    { NULL, NULL }
+     "encoded label exceeds 63 octets"                                                                             },
+    /* RFC 5891 section 5.4: A-labels must encode at least one non-ASCII
+     * codepoint; reject empty "xn--" and ASCII-only "xn--foo-" */
+    { "xn--.com",                                                         "empty A-label"                          },
+    { "XN--",                                                             "empty A-label single label"             },
+    { "xn--google-.com",                                                  "ASCII-only A-label spoofing"            },
+    /* RFC 5890 section 2.3.1: non-LDH basic codepoints in A-label */
+    { "xn--a/b-3ya.com",                                                  "slash in A-label basic prefix"          },
+    { "xn--a b-3ya.com",                                                  "space in A-label basic prefix"          },
+    { "xn--a\\b-3ya.com",                                                 "backslash in A-label basic prefix"      },
+    { NULL,                                                               NULL                                     }
   };
   for (i=0; invalid_puny[i].input != NULL; i++) {
     char *decoded = NULL;
     if (verbose) std::cerr << "Testing " << invalid_puny[i].descr << std::endl;
-    EXPECT_NE(ARES_SUCCESS,
+    EXPECT_EQ(ARES_EBADNAME,
               ares_punycode_decode_domain(invalid_puny[i].input, &decoded))
       << invalid_puny[i].descr;
     ares_free(decoded);
   }
 
+  /* Non-ASCII U-label beginning with the ACE prefix "xn--" must be rejected
+   * rather than double-encoded as "xn--xn--..." */
+  {
+    char *encoded = NULL;
+    EXPECT_EQ(ARES_EBADNAME,
+              ares_punycode_encode_domain("xn--bücher.com", &encoded));
+    EXPECT_EQ(nullptr, encoded);
+    EXPECT_EQ(ARES_EBADNAME,
+              ares_punycode_encode_domain("XN--bücher.com", &encoded));
+    EXPECT_EQ(nullptr, encoded);
+  }
+
   /* Malformed punycode is ARES_EBADNAME specifically: a truncated
-   * variable-length integer must not leak the buf layer's ARES_EBADRESP */
+   * variable-length integer or decoded surrogate must not leak lower-layer
+   * status codes */
   {
     char *decoded = NULL;
     EXPECT_EQ(ARES_EBADNAME, ares_punycode_decode_domain("xn--9", &decoded));
+    ares_free(decoded);
+    decoded = NULL;
+    EXPECT_EQ(ARES_EBADNAME,
+              ares_punycode_decode_domain("xn--a-rc4g", &decoded));
     ares_free(decoded);
   }
 
@@ -2268,72 +2294,83 @@ TEST_F(LibraryTest, IDNA) {
     const char   *descr;
   } tests[] = {
     /* No-op for plain ascii */
-    { ARES_SUCCESS,  "www.example.com",   "www.example.com",
-      "plain ascii" },
+    { ARES_SUCCESS,  "www.example.com",              "www.example.com",          "plain ascii"                       },
     /* ASCII is lowercased for canonical form */
-    { ARES_SUCCESS,  "WWW.EXAMPLE.COM",   "www.example.com",
-      "ascii lowercased" },
+    { ARES_SUCCESS,  "WWW.EXAMPLE.COM",              "www.example.com",          "ascii lowercased"                  },
     /* Unicode casefolding is applied before punycode (unlike the raw
      * punycode API which preserves case) */
-    { ARES_SUCCESS,  "www.München.com",   "www.xn--mnchen-3ya.com",
-      "unicode casefold" },
+    { ARES_SUCCESS,  "www.München.com",              "www.xn--mnchen-3ya.com",
+     "unicode casefold"                                                                                              },
     /* Ignored codepoints are removed: U+00AD SOFT HYPHEN.  Spelled in
      * explicit bytes since the raw codepoint is invisible: an editor
      * silently stripping it would leave this case testing nothing */
-    { ARES_SUCCESS,  "exam\xC2\xADple.com", "example.com",
-      "soft hyphen ignored" },
-    /* Label separator variants map to '.': U+3002 IDEOGRAPHIC FULL STOP */
-    { ARES_SUCCESS,  "例。com",       "xn--fsq.com",
-      "ideographic full stop" },
+    { ARES_SUCCESS,  "exam\xC2\xADple.com",          "example.com",
+     "soft hyphen ignored"                                                                                           },
+    /* Label separator variants map to '.': U+3002, U+FF0E, U+FF61 */
+    { ARES_SUCCESS,  "例。com",                      "xn--fsq.com",              "ideographic full stop"             },
+    { ARES_SUCCESS,
+     "例\xEF\xBC\x8E"
+      "com",                                         "xn--fsq.com",              "fullwidth full stop"               },
+    { ARES_SUCCESS,
+     "例\xEF\xBD\xA1"
+      "com",                                         "xn--fsq.com",              "halfwidth ideographic full stop"   },
+    /* Non-ASCII codepoints that map to disallowed/non-LDH ASCII must be
+     * rejected so they cannot smuggle DNS escapes, slashes, wildcards, or
+     * whitespace through IDNA mapping */
+    { ARES_EBADNAME, "evil\xEF\xBC\xBC.example.com", NULL,
+     "fullwidth reverse solidus (U+FF3C -> backslash)"                                                               },
+    { ARES_EBADNAME, "evil\xEF\xBC\x8F.example.com", NULL,
+     "fullwidth solidus (U+FF0F -> slash)"                                                                           },
+    { ARES_EBADNAME, "evil\xEF\xBC\x8A.example.com", NULL,
+     "fullwidth asterisk (U+FF0A -> asterisk)"                                                                       },
+    { ARES_EBADNAME, "evil\xEF\xBC\xA0.example.com", NULL,
+     "fullwidth commercial at (U+FF20 -> at)"                                                                        },
+    { ARES_EBADNAME, "evil\xC2\xA0host.example.com", NULL,
+     "no-break space (U+00A0 -> space)"                                                                              },
+    /* Non-ASCII label with ACE prefix must not double-encode */
+    { ARES_EBADNAME, "xn--bücher.com",               NULL,
+     "non-ascii label starting with xn--"                                                                            },
     /* Deviation characters are valid in nontransitional processing */
-    { ARES_SUCCESS,  "faß.de",            "xn--fa-hia.de",
-      "sharp s deviation" },
+    { ARES_SUCCESS,  "faß.de",                       "xn--fa-hia.de",            "sharp s deviation"                 },
     /* Multi-codepoint compatibility mappings must not be truncated:
      * U+2167 ROMAN NUMERAL EIGHT maps to 'viii' (4 codepoints) */
-    { ARES_SUCCESS,  "Ⅷ.example.com",     "viii.example.com",
-      "roman numeral viii" },
+    { ARES_SUCCESS,  "Ⅷ.example.com",                "viii.example.com",         "roman numeral viii"                },
     /* U+2152 VULGAR FRACTION ONE TENTH maps to '1⁄10' (4 codepoints,
      * including non-ascii U+2044 FRACTION SLASH which is disallowed) */
-    { ARES_EBADNAME, "⅒.example.com",     NULL,
-      "vulgar fraction one tenth" },
+    { ARES_EBADNAME, "⅒.example.com",                NULL,                       "vulgar fraction one tenth"         },
     /* Underscore is in widespread DNS use and must pass through even
      * though the IDNA2008 NV8 exclusions would reject it */
-    { ARES_SUCCESS,  "_dmarc.bücher.com", "_dmarc.xn--bcher-kva.com",
-      "underscore passthrough" },
+    { ARES_SUCCESS,  "_dmarc.bücher.com",            "_dmarc.xn--bcher-kva.com",
+     "underscore passthrough"                                                                                        },
     /* Disallowed codepoints are rejected: U+FFFD REPLACEMENT CHARACTER */
-    { ARES_EBADNAME, "exam�ple.com", NULL,
-      "replacement char disallowed" },
+    { ARES_EBADNAME, "exam�ple.com",                 NULL,                       "replacement char disallowed"       },
     /* Emoji are excluded by IDNA2008 (NV8).  U+1F600 is spelled in explicit
      * UTF-8 bytes: MSVC without /utf-8 mangles \U escapes beyond the
      * Windows-1252 execution charset into '?' */
-    { ARES_EBADNAME, "\xF0\x9F\x98\x80.com", NULL,
-      "emoji disallowed" },
+    { ARES_EBADNAME, "\xF0\x9F\x98\x80.com",         NULL,                       "emoji disallowed"                  },
     /* An already-encoded label is ASCII and passes through unmodified, no
      * double-encoding */
-    { ARES_SUCCESS,  "xn--bcher-kva.de",  "xn--bcher-kva.de",
-      "already encoded passthrough" },
+    { ARES_SUCCESS,  "xn--bcher-kva.de",             "xn--bcher-kva.de",
+     "already encoded passthrough"                                                                                   },
     /* Fullwidth characters map to their ASCII equivalents, lowercased:
      * U+FF21..U+FF23 FULLWIDTH LATIN CAPITAL LETTER A..C */
-    { ARES_SUCCESS,  "ＡＢＣ.com",         "abc.com",
-      "fullwidth mapped to ascii" },
+    { ARES_SUCCESS,  "ＡＢＣ.com",                   "abc.com",                  "fullwidth mapped to ascii"         },
     /* ZWNJ (U+200C) is a deviation codepoint kept by nontransitional
      * processing; CheckJoiners (ContextJ) is documented as not implemented
      * so it is accepted context-free */
-    { ARES_SUCCESS,  "a\xE2\x80\x8C" "b.com", "xn--ab-j1t.com",
-      "zwnj nontransitional" },
+    { ARES_SUCCESS,
+     "a\xE2\x80\x8C"
+      "b.com",                                       "xn--ab-j1t.com",           "zwnj nontransitional"              },
     /* Blank labels pass through for downstream validation to see */
-    { ARES_SUCCESS,  "bücher..de",        "xn--bcher-kva..de",
-      "empty interior label preserved" },
-    { ARES_SUCCESS,  ".",                 ".",
-      "root dot" },
+    { ARES_SUCCESS,  "bücher..de",                   "xn--bcher-kva..de",
+     "empty interior label preserved"                                                                                },
+    { ARES_SUCCESS,  ".",                            ".",                        "root dot"                          },
     /* A label reduced to nothing by ignored codepoints (here U+00AD SOFT
      * HYPHEN, in explicit bytes) can never form a valid DNS label and is
      * rejected -- unlike the blank labels present in the input above */
-    { ARES_EBADNAME, "a.\xC2\xAD.b",      NULL,
-      "label of only ignored codepoints" },
-    { ARES_EBADNAME, "\xC2\xAD",          NULL,
-      "domain of only ignored codepoints" },
-    { ARES_SUCCESS,  NULL, NULL, NULL }
+    { ARES_EBADNAME, "a.\xC2\xAD.b",                 NULL,                       "label of only ignored codepoints"  },
+    { ARES_EBADNAME, "\xC2\xAD",                     NULL,                       "domain of only ignored codepoints" },
+    { ARES_SUCCESS,  NULL,                           NULL,                       NULL                                }
   };
   size_t i;
 
@@ -2439,6 +2476,16 @@ TEST_F(LibraryTest, IDNAMapTable) {
               << "entry " << i;
             if (HasFailure()) {
               break;
+            }
+            /* Non-ASCII entries must never map to disallowed/non-LDH ASCII
+             * (only [a-z0-9-] or single-byte '.' label separators). */
+            if (e->code_min >= 0x80 && cp < 0x80) {
+              bool is_ldh = (cp >= 'a' && cp <= 'z') ||
+                            (cp >= '0' && cp <= '9') || cp == '-';
+              bool is_sep = (cp == '.' && e->map_len == 1);
+              EXPECT_TRUE(is_ldh || is_sep)
+                << "entry " << i << " maps non-ASCII to disallowed ASCII 0x"
+                << std::hex << cp;
             }
           }
           ares_buf_destroy(buf);
