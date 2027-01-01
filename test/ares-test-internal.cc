@@ -9778,7 +9778,7 @@ static size_t MinBucketsForFnvLists(
         names.push_back(name);
       }
     }
-    min_used = std::min(min_used, insert_all(names));
+    min_used = (std::min)(min_used, insert_all(names));
   }
   return min_used;
 }

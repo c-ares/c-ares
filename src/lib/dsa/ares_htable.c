@@ -532,7 +532,7 @@ ares_uint64_t ares_htable_hash_siphash_casecmp(const unsigned char *key,
   ares_uint64_t v1;
   ares_uint64_t v2;
   ares_uint64_t v3;
-  ares_uint64_t word = 0;
+  ares_uint64_t block = 0;
   size_t        i;
 
   /* SipHash reads all words as little endian.  Put them together from single
@@ -548,22 +548,22 @@ ares_uint64_t ares_htable_hash_siphash_casecmp(const unsigned char *key,
   v3 = k1 ^ SIPHASH_CONST(0x74656462U, 0x79746573U);
 
   for (i = 0; i < key_len; i++) {
-    word |= (ares_uint64_t)ares_tolower(key[i]) << (8 * (i % 8));
+    block |= (ares_uint64_t)ares_tolower(key[i]) << (8 * (i % 8));
     if (i % 8 == 7) {
-      v3 ^= word;
+      v3 ^= block;
       SIPHASH_ROUND(v0, v1, v2, v3);
       SIPHASH_ROUND(v0, v1, v2, v3);
-      v0   ^= word;
-      word  = 0;
+      v0    ^= block;
+      block  = 0;
     }
   }
 
-  /* The last word holds the remaining bytes and the low byte of the length */
-  word |= (ares_uint64_t)(key_len & 0xFF) << 56;
-  v3   ^= word;
+  /* The last block holds the remaining bytes and the low byte of the length */
+  block |= (ares_uint64_t)(key_len & 0xFF) << 56;
+  v3    ^= block;
   SIPHASH_ROUND(v0, v1, v2, v3);
   SIPHASH_ROUND(v0, v1, v2, v3);
-  v0 ^= word;
+  v0 ^= block;
 
   v2 ^= 0xFF;
   SIPHASH_ROUND(v0, v1, v2, v3);
