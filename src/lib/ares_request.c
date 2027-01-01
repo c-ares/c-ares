@@ -505,11 +505,10 @@ ares_status_t ares_query_merge(ares_query_t *query, ares_send_flags_t flags,
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* The key is only ever compared within this process, so the counters go in
-   * as they are in memory. */
-  status =
-    ares_buf_append(buf, (const unsigned char *)&channel->merge_generation,
-                    sizeof(channel->merge_generation));
+  /* A fixed width keeps the fields that follow at the same place in every
+   * key */
+  status = ares_buf_append_num_hex(buf, channel->merge_generation,
+                                   sizeof(channel->merge_generation) * 2);
   if (status != ARES_SUCCESS) {
     goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }

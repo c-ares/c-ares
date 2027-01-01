@@ -9262,25 +9262,23 @@ static void BinvpCountFree(void *val)
   }
 }
 
-/* Keys are copied, compared by length and every byte, embedded zeros and case
- * included, and replacing or removing a key frees its value. */
+/* Keys are compared by length and every byte, embedded zeros and case included,
+ * and replacing or removing a key frees its value.  The table borrows the key
+ * buffer.  Replacing an entry switches it to the new buffer, so the old one can
+ * change. */
 TEST_F(LibraryTest, HtableBinvpBinaryKeys)
 {
   ares_htable_binvp_t *h = ares_htable_binvp_create(BinvpCountFree);
   ASSERT_NE(nullptr, h);
   unsigned int        frees[5]       = {};
-  unsigned char       mutable_key[]  = { 'A', 0, 0xff };
+  unsigned char       old_key[]      = { 'A', 0, 0xff };
   const unsigned char original_key[] = { 'A', 0, 0xff };
   const unsigned char other_key[]    = { 'A', 0, 0xfe };
   const unsigned char lower_key[]    = { 'a', 0, 0xff };
 
-  ASSERT_TRUE(
-    ares_htable_binvp_insert(h, mutable_key, sizeof(mutable_key), &frees[0]));
-  mutable_key[0] = 'B';
+  ASSERT_TRUE(ares_htable_binvp_insert(h, old_key, sizeof(old_key), &frees[0]));
   EXPECT_EQ(&frees[0], ares_htable_binvp_get_direct(h, original_key,
                                                     sizeof(original_key)));
-  EXPECT_EQ(nullptr,
-            ares_htable_binvp_get_direct(h, mutable_key, sizeof(mutable_key)));
   ASSERT_TRUE(
     ares_htable_binvp_insert(h, other_key, sizeof(other_key), &frees[1]));
   ASSERT_TRUE(ares_htable_binvp_insert(h, original_key, 2, &frees[2]));
@@ -9297,6 +9295,8 @@ TEST_F(LibraryTest, HtableBinvpBinaryKeys)
     ares_htable_binvp_insert(h, original_key, sizeof(original_key), &frees[4]));
   EXPECT_EQ(1U, frees[0]);
   EXPECT_EQ(0U, frees[4]);
+  old_key[0] = 'B';
+  EXPECT_EQ(nullptr, ares_htable_binvp_get_direct(h, old_key, sizeof(old_key)));
   EXPECT_EQ(4U, ares_htable_binvp_num_keys(h));
   EXPECT_EQ(&frees[4], ares_htable_binvp_get_direct(h, original_key,
                                                     sizeof(original_key)));
@@ -9376,8 +9376,9 @@ TEST_F(LibraryTest, HtableBinvpManyKeys)
 /* Creation and insertion fail cleanly without memory */
 TEST_F(LibraryTest, HtableBinvpOutOfMemory)
 {
-  ares_htable_binvp_t *h     = NULL;
-  unsigned char        key[] = { 'k', 0, 'y' };
+  ares_htable_binvp_t *h = NULL;
+  /* One buffer for each key, as the table borrows them */
+  unsigned char        keys[3] = { 1, 2, 3 };
   size_t               i;
 
   for (i = 1; i <= 3; i++) {
@@ -9393,11 +9394,10 @@ TEST_F(LibraryTest, HtableBinvpOutOfMemory)
   h = ares_htable_binvp_create(NULL);
   ASSERT_NE((void *)NULL, h);
   for (i = 1; i <= 3; i++) {
-    key[1] = (unsigned char)i;
     ClearFails();
     SetAllocFail(i);
-    if (!ares_htable_binvp_insert(h, key, sizeof(key), &i)) {
-      EXPECT_FALSE(ares_htable_binvp_get(h, key, sizeof(key), NULL));
+    if (!ares_htable_binvp_insert(h, &keys[i - 1], 1, &i)) {
+      EXPECT_FALSE(ares_htable_binvp_get(h, &keys[i - 1], 1, NULL));
     }
     ClearFails();
   }

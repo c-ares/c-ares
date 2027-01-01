@@ -33,13 +33,17 @@
  *
  * This data structure wraps the base ares_htable data structure in order to
  * split the key and value data types as a variable-length byte string and
- * void pointer, respectively.  The table keeps its own copy of each key.
- * Keys are equal when they have the same length and the same bytes, embedded
- * zero bytes included.  A zero-length key is valid and may be passed as NULL.
+ * void pointer, respectively.  Keys are equal when they have the same length
+ * and the same bytes, embedded zero bytes included.  A zero-length key is valid
+ * and may be passed as NULL.
+ *
+ * The table does not copy a key, it borrows the caller's.  The key must stay
+ * valid and unchanged until its entry is removed or replaced, or the table is
+ * destroyed.  The table never frees it.
  *
  * Ported from c-ares pull request #1308 by Cameron Crippen.
  *
- * Average time complexity, apart from hashing and copying the key, which is
+ * Average time complexity, apart from hashing and comparing the key, which is
  * linear in its length:
  *  - Insert: O(1)
  *  - Search: O(1)
@@ -74,12 +78,14 @@ CARES_EXTERN void ares_htable_binvp_destroy(ares_htable_binvp_t *htable);
 CARES_EXTERN ares_htable_binvp_t *
   ares_htable_binvp_create(ares_htable_binvp_val_free_t val_free);
 
-/*! Insert key/value into hash table.  The key is copied.  A value already
- *  stored under the same key is replaced and freed with val_free.
+/*! Insert key/value into hash table.  A value already stored under the same
+ *  key is replaced and freed with val_free.  The entry then borrows the new
+ *  key, and the table no longer uses the old one.
  *
  *  \param[in] htable   Initialized hash table
- *  \param[in] key      key to associate with value.  May be NULL if key_len
- *                      is 0.
+ *  \param[in] key      key to associate with value.  Borrowed on success: it
+ *                      must stay valid and unchanged for as long as the entry
+ *                      uses it.  May be NULL if key_len is 0.
  *  \param[in] key_len  length of key in bytes
  *  \param[in] val      value to store (takes ownership). May be NULL.
  *  \return ARES_TRUE on success, ARES_FALSE on invalid input or out of memory

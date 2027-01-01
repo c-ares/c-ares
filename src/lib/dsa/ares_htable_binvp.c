@@ -86,12 +86,13 @@ static ares_bool_t key_eq(const void *key1, const void *key2)
     return ARES_FALSE;
   }
 
-  /* memcmp() must not see a NULL pointer, even for zero bytes */
-  if (k1->len == 0 || memcmp(k1->data, k2->data, k1->len) == 0) {
+  /* The data of a zero-length key may be NULL, which ares_memeq() must not
+   * see */
+  if (k1->len == 0) {
     return ARES_TRUE;
   }
 
-  return ARES_FALSE;
+  return ares_memeq(k1->data, k2->data, k1->len);
 }
 
 ares_htable_binvp_t *
@@ -124,26 +125,18 @@ ares_bool_t ares_htable_binvp_insert(ares_htable_binvp_t *htable,
                                      void *val)
 {
   ares_htable_binvp_bucket_t *bucket = NULL;
-  unsigned char              *data;
 
   if (htable == NULL || (key == NULL && key_len != 0)) {
     goto fail;
   }
 
-  /* The key is copied into the same allocation as the bucket, so freeing the
-   * bucket frees the key. */
-  bucket = ares_malloc(sizeof(*bucket) + key_len);
+  bucket = ares_malloc(sizeof(*bucket));
   if (bucket == NULL) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  data = (unsigned char *)ARES_UNSAFE_BUFFERS(bucket + 1);
-  if (key_len != 0) {
-    memcpy(data, key, key_len);
-  }
-
   bucket->parent   = htable;
-  bucket->key.data = data;
+  bucket->key.data = key;
   bucket->key.len  = key_len;
   bucket->val      = val;
 
