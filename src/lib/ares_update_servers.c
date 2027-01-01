@@ -903,7 +903,7 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
 
 static ares_status_t ares_server_create(ares_channel_t       *channel,
                                         const ares_sconfig_t *sconfig,
-                                        size_t idx, ares_slist_node_t **snode)
+                                        size_t                idx)
 {
   ares_status_t  status;
   ares_server_t *server = ares_malloc_zero(sizeof(*server));
@@ -945,8 +945,7 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  *snode = ares_slist_insert(channel->servers, server);
-  if (*snode == NULL) {
+  if (ares_slist_insert(channel->servers, server) == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -1069,13 +1068,11 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
 
   /* Create new entries first. Existing servers and their order stay untouched
    * until every allocation that could fail has succeeded. */
-  if (ares_llist_len(server_list) > 0) {
-    created =
-      ares_malloc_zero_array(ares_llist_len(server_list), sizeof(*created));
-    if (created == NULL) {
-      status = ARES_ENOMEM;
-      goto done;
-    }
+  created =
+    ares_malloc_zero_array(ares_llist_len(server_list) + 1, sizeof(*created));
+  if (created == NULL) {
+    status = ARES_ENOMEM;
+    goto done;
   }
 
   for (node = ares_llist_node_first(server_list); node != NULL;
@@ -1087,11 +1084,12 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
     }
 
     if (ares_server_find(channel, sconfig) == NULL) {
-      status = ares_server_create(channel, sconfig, idx,
-                                  ARES_UNSAFE_BUFFERS(&created[ncreated]));
+      status = ares_server_create(channel, sconfig, idx);
       if (status != ARES_SUCCESS) {
         goto done;
       }
+      ARES_UNSAFE_BUFFERS(created[ncreated]) =
+        ares_server_find(channel, sconfig);
       ncreated++;
       list_changed = ARES_TRUE;
     }
