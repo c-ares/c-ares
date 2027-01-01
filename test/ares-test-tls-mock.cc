@@ -887,6 +887,84 @@ TEST_F(MockDoTQueuedAnswersTest, BufferedRecordsReadWithLegacySocketFunctions)
   EXPECT_EQ(0, result2.timeouts_);
 }
 
+static ares_ssize_t CountingRecvfrom(ares_socket_t fd, void *data, size_t len,
+                                     int flags, struct sockaddr *addr,
+                                     ares_socklen_t *addrlen, void *calls)
+{
+  (*static_cast<int *>(calls))++;
+  return (ares_ssize_t)recvfrom(fd, static_cast<char *>(data),
+                                (RECVFROM_TYPE_ARG3)len, flags, addr, addrlen);
+}
+
+/* The same with records without data between and behind the answers.  The
+ * second answer must not be left for an event that won't come, and the last
+ * record must not cause another call of a receive function that may block. */
+TEST_F(MockDoTQueuedAnswersTest, BufferedRecordsWithoutData)
+{
+  static struct ares_socket_functions funcs = {};
+  static int                          calls;
+
+  funcs.arecvfrom = CountingRecvfrom;
+  ares_set_socket_functions(channel_, &funcs, &calls);
+
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+  if (!server_.SendEmptyRecord()) {
+    GTEST_SKIP() << "no empty records for this crypto build";
+  }
+
+  HostResult result1;
+  HostResult result2;
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, &result1);
+  Serve();
+  EXPECT_TRUE(server_.SendEmptyRecord());
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  Serve();
+  EXPECT_TRUE(server_.SendEmptyRecord());
+
+  calls = 0;
+  ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+  EXPECT_EQ(1, calls);
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+
+  /* Don't leave a query behind that refers to the results above */
+  Process();
+}
+
+/* A failure that the TLS layer finds behind an answer is neither lost nor in
+ * the way of the answer, also if no event will follow */
+TEST_F(MockDoTQueuedAnswersTest, TamperedRecordBehindAnswer)
+{
+  static const struct ares_socket_functions funcs = {};
+  ares_set_socket_functions(channel_, &funcs, nullptr);
+
+  ares_socket_t fd = Connect();
+  ASSERT_NE(ARES_SOCKET_BAD, fd);
+
+  HostResult result1;
+  HostResult result2;
+  ReplyA("first.test");
+  ReplyA("second.test");
+  ares_gethostbyname(channel_, "first.test", AF_INET, HostCallback, &result1);
+  Serve();
+  server_.SetTLSCorruptAppData();
+  ares_gethostbyname(channel_, "second.test", AF_INET, HostCallback, &result2);
+  Serve();
+
+  Process();
+  EXPECT_TRUE(result1.done_);
+  EXPECT_EQ(ARES_SUCCESS, result1.status_);
+  /* It is tampered with on every attempt */
+  EXPECT_TRUE(result2.done_);
+  EXPECT_NE(ARES_SUCCESS, result2.status_);
+  EXPECT_EQ(0, result2.timeouts_);
+}
+
 /* A lookup that runs a function when it was answered */
 struct ChainedLookup {
   HostResult            result;
