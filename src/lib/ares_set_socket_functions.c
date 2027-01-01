@@ -88,11 +88,13 @@ struct iovec {
 #endif
 
 /* Sockets the channel already opened came from the installed asocket and
- * must go through the matching callbacks, so the functions cannot change once
- * the channel has connections, queries, or a pending reinit. */
+ * must go through the matching callbacks, so the functions cannot change while
+ * any descriptor they opened remains open -- including one whose connection is
+ * already gone but whose close notification has not been delivered yet -- or
+ * while the channel has queries or a pending reinit. */
 static ares_bool_t ares_sock_funcs_in_use(const ares_channel_t *channel)
 {
-  if (ares_htable_asvp_num_keys(channel->connnode_by_socket) != 0 ||
+  if (channel->sock_open_count != 0 ||
       ares_llist_len(channel->all_queries) != 0 || channel->reinit_pending) {
     return ARES_TRUE;
   }
@@ -114,7 +116,7 @@ ares_status_t
 
   /* Check to see if we know the version referenced */
   for (i = 0; i < sizeof(known_versions) / sizeof(*known_versions); i++) {
-    if (funcs->version == known_versions[i]) {
+    if (funcs->version == ARES_UNSAFE_BUFFERS(known_versions[i])) {
       break;
     }
   }

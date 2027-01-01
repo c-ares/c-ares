@@ -9,6 +9,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
   ares_conn.c				\
   ares_cookie.c				\
   ares_data.c				\
+  ares_ddr.c				\
   ares_destroy.c			\
   ares_free_hostent.c			\
   ares_free_string.c			\
@@ -44,6 +45,11 @@ CSOURCES = ares_addrinfo2hostent.c	\
   inet_net_pton.c			\
   inet_ntop.c				\
   windows_port.c			\
+  crypto/ares_conn_tls.c		\
+  crypto/ares_crypto.c			\
+  crypto/ares_crypto_stubs.c		\
+  crypto/ares_openssl.c			\
+  crypto/ares_schannel.c		\
   dsa/ares_array.c			\
   dsa/ares_htable.c			\
   dsa/ares_htable_asvp.c		\
@@ -83,11 +89,11 @@ CSOURCES = ares_addrinfo2hostent.c	\
   record/ares_dns_name.c		\
   record/ares_dns_parse.c		\
   record/ares_dns_record.c		\
+  record/ares_dns_svcb.c		\
   record/ares_dns_write.c		\
   str/ares_buf.c			\
   str/ares_idnamap.c			\
   str/ares_str.c			\
-  str/ares_strsplit.c			\
   str/ares_punycode.c			\
   util/ares_iface_ips.c			\
   util/ares_threads.c			\
@@ -105,6 +111,8 @@ HHEADERS = ares_android.h			\
   ares_private.h			\
   ares_setup.h				\
   ares_socket.h				\
+  crypto/ares_conn_tls.h		\
+  crypto/ares_crypto.h			\
   dsa/ares_htable.h			\
   dsa/ares_slist.h			\
   event/ares_event.h			\
@@ -124,7 +132,6 @@ HHEADERS = ares_android.h			\
   record/ares_dns_multistring.h		\
   record/ares_dns_private.h		\
   str/ares_idnamap.h			\
-  str/ares_strsplit.h			\
   util/ares_iface_ips.h			\
   util/ares_math.h			\
   util/ares_rand.h			\

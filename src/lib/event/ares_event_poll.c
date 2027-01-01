@@ -74,21 +74,27 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
   size_t         cnt = 0;
   size_t         i;
 
-  if (fdlist != NULL && num_fds) {
-    pollfd = ares_malloc_zero_array(num_fds, sizeof(*pollfd));
-    if (pollfd == NULL) {
-      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  /* The wake handle is always registered, so an empty list means out of memory.
+   * Return to try again, as nothing could end a wait without the handle. */
+  if (fdlist == NULL) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  pollfd = ares_malloc_zero_array(num_fds, sizeof(*pollfd));
+  if (pollfd == NULL) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  for (i = 0; i < num_fds; i++) {
+    /* Both arrays have num_fds entries */
+    struct pollfd      *pfd = ARES_UNSAFE_BUFFERS(&pollfd[i]);
+    const ares_event_t *ev  = ares_htable_asvp_get_direct(
+      e->ev_sock_handles, ARES_UNSAFE_BUFFERS(fdlist[i]));
+    pfd->fd = ev->fd;
+    if (ev->flags & ARES_EVENT_FLAG_READ) {
+      pfd->events |= POLLIN;
     }
-    for (i = 0; i < num_fds; i++) {
-      const ares_event_t *ev =
-        ares_htable_asvp_get_direct(e->ev_sock_handles, fdlist[i]);
-      pollfd[i].fd = ev->fd;
-      if (ev->flags & ARES_EVENT_FLAG_READ) {
-        pollfd[i].events |= POLLIN;
-      }
-      if (ev->flags & ARES_EVENT_FLAG_WRITE) {
-        pollfd[i].events |= POLLOUT;
-      }
+    if (ev->flags & ARES_EVENT_FLAG_WRITE) {
+      pfd->events |= POLLOUT;
     }
   }
 
@@ -99,30 +105,32 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
     goto done;
   }
 
-  for (i = 0; pollfd != NULL && i < num_fds; i++) {
-    ares_event_t      *ev;
-    ares_event_flags_t flags = 0;
+  for (i = 0; i < num_fds; i++) {
+    /* pollfd has num_fds entries */
+    const struct pollfd *pfd = ARES_UNSAFE_BUFFERS(&pollfd[i]);
+    ares_event_t        *ev;
+    ares_event_flags_t   flags = 0;
 
-    if (pollfd[i].revents == 0) {
+    if (pfd->revents == 0) {
       continue;
     }
 
     cnt++;
 
-    ev = ares_htable_asvp_get_direct(e->ev_sock_handles, pollfd[i].fd);
+    ev = ares_htable_asvp_get_direct(e->ev_sock_handles, pfd->fd);
     if (ev == NULL || ev->cb == NULL) {
       continue; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
-    if (pollfd[i].revents & (POLLERR | POLLHUP | POLLIN)) {
+    if (pfd->revents & (POLLERR | POLLHUP | POLLIN)) {
       flags |= ARES_EVENT_FLAG_READ;
     }
 
-    if (pollfd[i].revents & POLLOUT) {
+    if (pfd->revents & POLLOUT) {
       flags |= ARES_EVENT_FLAG_WRITE;
     }
 
-    ev->cb(e, pollfd[i].fd, ev->data, flags);
+    ev->cb(e, pfd->fd, ev->data, flags);
   }
 
 done:

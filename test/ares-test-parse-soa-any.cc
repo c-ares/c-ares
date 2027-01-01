@@ -94,7 +94,7 @@ TEST_F(LibraryTest, ParseSoaAnyReplyErrors) {
   pkt.answers_.clear();
   pkt.add_answer(new DNSMxRR("example.com", 100, 100, "mx1.example.com"));
   data = pkt.data();
-  EXPECT_EQ(ARES_EBADRESP, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
   pkt.answers_.clear();
   pkt.add_answer(new DNSSoaRR("example.com", 100,
                              "soa1.example.com", "fred.example.com",
@@ -103,7 +103,7 @@ TEST_F(LibraryTest, ParseSoaAnyReplyErrors) {
   // No answer.
   pkt.answers_.clear();
   data = pkt.data();
-  EXPECT_EQ(ARES_EBADRESP, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
+  EXPECT_EQ(ARES_ENODATA, ares_parse_soa_reply(data.data(), (int)data.size(), &soa));
   pkt.add_answer(new DNSSoaRR("example.com", 100,
                              "soa1.example.com", "fred.example.com",
                              1, 2, 3, 4, 5));

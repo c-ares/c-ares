@@ -97,6 +97,33 @@ CARES_EXTERN ares_status_t ares_array_set_size(ares_array_t *arr, size_t size);
 CARES_EXTERN ares_status_t ares_array_sort(ares_array_t    *arr,
                                            ares_array_cmp_t cmp);
 
+/*! Callback to compare a search key against an array member, used by
+ *  ares_bsearch().
+ *
+ *  \param[in] key    search key, as passed to ares_bsearch()
+ *  \param[in] member array member being compared
+ *  \return < 0 if key sorts before member, > 0 if key sorts after member,
+ *          0 if key matches member
+ */
+typedef int (*ares_bsearch_cmp_t)(const void *key, const void *member);
+
+/*! Binary search of a C array, such as a static lookup table, that is sorted
+ *  in the order the comparison function defines.  This takes the place of
+ *  bsearch(): newer C libraries make bsearch() a macro that needs C11
+ *  _Generic, and this one returns a const pointer as the array is const.
+ *
+ *  \param[in] key    search key, passed as the first argument to cmp
+ *  \param[in] base   first member of the sorted array
+ *  \param[in] nmemb  number of members in the array
+ *  \param[in] size   size of each member, as from sizeof()
+ *  \param[in] cmp    comparison callback
+ *  \return matching member, or NULL if there is none or on misuse.  When more
+ *          than one member matches, which of them is returned is unspecified.
+ */
+CARES_EXTERN const void *ares_bsearch(const void *key, const void *base,
+                                      size_t nmemb, size_t size,
+                                      ares_bsearch_cmp_t cmp);
+
 /*! Destroy an array object.  If a destructor is set, will be called on each
  *  member of the array.
  *
@@ -269,6 +296,41 @@ CARES_EXTERN ares_status_t ares_array_remove_first(ares_array_t *arr);
  *  \return ARES_SUCCESS if removed, ARES_EFORMERR on invalid use
  */
 CARES_EXTERN ares_status_t ares_array_remove_last(ares_array_t *arr);
+
+/*! Split a string on delms skipping empty or duplicate elements, returning
+ *  the elements in an array object.
+ *
+ *  Duplicate tokens are matched case-insensitively. Tokens may contain
+ *  validated UTF-8 in addition to printable ASCII. Input containing no usable
+ *  entries (NULL, empty, delimiters only, or invalid UTF-8) succeeds with zero
+ *  elements so callers can distinguish unusable input from allocation failure.
+ *
+ *  \param[in]  in    String to split. May be NULL or empty.
+ *  \param[in]  delms String of characters to treat as a delimiter.
+ *  \param[out] arr   Array of allocated C strings (char * members), or NULL
+ *                    when there are no elements.  Removing a member frees
+ *                    its string.  Free with ares_array_destroy().
+ *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR
+ *          on invalid arguments.
+ */
+CARES_EXTERN ares_status_t ares_array_strsplit(const char    *in,
+                                               const char    *delms,
+                                               ares_array_t **arr);
+
+/*! Append a copy to an array of owned strings. Create the array on demand.
+ *  \param[in,out] arr  String array or pointer to a NULL array
+ *  \param[in]     str  String to copy
+ *  \return ARES_SUCCESS or ARES_ENOMEM
+ */
+CARES_EXTERN ares_status_t ares_array_append_str(ares_array_t **arr,
+                                                 const char    *str);
+
+/*! Borrow a string until its owning array is modified or destroyed.
+ *  \param[in] arr  Array of owned strings
+ *  \param[in] idx  Zero-based index
+ *  \return The string, or NULL if the index is out of range
+ */
+CARES_EXTERN const char *ares_array_at_str(const ares_array_t *arr, size_t idx);
 
 
 /*! @} */

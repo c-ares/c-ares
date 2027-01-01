@@ -71,7 +71,7 @@ The name
 was not found.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or all 65,536 query IDs on the channel were in use.
 .TP 19
 .B ARES_ECANCELLED
 The query was cancelled.
@@ -110,6 +110,11 @@ will be
 .PP
 When the associated callback is called, it is called with a channel lock so care
 must be taken to ensure any processing is minimal to prevent DNS channel stalls.
+
+The callback must not call \fBares_destroy(3)\fP on the channel it was
+invoked for; destroying a channel from within its own callbacks is not
+supported.  Such a call is ignored and the channel is left intact, so
+destroy the channel after the callback has returned.
 
 The callback may be triggered from a different thread than the one which
 called \fIares_gethostbyname(3)\fP.

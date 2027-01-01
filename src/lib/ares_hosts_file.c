@@ -153,11 +153,15 @@ const void *ares_dns_pton(const char *ipaddr, struct ares_addr *addr,
   const void *ptr     = NULL;
   size_t      ptr_len = 0;
 
-  if (ipaddr == NULL || addr == NULL || out_len == NULL) {
+  if (out_len == NULL) {
     return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
   *out_len = 0;
+
+  if (ipaddr == NULL || addr == NULL) {
+    return NULL; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
 
   if (addr->family == AF_INET &&
       ares_inet_pton(AF_INET, ipaddr, &addr->addr.addr4) > 0) {
@@ -598,10 +602,11 @@ static ares_status_t ares_parse_hosts_hostnames(ares_buf_t         *buf,
 
   /* Parse hostnames and aliases */
   while (ares_buf_len(buf)) {
-    char          hostname[256];
-    char         *temp;
-    ares_status_t status;
-    unsigned char comment = '#';
+    static const unsigned char name_end[] = " \t\v\f\r\n#";
+    char                       hostname[256];
+    char                      *temp;
+    ares_status_t              status;
+    unsigned char              comment = '#';
 
     ares_buf_consume_whitespace(buf, ARES_FALSE);
 
@@ -616,8 +621,10 @@ static ares_status_t ares_parse_hosts_hostnames(ares_buf_t         *buf,
 
     ares_buf_tag(buf);
 
-    /* Must be at end of line */
-    if (ares_buf_consume_nonwhitespace(buf) == 0) {
+    /* A name ends at whitespace, or at a '#' which starts a comment even
+     * when attached to the name.  Nothing consumed means end of line. */
+    if (ares_buf_consume_until_charset(buf, name_end, sizeof(name_end) - 1,
+                                       ARES_FALSE) == 0) {
       break;
     }
 
@@ -881,8 +888,10 @@ static ares_bool_t ares_hosts_expired(const char              *filename,
     return ARES_TRUE;
   }
 
-  /* If filenames are different, its expired */
-  if (!ares_strcaseeq(hf->filename, filename)) {
+  /* If the pathname differs in any way, including case, treat the cache as
+   * expired.  A spurious reparse on a case-insensitive filesystem is
+   * harmless; reusing another file's entries is not. */
+  if (!ares_streq(hf->filename, filename)) {
     return ARES_TRUE;
   }
 
@@ -1094,6 +1103,7 @@ static ares_status_t
 {
   struct ares_addrinfo_cname *cname       = NULL;
   struct ares_addrinfo_cname *cnames      = NULL;
+  struct ares_addrinfo_cname *cnametail   = NULL;
   const char                 *primaryhost = ares_llist_first_val(entry->hosts);
   ares_llist_node_t          *node;
   ares_status_t               status;
@@ -1112,7 +1122,7 @@ static ares_status_t
       break; /* LCOV_EXCL_LINE: FallbackCode */
     }
 
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1135,7 +1145,7 @@ static ares_status_t
 
   /* No entries, add only primary */
   if (cnames == NULL) {
-    cname = ares_append_addrinfo_cname(&cnames);
+    cname = ares_append_addrinfo_cname(&cnames, &cnametail);
     if (cname == NULL) {
       status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
       goto done;            /* LCOV_EXCL_LINE: OutOfMemory */

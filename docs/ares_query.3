@@ -62,6 +62,11 @@ immediately within the eventloop.  When the associated callback is called,
 it is called with a channel lock so care must be taken to ensure any processing
 is minimal to prevent DNS channel stalls.
 
+The callback must not call \fBares_destroy(3)\fP on the channel it was
+invoked for; destroying a channel from within its own callbacks is not
+supported.  Such a call is ignored and the channel is left intact, so
+destroy the channel after the callback has returned.
+
 The callback argument
 .I arg
 is copied from the \fBares_query_dnsrec(3)\fP or \fBares_query(3)\fP argument
@@ -105,6 +110,10 @@ only occur if the
 flag was specified at channel initialization time; otherwise, such
 responses are ignored at the \fBares_send_dnsrec(3)\fP level.)
 .TP 19
+.B ARES_EBADRESP
+The server returned a response with an error code that has no more
+specific status mapping, or the response was malformed.
+.TP 19
 .B ARES_EBADNAME
 The query name
 .I name
@@ -119,7 +128,7 @@ No name servers responded within the timeout period.
 No name servers could be contacted.
 .TP 19
 .B ARES_ENOMEM
-Memory was exhausted.
+Memory was exhausted, or all 65,536 query IDs on the channel were in use.
 .TP 19
 .B ARES_ECANCELLED
 The query was cancelled.

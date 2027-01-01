@@ -67,10 +67,9 @@
  *     - If a server was once known to return cookies, and all of a sudden stops
  *       returning cookies (but the reply is otherwise valid), this is how long
  *       to continue to attempt to use cookies before giving up and resetting.
- *       Such an event would cause an outage for this duration, but since a
- *       cache poisoning attack should be dropping invalid replies we should be
- *       able to still get the valid reply and not assume it is a server
- *       regression just because we received replies without cookies.
+ *       Replies without cookies are not accepted over UDP for this duration as
+ *       they may be a cache poisoning attack rather than a server regression;
+ *       the affected queries are retried over TCP instead.
  *  - `COOKIE_RESEND_MAX`: 3
  *    - Maximum times to resend a query to a server due to the server responding
  *      with `BAD_COOKIE`, after this, we switch to TCP.
@@ -151,10 +150,9 @@
  *    server.
  * 9. Evaluate response:
  *     1. If invalid EDNS OPT cookie (10) length sent back in response (less
- *        than 8 or more than 40), or bad client cookie value (validate first 8
- *        bytes against `query.client_cookie` not `cookie.client`), **drop
- *        response** as if it hadn't been received.  This is likely a spoofing
- *        attack.  Wait for valid response up to normal response timeout.
+ *        than 8 or more than 40), **drop response** as if it hadn't been
+ *        received.  This is likely a spoofing attack.  Wait for valid response
+ *        up to normal response timeout.
  *        - RFC 7873 section 5.2.2 defines the valid lengths as 8 (client
  *          cookie only, no server cookie) or 16 to 40 (client cookie plus an
  *          8 to 32 byte server cookie).  An 8 byte option is legal and is
@@ -164,6 +162,12 @@
  *          Rejecting them would stop no attacker: the client cookie check
  *          (RFC 7873 section 5.3) is what defeats spoofing, since an off-path
  *          attacker can't know our client cookie.
+ *        - If the client cookie value is bad (validate first 8 bytes against
+ *          `query.client_cookie` not `cookie.client`), drop the response, set
+ *          `query.using_tcp` and **requeue the query** to the same server, as
+ *          for a missing cookie (step 4 below).  Some forwarders answer from
+ *          their cache with the cookie of an earlier query, and would send the
+ *          same reply to every UDP retry.
  *     2. If a EDNS OPT cookie (10) server cookie is returned:
  *         - set `cookie.unsupported_ts` to zero and `cookie.state = SUPPORTED`.
  *           We can confirm this server supports cookies based on the existence
@@ -188,7 +192,10 @@
  *        only contains the client cookie (8 bytes, no server cookie):
  *         - If `cookie.state == SUPPORTED`
  *           - if `cookie.unsupported_ts` is zero, set to the current timestamp.
- *           - Drop the response, wait for a valid response to be returned
+ *           - Drop the response, set `query.using_tcp` and **requeue the
+ *             query** to the same server.  TCP provides the spoofing protection
+ *             the missing cookie didn't.  The query stays on TCP for any
+ *             remaining tries.
  *         - if `cookie.state == GENERATED`
  *           - clear all cookie settings
  *           - set `cookie.state = UNSUPPORTED`
@@ -274,43 +281,6 @@ static void ares_cookie_clear_server(ares_cookie_t *cookie)
   if (cookie->value_len > 8) {
     cookie->value_len = 8;
   }
-}
-
-static ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
-                                   const struct ares_addr *addr2)
-{
-  if (addr1->family != addr2->family) {
-    return ARES_FALSE;
-  }
-
-  switch (addr1->family) {
-    case AF_INET:
-      if (memcmp(&addr1->addr.addr4, &addr2->addr.addr4,
-                 sizeof(addr1->addr.addr4)) == 0) {
-        return ARES_TRUE;
-      }
-      break;
-    case AF_INET6:
-      /* This structure is weird, and due to padding SonarCloud complains if
-       * you don't punch all the way down.  At some point we should rework
-       * this structure */
-      if (memcmp(&addr1->addr.addr6._S6_un._S6_u8,
-                 &addr2->addr.addr6._S6_un._S6_u8,
-                 sizeof(addr1->addr.addr6._S6_un._S6_u8)) == 0) {
-        return ARES_TRUE;
-      }
-      break;
-    case AF_UNSPEC:
-      /* Both source IPs are unknown, e.g. when there's no getsockname socket
-       * callback to fetch it.  Two unspecified addresses haven't changed
-       * relative to each other, so treat them as equal to keep cookies usable
-       */
-      return ARES_TRUE;
-    default:
-      break; /* LCOV_EXCL_LINE */
-  }
-
-  return ARES_FALSE;
 }
 
 void ares_cookie_reset_client(ares_server_t *server)
@@ -408,6 +378,21 @@ ares_bool_t ares_cookie_expected(const ares_query_t *query,
                                                              : ARES_FALSE;
 }
 
+/* Send the query to the same server over TCP, which doesn't rely on cookies.
+ * Don't use ares_requeue_query(), this isn't a retry due to failure so must not
+ * be subject to query->no_retries.  Returns ARES_EBADRESP on success, as the
+ * response at hand needs to be dropped. */
+static ares_status_t ares_cookie_retry_tcp(ares_query_t  *query,
+                                           ares_server_t *server,
+                                           ares_array_t **requeue)
+{
+  query->using_tcp = ARES_TRUE;
+  if (ares_append_requeue(requeue, query, server) != ARES_SUCCESS) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  return ARES_EBADRESP;
+}
+
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
                                    ares_conn_t *conn, const ares_timeval_t *now,
@@ -435,10 +420,13 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     return ARES_SUCCESS;
   }
 
-  /* If 8-byte prefix for returned cookie doesn't match the requested cookie,
-   * drop for spoofing */
+  /* RFC 7873 section 5.3: discard it if the client cookie isn't the one we
+   * sent.  It may be spoofed, but a forwarder that caches replies together with
+   * the cookie of an earlier query also looks like this and would do the same
+   * on every UDP retry.  RFC 7873 section 1: falling back to TCP is reasonable
+   * where cookies are not available. */
   if (resp_cookie && memcmp(req_cookie, resp_cookie, 8) != 0) {
-    return ARES_EBADRESP;
+    return ares_cookie_retry_tcp(query, server, requeue);
   }
 
   if (resp_cookie && resp_cookie_len > 8) {
@@ -470,9 +458,11 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
 
     /* Resend the request, hopefully it will work the next time as we should
      * have recorded a server cookie */
-    ares_requeue_query(query, now, ARES_SUCCESS,
-                       ARES_FALSE /* Don't increment try count */, NULL,
-                       requeue);
+    if (ares_requeue_query(query, now, ARES_SUCCESS,
+                           ARES_FALSE /* Don't increment try count */, NULL,
+                           requeue) == ARES_ENOMEM) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
 
     /* Parent needs to drop this response */
     return ARES_EBADRESP;
@@ -489,8 +479,12 @@ ares_status_t ares_cookie_validate(ares_query_t            *query,
     if (!timeval_is_set(&cookie->unsupported_ts)) {
       memcpy(&cookie->unsupported_ts, now, sizeof(cookie->unsupported_ts));
     }
-    /* Drop it since we expected a cookie */
-    return ARES_EBADRESP;
+    /* RFC 7873 section 5.3: discard it since we expected a cookie.  RFC 7873
+     * section 1: falling back to TCP is reasonable where cookies are not
+     * available.  It may be spoofed, but a forwarder relaying cookies from only
+     * some of its upstreams also looks like this and would do the same on every
+     * UDP retry. */
+    return ares_cookie_retry_tcp(query, server, requeue);
   }
 
   if (cookie->state == ARES_COOKIE_GENERATED) {

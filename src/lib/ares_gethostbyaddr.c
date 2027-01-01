@@ -115,14 +115,9 @@ void ares_gethostbyaddr(ares_channel_t *channel, const void *addr, int addrlen,
   if (channel == NULL) {
     return;
   }
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
   ares_gethostbyaddr_nolock(channel, addr, addrlen, family, callback, arg);
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 }
 
 static void next_lookup(struct addr_query *aquery)
@@ -149,9 +144,11 @@ static void next_lookup(struct addr_query *aquery)
         status = file_lookup(aquery->channel, &aquery->addr, &host);
 
         /* this status check below previously checked for !ARES_ENOTFOUND,
-           but we should not assume that this single error code is the one
-           that can occur, as that is in fact no longer the case */
-        if (status == ARES_SUCCESS) {
+         * but we should not assume that this single error code is the one
+         * that can occur, as that is in fact no longer the case.  Out of
+         * memory is not "not found", so it ends the query instead of moving
+         * on to the next lookup source. */
+        if (status == ARES_SUCCESS || status == ARES_ENOMEM) {
           end_aquery(aquery, status, host);
           return;
         }

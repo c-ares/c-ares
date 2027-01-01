@@ -37,8 +37,27 @@ void ares_destroy(ares_channel_t *channel)
     return;
   }
 
-  /* Mark as being shutdown */
   ares_channel_lock(channel);
+
+  /* Destroying a channel from within one of its own callbacks is not
+   * supported, see ares_destroy(3).  Every application callback runs inside a
+   * deferred-callback region, which is entered and left with the channel lock
+   * held.  The socket functions set with ares_set_socket_functions() are not
+   * callbacks in this sense and are not covered: they may run outside any
+   * region (see ares_deferred_cb_enter()), so a call from one of them is not
+   * guaranteed to be caught here.  A non-zero depth seen under the lock means
+   * this thread is inside a library call on this channel: the library frames
+   * above us still use the channel, its queries and its connections, and with
+   * ARES_OPT_EVENT_THREAD we may be on the event thread, which the teardown
+   * below would have to join.  Ignore the call and leave the channel intact.  A
+   * call from another thread blocks on the lock until that region has unwound,
+   * sees zero, and proceeds as usual. */
+  if (channel->deferred_cb_depth > 0) {
+    ares_channel_unlock(channel);
+    return;
+  }
+
+  /* Mark as being shutdown */
   channel->sys_up = ARES_FALSE;
   ares_channel_unlock(channel);
 
@@ -68,15 +87,13 @@ void ares_destroy(ares_channel_t *channel)
    * callbacks need to hold a channel lock. */
   ares_channel_lock(channel);
 
+  /* The ARES_EDESTRUCTION callbacks below run inside a region too, so an
+   * ares_destroy() from within one of them is ignored by the check above
+   * rather than tearing the channel down underneath this loop.  The same
+   * region also covers the server teardown. */
+  ares_deferred_cb_enter(channel);
+
   /* Destroy all queries.
-   *
-   * The queries are detached before their callbacks run.  Claiming the node
-   * only unlinks a query from all_queries; it stays in queries_by_qid, on
-   * conn->queries_to_conn and in queries_by_timeout.  A reentrant teardown
-   * from inside the callback -- ares_set_servers_csv(), or a new query
-   * hitting a connection error -- would otherwise still find the query, end
-   * it a second time (invoking the application callback twice for one
-   * lookup) and free it, and the ares_free_query() below would double-free.
    *
    * The loop re-reads the first node each iteration rather than caching the
    * next one, since a callback can cause other queries in this same list to
@@ -84,15 +101,7 @@ void ares_destroy(ares_channel_t *channel)
    * already cleared above, so ares_send_nolock() refuses new queries and
    * nothing can be added while we drain. */
   while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
-    ares_query_t *query = ares_llist_node_claim(node);
-
-    /* Must come first: node_claim() already destroyed this node, so
-     * ares_detach_query() would otherwise destroy it a second time. */
-    query->node_all_queries = NULL;
-    ares_detach_query(query);
-
-    query->callback(query->arg, ARES_EDESTRUCTION, 0, NULL);
-    ares_free_query(query);
+    ares_finish_query(ares_llist_node_val(node), ARES_EDESTRUCTION, 0, NULL);
   }
 
   ares_queue_notify_empty(channel);
@@ -111,7 +120,6 @@ void ares_destroy(ares_channel_t *channel)
    * rely on being told about those closures so they can drop the descriptors
    * from their own event loop, so the notifications are still delivered here
    * rather than discarded -- just after the teardown instead of during it. */
-  ares_deferred_cb_enter(channel);
   ares_destroy_servers_state(channel);
   ares_deferred_cb_leave(channel);
 
@@ -132,6 +140,7 @@ void ares_destroy(ares_channel_t *channel)
 
 #ifndef NDEBUG
   assert(ares_htable_asvp_num_keys(channel->connnode_by_socket) == 0);
+  assert(channel->sock_open_count == 0);
 #endif
 
   /* No more callbacks will be triggered after this point, unlock */
@@ -159,6 +168,8 @@ void ares_destroy(ares_channel_t *channel)
   ares_hosts_file_destroy(channel->hf);
 
   ares_qcache_destroy(channel->qcache);
+
+  ares_crypto_ctx_destroy(channel->crypto_ctx);
 
   ares_channel_threading_destroy(channel);
 

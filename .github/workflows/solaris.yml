@@ -2,16 +2,9 @@
 # SPDX-License-Identifier: MIT
 name: Solaris
 
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.ref }}-solaris
-  cancel-in-progress: true
+  workflow_call:
 
 jobs:
   test:

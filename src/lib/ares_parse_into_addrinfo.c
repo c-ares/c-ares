@@ -61,6 +61,7 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
   ares_bool_t                 got_aaaa  = ARES_FALSE;
   ares_bool_t                 got_cname = ARES_FALSE;
   struct ares_addrinfo_cname *cnames    = NULL;
+  struct ares_addrinfo_cname *cnametail = NULL;
   struct ares_addrinfo_node  *nodes     = NULL;
   struct ares_addrinfo_node  *tail      = NULL;
 
@@ -114,18 +115,35 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
 
     if (rtype == ARES_REC_TYPE_CNAME) {
       struct ares_addrinfo_cname *cname;
+      const char                 *owner;
 
       got_cname = ARES_TRUE;
+      /* The owner name is returned to the application as an alias. Reject
+       * characters outside the hostname set so a malicious response cannot
+       * inject them (CVE-2021-3672); see ares_is_hostnamech(). */
+      owner = ares_dns_rr_get_name(rr);
+      if (owner == NULL || !ares_is_hostname(owner)) {
+        status = ARES_EBADRESP;
+        goto done;
+      }
+
       /* replace hostname with data from cname */
       hostname = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
+      /* The target is returned to the application as a hostname. Reject
+       * characters outside the hostname set so a malicious response cannot
+       * inject them (CVE-2021-3672); see ares_is_hostnamech(). */
+      if (hostname == NULL || !ares_is_hostname(hostname)) {
+        status = ARES_EBADRESP;
+        goto done;
+      }
 
-      cname = ares_append_addrinfo_cname(&cnames);
+      cname = ares_append_addrinfo_cname(&cnames, &cnametail);
       if (cname == NULL) {
         status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
         goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
       }
       cname->ttl   = ares_dns_ttl_as_int(ares_dns_rr_get_ttl(rr));
-      cname->alias = ares_strdup(ares_dns_rr_get_name(rr));
+      cname->alias = ares_strdup(owner);
       if (cname->alias == NULL) {
         status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
         goto done;            /* LCOV_EXCL_LINE: OutOfMemory */

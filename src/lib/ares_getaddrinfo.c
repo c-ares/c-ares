@@ -72,9 +72,8 @@ struct host_query {
                                     default, file and dns respectively) */
 
   /* Search order for names */
-  char      **names;
-  size_t      names_cnt;
-  size_t      next_name_idx;       /* next name index being attempted */
+  ares_array_t *names;
+  size_t        next_name_idx;     /* next name index being attempted */
 
   struct ares_addrinfo *ai;        /* store results between lookups */
   unsigned short        qid_a;     /* qid for A request */
@@ -99,27 +98,27 @@ static const struct ares_addrinfo_hints default_hints = {
 /* forward declarations */
 static ares_bool_t next_dns_lookup(struct host_query *hquery);
 
+/* Allocate a new cname entry and append it to the list.  *tail must point at
+ * the last entry of *head, or be NULL when the list is empty; it is updated to
+ * the new entry, so each append is O(1). */
 struct ares_addrinfo_cname *
-  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head)
+  ares_append_addrinfo_cname(struct ares_addrinfo_cname **head,
+                             struct ares_addrinfo_cname **tail)
 {
-  struct ares_addrinfo_cname *tail = ares_malloc_zero(sizeof(*tail));
-  struct ares_addrinfo_cname *last = *head;
+  struct ares_addrinfo_cname *cname = ares_malloc_zero(sizeof(*cname));
 
-  if (tail == NULL) {
+  if (cname == NULL) {
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (!last) {
-    *head = tail;
-    return tail;
+  if (*tail == NULL) {
+    *head = cname;
+  } else {
+    (*tail)->next = cname;
   }
 
-  while (last->next) {
-    last = last->next;
-  }
-
-  last->next = tail;
-  return tail;
+  *tail = cname;
+  return cname;
 }
 
 void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
@@ -270,10 +269,11 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
                                  ares_addrinfo_callback callback, void *arg)
 {
   struct ares_addrinfo_cname *cname;
-  ares_status_t               status = ARES_SUCCESS;
-  ares_bool_t                 result = ARES_FALSE;
-  int                         family = hints->ai_family;
-  struct ares_addrinfo_node  *tail   = NULL;
+  struct ares_addrinfo_cname *cnametail = NULL;
+  ares_status_t               status    = ARES_SUCCESS;
+  ares_bool_t                 result    = ARES_FALSE;
+  int                         family    = hints->ai_family;
+  struct ares_addrinfo_node  *tail      = NULL;
 
   if (name == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -284,7 +284,7 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
     size_t      numdots = 0;
     ares_bool_t valid   = ARES_TRUE;
     const char *p;
-    for (p = name; *p; p++) {
+    for (p = name; *p; ARES_UNSAFE_BUFFERS(p++)) {
       if (!ares_isdigit(*p) && *p != '.') {
         valid = ARES_FALSE;
         break;
@@ -347,7 +347,7 @@ static ares_bool_t fake_addrinfo(const char *name, unsigned short port,
   }
 
   if (hints->ai_flags & ARES_AI_CANONNAME) {
-    cname = ares_append_addrinfo_cname(&ai->cnames);
+    cname = ares_append_addrinfo_cname(&ai->cnames, &cnametail);
     if (!cname) {
       /* LCOV_EXCL_START: OutOfMemory */
       ares_freeaddrinfo(ai);
@@ -377,7 +377,7 @@ static void hquery_free(struct host_query *hquery, ares_bool_t cleanup_ai)
   if (cleanup_ai) {
     ares_freeaddrinfo(hquery->ai);
   }
-  ares_strsplit_free(hquery->names, hquery->names_cnt);
+  ares_array_destroy(hquery->names);
   ares_free(hquery->name);
   ares_free(hquery->lookups);
   ares_free(hquery);
@@ -427,8 +427,7 @@ ares_status_t ares_is_localhost(const char *name, ares_bool_t *is_localhost)
    * is sent as "localhost" while "x\.localhost" is the single label
    * "x.localhost".  So a name with an escape is judged only by its decoded
    * form. */
-  if (ares_memmem((const unsigned char *)name, ares_strlen(name),
-                  (const unsigned char *)"\\", 1) != NULL) {
+  if (ares_strchr(name, '\\') != NULL) {
     return ares_dns_name_in_tld(name, "localhost", ARES_TRUE, is_localhost);
   }
 
@@ -482,6 +481,8 @@ done:
 
 static void next_lookup(struct host_query *hquery, ares_status_t status)
 {
+  ares_status_t fstatus;
+
   switch (*hquery->remaining_lookups) {
     case 'b':
       /* RFC6761 section 6.3 #3 says "Name resolution APIs SHOULD NOT send
@@ -492,17 +493,19 @@ static void next_lookup(struct host_query *hquery, ares_status_t status)
         break;
       }
 
-      hquery->remaining_lookups++;
+      ARES_UNSAFE_BUFFERS(hquery->remaining_lookups++);
       next_lookup(hquery, status);
       break;
 
     case 'f':
-      /* Host file lookup */
-      if (file_lookup(hquery) == ARES_SUCCESS) {
-        end_hquery(hquery, ARES_SUCCESS);
+      /* Host file lookup.  Out of memory is not "not found", so it ends the
+       * query instead of moving on to the next lookup source. */
+      fstatus = file_lookup(hquery);
+      if (fstatus == ARES_SUCCESS || fstatus == ARES_ENOMEM) {
+        end_hquery(hquery, fstatus);
         break;
       }
-      hquery->remaining_lookups++;
+      ARES_UNSAFE_BUFFERS(hquery->remaining_lookups++);
       next_lookup(hquery, status);
       break;
     default:
@@ -610,8 +613,8 @@ static void host_callback(void *arg, ares_status_t status, size_t timeouts,
       }
       next_lookup(hquery, hquery->nodata_cnt ? ARES_ENODATA : status);
     } else if ((status == ARES_ESERVFAIL || status == ARES_EREFUSED) &&
-               ares_name_label_cnt(hquery->names[hquery->next_name_idx - 1]) ==
-                 1) {
+               ares_name_label_cnt(ares_array_at_str(
+                 hquery->names, hquery->next_name_idx - 1)) == 1) {
       /* Issue #852, systemd-resolved may return SERVFAIL or REFUSED on a
        * single label domain name. */
       next_lookup(hquery, hquery->nodata_cnt ? ARES_ENODATA : status);
@@ -763,6 +766,15 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;
   }
 
+  /* RFC 3493 section 6.1: with AI_NUMERICHOST a non-NULL name must be a
+   * numeric host address string, otherwise EAI_NONAME (ARES_ENOTFOUND), and
+   * no name resolution (hosts file or DNS) may be invoked. */
+  if (hints->ai_flags & ARES_AI_NUMERICHOST) {
+    ares_freeaddrinfo(ai);
+    callback(arg, ARES_ENOTFOUND, 0, NULL);
+    return;
+  }
+
   /* Allocate and fill in the host query structure. */
   hquery = ares_malloc_zero(sizeof(*hquery));
   if (!hquery) {
@@ -792,8 +804,7 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
     return;                              /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  status =
-    ares_search_name_list(channel, name, &hquery->names, &hquery->names_cnt);
+  status = ares_search_name_list(channel, name, &hquery->names);
   if (status != ARES_SUCCESS) {
     hquery_free(hquery, ARES_TRUE);
     callback(arg, (int)status, 0, NULL);
@@ -811,7 +822,7 @@ static void ares_getaddrinfo_int(ares_channel_t *channel, const char *name,
   hquery->remaining_lookups = hquery->lookups;
 
   /* Start performing lookups according to channel->lookups. */
-  next_lookup(hquery, ARES_ECONNREFUSED /* initial error code */);
+  next_lookup(hquery, ARES_ENOTFOUND /* initial error code */);
 }
 
 void ares_getaddrinfo(ares_channel_t *channel, const char *name,
@@ -822,25 +833,20 @@ void ares_getaddrinfo(ares_channel_t *channel, const char *name,
   if (channel == NULL) {
     return;
   }
-  ares_channel_lock(channel);
-  /* Notifications raised along the way are delivered once this whole call
-   * has unwound, not from inside the internals it runs.  See
-   * ares_deferred_cb_enter(). */
-  ares_deferred_cb_enter(channel);
+  ares_channel_lock_notify(channel);
   ares_getaddrinfo_int(channel, name, service, hints, callback, arg);
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
 }
 
 static ares_bool_t next_dns_lookup(struct host_query *hquery)
 {
   const char *name = NULL;
 
-  if (hquery->next_name_idx >= hquery->names_cnt) {
+  if (hquery->next_name_idx >= ares_array_len(hquery->names)) {
     return ARES_FALSE;
   }
 
-  name = hquery->names[hquery->next_name_idx++];
+  name = ares_array_at_str(hquery->names, hquery->next_name_idx++);
 
   /* NOTE: hquery may be invalidated during the call to ares_query_qid(),
    *       so should not be referenced after this point */

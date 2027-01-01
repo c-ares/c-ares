@@ -93,14 +93,30 @@ static int ares_query_timeout_cmp_cb(const void *arg1, const void *arg2)
 
 static int server_sort_cb(const void *data1, const void *data2)
 {
-  const ares_server_t *s1 = data1;
-  const ares_server_t *s2 = data2;
+  const ares_server_t *s1       = data1;
+  const ares_server_t *s2       = data2;
+  int                  tier_cmp = 0;
+
+  tier_cmp = (int)ares_tls_tier(&s1->tls) - (int)ares_tls_tier(&s2->tls);
+
+  /* Servers of a better tier come first no matter how often they failed, so
+   * that failures can't cause a silent downgrade.  ares_usable_servers()
+   * relies on this order. */
+  if (tier_cmp != 0 && !(s1->channel->flags & ARES_FLAG_DNS_ALLOW_DOWNGRADE)) {
+    return tier_cmp;
+  }
 
   if (s1->consec_failures < s2->consec_failures) {
     return -1;
   }
   if (s1->consec_failures > s2->consec_failures) {
     return 1;
+  }
+
+  /* If the application allows a downgrade, it is only from a server that did
+   * worse than the one of the lower tier */
+  if (tier_cmp != 0) {
+    return tier_cmp;
   }
 
   /* Among servers with the same failure count, prefer the one that failed
@@ -133,15 +149,57 @@ static void server_destroy_cb(void *data)
   ares_destroy_server(data);
 }
 
+/* Derive the default search domain from the kernel hostname.  Only done when
+ * no system configuration supplied a search directive at all; an empty
+ * directive (such as LOCALDOMAIN="") also overrides this fallback, matching
+ * glibc.  Called after configuration is applied on init and reinit so both
+ * paths agree. */
+ares_status_t ares_init_domains_by_default(ares_channel_t *channel)
+{
+#ifdef HAVE_GETHOSTNAME
+  char         *hostname = NULL;
+  const char   *dot;
+  ares_status_t rc  = ARES_SUCCESS;
+  size_t        len = 256;
+
+  if (channel->domains_from_sysconfig ||
+      ares_array_len(channel->domains) != 0) {
+    return ARES_SUCCESS;
+  }
+
+  hostname = ares_malloc_zero(len);
+  if (!hostname) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* POSIX leaves it unspecified whether gethostname() NUL terminates when the
+   * host name doesn't fit, so force the last byte to a terminator afterwards.
+   */
+  if (gethostname(hostname, (GETHOSTNAME_TYPE_ARG2)len) != 0) {
+    /* Lets not treat a gethostname failure as critical, since we
+     * are ok if gethostname doesn't even exist */
+    *hostname = '\0';
+  }
+  ARES_UNSAFE_BUFFERS(hostname[len - 1]) = '\0';
+
+  dot = ares_strchr(hostname, '.');
+  if (dot) {
+    rc = ares_array_append_str(&channel->domains, ARES_UNSAFE_BUFFERS(dot + 1));
+  }
+
+  ares_free(hostname);
+  return rc;
+#else
+  (void)channel;
+  return ARES_SUCCESS;
+#endif
+}
+
 static ares_status_t init_by_defaults(ares_channel_t *channel)
 {
-  char         *hostname = NULL;
-  ares_status_t rc       = ARES_SUCCESS;
-#ifdef HAVE_GETHOSTNAME
-  const char *dot;
-#endif
-  struct ares_addr addr;
-  ares_llist_t    *sconfig = NULL;
+  ares_status_t  rc = ARES_SUCCESS;
+  ares_sconfig_t sc;
+  ares_llist_t  *sconfig = NULL;
 
   /* Enable EDNS by default */
   if (!(channel->optmask & ARES_OPT_FLAGS)) {
@@ -168,15 +226,16 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
       goto error;
     }
 
-    addr.family            = AF_INET;
-    addr.addr.addr4.s_addr = htonl(INADDR_LOOPBACK);
+    memset(&sc, 0, sizeof(sc));
+    sc.addr.family            = AF_INET;
+    sc.addr.addr.addr4.s_addr = htonl(INADDR_LOOPBACK);
 
-    rc = ares_sconfig_append(channel, &sconfig, &addr, 0, 0, NULL);
-    if (rc != ARES_SUCCESS) {
-      goto error; /* LCOV_EXCL_LINE: OutOfMemory */
+    rc = ares_sconfig_append(channel, &sconfig, &sc);
+    if (rc == ARES_SUCCESS) {
+      rc = ares_servers_update(channel, sconfig, ARES_FALSE);
     }
 
-    rc = ares_servers_update(channel, sconfig, ARES_FALSE);
+    /* The list may have been created even if the append failed */
     ares_llist_destroy(sconfig);
 
     if (rc != ARES_SUCCESS) {
@@ -184,36 +243,12 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
     }
   }
 
-#ifdef HAVE_GETHOSTNAME
-  /* Derive a default search domain from the kernel hostname. */
-  if (ares_array_len(channel->domains) == 0) {
-    size_t len = 256;
-
-    hostname = ares_malloc_zero(len);
-    if (!hostname) {
-      rc = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto error;       /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-
-    /* POSIX leaves it unspecified whether gethostname() NUL terminates when the
-     * host name doesn't fit, so force the last byte to a terminator afterwards.
-     */
-    if (gethostname(hostname, (GETHOSTNAME_TYPE_ARG2)len) != 0) {
-      /* Lets not treat a gethostname failure as critical, since we
-       * are ok if gethostname doesn't even exist */
-      *hostname = '\0';
-    }
-    hostname[len - 1] = '\0';
-
-    dot = strchr(hostname, '.');
-    if (dot) {
-      rc = ares_str_array_append(&channel->domains, dot + 1);
-      if (rc != ARES_SUCCESS) {
-        goto error;
-      }
-    }
+  /* Add the hostname-derived fallback only when no search list was configured
+   * by options or system configuration (an explicit empty override counts). */
+  rc = ares_init_domains_by_default(channel);
+  if (rc != ARES_SUCCESS) {
+    goto error;
   }
-#endif
 
   if (channel->nsort == 0) {
     channel->sortlist = NULL;
@@ -233,10 +268,6 @@ static ares_status_t init_by_defaults(ares_channel_t *channel)
   }
 
 error:
-  if (hostname) {
-    ares_free(hostname);
-  }
-
   return rc;
 }
 
@@ -250,9 +281,10 @@ int ares_init_options(ares_channel_t           **channelptr,
     return ARES_ENOTINITIALIZED; /* LCOV_EXCL_LINE: n/a on non-WinSock */
   }
 
+  *channelptr = NULL;
+
   channel = ares_malloc_zero(sizeof(*channel));
   if (!channel) {
-    *channelptr = NULL;
     return ARES_ENOMEM;
   }
 
@@ -267,12 +299,17 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  status = ares_crypto_ctx_init(&channel->crypto_ctx);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
   /* Generate random key */
   channel->rand_state = ares_init_rand_state();
   if (channel->rand_state == NULL) {
     status = ARES_ENOMEM;
     DEBUGF(fprintf(stderr, "Error: init_id_key failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     goto done;
   }
 
@@ -325,10 +362,14 @@ int ares_init_options(ares_channel_t           **channelptr,
   status = ares_init_by_options(channel, options, optmask);
   if (status != ARES_SUCCESS) {
     DEBUGF(fprintf(stderr, "Error: init_by_options failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     /* If we fail to apply user-specified options, fail the whole init process
      */
     goto done;
+  }
+
+  if (channel->flags & ARES_FLAG_NOENV) {
+    ares_crypto_ctx_set_ignore_env(channel->crypto_ctx);
   }
 
   /* Go ahead and let it initialize the query cache even if the ttl is 0 and
@@ -344,7 +385,7 @@ int ares_init_options(ares_channel_t           **channelptr,
     status = ares_init_by_sysconfig(channel);
     if (status != ARES_SUCCESS) {
       DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
   }
 
@@ -355,7 +396,7 @@ int ares_init_options(ares_channel_t           **channelptr,
   status = init_by_defaults(channel);
   if (status != ARES_SUCCESS) {
     DEBUGF(fprintf(stderr, "Error: init_by_defaults failed: %s\n",
-                   ares_strerror(status)));
+                   ares_strerror((int)status)));
     goto done;
   }
 
@@ -374,7 +415,7 @@ int ares_init_options(ares_channel_t           **channelptr,
     status = ares_event_configchg_init(&e->configchg, e);
     if (status != ARES_SUCCESS && status != ARES_ENOTIMP) {
       DEBUGF(fprintf(stderr, "Error: ares_event_configchg_init failed: %s\n",
-                     ares_strerror(status)));
+                     ares_strerror((int)status)));
     }
     status = ARES_SUCCESS;
   }
@@ -393,24 +434,32 @@ static void *ares_reinit_thread(void *arg)
 {
   ares_channel_t *channel = arg;
   ares_status_t   status;
+  ares_bool_t     again;
 
-  /* ares_init_by_sysconfig() will lock when applying the config, but not
-   * when retrieving. */
-  status = ares_init_by_sysconfig(channel);
-  if (status != ARES_SUCCESS) {
-    DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
-                   ares_strerror(status)));
-  }
+  do {
+    /* ares_init_by_sysconfig() will lock when applying the config, but not
+     * when retrieving. */
+    status = ares_init_by_sysconfig(channel);
+    if (status != ARES_SUCCESS) {
+      DEBUGF(fprintf(stderr, "Error: init_by_sysconfig failed: %s\n",
+                     ares_strerror((int)status)));
+    }
 
-  ares_channel_lock(channel);
+    ares_channel_lock(channel);
 
-  /* Flush cached queries on reinit */
-  if (status == ARES_SUCCESS && channel->qcache) {
-    ares_qcache_flush(channel->qcache);
-  }
+    /* Flush cached queries on reinit */
+    if (status == ARES_SUCCESS && channel->qcache) {
+      ares_qcache_flush(channel->qcache);
+    }
 
-  channel->reinit_pending = ARES_FALSE;
-  ares_channel_unlock(channel);
+    /* If ares_reinit() was called again in the meantime, the configuration may
+     * have changed after it was read above, so go around once more.  No need to
+     * if we are shutting down. */
+    again = (channel->reinit_again && channel->sys_up) ? ARES_TRUE : ARES_FALSE;
+    channel->reinit_again   = ARES_FALSE;
+    channel->reinit_pending = again;
+    ares_channel_unlock(channel);
+  } while (again);
 
   return NULL;
 }
@@ -425,9 +474,16 @@ ares_status_t ares_reinit(ares_channel_t *channel)
 
   ares_channel_lock(channel);
 
-  /* If a reinit is already in process, lets not do it again. Or if we are
-   * shutting down, skip. */
-  if (!channel->sys_up || channel->reinit_pending) {
+  /* If we are shutting down, skip. */
+  if (!channel->sys_up) {
+    ares_channel_unlock(channel);
+    return ARES_SUCCESS;
+  }
+
+  /* If a reinit is already in process, don't start another one, but have it
+   * read the configuration again as it may have changed since it was read. */
+  if (channel->reinit_pending) {
+    channel->reinit_again = ARES_TRUE;
     ares_channel_unlock(channel);
     return ARES_SUCCESS;
   }
@@ -477,11 +533,9 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
     return ARES_EFORMERR;
   }
 
-  ares_channel_lock(channel);
+  ares_channel_lock_notify(channel);
 
   ares_rand_state_reinit(channel->rand_state);
-
-  ares_deferred_cb_enter(channel);
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
@@ -502,8 +556,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
 
   ares_check_cleanup_conns(channel);
 
-  ares_deferred_cb_leave(channel);
-  ares_channel_unlock(channel);
+  ares_channel_unlock_notify(channel);
   return ARES_SUCCESS;
 }
 
@@ -515,11 +568,15 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
   ares_status_t       rc;
   int                 optmask;
 
-  if (dest == NULL || src == NULL) {
+  if (dest == NULL) {
     return ARES_EFORMERR;
   }
 
   *dest = NULL; /* in case of failure return NULL explicitly */
+
+  if (src == NULL) {
+    return ARES_EFORMERR;
+  }
 
   /* First get the options supported by the old ares_save_options() function,
    * which is most of them.  ares_save_options() takes the src channel lock
@@ -571,7 +628,18 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
               sizeof((*dest)->local_dev_name));
   (*dest)->local_ip4 = src->local_ip4;
   memcpy((*dest)->local_ip6, src->local_ip6, sizeof(src->local_ip6));
+#ifdef CARES_USE_CRYPTO
+  rc = ares_tls_dup_cadata((*dest)->crypto_ctx, src->crypto_ctx);
+#endif
   ares_channel_unlock(src);
+
+  if (rc != ARES_SUCCESS) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    ares_destroy(*dest);
+    *dest = NULL;
+    goto done;
+    /* LCOV_EXCL_STOP */
+  }
 
   /* Servers are a bit unique as ares_init_options() only allows ipv4 servers
    * and not a port per server, but there are other user specified ways, that
@@ -641,7 +709,8 @@ void ares_set_local_dev(ares_channel_t *channel, const char *local_dev_name)
   ares_channel_lock(channel);
   ares_strcpy(channel->local_dev_name, local_dev_name,
               sizeof(channel->local_dev_name));
-  channel->local_dev_name[sizeof(channel->local_dev_name) - 1] = 0;
+  ARES_UNSAFE_BUFFERS(
+    channel->local_dev_name[sizeof(channel->local_dev_name) - 1]) = 0;
   ares_channel_unlock(channel);
 }
 
@@ -670,6 +739,112 @@ int ares_set_sortlist(ares_channel_t *channel, const char *sortstr)
   }
   ares_channel_unlock(channel);
   return (int)status;
+}
+
+ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
+                                  const unsigned char *pem, size_t pem_len,
+                                  unsigned int flags)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t      status;
+  ares_slist_node_t *snode;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock_notify(channel);
+
+  status = ares_tls_set_cadata(channel->crypto_ctx, pem, pem_len, flags);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  /* The servers of open connections were verified with the previous
+   * certificates.  Retire them: idle ones close below, busy ones once their
+   * queries finish. */
+  for (snode = ares_slist_node_first(channel->servers); snode != NULL;
+       snode = ares_slist_node_next(snode)) {
+    ares_server_t     *server = ares_slist_node_val(snode);
+    ares_llist_node_t *cnode;
+
+    for (cnode = ares_llist_node_first(server->connections); cnode != NULL;
+         cnode = ares_llist_node_next(cnode)) {
+      ares_conn_t *conn = ares_llist_node_val(cnode);
+
+      if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
+        continue;
+      }
+      conn->flags |= ARES_CONN_FLAG_NONEW | ARES_CONN_FLAG_NOSESSION;
+      if (server->tcp_conn == conn) {
+        server->tcp_conn = NULL;
+      }
+    }
+  }
+
+  ares_check_cleanup_conns(channel);
+
+done:
+  ares_channel_unlock_notify(channel);
+  return status;
+#else
+  (void)channel;
+  (void)pem;
+  (void)pem_len;
+  (void)flags;
+  return ARES_ENOTIMP;
+#endif
+}
+
+ares_status_t ares_set_tls_cafile(ares_channel_t *channel, const char *path,
+                                  unsigned int flags)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t        status;
+  ares_buf_t          *buf;
+  const unsigned char *pem;
+  size_t               pem_len = 0;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  if (path == NULL) {
+    return ares_set_tls_cadata(channel, NULL, 0, flags);
+  }
+
+  buf = ares_buf_create();
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_load_file(path, buf);
+  if (status != ARES_SUCCESS) {
+    /* ARES_ENOTFOUND is about domain names in the public API */
+    if (status == ARES_ENOTFOUND) {
+      status = ARES_EFILE;
+    }
+    goto done;
+  }
+
+  pem = ares_buf_peek(buf, &pem_len);
+  if (pem_len == 0) {
+    /* No data would mean to go back to the system certificates */
+    status = ARES_EBADSTR;
+    goto done;
+  }
+
+  status = ares_set_tls_cadata(channel, pem, pem_len, flags);
+
+done:
+  ares_buf_destroy(buf);
+  return status;
+#else
+  (void)channel;
+  (void)path;
+  (void)flags;
+  return ARES_ENOTIMP;
+#endif
 }
 
 void ares_set_query_enqueue_cb(ares_channel_t       *channel,

@@ -2,16 +2,9 @@
 # SPDX-License-Identifier: MIT
 name: NetBSD
 
+# Called from ci.yml (the single PR/push entry point); see the comment there.
 on:
-  push:
-    branches:
-      - main
-      - 'v*'
-  pull_request:
-
-concurrency:
-  group: ${{ github.ref }}-netbsd
-  cancel-in-progress: true
+  workflow_call:
 
 jobs:
   test:
@@ -21,7 +14,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Test
-        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
         env:
           DIST: NETBSD
           BUILD_TYPE: "cmake"

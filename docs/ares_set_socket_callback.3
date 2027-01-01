@@ -28,7 +28,9 @@ abort the ares operation.
 
 The callback is invoked while c-ares is part-way through opening a
 connection.  It must not call any c-ares function on the same channel; see
-\fIares_set_socket_functions(3)\fP.
+\fIares_set_socket_functions(3)\fP.  In particular it must not call
+\fBares_destroy(3)\fP on the channel; such a call is ignored and the channel is
+left intact, so destroy the channel after the callback has returned.
 .SH SEE ALSO
 .BR ares_init_options (3),
 .BR ares_set_socket_configure_callback (3)

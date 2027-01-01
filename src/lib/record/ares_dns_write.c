@@ -605,54 +605,67 @@ static ares_status_t ares_dns_write_rr_naptr(ares_buf_t           *buf,
                                 ARES_RR_NAPTR_REPLACEMENT);
 }
 
+/*! Length of the option code and length fields of an EDNS option (RFC 6891
+ *  section 6.1.2) */
+#define ARES_EDNS_OPT_HEADER_LEN 4
+
+/*! Write an EDNS padding option (RFC 7830) if the context asks for it.  The
+ * rest of the message must have been written already. */
+static ares_status_t ares_dns_write_opt_padding(ares_buf_t                 *buf,
+                                                const ares_dns_rr_t        *rr,
+                                                const ares_dns_write_ctx_t *ctx)
+{
+  static const unsigned char zeros[ARES_DNS_QUERY_PADDING_BLOCK] = { 0 };
+  size_t                     len;
+  size_t                     padding;
+  ares_status_t              status;
+
+  if (!ctx->pad) {
+    return ARES_SUCCESS;
+  }
+
+  /* Leave a message of the application alone if it has its own padding, or
+   * records besides OPT: a TSIG (RFC 8945) or SIG(0) (RFC 2931) signature would
+   * no longer match */
+  if (ares_dns_rr_get_opt_byid(rr, ARES_RR_OPT_OPTIONS, ARES_OPT_PARAM_PADDING,
+                               NULL, NULL) ||
+      ares_dns_record_rr_cnt(rr->parent, ARES_SECTION_ADDITIONAL) != 1) {
+    return ARES_SUCCESS;
+  }
+
+  len     = ares_buf_len(buf) - ctx->msg_start + ARES_EDNS_OPT_HEADER_LEN;
+  padding = len % sizeof(zeros);
+  if (padding != 0) {
+    padding = sizeof(zeros) - padding;
+  }
+
+  /* No room for padding: messages are limited to 64k */
+  if (len + padding > 65535) {
+    return ARES_SUCCESS;
+  }
+
+  status = ares_buf_append_be16(buf, ARES_OPT_PARAM_PADDING);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_append_be16(buf, (unsigned short)padding);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (padding == 0) {
+    return ARES_SUCCESS;
+  }
+  return ares_buf_append(buf, zeros, padding);
+}
+
 static ares_status_t ares_dns_write_rr_opt(ares_buf_t           *buf,
                                            const ares_dns_rr_t  *rr,
                                            ares_dns_write_ctx_t *ctx)
 {
-  size_t         len = ares_buf_len(buf);
-  ares_status_t  status;
-  unsigned int   ttl = 0;
-  size_t         i;
-  unsigned short rcode = (unsigned short)((rr->parent->rcode >> 4) & 0xFF);
-
-  (void)ctx;
-
-  /* Coverity reports on this even though its not possible when taken
-   * into context */
-  if (len == 0) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  /* We need to go back and overwrite the class and ttl that were emitted as
-   * the OPT record overloads them for its own use (yes, very strange!) */
-  status = ares_buf_set_length(buf, len - 2 /* RDLENGTH */
-                                      - 4   /* TTL */
-                                      - 2 /* CLASS */);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
-
-  /* Class -> UDP Size */
-  status = ares_dns_write_rr_be16(buf, rr, ARES_RR_OPT_UDP_SIZE);
-  if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  /* TTL -> rcode (u8) << 24 | version (u8) << 16 | flags (u16) */
-  ttl |= (unsigned int)rcode << 24;
-  ttl |= (unsigned int)ares_dns_rr_get_u8(rr, ARES_RR_OPT_VERSION) << 16;
-  ttl |= (unsigned int)ares_dns_rr_get_u16(rr, ARES_RR_OPT_FLAGS);
-
-  status = ares_buf_append_be32(buf, ttl);
-  if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  /* Now go back to real end */
-  status = ares_buf_set_length(buf, len);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
+  ares_status_t status;
+  size_t        i;
 
   /* Append Options */
   for (i = 0; i < ares_dns_rr_get_opt_cnt(rr, ARES_RR_OPT_OPTIONS); i++) {
@@ -683,7 +696,9 @@ static ares_status_t ares_dns_write_rr_opt(ares_buf_t           *buf,
     }
   }
 
-  return ARES_SUCCESS;
+  /* The padding option comes last, as its length depends on the others (RFC
+   * 8467 section 3) */
+  return ares_dns_write_opt_padding(buf, rr, ctx);
 }
 
 static ares_status_t ares_dns_write_rr_ds(ares_buf_t           *buf,
@@ -1195,39 +1210,10 @@ static ares_status_t ares_dns_write_rr_raw_rr(ares_buf_t           *buf,
                                               const ares_dns_rr_t  *rr,
                                               ares_dns_write_ctx_t *ctx)
 {
-  size_t               len = ares_buf_len(buf);
-  ares_status_t        status;
   const unsigned char *data     = NULL;
   size_t               data_len = 0;
 
   (void)ctx;
-
-  /* Coverity reports on this even though its not possible when taken
-   * into context */
-  if (len == 0) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  /* We need to go back and overwrite the type that was emitted by the parent
-   * function */
-  status = ares_buf_set_length(buf, len - 2 /* RDLENGTH */
-                                      - 4   /* TTL */
-                                      - 2   /* CLASS */
-                                      - 2 /* TYPE */);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
-
-  status = ares_dns_write_rr_be16(buf, rr, ARES_RR_RAW_RR_TYPE);
-  if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  /* Now go back to real end */
-  status = ares_buf_set_length(buf, len);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
 
   /* Output raw data.  RDLENGTH 0 is valid on the wire and the parser stores
    * such an RDATA as a NULL buffer with a length of 0 rather than allocating
@@ -1253,15 +1239,13 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
   size_t i;
 
   for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, section); i++) {
-    const ares_dns_rr_t *rr;
-    ares_dns_rec_type_t  type;
-    ares_bool_t          allow_compress;
+    const ares_dns_rr_t  *rr;
+    ares_dns_rec_type_t   type;
+    ares_bool_t           allow_compress;
     ares_dns_write_ctx_t *ctxptr = NULL;
-    size_t               pos_len;
-    ares_status_t        status;
-    size_t               rdlength;
-    size_t               end_length;
-    unsigned int         ttl;
+    size_t                pos_len;
+    ares_status_t         status;
+    unsigned int          ttl;
 
     rr = ares_dns_record_rr_get_const(dnsrec, section, i);
     if (rr == NULL) {
@@ -1284,26 +1268,32 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
       return status;
     }
 
-    /* Type */
-    status = ares_buf_append_be16(buf, (unsigned short)type);
-    if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-
-    /* Class */
-    status =
-      ares_buf_append_be16(buf, (unsigned short)ares_dns_rr_get_class(rr));
-    if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-
-    /* TTL */
-    ttl = ares_dns_rr_get_ttl(rr);
-    if (rr->parent->ttl_decrement > ttl) {
-      ttl = 0;
+    /* RAW_RR is an internal marker.  Emit the original wire type. */
+    if (type == ARES_REC_TYPE_RAW_RR) {
+      status = ares_dns_write_rr_be16(buf, rr, ARES_RR_RAW_RR_TYPE);
     } else {
-      ttl -= rr->parent->ttl_decrement;
+      status = ares_buf_append_be16(buf, (unsigned short)type);
     }
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
+    /* RFC 6891 6.1.2 and 6.1.3.  OPT carries the UDP payload size in
+     * CLASS and EDNS metadata in TTL.  Do not age these fields. */
+    if (type == ARES_REC_TYPE_OPT) {
+      status  = ares_dns_write_rr_be16(buf, rr, ARES_RR_OPT_UDP_SIZE);
+      ttl     = (((unsigned int)rr->parent->rcode >> 4) & 0xff) << 24;
+      ttl    |= (unsigned int)ares_dns_rr_get_u8(rr, ARES_RR_OPT_VERSION) << 16;
+      ttl    |= (unsigned int)ares_dns_rr_get_u16(rr, ARES_RR_OPT_FLAGS);
+    } else {
+      status =
+        ares_buf_append_be16(buf, (unsigned short)ares_dns_rr_get_class(rr));
+      ttl = ares_dns_rr_get_ttl(rr);
+    }
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+
     status = ares_buf_append_be32(buf, ttl);
     if (status != ARES_SUCCESS) {
       return status; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1358,7 +1348,7 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
         status = ARES_EFORMERR;
         break;
       case ARES_REC_TYPE_OPT:
-        status = ares_dns_write_rr_opt(buf, rr, ctxptr);
+        status = ares_dns_write_rr_opt(buf, rr, ctx);
         break;
       case ARES_REC_TYPE_DS:
         status = ares_dns_write_rr_ds(buf, rr, ctxptr);
@@ -1405,27 +1395,8 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
       return status;
     }
 
-    /* Back off write pointer, write real length, then go back to proper
-     * position */
-    end_length = ares_buf_len(buf);
-    rdlength   = end_length - pos_len - 2;
-    if (rdlength > 65535) {
-      /* RDATA cannot be framed by the 16-bit rdlength; writing the truncated
-       * length would emit a structurally corrupt message. */
-      return ARES_EBADQUERY;
-    }
-
-    status = ares_buf_set_length(buf, pos_len);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    status = ares_buf_append_be16(buf, (unsigned short)(rdlength & 0xFFFF));
-    if (status != ARES_SUCCESS) {
-      return status; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-
-    status = ares_buf_set_length(buf, end_length);
+    /* RDLENGTH covers only this record's RDATA (RFC 1035 4.1.3). */
+    status = ares_buf_backfill_be16_length(buf, pos_len);
     if (status != ARES_SUCCESS) {
       return status;
     }
@@ -1434,8 +1405,36 @@ static ares_status_t ares_dns_write_rr(const ares_dns_record_t *dnsrec,
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
-                                 ares_buf_t              *buf)
+/* RFC 6891 section 6.1.1: a message carries at most one OPT RR, and only in
+ * the additional section.  ares_dns_parse() rejects a second OPT, so never
+ * emit one. */
+static ares_status_t
+  ares_dns_write_validate_opt(const ares_dns_record_t *dnsrec)
+{
+  size_t sect;
+  size_t opt_cnt = 0;
+
+  for (sect = ARES_SECTION_ANSWER; sect <= ARES_SECTION_ADDITIONAL; sect++) {
+    size_t i;
+    for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, (ares_dns_section_t)sect);
+         i++) {
+      const ares_dns_rr_t *rr =
+        ares_dns_record_rr_get_const(dnsrec, (ares_dns_section_t)sect, i);
+      if (ares_dns_rr_get_type(rr) != ARES_REC_TYPE_OPT) {
+        continue;
+      }
+      if (sect != ARES_SECTION_ADDITIONAL || ++opt_cnt > 1) {
+        return ARES_EFORMERR;
+      }
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
+/*! Implementation of ares_dns_write_buf(), with padding if pad is set */
+static ares_status_t ares_dns_write_buf_int(const ares_dns_record_t *dnsrec,
+                                            ares_bool_t pad, ares_buf_t *buf)
 {
   ares_dns_write_ctx_t ctx;
   size_t               orig_len;
@@ -1445,6 +1444,11 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
     return ARES_EFORMERR;
   }
 
+  status = ares_dns_write_validate_opt(dnsrec);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
   orig_len = ares_buf_len(buf);
 
   /* Name compression offsets are relative to the start of the DNS message
@@ -1452,6 +1456,7 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
    * data such as a TCP length prefix or previously queued messages. */
   ctx.namelist  = NULL;
   ctx.msg_start = orig_len;
+  ctx.pad       = pad;
 
   status = ares_dns_write_header(dnsrec, buf);
   if (status != ARES_SUCCESS) {
@@ -1488,19 +1493,25 @@ ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
 done:
   ares_array_destroy(ctx.namelist);
   if (status != ARES_SUCCESS) {
-    ares_buf_set_length(buf, orig_len);
+    ares_buf_truncate(buf, orig_len);
   }
 
   return status;
 }
 
-ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
-                                     ares_buf_t              *buf)
+ares_status_t ares_dns_write_buf(const ares_dns_record_t *dnsrec,
+                                 ares_buf_t              *buf)
+{
+  return ares_dns_write_buf_int(dnsrec, ARES_FALSE, buf);
+}
+
+/*! Implementation of ares_dns_write_buf_tcp(), with padding if pad is set */
+static ares_status_t ares_dns_write_buf_tcp_int(const ares_dns_record_t *dnsrec,
+                                                ares_bool_t              pad,
+                                                ares_buf_t              *buf)
 {
   ares_status_t status;
   size_t        orig_len;
-  size_t        msg_len;
-  size_t        len;
 
   if (dnsrec == NULL || buf == NULL) {
     return ARES_EFORMERR;
@@ -1515,28 +1526,31 @@ ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
   }
 
   /* Write message */
-  status = ares_dns_write_buf(dnsrec, buf);
+  status = ares_dns_write_buf_int(dnsrec, pad, buf);
   if (status != ARES_SUCCESS) {
     goto done;
   }
 
-  len     = ares_buf_len(buf);
-  msg_len = len - orig_len - 2;
-
-  /* Now we need to overwrite the length, so we jump back to the original
-   * message length, overwrite the section and jump back */
-  ares_buf_set_length(buf, orig_len);
-  status = ares_buf_append_be16(buf, (unsigned short)(msg_len & 0xFFFF));
-  if (status != ARES_SUCCESS) {
-    goto done; /* LCOV_EXCL_LINE: UntestablePath */
-  }
-  ares_buf_set_length(buf, len);
+  /* RFC 1035 4.2.2.  Exclude the two-byte length prefix itself. */
+  status = ares_buf_backfill_be16_length(buf, orig_len);
 
 done:
   if (status != ARES_SUCCESS) {
-    ares_buf_set_length(buf, orig_len);
+    ares_buf_truncate(buf, orig_len);
   }
   return status;
+}
+
+ares_status_t ares_dns_write_buf_tcp(const ares_dns_record_t *dnsrec,
+                                     ares_buf_t              *buf)
+{
+  return ares_dns_write_buf_tcp_int(dnsrec, ARES_FALSE, buf);
+}
+
+ares_status_t ares_dns_write_buf_tcp_padded(const ares_dns_record_t *dnsrec,
+                                            ares_buf_t              *buf)
+{
+  return ares_dns_write_buf_tcp_int(dnsrec, ARES_TRUE, buf);
 }
 
 ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,
@@ -1545,12 +1559,16 @@ ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,
   ares_buf_t   *b = NULL;
   ares_status_t status;
 
-  if (buf == NULL || buf_len == NULL || dnsrec == NULL) {
+  if (buf == NULL || buf_len == NULL) {
     return ARES_EFORMERR;
   }
 
   *buf     = NULL;
   *buf_len = 0;
+
+  if (dnsrec == NULL) {
+    return ARES_EFORMERR;
+  }
 
   b = ares_buf_create();
   if (b == NULL) {
@@ -1571,8 +1589,26 @@ ares_status_t ares_dns_write(const ares_dns_record_t *dnsrec,
 void ares_dns_record_ttl_decrement(ares_dns_record_t *dnsrec,
                                    unsigned int       ttl_decrement)
 {
+  size_t sect;
+
   if (dnsrec == NULL) {
     return;
   }
-  dnsrec->ttl_decrement = ttl_decrement;
+
+  for (sect = ARES_SECTION_ANSWER; sect <= ARES_SECTION_ADDITIONAL; sect++) {
+    size_t i;
+    for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, (ares_dns_section_t)sect);
+         i++) {
+      ares_dns_rr_t *rr =
+        ares_dns_record_rr_get(dnsrec, (ares_dns_section_t)sect, i);
+      unsigned int ttl = ares_dns_rr_get_ttl(rr);
+
+      /* RFC 6891 6.1.3.  OPT carries EDNS metadata in TTL. */
+      if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_OPT) {
+        continue;
+      }
+
+      ares_dns_rr_set_ttl(rr, ttl > ttl_decrement ? ttl - ttl_decrement : 0);
+    }
+  }
 }

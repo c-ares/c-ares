@@ -51,6 +51,7 @@ AC_PROG_EGREP
 AC_PROG_INSTALL
 AC_CANONICAL_HOST
 AX_COMPILER_VENDOR
+PKG_PROG_PKG_CONFIG
 
 AC_MSG_CHECKING([whether this is native windows])
 ac_cv_native_windows=no
@@ -107,6 +108,14 @@ AC_ARG_ENABLE(branch-protection,
   AS_HELP_STRING([--disable-branch-protection], [Disable CET / PAC and BTI for the library on x86-64 and arm64 Linux]),
   [], [enable_branch_protection=yes])
 
+AC_ARG_ENABLE(fortify-source,
+  AS_HELP_STRING([--disable-fortify-source], [Disable _FORTIFY_SOURCE for the library in optimized builds on Linux]),
+  [], [enable_fortify_source=yes])
+
+AC_ARG_ENABLE(relro,
+  AS_HELP_STRING([--disable-relro], [Do not link the shared library with full RELRO on Linux]),
+  [], [enable_relro=yes])
+
 AC_ARG_ENABLE(stack-protector,
   AS_HELP_STRING([--disable-stack-protector], [Disable default stack protection for the library on Linux]),
   [], [enable_stack_protector=yes])
@@ -130,6 +139,17 @@ AC_ARG_ENABLE(cares-threads,
   AS_HELP_STRING([--disable-cares-threads], [Disable building of thread safety support]),
   [ CARES_THREADS=${enableval} ],
   [ CARES_THREADS=yes ])
+
+AC_ARG_ENABLE(cares-crypto,
+  AS_HELP_STRING([--enable-cares-crypto], [Enable building of crypto support (needed for DoT)]),
+  [ CARES_CRYPTO=${enableval} ],
+  [ CARES_CRYPTO=no ])
+
+AC_ARG_WITH(cares-crypto-backend,
+  AS_HELP_STRING([--with-cares-crypto-backend=BACKEND],
+                 [TLS backend: auto, openssl, or schannel (default=auto: schannel on Windows, openssl elsewhere)]),
+  [ CARES_CRYPTO_BACKEND=${withval} ],
+  [ CARES_CRYPTO_BACKEND=auto ])
 
 AC_ARG_WITH(random,
   AS_HELP_STRING([--with-random=FILE],
@@ -276,6 +296,42 @@ case "$enable_branch_protection:$host_os:$ax_cv_c_compiler_vendor" in
     ;;
 esac
 AC_SUBST(CARES_BRANCH_PROTECTION_CFLAG)
+
+CARES_FORTIFY_SOURCE_LEVEL=""
+case "$enable_fortify_source:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    dnl Level 3 needs GCC 12 or Clang 9, and a glibc that knows it.  glibc warns
+    dnl if it can't use the level, and if there is no optimization.  Sanitizers
+    dnl don't see the memory accesses of the checked functions.
+    for level in 2 3 ; do
+      AX_CHECK_COMPILE_FLAG([-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$level],
+        [CARES_FORTIFY_SOURCE_LEVEL=$level], [], [],
+        [AC_LANG_PROGRAM([[
+#include <string.h>
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#  error sanitizer
+#endif
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#    error sanitizer
+#  endif
+#endif
+        ]], [])])
+    done
+    ;;
+esac
+if test "x$CARES_FORTIFY_SOURCE_LEVEL" != "x" ; then
+  AC_DEFINE_UNQUOTED([CARES_FORTIFY_SOURCE_LEVEL], [$CARES_FORTIFY_SOURCE_LEVEL], [Value of _FORTIFY_SOURCE for optimized builds, not defined to leave it alone])
+fi
+
+CARES_RELRO_LDFLAG=""
+case "$enable_relro:$host_os:$ax_cv_c_compiler_vendor" in
+  yes:linux*:clang|yes:linux*:gnu)
+    AX_CHECK_LINK_FLAG([[-Wl,-z,relro,-z,now]],
+      [CARES_RELRO_LDFLAG="-Wl,-z,relro,-z,now"])
+    ;;
+esac
+AC_SUBST(CARES_RELRO_LDFLAG)
 
 CARES_STACK_PROTECTOR_CFLAG=""
 case "$enable_stack_protector:$host_os:$ax_cv_c_compiler_vendor" in
@@ -443,7 +499,7 @@ AS_HELP_STRING([--enable-libgcc],[use libgcc when linking]),
 dnl check for a few basic system headers we need.  It would be nice if we could
 dnl split these on separate lines, but for some reason autotools on Windows doesn't
 dnl allow this, even tried ending lines with a backslash.
-AC_CHECK_HEADERS([malloc.h memory.h AvailabilityMacros.h sys/types.h sys/time.h sys/select.h sys/socket.h proto/bsdsocket.h sys/filio.h sys/ioctl.h sys/param.h sys/uio.h sys/random.h sys/event.h sys/epoll.h assert.h iphlpapi.h netioapi.h netdb.h netinet/in.h netinet6/in6.h netinet/tcp.h net/if.h ifaddrs.h fcntl.h errno.h socket.h strings.h stdbool.h time.h poll.h limits.h arpa/nameser.h arpa/nameser_compat.h arpa/inet.h sys/system_properties.h ],
+AC_CHECK_HEADERS([malloc.h memory.h dirent.h AvailabilityMacros.h sys/types.h sys/time.h sys/select.h sys/socket.h proto/bsdsocket.h sys/filio.h sys/ioctl.h sys/param.h sys/uio.h sys/random.h sys/event.h sys/epoll.h assert.h iphlpapi.h netioapi.h netdb.h netinet/in.h netinet6/in6.h netinet/tcp.h net/if.h ifaddrs.h fcntl.h errno.h socket.h strings.h stdbool.h time.h poll.h limits.h arpa/nameser.h arpa/nameser_compat.h arpa/inet.h sys/system_properties.h ],
 dnl to do if not found
 [],
 dnl to do if found
@@ -858,6 +914,73 @@ if test "x$ac_cv_header_arpa_nameser_compa_h" = "xyes" ; then
   CARES_DEFINE_UNQUOTED([CARES_HAVE_ARPA_NAMESER_COMPA_H],[1])
 fi
 
+dnl ------------ CRYPTO --------------
+if test "${CARES_CRYPTO}" = "yes" ; then
+  dnl Resolve the backend.  "auto" prefers the native, dependency-free
+  dnl Schannel backend on Windows and OpenSSL everywhere else.
+  if test "x${CARES_CRYPTO_BACKEND}" = "x" || test "x${CARES_CRYPTO_BACKEND}" = "xauto" ; then
+    if test "x$ac_cv_native_windows" = "xyes" ; then
+      CARES_CRYPTO_BACKEND=schannel
+    else
+      CARES_CRYPTO_BACKEND=openssl
+    fi
+  fi
+
+  AC_DEFINE([CARES_USE_CRYPTO], 1, [Define to 1 to enable the c-ares cryptographic subsystem])
+
+  if test "x${CARES_CRYPTO_BACKEND}" = "xopenssl" ; then
+    PKG_CHECK_MODULES([openssl], [openssl >= 3.0.0],
+      [  ],
+      [ AC_MSG_ERROR([OpenSSL v3.0.0 or higher not found]) ]
+    )
+
+    dnl LibreSSL and the BoringSSL family can ship an openssl.pc whose version
+    dnl satisfies the check above, so check the headers too.
+    AC_MSG_CHECKING([whether the OpenSSL headers are OpenSSL 3.0 or later])
+    cares_save_CPPFLAGS="$CPPFLAGS"
+    CPPFLAGS="$CPPFLAGS $openssl_CFLAGS"
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#include <openssl/opensslv.h>
+#if defined(LIBRESSL_VERSION_NUMBER) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
+#  error LibreSSL or BoringSSL
+#endif
+#if !defined(OPENSSL_VERSION_MAJOR) || OPENSSL_VERSION_MAJOR < 3
+#  error not OpenSSL 3.0 or later
+#endif
+      ]], [[ ]])],
+      [ AC_MSG_RESULT([yes]) ],
+      [ AC_MSG_RESULT([no])
+        AC_MSG_ERROR([The OpenSSL crypto backend needs OpenSSL 3.0 or later; LibreSSL and BoringSSL are not supported]) ]
+    )
+    CPPFLAGS="$cares_save_CPPFLAGS"
+
+    AC_DEFINE([CARES_CRYPTO_OPENSSL], 1, [Define to 1 to use OpenSSL for c-ares crypto])
+    CARES_CRYPTO_CPPFLAGS="${openssl_CFLAGS}"
+    CARES_CRYPTO_LIBS="${openssl_LIBS}"
+    dnl OpenSSL on Apple uses the Security/CoreFoundation frameworks for system
+    dnl trust store access.  Keep these in _LIBS (-> libcares_la_LIBADD) rather
+    dnl than _LDFLAGS so libtool records them in the .la dependency_libs and they
+    dnl propagate to downstream static consumers.
+    if test "x$host_vendor" = "xapple" ; then
+      CARES_CRYPTO_LIBS="${CARES_CRYPTO_LIBS} -framework CoreFoundation -framework Security"
+    fi
+    dnl System certificate store enumeration (wincrypt)
+    if test "x$ac_cv_native_windows" = "xyes" ; then
+      CARES_CRYPTO_LIBS="${CARES_CRYPTO_LIBS} -lcrypt32"
+    fi
+  elif test "x${CARES_CRYPTO_BACKEND}" = "xschannel" ; then
+    if test "x$ac_cv_native_windows" != "xyes" ; then
+      AC_MSG_ERROR([Schannel crypto backend is only available on Windows])
+    fi
+    AC_DEFINE([CARES_CRYPTO_SCHANNEL], 1, [Define to 1 to use Windows Schannel for c-ares crypto])
+    CARES_CRYPTO_LIBS="-lsecur32 -lcrypt32"
+  else
+    AC_MSG_ERROR([Unknown crypto backend '${CARES_CRYPTO_BACKEND}' (expected auto, openssl, or schannel)])
+  fi
+
+  AC_SUBST(CARES_CRYPTO_CPPFLAGS)
+  AC_SUBST(CARES_CRYPTO_LIBS)
+fi
 
 dnl ------------ THREADING --------------
 
@@ -881,7 +1004,9 @@ if test "${CARES_THREADS}" = "yes" ; then
   AC_DEFINE([CARES_THREADS], [ 1 ], [Threading enabled])
 fi
 
-CARES_PRIVATE_LIBS="$LIBS"
+dnl The crypto libraries are linked through libcares_la_LIBADD rather than
+dnl $LIBS, so static pkg-config consumers need them added here too.
+CARES_PRIVATE_LIBS="$LIBS $CARES_CRYPTO_LIBS"
 AC_SUBST(CARES_PRIVATE_LIBS)
 
 BUILD_SUBDIRS="include src docs"

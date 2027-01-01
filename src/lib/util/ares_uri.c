@@ -218,6 +218,15 @@ static ares_bool_t ares_uri_chis_query_enc(char x)
   return ares_uri_chis_query(x) || x == '%';
 }
 
+static ares_bool_t ares_uri_chis_query_write(char x)
+{
+  /* "+" is a valid query character (RFC 3986 section 3.4) but the parser
+   * decodes it as a space for compatibility with form-encoded URLs, as noted
+   * at the top of this file.  Percent-encode it when writing so a literal
+   * "+" round-trips. */
+  return ares_uri_chis_query(x) && x != '+';
+}
+
 static ares_bool_t ares_uri_chis_fragment(char x)
 {
   switch (x) {
@@ -732,12 +741,19 @@ ares_status_t ares_uri_del_query_key(ares_uri_t *uri, const char *key)
 
 const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key)
 {
+  const char *val = NULL;
+
   if (uri == NULL || key == NULL || *key == 0 ||
       !ares_str_isprint(key, ares_strlen(key))) {
     return NULL;
   }
 
-  return ares_htable_dict_get_direct(uri->query, key);
+  if (!ares_htable_dict_get(uri->query, key, &val)) {
+    return NULL;
+  }
+
+  /* A key without a value is stored as NULL */
+  return val != NULL ? val : "";
 }
 
 char **ares_uri_get_query_keys(const ares_uri_t *uri, size_t *num)
@@ -747,6 +763,15 @@ char **ares_uri_get_query_keys(const ares_uri_t *uri, size_t *num)
   }
 
   return ares_htable_dict_keys(uri->query, num);
+}
+
+size_t ares_uri_num_query_keys(const ares_uri_t *uri)
+{
+  if (uri == NULL) {
+    return 0;
+  }
+
+  return ares_htable_dict_num_keys(uri->query);
 }
 
 static ares_status_t ares_uri_set_fragment_own(ares_uri_t *uri, char *fragment)
@@ -889,8 +914,7 @@ static ares_status_t ares_uri_write_authority(const ares_uri_t *uri,
   }
 
   /* We need to write ipv6 addresses with [ ] */
-  if (ares_memmem((const unsigned char *)uri->host, ares_strlen(uri->host),
-                  (const unsigned char *)"%", 1) != NULL) {
+  if (ares_strchr(uri->host, '%') != NULL) {
     /* If we have a % in the name, it must be ipv6 link local scope, so we
      * don't need to check anything else */
     is_ipv6 = ARES_TRUE;
@@ -997,19 +1021,20 @@ static ares_status_t ares_uri_write_query(const ares_uri_t *uri,
       }
     }
 
-    status = ares_uri_encode_buf(buf, key, ares_uri_chis_query);
+    status = ares_uri_encode_buf(buf, key, ares_uri_chis_query_write);
     if (status != ARES_SUCCESS) {
       goto done;
     }
 
-    val = ares_uri_get_query_key(uri, key);
+    /* NULL if the key has no value, unlike ares_uri_get_query_key() */
+    val = ares_htable_dict_get_direct(uri->query, key);
     if (val != NULL) {
       status = ares_buf_append_byte(buf, '=');
       if (status != ARES_SUCCESS) {
         goto done;
       }
 
-      status = ares_uri_encode_buf(buf, val, ares_uri_chis_query);
+      status = ares_uri_encode_buf(buf, val, ares_uri_chis_query_write);
       if (status != ARES_SUCCESS) {
         goto done;
       }
@@ -1085,7 +1110,7 @@ ares_status_t ares_uri_write_buf(const ares_uri_t *uri, ares_buf_t *buf)
 
 done:
   if (status != ARES_SUCCESS) {
-    ares_buf_set_length(buf, orig_len);
+    ares_buf_truncate(buf, orig_len);
   }
   return status;
 }
@@ -1116,11 +1141,6 @@ ares_status_t ares_uri_write(char **out, const ares_uri_t *uri)
   return ARES_SUCCESS;
 }
 
-#define xdigit_val(x)     \
-  ((x >= '0' && x <= '9') \
-     ? (x - '0')          \
-     : ((x >= 'A' && x <= 'F') ? (x - 'A' + 10) : (x - 'a' + 10)))
-
 static ares_status_t ares_uri_decode_buf(ares_buf_t *src, ares_bool_t is_query,
                                          ares_bool_t must_be_printable,
                                          char      **out)
@@ -1130,6 +1150,8 @@ static ares_status_t ares_uri_decode_buf(ares_buf_t *src, ares_bool_t is_query,
   unsigned char b;
   unsigned char h1;
   unsigned char h2;
+  unsigned int  v1;
+  unsigned int  v2;
   unsigned char val;
 
   if (src == NULL || out == NULL) {
@@ -1162,12 +1184,12 @@ static ares_status_t ares_uri_decode_buf(ares_buf_t *src, ares_bool_t is_query,
 
     if (ares_buf_fetch_bytes(src, &h1, 1) != ARES_SUCCESS ||
         ares_buf_fetch_bytes(src, &h2, 1) != ARES_SUCCESS ||
-        !ares_isxdigit((char)h1) || !ares_isxdigit((char)h2)) {
+        !ares_xdigit_val(h1, &v1) || !ares_xdigit_val(h2, &v2)) {
       status = ARES_EBADSTR;
       goto done;
     }
 
-    val = (unsigned char)((xdigit_val(h1) << 4) | xdigit_val(h2));
+    val = (unsigned char)((v1 << 4) | v2);
 
     if (must_be_printable && !ares_isprint((char)val)) {
       status = ARES_EBADSTR;

@@ -119,26 +119,22 @@ static struct timeval *ares_timeout_int(const ares_channel_t *channel,
 
   ares_timeval_remaining(&atvbuf, &now, &query->timeout);
 
+  /* Return the minimum time between maxtv and tvbuf.  Compare before writing
+   * tvbuf: the two may be the same buffer, and writing it first would
+   * overwrite the caller's maximum with the query timeout. */
+  if (maxtv != NULL) {
+    struct_timeval_to_ares_timeval(&amaxtv, maxtv);
+
+    if (atvbuf.sec > amaxtv.sec) {
+      return maxtv;
+    }
+
+    if (atvbuf.sec == amaxtv.sec && atvbuf.usec > amaxtv.usec) {
+      return maxtv;
+    }
+  }
+
   ares_timeval_to_struct_timeval(tvbuf, &atvbuf);
-
-  if (maxtv == NULL) {
-    return tvbuf;
-  }
-
-  /* Return the minimum time between maxtv and tvbuf */
-  struct_timeval_to_ares_timeval(&amaxtv, maxtv);
-
-  if (atvbuf.sec > amaxtv.sec) {
-    return maxtv;
-  }
-
-  if (atvbuf.sec < amaxtv.sec) {
-    return tvbuf;
-  }
-
-  if (atvbuf.usec > amaxtv.usec) {
-    return maxtv;
-  }
 
   return tvbuf;
 }

@@ -46,6 +46,19 @@ include(${CMAKE_CURRENT_BINARY_DIR}/Makefile.inc.cmake)
 
 add_executable(arestest ${TESTSOURCES} ${TESTHEADERS})
 target_include_directories(arestest PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+# The mock DoT server terminates TLS with the crypto backend c-ares was built
+# against.  The explicit OpenSSL include directory comes before those of
+# linked targets, so a generic prefix from GTest (e.g. /opt/homebrew/include)
+# holding another OpenSSL version's headers can't shadow it.
+IF (CARES_CRYPTO_OPENSSL)
+  target_include_directories(arestest PRIVATE "${OPENSSL_INCLUDE_DIR}")
+  target_link_libraries(arestest PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  IF (WIN32)
+    target_link_libraries(arestest PRIVATE crypt32)
+  ENDIF ()
+ENDIF ()
+
 IF (CMAKE_VERSION VERSION_LESS "3.23.0")
   FIND_LIBRARY(LIBGMOCK NAMES gmock PATHS ${GTEST_ROOT} PATH_SUFFIXES lib)
   IF (LIBGMOCK-NOTFOUND)
@@ -57,6 +70,10 @@ ELSE ()
 ENDIF()
 target_compile_features(arestest PRIVATE cxx_std_14)
 target_compile_definitions(arestest PRIVATE CARES_NO_DEPRECATED)
+
+IF (CARES_CRYPTO_SCHANNEL)
+  target_link_libraries(arestest PRIVATE secur32 crypt32)
+ENDIF ()
 
 IF (CARES_BUILD_CONTAINER_TESTS)
   target_compile_definitions(arestest PRIVATE HAVE_USER_NAMESPACE HAVE_UTS_NAMESPACE)

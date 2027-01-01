@@ -26,6 +26,11 @@
 #include "ares_private.h"
 #include "ares_array.h"
 
+/* ares_array is the bounds-checked dynamic array that the rest of the library
+ * uses instead of raw arrays, so its implementation does the raw element
+ * access, checked against the element counts it keeps. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 #define ARES__ARRAY_MIN 4
 
 struct ares_array {
@@ -94,6 +99,37 @@ ares_status_t ares_array_sort(ares_array_t *arr, ares_array_cmp_t cmp)
   qsort((unsigned char *)arr->arr + (arr->offset * arr->member_size), arr->cnt,
         arr->member_size, cmp);
   return ARES_SUCCESS;
+}
+
+const void *ares_bsearch(const void *key, const void *base, size_t nmemb,
+                         size_t size, ares_bsearch_cmp_t cmp)
+{
+  const unsigned char *members = base;
+  size_t               lo      = 0;
+  size_t               hi      = nmemb;
+
+  if (key == NULL || base == NULL || size == 0 || cmp == NULL) {
+    return NULL;
+  }
+
+  /* Search [lo, hi).  mid < nmemb, so mid * size is within the array and
+   * can't overflow. */
+  while (lo < hi) {
+    size_t               mid    = lo + (hi - lo) / 2;
+    const unsigned char *member = members + (mid * size);
+    int                  rv     = cmp(key, member);
+
+    if (rv == 0) {
+      return member;
+    }
+    if (rv < 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  return NULL;
 }
 
 void ares_array_destroy(ares_array_t *arr)
@@ -407,3 +443,86 @@ ares_status_t ares_array_remove_last(ares_array_t *arr)
   }
   return ares_array_remove_at(arr, cnt - 1);
 }
+
+ares_status_t ares_array_append_str(ares_array_t **arr, const char *str)
+{
+  ares_status_t status;
+  char         *copy;
+  ares_array_t *out;
+
+  out = *arr;
+  if (out == NULL) {
+    out = ares_array_create(sizeof(char *), ares_free_str_member);
+    if (out == NULL) {
+      return ARES_ENOMEM;
+    }
+  }
+
+  copy   = ares_strdup(str);
+  status = copy == NULL ? ARES_ENOMEM : ares_array_insertdata_last(out, &copy);
+  if (status != ARES_SUCCESS) {
+    ares_free(copy);
+    if (*arr == NULL) {
+      ares_array_destroy(out);
+    }
+    return status;
+  }
+  *arr = out;
+  return ARES_SUCCESS;
+}
+
+const char *ares_array_at_str(const ares_array_t *arr, size_t idx)
+{
+  char * const *entry = ares_array_at_const(arr, idx);
+  return entry == NULL ? NULL : *entry;
+}
+
+ares_status_t ares_array_strsplit(const char *in, const char *delms,
+                                  ares_array_t **arr)
+{
+  ares_status_t status;
+  ares_buf_t   *buf = NULL;
+
+  if (arr != NULL) {
+    *arr = NULL;
+  }
+
+  if (delms == NULL || *delms == 0 || arr == NULL) {
+    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  /* A zero-length buffer cannot be created, and NULL/empty holds no entries */
+  if (in == NULL || *in == 0) {
+    return ARES_SUCCESS;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)in, ares_strlen(in));
+  if (buf == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  /* UTF8 is permitted since every current consumer splits search domain
+   * lists, which may contain unicode (IDN) entries that are converted to
+   * their punycode form after splitting */
+  status = ares_buf_split_str_array(
+    buf, (const unsigned char *)delms, ares_strlen(delms),
+    ARES_BUF_SPLIT_NO_DUPLICATES | ARES_BUF_SPLIT_CASE_INSENSITIVE |
+      ARES_BUF_SPLIT_UTF8,
+    0, arr);
+  ares_buf_destroy(buf);
+
+  if (status == ARES_ENOMEM) {
+    return ARES_ENOMEM;
+  }
+
+  /* Input with no usable entries (delimiters only, or invalid UTF-8) yields
+   * zero elements without failing configuration loading. */
+  if (status != ARES_SUCCESS || ares_array_len(*arr) == 0) {
+    ares_array_destroy(*arr);
+    *arr = NULL;
+  }
+
+  return ARES_SUCCESS;
+}
+
+ARES_UNSAFE_BUFFERS_END

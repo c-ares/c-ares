@@ -28,9 +28,39 @@ failure by retrying cannot recurse without bound; its argument is not handed
 back. This applies as of c-ares version 1.35.0, and c-ares version 1.34.9 on
 the 1.34 branch.
 
-There is no ability to make this function thread-safe.  No additional calls
-using this channel may be made once this function is called.
+\fBares_destroy(3)\fP must not be called on \fIchannel\fP from within any
+callback that \fIchannel\fP invokes: a query callback (including one invoked
+with \fIARES_EDESTRUCTION\fP by \fBares_destroy(3)\fP itself), the socket
+state callback (\fBARES_OPT_SOCK_STATE_CB\fP), the server state callback
+(\fBares_set_server_state_callback(3)\fP), the pending write callback
+(\fBares_set_pending_write_cb(3)\fP), the query enqueue callback
+(\fBares_set_query_enqueue_cb(3)\fP), or the socket creation and configuration
+callbacks (\fBares_set_socket_callback(3)\fP,
+\fBares_set_socket_configure_callback(3)\fP).
+The library is still using the channel
+when such a callback returns, and with \fBARES_OPT_EVENT_THREAD\fP the callback
+runs on the event thread, which \fBares_destroy(3)\fP waits for.  Destroying a
+channel from within its own callbacks is therefore not supported.  As of c-ares
+version 1.35.0 such a call is detected and ignored: it returns without doing
+anything and the channel remains valid.  Destroy the channel after the callback
+has returned.  Destroying a different channel from within a callback is not
+affected.
+
+The socket functions set with \fBares_set_socket_functions(3)\fP or
+\fBares_set_socket_functions_ex(3)\fP must not call \fBares_destroy(3)\fP on
+their channel at all: such a call is not supported, and unlike a call from the
+callbacks above it is not guaranteed to be detected and ignored.
+
+There is no ability to make this function thread-safe.  Except after a call
+that was ignored as described above, no additional calls using this channel
+may be made once this function is called.
 .SH SEE ALSO
 .BR ares_init (3),
 .BR ares_cancel (3),
+.BR ares_set_server_state_callback (3),
+.BR ares_set_pending_write_cb (3),
+.BR ares_set_query_enqueue_cb (3),
+.BR ares_set_socket_callback (3),
+.BR ares_set_socket_configure_callback (3),
+.BR ares_set_socket_functions (3),
 .BR ares_threadsafety (3)

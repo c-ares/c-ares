@@ -1,0 +1,1 @@
+dns+tls://9.9.9.9?hostname=.dns.quad9.net&tcpport=53

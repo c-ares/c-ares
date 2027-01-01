@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   automerge:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
     # Only act on PRs opened by Dependabot.
     if: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
     steps:

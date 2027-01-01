@@ -179,9 +179,8 @@ ares_status_t ares_uri_del_query_key(ares_uri_t *uri, const char *key);
  *
  *  \param[in] uri Initialized URI object
  *  \param[in] key Key to retrieve.
- *  \return string representing value, may be NULL if either not found or
- *          NULL value set.  There is currently no way to indicate the
- *          difference.
+ *  \return string representing value, an empty string if the key is present
+ *          without a value, or NULL if the key is not found.
  */
 const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key);
 
@@ -193,6 +192,13 @@ const char *ares_uri_get_query_key(const ares_uri_t *uri, const char *key);
  *          ares_free_array(keys, num, ares_free) when done with array.
  */
 char **ares_uri_get_query_keys(const ares_uri_t *uri, size_t *num);
+
+/*! Count the query keys, without allocating.
+ *
+ *  \param[in] uri Initialized URI object
+ *  \return number of query keys, 0 if none or uri is NULL
+ */
+size_t ares_uri_num_query_keys(const ares_uri_t *uri);
 
 /*! Set the fragment in the URI object.  Unsupported characters will be
  *  URI-encoded when written.

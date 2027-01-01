@@ -38,7 +38,9 @@ to \fBares_process_pending_write(3)\fP from the caller's event loop otherwise
 stalls and timeouts may occur.  The callback \fBmust not\fP call
 any c-ares function on the same channel; its only job is to wake the event
 loop.  In particular, calling \fBares_process_pending_write(3)\fP directly
-would invalidate any advantage of this use-case.
+would invalidate any advantage of this use-case.  Nor may it call
+\fBares_destroy(3)\fP on the channel; such a call is ignored and the channel is
+left intact, so destroy the channel after the callback has returned.
 
 This is considered an optimization, especially when using TLS-based connections
 which add additional overhead to the data stream.  Due to the asynchronous nature

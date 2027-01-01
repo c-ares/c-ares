@@ -176,9 +176,11 @@ TEST_F(LibraryTest, ParseMalformedAReply) {
   EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), 42,
                                               &host, info, &count));
 
-  // Negative length
+  // Negative length: the count output is cleared too.
+  count = 2;
   EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), -1,
                                               &host, info, &count));
+  EXPECT_EQ(0, count);
 }
 
 TEST_F(LibraryTest, ParseAReplyTtlClamp) {
@@ -267,6 +269,33 @@ TEST_F(LibraryTest, ParseAReplyNoData) {
   ss << HostEnt(host);
   EXPECT_EQ("{'c.example.com' aliases=[example.com] addrs=[]}", ss.str());
   ares_free_hostent(host);
+}
+
+TEST_F(LibraryTest, ParseAReplyInvalidCnameTarget) {
+  DNSPacket pkt;
+  pkt.set_qid(6366).set_rd().set_ra()
+    .add_question(new DNSQuestion("mit.edu", T_A))
+    .add_answer(new DNSCnameRR("mit.edu", 52, "bad host"));
+  struct hostent *host = nullptr;
+  std::vector<byte> data = pkt.data();
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_a_reply(data.data(), (int)data.size(), &host,
+                               nullptr, nullptr));
+  EXPECT_EQ(nullptr, host);
+}
+
+TEST_F(LibraryTest, ParseAReplyInvalidCnameOwner) {
+  DNSPacket pkt;
+  pkt.set_qid(6366).set_rd().set_ra()
+    .add_question(new DNSQuestion("mit.edu", T_A))
+    .add_answer(new DNSCnameRR("bad owner", 52, "mit.edu"))
+    .add_answer(new DNSARR("mit.edu", 52, {18, 7, 22, 69}));
+  struct hostent *host = nullptr;
+  std::vector<byte> data = pkt.data();
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_a_reply(data.data(), (int)data.size(), &host,
+                               nullptr, nullptr));
+  EXPECT_EQ(nullptr, host);
 }
 
 TEST_F(LibraryTest, ParseAReplyVariantA) {
@@ -460,6 +489,12 @@ TEST_F(LibraryTest, ParseAReplyErrors) {
     EXPECT_EQ(ARES_EBADRESP, ares_parse_a_reply(data.data(), (int)len,
                                                 nullptr, info, &count));
   }
+
+  // A malformed reply must clear a stale host pointer on failure.
+  host = reinterpret_cast<struct hostent *>(0x1);
+  EXPECT_EQ(ARES_EBADRESP,
+            ares_parse_a_reply(data.data(), 1, &host, info, &count));
+  EXPECT_EQ(nullptr, host);
 }
 
 TEST_F(LibraryTest, ParseAReplyNegativeTtlCount) {
@@ -589,6 +624,20 @@ TEST_F(LibraryTest, ParseAReplyAllocFailMany) {
     succeeded = true;
   }
   EXPECT_TRUE(succeeded);
+}
+
+
+TEST_F(LibraryTest, ParseAReplyNoMatchingAnswer) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSTxtRR("example.com", 100, {"hello"}));
+  std::vector<byte> data = rsp.data();
+  struct hostent *host = nullptr;
+  EXPECT_EQ(ARES_ENODATA,
+            ares_parse_a_reply(data.data(), (int)data.size(), &host, nullptr,
+                               nullptr));
+  EXPECT_EQ(nullptr, host);
 }
 
 }  // namespace test

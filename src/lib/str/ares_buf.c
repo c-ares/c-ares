@@ -30,6 +30,12 @@
 #  include <stdint.h>
 #endif
 
+/* ares_buf is the bounds-checked buffer primitive that the rest of the library
+ * uses instead of raw buffers, so its implementation is where the raw buffer
+ * access lives.  Every access is checked against the lengths and offsets the
+ * ares_buf_t itself keeps. */
+ARES_UNSAFE_BUFFERS_BEGIN
+
 struct ares_buf {
   const unsigned char *data;          /*!< pointer to start of data buffer */
   size_t               data_len;      /*!< total size of data in buffer */
@@ -152,9 +158,10 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
 
   /* When calling ares_buf_finish_str() we end up adding a null terminator,
    * so we want to ensure the size is always sufficient for this as we don't
-   * want an ARES_ENOMEM at that point.
+   * want an ARES_ENOMEM at that point.  needed_size == SIZE_MAX is rejected
+   * because the increment below would wrap it to zero, which always fits.
    */
-  if (buf->data_len >= SIZE_MAX - 1) {
+  if (needed_size == SIZE_MAX || buf->data_len >= SIZE_MAX - 1) {
     return ARES_ENOMEM;
   }
 
@@ -207,14 +214,10 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_buf_set_length(ares_buf_t *buf, size_t len)
+ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len)
 {
-  if (buf == NULL || ares_buf_is_const(buf)) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  if (len >= buf->alloc_buf_len - buf->offset) {
-    return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+  if (buf == NULL || ares_buf_is_const(buf) || len > ares_buf_len(buf)) {
+    return ARES_EFORMERR;
   }
 
   buf->data_len = len + buf->offset;
@@ -263,6 +266,26 @@ ares_status_t ares_buf_append_be16(ares_buf_t *buf, unsigned short u16)
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_buf_backfill_be16_length(ares_buf_t *buf, size_t pos)
+{
+  size_t len = ares_buf_len(buf);
+
+  /* Check against the current data, including both bytes of the prefix,
+   * before doing any offset arithmetic. */
+  if (buf == NULL || ares_buf_is_const(buf) || len < 2 || pos > len - 2) {
+    return ARES_EFORMERR;
+  }
+
+  len -= pos + 2;
+  if (len > 65535) {
+    return ARES_EBADQUERY;
+  }
+
+  buf->alloc_buf[buf->offset + pos]     = (unsigned char)((len >> 8) & 0xff);
+  buf->alloc_buf[buf->offset + pos + 1] = (unsigned char)(len & 0xff);
   return ARES_SUCCESS;
 }
 
@@ -1022,7 +1045,7 @@ size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
 
   /* Optimize for single character searches */
   if (len == 1) {
-    const unsigned char *p = memchr(ptr, charset[0], remaining_len);
+    const unsigned char *p = ares_memmem(ptr, remaining_len, charset, 1);
     if (p != NULL) {
       found = ARES_TRUE;
       pos   = (size_t)(p - ptr);
@@ -1904,6 +1927,14 @@ ares_status_t ares_buf_load_file(const char *filename, ares_buf_t *buf)
     status = ARES_EFILE; /* LCOV_EXCL_LINE: DefensiveCoding */
     goto done;           /* LCOV_EXCL_LINE: DefensiveCoding */
   }
+
+  /* fopen() can succeed on a directory, and on Linux ext4 fseek(SEEK_END)/
+   * ftell() then report LONG_MAX.  Reject that as a file error rather than
+   * attempting to allocate LONG_MAX bytes and returning ARES_ENOMEM. */
+  if (ftell_len == LONG_MAX) {
+    status = ARES_EFILE;
+    goto done;
+  }
   len = (size_t)ftell_len;
 
   if (fseek(fp, 0, SEEK_SET) != 0) {
@@ -1939,3 +1970,5 @@ done:
   }
   return status;
 }
+
+ARES_UNSAFE_BUFFERS_END

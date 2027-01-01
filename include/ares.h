@@ -240,6 +240,10 @@ typedef enum {
 #define ARES_FLAG_NO_DFLT_SVR (1 << 9)
 #define ARES_FLAG_DNS0x20     (1 << 10)
 #define ARES_FLAG_NOENV       (1 << 11)
+/* Send queries to less protected servers while the better ones fail */
+#define ARES_FLAG_DNS_ALLOW_DOWNGRADE (1 << 12)
+/* Clear the AD bit from servers that are not marked with trust-ad */
+#define ARES_FLAG_CLEAR_UNTRUSTED_AD (1 << 13)
 
 /* Option mask values */
 #define ARES_OPT_FLAGS           (1 << 0)
@@ -569,6 +573,45 @@ CARES_EXTERN void ares_process_pending_write(ares_channel_t *channel);
 CARES_EXTERN int ares_set_sortlist(ares_channel_t *channel,
                                    const char     *sortstr);
 
+/*! Flags for ares_set_tls_cadata() */
+typedef enum {
+  /*! Trust only the given certificates, not the ones of the system */
+  ARES_TLS_CADATA_EXCLUSIVE = 1 << 0
+} ares_tls_cadata_flags_t;
+
+/*! Set the CA certificates that DNS over TLS servers are verified with, in
+ *  addition to or instead of the ones of the system.  They replace the
+ *  certificates of an earlier call.  Open DNS over TLS connections finish
+ *  their queries, later queries use new connections.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \param[in] pem      One or more certificates in PEM form, or NULL to go
+ *                      back to the certificates of the system
+ *  \param[in] pem_len  Length of pem in bytes
+ *  \param[in] flags    Bitmask of ares_tls_cadata_flags_t
+ *  \return ARES_SUCCESS, ARES_EFORMERR on misuse, ARES_EBADSTR if pem has no
+ *          usable certificate, ARES_ENOMEM if out of memory, or ARES_ENOTIMP
+ *          if c-ares was built without DNS over TLS
+ */
+CARES_EXTERN ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
+                                               const unsigned char *pem,
+                                               size_t               pem_len,
+                                               unsigned int         flags);
+
+/*! Same as ares_set_tls_cadata(), with the certificates in a file.  It is read
+ *  once, before the function returns.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \param[in] path     File with one or more certificates in PEM form, or NULL
+ *                      to go back to the certificates of the system
+ *  \param[in] flags    Bitmask of ares_tls_cadata_flags_t
+ *  \return ARES_EFILE if the file is missing or can't be read, otherwise the
+ *          same as ares_set_tls_cadata()
+ */
+CARES_EXTERN ares_status_t ares_set_tls_cafile(ares_channel_t *channel,
+                                               const char     *path,
+                                               unsigned int    flags);
+
 CARES_EXTERN void ares_getaddrinfo(ares_channel_t *channel, const char *node,
                                    const char                       *service,
                                    const struct ares_addrinfo_hints *hints,
@@ -598,9 +641,9 @@ struct ares_socket_functions {
 
 /*! Set legacy socket functions.  Must be called right after the channel is
  *  created, before any queries are sent and before the channel is shared with
- *  other threads.  If the channel has open connections, outstanding queries or
- *  a pending reinit, this function does nothing and the functions already
- *  installed stay in effect.
+ *  other threads.  If the channel has open connections or sockets, outstanding
+ *  queries or a pending reinit, this function does nothing and the functions
+ *  already installed stay in effect.
  *
  *  \param[in] channel   An initialized c-ares channel.
  *  \param[in] funcs     Structure registering the implementations for the
@@ -843,8 +886,9 @@ struct ares_socket_functions_ex {
  *
  *  Must be called right after the channel is created, before any queries are
  *  sent and before the channel is shared with other threads.  If the channel
- *  has open connections, outstanding queries or a pending reinit, ARES_EFORMERR
- *  is returned and the functions already installed stay in effect.
+ *  has open connections or sockets, outstanding queries or a pending reinit,
+ *  ARES_EFORMERR is returned and the functions already installed stay in
+ *  effect.
  *
  *  \param[in] channel   An initialized c-ares channel.
  *  \param[in] funcs     Structure registering the implementations for the

@@ -156,6 +156,50 @@ TEST_P(MockUDPChannelTestAI, TruncationRetry) {
   EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
 }
 
+// Once the A query is answered the AAAA query isn't allowed any more retries
+// due to failure.  If its reply is then missing the DNS Cookie the server is
+// known to support, it must still be sent over TCP or its addresses are lost.
+TEST_P(MockUDPChannelTestAI, DNSCookieMissingRetryTCP) {
+  std::vector<byte> server_cookie = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  // The AAAA query is sent first, BADCOOKIE has it sent again after the A query
+  DNSPacket rsp6_badcookie;
+  rsp6_badcookie.set_response().set_rcode(ARES_RCODE_BADCOOKIE & 0xF)
+    .add_question(new DNSQuestion("www.google.com", T_AAAA))
+    .add_additional(new DNSOptRR((ARES_RCODE_BADCOOKIE >> 4) & 0xFF, 0, 0, 1280, { }, server_cookie, false));
+  DNSPacket rsp6_nocookie;
+  rsp6_nocookie.set_response()
+    .add_question(new DNSQuestion("www.google.com", T_AAAA))
+    .add_answer(new DNSAaaaRR("www.google.com", 100,
+                              {0x21, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, { }, false));
+  DNSPacket rsp4;
+  rsp4.set_response()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}))
+    .add_additional(new DNSOptRR(0, 0, 0, 1280, { }, server_cookie, false));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_AAAA))
+    .WillOnce(SetReply(&server_, &rsp6_badcookie))
+    .WillOnce(SetReply(&server_, &rsp6_nocookie))
+    .WillOnce(SetReply(&server_, &rsp6_nocookie));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillOnce(SetReply(&server_, &rsp4));
+
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "www.google.com.", NULL, &hints, AddrInfoCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(result.status_, ARES_SUCCESS);
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_TRUE(server_.LastRequestTCP());
+  EXPECT_THAT(result.ai_, IncludesNumAddresses(2));
+  EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
+  EXPECT_THAT(result.ai_, IncludesV6Address("2121:0000:0000:0000:0000:0000:0000:0303"));
+}
+
 TEST_P(MockTCPChannelTestAI, MalformedResponse) {
   std::vector<byte> one = {0x01};
   ON_CALL(server_, OnRequest("www.google.com", T_A))
@@ -258,7 +302,26 @@ TEST_P(MockTCPChannelTestAI, YXDomainResponse) {
   ares_getaddrinfo(channel_, "www.google.com.", NULL, &hints, AddrInfoCallback, &result);
   Process();
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_ENODATA, result.status_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
+TEST_P(MockTCPChannelTestAI, NotAuthResponse) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 100, {1, 2, 3, 4}));
+  rsp.set_rcode(NOTAUTH);
+  ON_CALL(server_, OnRequest("www.google.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "www.google.com.", NULL, &hints, AddrInfoCallback, &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
 }
 
 class MockExtraOptsTestAI
@@ -635,6 +698,44 @@ TEST_P(MockChannelTestAI, FamilyV6IgnoresARecords) {
   EXPECT_EQ(ARES_ENODATA, result.status_);
 }
 
+TEST_P(MockChannelTestAI, InvalidCnameTarget) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSCnameRR("example.com", 100, "bad host"))
+    .add_answer(new DNSARR("bad host", 100, {1, 2, 3, 4}));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "example.com.", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+}
+
+TEST_P(MockChannelTestAI, InvalidCnameOwner) {
+  DNSPacket rsp;
+  rsp.set_response().set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSCnameRR("bad owner", 100, "target.example.com"))
+    .add_answer(new DNSARR("target.example.com", 100, {1, 2, 3, 4}));
+  ON_CALL(server_, OnRequest("example.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp));
+  AddrInfoResult result;
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_INET;
+  hints.ai_flags = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "example.com.", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_EBADRESP, result.status_);
+}
+
 // An IPv4 address literal is not an answer to a request for AF_INET6.  It used
 // to be accepted, handing back a struct sockaddr_in with ai_family AF_INET to
 // a caller that had excluded that family.
@@ -692,6 +793,29 @@ TEST_P(MockChannelTestAI, NumericHostRejectsPrefixLength) {
               IncludesV6Address("0000:0000:0000:0000:0000:0000:0000:0001"));
 }
 
+TEST_P(MockChannelTestAI, NumericHostRejectsHostname) {
+  struct ares_addrinfo_hints hints = {0, 0, 0, 0};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_flags  = ARES_AI_NUMERICHOST | ARES_AI_NOSORT;
+
+  /* AI_NUMERICHOST must reject a hostname without issuing a DNS query. */
+  AddrInfoResult result;
+  ares_getaddrinfo(channel_, "example.com", NULL, &hints, AddrInfoCallback,
+                   &result);
+  EXPECT_TRUE(result.done_);  // Immediate return, no lookup
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+  EXPECT_EQ(nullptr, result.ai_.get());
+
+  /* A numeric host literal is still accepted. */
+  AddrInfoResult result2;
+  ares_getaddrinfo(channel_, "127.0.0.1", NULL, &hints, AddrInfoCallback,
+                   &result2);
+  EXPECT_TRUE(result2.done_);
+  EXPECT_EQ(ARES_SUCCESS, result2.status_);
+  EXPECT_THAT(result2.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result2.ai_, IncludesV4Address("127.0.0.1"));
+}
+
 // Test case for Issue #662
 TEST_P(MockChannelTestAI, PartialQueryCancel) {
   std::vector<byte> nothing;
@@ -719,6 +843,72 @@ TEST_P(MockChannelTestAI, PartialQueryCancel) {
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_ECANCELLED, result.status_);
 }
+
+#ifndef WIN32
+class MockHostsTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  MockHostsTestAI()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          FillOptions(&opts_), ARES_OPT_LOOKUPS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    static char lookups[] = "bf";
+    memset(opts, 0, sizeof(*opts));
+    opts->lookups = lookups;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+TEST_P(MockHostsTestAI, HostAliasOnionFallsBackToHosts)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.onion\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 secret\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
+}
+
+TEST_P(MockHostsTestAI, HostAliasOnionWithoutHostsIsNotFound)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.onion\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 other\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+#endif
 
 // The query writer decodes escapes (RFC 1035 5.1), so "\111" is "o" and
 // these names would be sent as x.onion: they must never reach the server.
@@ -1472,6 +1662,12 @@ INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, ContainedMockChannelAISysConfig, ::t
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockChannelTestAI,
                        ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
+#ifndef WIN32
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockHostsTestAI,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+#endif
+
 INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockUDPChannelTestAI,
                         ::testing::ValuesIn(ares::test::families), PrintFamily);
 
@@ -1495,6 +1691,162 @@ INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockEDNSChannelTestAI,
 
 INSTANTIATE_TEST_SUITE_P(TransportModesAI, NoRotateMultiMockTestAI,
 			::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
+
+class MockLocalhostSearchTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<int> {
+public:
+  MockLocalhostSearchTestAI()
+    : MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_DOMAINS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    static char  domain[]  = "localhost";
+    static char *domains[] = { domain };
+    memset(opts, 0, sizeof(*opts));
+    opts->ndomains = 1;
+    opts->domains  = domains;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+// RFC 6761 section 6.3 says resolution APIs SHOULD NOT send localhost
+// queries to their configured caching DNS servers.
+TEST_P(MockLocalhostSearchTestAI, GetAddrInfoSearchSuffixLocalhostNotSent)
+{
+  DNSPacket bare_nx;
+  bare_nx.set_response().set_aa().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion("secret", T_A));
+  EXPECT_CALL(server_, OnRequest("secret", T_A))
+    .Times(1)
+    .WillOnce(SetReply(&server_, &bare_nx));
+  EXPECT_CALL(server_, OnRequest("secret.localhost", T_A)).Times(0);
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+
+class MockLocalhostLoopbackTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  MockLocalhostLoopbackTestAI()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          nullptr, 0)
+  {
+  }
+};
+
+// A localhost name passed in by the caller must still resolve to loopback
+// even when the channel has no search domains.
+TEST_P(MockLocalhostLoopbackTestAI, LocalhostStillReturnsLoopback)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "localhost", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.ai_, IncludesV4Address("127.0.0.1"));
+}
+
+#ifndef WIN32
+class MockHostsLocalhostTestAI
+    : public MockChannelOptsTest,
+      public ::testing::WithParamInterface<std::pair<int, bool>> {
+public:
+  MockHostsLocalhostTestAI()
+    : MockChannelOptsTest(1, GetParam().first, GetParam().second, false,
+                          FillOptions(&opts_), ARES_OPT_LOOKUPS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    static char lookups[] = "bf";
+    memset(opts, 0, sizeof(*opts));
+    opts->lookups = lookups;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+TEST_P(MockHostsLocalhostTestAI, HostAliasLocalhostFallsBackToHosts)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.localhost\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 secret\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_THAT(result.ai_, IncludesNumAddresses(1));
+  EXPECT_THAT(result.ai_, IncludesV4Address("1.2.3.4"));
+}
+
+TEST_P(MockHostsLocalhostTestAI, HostAliasLocalhostWithoutHostsIsNotFound)
+{
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+
+  TempFile aliases("secret secret.localhost\n");
+  EnvValue with_aliases("HOSTALIASES", aliases.filename());
+  TempFile hosts("1.2.3.4 other\n");
+  EnvValue with_hosts("CARES_HOSTS", hosts.filename());
+
+  AddrInfoResult             result = {};
+  struct ares_addrinfo_hints hints  = { 0, 0, 0, 0 };
+  hints.ai_family                   = AF_INET;
+  hints.ai_flags                    = ARES_AI_ENVHOSTS | ARES_AI_NOSORT;
+  ares_getaddrinfo(channel_, "secret", NULL, &hints, AddrInfoCallback,
+                   &result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+}
+#endif
+
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockLocalhostSearchTestAI,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockLocalhostLoopbackTestAI,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+
+#ifndef WIN32
+INSTANTIATE_TEST_SUITE_P(AddressFamiliesAI, MockHostsLocalhostTestAI,
+                         ::testing::ValuesIn(ares::test::families_modes),
+                         PrintFamilyMode);
+#endif
 
 }  // namespace test
 }  // namespace ares

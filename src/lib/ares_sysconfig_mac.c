@@ -108,8 +108,9 @@ static ares_status_t dnsinfo_init(dnsinfo_t **dnsinfo_out)
     goto done;
   }
 
-  for (i = 0; searchlibs[i] != NULL; i++) {
-    dnsinfo->handle = dlopen(searchlibs[i], RTLD_LAZY /* | RTLD_NOLOAD */);
+  for (i = 0; ARES_UNSAFE_BUFFERS(searchlibs[i]) != NULL; i++) {
+    dnsinfo->handle =
+      dlopen(ARES_UNSAFE_BUFFERS(searchlibs[i]), RTLD_LAZY /* | RTLD_NOLOAD */);
     if (dnsinfo->handle == NULL) {
       /* Fail, loop */
       continue;
@@ -154,7 +155,7 @@ static ares_bool_t search_is_duplicate(const ares_sysconfig_t *sysconfig,
 {
   size_t i;
   for (i = 0; i < ares_array_len(sysconfig->domains); i++) {
-    if (ares_strcaseeq(ares_str_array_at(sysconfig->domains, i), name)) {
+    if (ares_strcaseeq(ares_array_at_str(sysconfig->domains, i), name)) {
       return ARES_TRUE;
     }
   }
@@ -206,12 +207,12 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
   for (i = 0; i < resolver->n_search; i++) {
     const char *search;
     /* UBSAN: copy pointer using memcpy due to misalignment */
-    memcpy(&search, resolver->search + i, sizeof(search));
+    memcpy(&search, ARES_UNSAFE_BUFFERS(resolver->search + i), sizeof(search));
 
     if (search_is_duplicate(sysconfig, search)) {
       continue;
     }
-    status = ares_str_array_append(&sysconfig->domains, search);
+    status = ares_array_append_str(&sysconfig->domains, search);
     if (status != ARES_SUCCESS) {
       return status;
     }
@@ -258,9 +259,11 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
     const struct sockaddr *sockaddr;
     char                   if_name_str[256] = "";
     const char            *if_name          = NULL;
+    ares_sconfig_t         sc;
 
     /* UBSAN alignment workaround to fetch memory address */
-    memcpy(&sockaddr, resolver->nameserver + i, sizeof(sockaddr));
+    memcpy(&sockaddr, ARES_UNSAFE_BUFFERS(resolver->nameserver + i),
+           sizeof(sockaddr));
 
     if (!ares_sockaddr_to_ares_addr(&addr, &addrport, sockaddr)) {
       continue;
@@ -276,8 +279,14 @@ static ares_status_t read_resolver(const ares_channel_t *channel,
         channel->sock_func_cb_data);
     }
 
-    status = ares_sconfig_append(channel, &sysconfig->sconfig, &addr, addrport,
-                                 addrport, if_name);
+    memset(&sc, 0, sizeof(sc));
+    memcpy(&sc.addr, &addr, sizeof(sc.addr));
+    sc.udp_port = addrport;
+    sc.tcp_port = addrport;
+    if (if_name != NULL) {
+      ares_strcpy(sc.ll_iface, if_name, sizeof(sc.ll_iface));
+    }
+    status = ares_sconfig_append(channel, &sysconfig->sconfig, &sc);
     if (status != ARES_SUCCESS) {
       return status;
     }
@@ -300,7 +309,8 @@ static ares_status_t read_resolvers(const ares_channel_t *channel,
      * address.  Equivalent to:
      *   resolver = resolvers[i]
      */
-    memcpy(&resolver_ptr, resolvers + i, sizeof(resolver_ptr));
+    memcpy(&resolver_ptr, ARES_UNSAFE_BUFFERS(resolvers + i),
+           sizeof(resolver_ptr));
 
     status = read_resolver(channel, resolver_ptr, sysconfig);
   }

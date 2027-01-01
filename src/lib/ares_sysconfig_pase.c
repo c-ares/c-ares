@@ -34,7 +34,7 @@
  *   0x40 -> ' '   (space)
  *   0x4B -> '.'   (period)
  *   0x60 -> '-'   (hyphen)
- *   0x6B -> ','   (comma)   -- delimiter used by ares_strsplit
+ *   0x6B -> ','   (comma)   -- delimiter used by ares_array_strsplit
  *   0x6D -> '_'   (underscore)
  *   0x81-0x89 -> a-i
  *   0x91-0x99 -> j-r
@@ -98,27 +98,23 @@ const unsigned char ares_ebcdic_to_ascii_table[256] = {
 /* Convert an EBCDIC buffer (up to len bytes) into a NUL-terminated ASCII
  * string in out, which must be at least len+1 bytes.  Stops at the first
  * NUL; trailing EBCDIC blank (0x40) padding becomes ASCII spaces, which
- * ares_strsplit_array() then drops as empty tokens. */
+ * ares_array_strsplit() then drops as empty tokens. */
 void ares_ebcdic_to_ascii_str(const char *ebcdic, size_t len, char *out)
 {
   size_t i;
-  for (i = 0; i < len && ebcdic[i] != '\0'; i++) {
-    out[i] = (char)ares_ebcdic_to_ascii_table[(unsigned char)ebcdic[i]];
+  /* ebcdic has len bytes, and out has room for len + 1 chars */
+  for (i = 0; i < len && ARES_UNSAFE_BUFFERS(ebcdic[i]) != '\0'; i++) {
+    /* i < len, and the table has an entry for every value of an unsigned
+     * char */
+    ARES_UNSAFE_BUFFERS(out[i]) = (char)ARES_UNSAFE_BUFFERS(
+      ares_ebcdic_to_ascii_table[(unsigned char)ebcdic[i]]);
   }
-  out[i] = '\0';
+  /* i <= len, and out has room for len + 1 chars */
+  ARES_UNSAFE_BUFFERS(out[i]) = '\0';
 }
 
-#ifdef __PASE__
-
 /* EBCDIC space character (CCSID 37: 0x40 = space) */
-#  define EBCDIC_SPACE '\x40'
-
-#  include <sys/socket.h>
-#  include <netinet/in.h>
-#  include <arpa/inet.h>
-#  include <as400_protos.h>
-#  include <pthread.h>
-#  include <unistd.h>
+#define EBCDIC_SPACE '\x40'
 
 /* IBM i ILE API structures for QtocRtvTCPA */
 
@@ -158,6 +154,149 @@ typedef struct {
   char reserved[3];
   char ip_address[16];
 } dns_list_item_t;
+
+/* The offsets in the response come from the API, so every structure is copied
+ * out through ares_buf, which refuses a position or a length outside of its
+ * buffer. */
+ares_status_t ares_sysconfig_pase_parse(const ares_channel_t *channel,
+                                        ares_sysconfig_t     *sysconfig,
+                                        ares_buf_t           *resp)
+{
+  ares_status_t status;
+  tcpa1100_t    header;
+  tcpa1400_t    info;
+  int           i;
+  char          ip_str[INET6_ADDRSTRLEN + 10]; /* extra room for [ip]:port */
+
+  /* A negative offset becomes a size_t that is larger than any response */
+  if (ares_buf_fetch_bytes(resp, (unsigned char *)&header, sizeof(header)) !=
+        ARES_SUCCESS ||
+      ares_buf_set_position(resp, (size_t)header.additional_info_offset) !=
+        ARES_SUCCESS ||
+      ares_buf_fetch_bytes(resp, (unsigned char *)&info, sizeof(info)) !=
+        ARES_SUCCESS) {
+    status = ARES_EBADRESP;
+    goto done;
+  }
+
+  /* --- Extract DNS servers (B6: apply port) --- */
+  if (info.dns_list_entry_size < (int)sizeof(dns_list_item_t)) {
+    status = ARES_EBADRESP;
+    goto done;
+  }
+
+  for (i = 0; i < info.dns_list_count; i++) {
+    dns_list_item_t item;
+    char            ip[INET6_ADDRSTRLEN];
+    int             af;
+    size_t          off = (size_t)info.dns_list_offset +
+                          (size_t)i * (size_t)info.dns_list_entry_size;
+
+    if (ares_buf_set_position(resp, off) != ARES_SUCCESS ||
+        ares_buf_fetch_bytes(resp, (unsigned char *)&item, sizeof(item)) !=
+          ARES_SUCCESS) {
+      break;
+    }
+    af = (item.version == 1 ? AF_INET : AF_INET6);
+
+    if (ares_inet_ntop(af, item.ip_address, ip, sizeof(ip)) == NULL) {
+      continue;
+    }
+
+    /* Apply non-standard port if configured (B6) */
+    if (info.dns_listening_port != 0 && info.dns_listening_port != 53) {
+      snprintf(ip_str, sizeof(ip_str), "[%s]:%d", ip, info.dns_listening_port);
+    } else {
+      ares_strcpy(ip_str, ip, sizeof(ip_str));
+    }
+
+    status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, ip_str,
+                                         ARES_TRUE);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
+  /* --- Extract domain search list (B2: convert whole field, no truncation) ---
+   * The field is EBCDIC, space-separated, blank-padded.  Convert the whole
+   * buffer first; EBCDIC 0x40 becomes ASCII ' ', which ares_array_strsplit then
+   * uses as a delimiter -- correctly splitting all domains and dropping the
+   * trailing blank padding as empty tokens. */
+  {
+    char search_ascii[sizeof(info.search_list) + 1]; /* +1 for NUL (B2) */
+    ares_ebcdic_to_ascii_str(info.search_list, sizeof(info.search_list),
+                             search_ascii);
+    status = ares_array_strsplit(search_ascii, ", ", &sysconfig->domains);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
+  /* --- Fall back to domain_name if search list yielded no domains (B7) ---
+   * CHGTCPDMN DMNNAME(...) sets a primary domain independently of the
+   * search list; use it as a single-entry search domain when needed. */
+  if (ares_array_len(sysconfig->domains) == 0 && info.domain_name[0] != '\0' &&
+      info.domain_name[0] != EBCDIC_SPACE) {
+    char domain_ascii[sizeof(info.domain_name) + 1];
+    ares_ebcdic_to_ascii_str(info.domain_name, sizeof(info.domain_name),
+                             domain_ascii);
+    status = ares_array_strsplit(domain_ascii, " ", &sysconfig->domains);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+  }
+
+  /* --- Configure timeout (B11: cast to size_t before multiply) --- */
+  if (info.time_interval > 0) {
+    sysconfig->timeout_ms = (size_t)info.time_interval * 1000;
+  }
+
+  /* --- Configure tries (B3: IBM retries excludes first attempt) ---
+   * retries=0 means 1 total attempt; retries=2 means 3 total.
+   * Set unconditionally -- the API always returns a valid value (0-99). */
+  sysconfig->tries = (size_t)info.retries + 1;
+
+  /* Configure rotate (initial_server: 1=first always, 2=rotate) */
+  if (info.initial_server == 2) {
+    sysconfig->rotate = ARES_TRUE;
+  }
+
+  /* Configure TCP usage (dns_protocol: 1=UDP, 2=TCP) */
+  if (info.dns_protocol == 2) {
+    sysconfig->usevc = ARES_TRUE;
+  }
+
+  /* --- Configure lookup order (B9: explicit if/else if; NULL-check strdup) ---
+   * search_order: 1=local files first ("fb"), 2=remote DNS first ("bf").
+   * Leave unchanged for 0 or any unrecognised value. */
+  if (info.search_order == 1) {
+    sysconfig->lookups = ares_strdup("fb"); /* files, bind */
+    if (sysconfig->lookups == NULL) {
+      status = ARES_ENOMEM;                 /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;                            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  } else if (info.search_order == 2) {
+    sysconfig->lookups = ares_strdup("bf"); /* bind, files */
+    if (sysconfig->lookups == NULL) {
+      status = ARES_ENOMEM;                 /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;                            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  status = ARES_SUCCESS;
+
+done:
+  return status;
+}
+
+#ifdef __PASE__
+
+#  include <sys/socket.h>
+#  include <netinet/in.h>
+#  include <arpa/inet.h>
+#  include <as400_protos.h>
+#  include <pthread.h>
+#  include <unistd.h>
 
 /* Thread-safe cache for ILE procedure pointer with fork detection */
 static ILEpointer      qtocrtvtcpa_ptr __attribute__((aligned(16)));
@@ -215,11 +354,8 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
   ares_status_t status;
   int           buflen;
   char         *buffer = NULL;
-  tcpa1100_t   *header;
-  tcpa1400_t   *header2;
-  int           i, rc;
-  size_t        off;
-  char          ip_str[INET6_ADDRSTRLEN + 10]; /* extra room for [ip]:port */
+  ares_buf_t   *resp   = NULL;
+  int           rc;
 
   struct {
     int  bytes_provided;
@@ -252,8 +388,8 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
    * additional_info_offset (API-reported, may be larger than sizeof(tcpa1100_t)
    * due to alignment or future header growth), then the DNS list entries.
    * +512 covers any gap between the end of tcpa1100_t and
-   * additional_info_offset. The bounds checks below ensure we never read past
-   * buflen regardless. */
+   * additional_info_offset. ares_sysconfig_pase_parse() reads through an
+   * ares_buf, so nothing past buflen is read regardless. */
   buflen = (int)(sizeof(tcpa1100_t) + sizeof(tcpa1400_t) +
                  sizeof(dns_list_item_t) * ARES_PASE_MAX_DNS_SERVERS + 512);
 
@@ -283,132 +419,30 @@ ares_status_t ares_init_sysconfig_pase(const ares_channel_t *channel,
     return ares_init_sysconfig_files(channel, sysconfig, ARES_TRUE);
   }
 
-  /* --- Validate outer header offset before use (B5) --- */
-  header = (tcpa1100_t *)(void *)buffer;
-  if (header->additional_info_offset < 0 ||
-      (size_t)header->additional_info_offset + sizeof(tcpa1400_t) >
-        (size_t)buflen) {
-    ares_free(buffer);
-    return ares_init_sysconfig_files(channel, sysconfig, ARES_TRUE);
+  resp = ares_buf_create_const((const unsigned char *)buffer, (size_t)buflen);
+  if (resp == NULL) {
+    ares_free(buffer);  /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
-  header2 = (tcpa1400_t *)(void *)(buffer + header->additional_info_offset);
-
-  /* --- Extract DNS servers (B5: validate offsets; B6: apply port) --- */
-  if (header2->dns_list_entry_size < (int)sizeof(dns_list_item_t)) {
-    ares_free(buffer);
-    return ares_init_sysconfig_files(channel, sysconfig, ARES_TRUE);
-  }
-
-  for (i = 0; i < header2->dns_list_count; i++) {
-    dns_list_item_t *item;
-    char             ip[INET6_ADDRSTRLEN];
-    int              af;
-
-    off = (size_t)header2->dns_list_offset +
-          (size_t)i * (size_t)header2->dns_list_entry_size;
-    if (off + sizeof(dns_list_item_t) > (size_t)buflen) {
-      break;
-    }
-    item = (dns_list_item_t *)(void *)(buffer + off);
-    af   = (item->version == 1 ? AF_INET : AF_INET6);
-
-    if (inet_ntop(af, item->ip_address, ip, sizeof(ip)) == NULL) {
-      continue;
-    }
-
-    /* Apply non-standard port if configured (B6) */
-    if (header2->dns_listening_port != 0 && header2->dns_listening_port != 53) {
-      snprintf(ip_str, sizeof(ip_str), "[%s]:%d", ip,
-               header2->dns_listening_port);
-    } else {
-      ares_strcpy(ip_str, ip, sizeof(ip_str));
-    }
-
-    status = ares_sconfig_append_fromstr(channel, &sysconfig->sconfig, ip_str,
-                                         ARES_TRUE);
-    if (status != ARES_SUCCESS) {
-      ares_free(buffer);
-      return status;
-    }
-  }
-
-  /* --- Extract domain search list (B2: convert whole field, no truncation) ---
-   * The field is EBCDIC, space-separated, blank-padded.  Convert the whole
-   * buffer first; EBCDIC 0x40 becomes ASCII ' ', which ares_strsplit_array then
-   * uses as a delimiter -- correctly splitting all domains and dropping the
-   * trailing blank padding as empty tokens. */
-  {
-    char search_ascii[sizeof(header2->search_list) + 1]; /* +1 for NUL (B2) */
-    ares_ebcdic_to_ascii_str(header2->search_list, sizeof(header2->search_list),
-                             search_ascii);
-    status = ares_strsplit_array(search_ascii, ", ", &sysconfig->domains);
-    if (status != ARES_SUCCESS) {
-      ares_free(buffer);
-      return status;
-    }
-  }
-
-  /* --- Fall back to domain_name if search list yielded no domains (B7) ---
-   * CHGTCPDMN DMNNAME(...) sets a primary domain independently of the
-   * search list; use it as a single-entry search domain when needed. */
-  if (ares_array_len(sysconfig->domains) == 0 &&
-      header2->domain_name[0] != '\0' &&
-      header2->domain_name[0] != EBCDIC_SPACE) {
-    char domain_ascii[sizeof(header2->domain_name) + 1];
-    ares_ebcdic_to_ascii_str(header2->domain_name, sizeof(header2->domain_name),
-                             domain_ascii);
-    status = ares_strsplit_array(domain_ascii, " ", &sysconfig->domains);
-    if (status != ARES_SUCCESS) {
-      ares_free(buffer);
-      return status;
-    }
-  }
-
-  /* --- Configure timeout (B11: cast to size_t before multiply) --- */
-  if (header2->time_interval > 0) {
-    sysconfig->timeout_ms = (size_t)header2->time_interval * 1000;
-  }
-
-  /* --- Configure tries (B3: IBM retries excludes first attempt) ---
-   * retries=0 means 1 total attempt; retries=2 means 3 total.
-   * Set unconditionally -- the API always returns a valid value (0-99). */
-  sysconfig->tries = (size_t)header2->retries + 1;
-
-  /* Configure rotate (initial_server: 1=first always, 2=rotate) */
-  if (header2->initial_server == 2) {
-    sysconfig->rotate = ARES_TRUE;
-  }
-
-  /* Configure TCP usage (dns_protocol: 1=UDP, 2=TCP) */
-  if (header2->dns_protocol == 2) {
-    sysconfig->usevc = ARES_TRUE;
-  }
-
-  /* --- Configure lookup order (B9: explicit if/else if; NULL-check strdup) ---
-   * search_order: 1=local files first ("fb"), 2=remote DNS first ("bf").
-   * Leave unchanged for 0 or any unrecognised value. */
-  if (header2->search_order == 1) {
-    sysconfig->lookups = ares_strdup("fb"); /* files, bind */
-    if (sysconfig->lookups == NULL) {
-      ares_free(buffer);
-      return ARES_ENOMEM;
-    }
-  } else if (header2->search_order == 2) {
-    sysconfig->lookups = ares_strdup("bf"); /* bind, files */
-    if (sysconfig->lookups == NULL) {
-      ares_free(buffer);
-      return ARES_ENOMEM;
-    }
-  }
-
+  status = ares_sysconfig_pase_parse(channel, sysconfig, resp);
+  ares_buf_destroy(resp);
   ares_free(buffer);
 
+  /* The response wasn't usable and nothing was read from it */
+  if (status == ARES_EBADRESP) {
+    return ares_init_sysconfig_files(channel, sysconfig, ARES_TRUE);
+  }
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
   /* If no DNS servers were found, fall back to file-based config.
-   * Note: any resolver settings already written above (timeout_ms, tries,
-   * rotate, usevc, lookups, domains) remain set and will blend with whatever
-   * ares_init_sysconfig_files() reads; the files parser frees-before-set so
-   * there is no leak.  This is intentional: API-configured settings take
-   * precedence, and the file fills in any gaps. */
+   * Note: any resolver settings that ares_sysconfig_pase_parse() already wrote
+   * (timeout_ms, tries, rotate, usevc, lookups, domains) remain set and will
+   * blend with whatever ares_init_sysconfig_files() reads; the files parser
+   * frees-before-set so there is no leak.  This is intentional: whatever the
+   * files set takes precedence, and the IBM i (QtocRtvTCPA) settings only fill
+   * in the gaps. */
   if (ares_llist_len(sysconfig->sconfig) == 0) {
     return ares_init_sysconfig_files(channel, sysconfig, ARES_TRUE);
   }

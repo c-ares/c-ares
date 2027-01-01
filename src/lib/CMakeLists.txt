@@ -5,6 +5,64 @@
 transform_makefile_inc("Makefile.inc" "${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake")
 include(${PROJECT_BINARY_DIR}/src/lib/Makefile.inc.cmake)
 
+# Level 3 needs GCC 12 or Clang 9, and a glibc that knows it.  glibc warns if it
+# can't use the level, and if there is no optimization.  Sanitizers don't see the
+# memory accesses of the checked functions.
+IF (CARES_FORTIFY_SOURCE AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	FOREACH (level 3 2)
+		CMAKE_PUSH_CHECK_STATE (RESET)
+		SET (CMAKE_REQUIRED_FLAGS "-O2 -Werror -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=${level}")
+		CHECK_C_SOURCE_COMPILES ("
+			#include <string.h>
+			#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+			#  error sanitizer
+			#endif
+			#if defined(__has_feature)
+			#  if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+			#    error sanitizer
+			#  endif
+			#endif
+			int main(void) { return 0; }"
+		                         CARES_HAVE_FORTIFY_SOURCE_${level})
+		CMAKE_POP_CHECK_STATE ()
+		IF (CARES_HAVE_FORTIFY_SOURCE_${level})
+			SET (CARES_FORTIFY_SOURCE_LEVEL ${level})
+			BREAK ()
+		ENDIF ()
+	ENDFOREACH ()
+ENDIF ()
+
+# Safe Buffers: library sources must do no pointer arithmetic and no indexing
+# through raw pointers; all buffer access goes through ares_buf and the other
+# internal containers (see "Internal library" in AGENTS.md).  clang's
+# -Wunsafe-buffer-usage holds every library source to that, as an error with
+# CARES_WERROR.  Every exception is visible in the source instead:
+# ARES_UNSAFE_BUFFERS() marks a single access that is known to stay in bounds,
+# and ARES_UNSAFE_BUFFERS_BEGIN/END regions, each with a comment that says why,
+# are only for the raw buffer primitives themselves (ares_buf, ares_str, dsa/,
+# ares_rand, the legacy inet_* code) and the statement-like FD_ZERO()/FD_SET()
+# in legacy/ares_fds.c and event/ares_event_select.c.  No file is exempt.
+CHECK_C_COMPILER_FLAG (-Wunsafe-buffer-usage HAVE_WUNSAFE_BUFFER_USAGE)
+IF (HAVE_WUNSAFE_BUFFER_USAGE)
+	# clang 16 has the warning, but not yet the pragma of ARES_UNSAFE_BUFFERS().
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_FLAGS "-Wunsafe-buffer-usage -Werror")
+	CHECK_C_SOURCE_COMPILES ("
+		int main(int argc, char **argv) {
+		#pragma clang unsafe_buffer_usage begin
+			return argc > 1 && argv[1] == 0;
+		#pragma clang unsafe_buffer_usage end
+		}"
+	                         CARES_HAVE_UNSAFE_BUFFER_PRAGMA)
+	CMAKE_POP_CHECK_STATE ()
+ENDIF ()
+IF (CARES_HAVE_UNSAFE_BUFFER_PRAGMA)
+	SET_SOURCE_FILES_PROPERTIES (${CSOURCES} PROPERTIES
+		COMPILE_FLAGS "-Wunsafe-buffer-usage -DCARES_HAVE_UNSAFE_BUFFER_PRAGMA")
+ENDIF ()
+
 # Write ares_config.h configuration file.  This is used only for the build.
 CONFIGURE_FILE (ares_config.h.cmake ${PROJECT_BINARY_DIR}/ares_config.h)
 
@@ -64,6 +122,36 @@ IF (CARES_AUTO_VAR_INIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPI
 		SET (CMAKE_C_FLAGS "-ftrivial-auto-var-init=zero ${CMAKE_C_FLAGS}")
 	ENDIF ()
 ENDIF ()
+
+IF (CARES_RELRO AND CARES_SHARED AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+	INCLUDE (CMakePushCheckState)
+	CMAKE_PUSH_CHECK_STATE (RESET)
+	SET (CMAKE_REQUIRED_LIBRARIES "-Wl,-z,relro,-z,now")
+	CHECK_C_SOURCE_COMPILES ("int main(void) { return 0; }" CARES_HAVE_LINKER_RELRO_NOW)
+	CMAKE_POP_CHECK_STATE ()
+	IF (CARES_HAVE_LINKER_RELRO_NOW)
+		# Keep the caller's own linker flags last.
+		SET (CMAKE_SHARED_LINKER_FLAGS "-Wl,-z,relro,-z,now ${CMAKE_SHARED_LINKER_FLAGS}")
+	ENDIF ()
+ENDIF ()
+
+# Crypto backend libraries, for both the shared and the static library.
+# crypt32 enumerates the Windows certificate store for either backend.
+MACRO (CARES_LINK_CRYPTO target)
+	IF (CARES_USE_CRYPTO AND APPLE)
+		TARGET_LINK_LIBRARIES (${target} PRIVATE "-framework CoreFoundation" "-framework Security")
+	ENDIF ()
+	IF (CARES_USE_CRYPTO AND WIN32)
+		TARGET_LINK_LIBRARIES (${target} PRIVATE crypt32)
+	ENDIF ()
+	IF (CARES_CRYPTO_OPENSSL)
+		TARGET_INCLUDE_DIRECTORIES (${target} PRIVATE "${OPENSSL_INCLUDE_DIR}")
+		TARGET_LINK_LIBRARIES (${target} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+	ENDIF ()
+	IF (CARES_CRYPTO_SCHANNEL)
+		TARGET_LINK_LIBRARIES (${target} PRIVATE secur32)
+	ENDIF ()
+ENDMACRO ()
 
 # Build the dynamic/shared library
 IF (CARES_SHARED)
@@ -129,6 +217,8 @@ IF (CARES_SHARED)
 		PUBLIC ${CARES_DEPENDENT_LIBS}
 		PRIVATE ${CMAKE_THREAD_LIBS_INIT}
 	)
+
+	CARES_LINK_CRYPTO (${PROJECT_NAME})
 
 	IF (CARES_INSTALL)
 		INSTALL (TARGETS ${PROJECT_NAME}
@@ -202,7 +292,13 @@ IF (CARES_STATIC)
 		TARGET_COMPILE_DEFINITIONS (${LIBNAME} PUBLIC CARES_STATICLIB)
 	ENDIF()
 
-	TARGET_LINK_LIBRARIES (${LIBNAME} PUBLIC ${CARES_DEPENDENT_LIBS})
+	TARGET_LINK_LIBRARIES (${LIBNAME}
+		PUBLIC ${CARES_DEPENDENT_LIBS}
+		PRIVATE ${CMAKE_THREAD_LIBS_INIT}
+	)
+
+	CARES_LINK_CRYPTO (${LIBNAME})
+
 	IF (CARES_INSTALL)
 		INSTALL (TARGETS ${LIBNAME} EXPORT ${PROJECT_NAME}-targets COMPONENT Devel
 			${TARGETS_INST_DEST}

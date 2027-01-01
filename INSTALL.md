@@ -84,6 +84,20 @@ accepts it. CPUs without these features ignore the added instructions. Use
 if it conflicts with your `CFLAGS`, as with GCC's
 `-mindirect-branch=thunk`.
 
+On Linux with GCC or Clang, an optimized build of the library uses
+`_FORTIFY_SOURCE` by default: the C library then stops the process when
+functions such as `memcpy()` or `snprintf()` would write past the end of a
+buffer whose size is known. The level is 3 if the compiler and the C library
+support it, otherwise 2. A value in your `CPPFLAGS` or `CFLAGS` is kept. Use
+`--disable-fortify-source` to leave the setting to the compiler. It is not used
+together with the address, memory or thread sanitizer.
+
+On Linux with GCC or Clang, configure links the shared library with
+`-Wl,-z,relro,-z,now` by default if the linker accepts it. The dynamic linker
+then resolves all functions that the library calls when it loads the library,
+and makes the table with their addresses read-only. Your own `LDFLAGS` come
+last and win. Use `--disable-relro` to skip adding the flag.
+
 On Linux with GCC or Clang, configure adds `-fstack-protector-strong` to
 the library by default if the link check succeeds. Use
 `--disable-stack-protector` to skip adding the flag.
@@ -94,6 +108,18 @@ compiler zero local variables that have no initializer. Use
 `--disable-auto-var-init` to skip adding the flag, for example to look for
 uninitialized variables with Valgrind. It is never added to a
 MemorySanitizer build.
+
+To build with crypto support, which DNS over TLS (`dns+tls://` servers)
+requires, use `--enable-cares-crypto`; it is disabled by default.  The TLS
+backend is chosen with `--with-cares-crypto-backend=BACKEND`, one of `auto`
+(the default: `schannel` on Windows, `openssl` everywhere else), `openssl` or
+`schannel`.  The OpenSSL backend needs OpenSSL 3.0 or newer, found through
+`pkg-config` (set `PKG_CONFIG_PATH` to point at a non-default installation).
+The Schannel backend is part of Windows and needs nothing extra.  On iOS,
+tvOS, watchOS, visionOS and Mac Catalyst the OpenSSL backend cannot use the
+system trust anchors, so `strict` DoT verification needs a CA bundle supplied
+through `SSL_CERT_FILE`.  See the DNS-over-TLS section of
+[FEATURES.md](FEATURES.md).
 
 If you're a c-ares developer and use gcc, you might want to enable more
 debug options with the `--enable-debug` option.
@@ -263,9 +289,24 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_SYMBOL_HIDING         | Hide private symbols in shared libraries                              | Off            |
 | CARES_THREADS               | Build with thread-safety support                                      | On             |
 | CARES_BRANCH_PROTECTION     | Enable CET (x86-64) or PAC and BTI (arm64) for the library on Linux   | On             |
+| CARES_FORTIFY_SOURCE        | Use `_FORTIFY_SOURCE` in optimized library builds on Linux (GCC/Clang) | On             |
+| CARES_RELRO                 | Link the shared library with `-z relro -z now` on Linux (GCC/Clang)   | On             |
 | CARES_STACK_PROTECTOR       | Enable `-fstack-protector-strong` for the library on Linux (GCC/Clang) | On             |
 | CARES_AUTO_VAR_INIT         | Zero uninitialized locals in the library (Linux, GCC 12+/Clang 16+)   | On             |
 | CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |
+| CARES_CRYPTO                | Build with crypto support, needed for DNS over TLS                    | Off            |
+| CARES_CRYPTO_BACKEND        | TLS backend: `auto`, `openssl` or `schannel` (a string, see below)    | auto           |
+
+With `CARES_CRYPTO` on, `CARES_CRYPTO_BACKEND=auto` selects `schannel` (the
+native Windows TLS stack, no extra dependency) on Windows and `openssl`
+everywhere else.  The OpenSSL backend needs OpenSSL 3.0 or newer, located with
+CMake's `FindOpenSSL` (set `OPENSSL_ROOT_DIR` for a non-default installation).
+On iOS, tvOS, watchOS, visionOS and Mac Catalyst it cannot use the system trust
+anchors (see the DNS-over-TLS section of [FEATURES.md](FEATURES.md)).
+A static c-ares built with OpenSSL must be linked against the same OpenSSL
+major version; the installed CMake package config checks this.  Crypto support
+is only available in the CMake and autotools builds: the `Makefile.msvc`,
+`Makefile.Watcom` and `Makefile.dj` (DJGPP) builds never enable it.
 
 With the Microsoft C compiler from Visual Studio 2015 or newer, CMake
 instruments the shared and static libraries in `Release`, `RelWithDebInfo`,
@@ -398,7 +439,7 @@ Finally, the `DJ_PREFIX` and `WATT_ROOT` environment variables must be set
 appropriately before calling `make Makefile.dj` to build c-ares.
 
 Please refer to our CI
-[GitHub Actions Workflow](https://github.com/c-ares/c-ares/blob/main/.github/workflows/djgpp.yml)
+[GitHub Actions Workflow](https://github.com/c-ares/c-ares/blob/main/.github/workflows/dos.yml)
 for a full build example, including building the latest Watt-32 release.
 
 

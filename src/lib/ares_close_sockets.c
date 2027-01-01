@@ -51,6 +51,9 @@ void ares_conn_reap(ares_conn_t *conn)
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
+  /* Not at teardown: the TLS layer may be further up the stack, running the
+   * application's socket functions */
+  ares_conn_tls_destroy(conn);
   ares_buf_destroy(conn->in_buf);
   ares_buf_destroy(conn->out_buf);
   ares_llist_destroy(conn->queries_to_conn);
@@ -79,6 +82,13 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
   server  = conn->server;
   channel = server->channel;
 
+  /* Every entry point that can get here brackets its work with
+   * ares_deferred_cb_enter()/ares_deferred_cb_leave(), so that what this
+   * unlinks stays readable for the frames still holding it and the
+   * notifications it queues are delivered once they have unwound.  One that
+   * does not is a bug; the immediate reap at the end is only a fallback. */
+  assert(channel->deferred_cb_depth > 0);
+
   /* Unlink from everything that can find this connection.  After this it is
    * unreachable by lookup, which is what stops anything new from picking it
    * up; anything that already holds it is handled by the deferral below. */
@@ -104,6 +114,10 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
 
   /* Requeue queries to other connections */
   ares_requeue_queries(conn, requeue_status);
+
+  if (conn->flags & ARES_CONN_FLAG_TLS) {
+    ares_conn_tls_close(conn);
+  }
 
   /* Hands the descriptor to the queued notification when one is due, so the
    * application is told to stop watching it before it is closed.  Otherwise

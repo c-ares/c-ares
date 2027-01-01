@@ -49,6 +49,19 @@ TEST_F(DefaultChannelTest, GetServersFailures) {
   EXPECT_EQ(ARES_SUCCESS,
             ares_set_servers_csv(channel_, "1.2.3.4,2.3.4.5"));
   struct ares_addr_node* servers = nullptr;
+
+  struct ares_addr_node sentinel;
+  servers = &sentinel;
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers(nullptr, &servers));
+  EXPECT_EQ(nullptr, servers);
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers(channel_, nullptr));
+
+  struct ares_addr_port_node sentinel_ports;
+  struct ares_addr_port_node *servers_ports = &sentinel_ports;
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers_ports(nullptr, &servers_ports));
+  EXPECT_EQ(nullptr, servers_ports);
+  EXPECT_EQ(ARES_ENODATA, ares_get_servers_ports(channel_, nullptr));
+
   SetAllocFail(1);
   EXPECT_EQ(ARES_ENOMEM, ares_get_servers(channel_, &servers));
   SetAllocFail(2);
@@ -117,6 +130,39 @@ TEST_F(DefaultChannelTest, SetServersPorts) {
   EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports(channel_, &server1));
   std::string expected = "1.2.3.4:111,2.3.4.5:53";
   EXPECT_EQ(expected, GetNameServers(channel_));
+}
+
+// trust-ad=1 marks a single server.  It is written back, and nothing else than
+// "1" is accepted.
+TEST_F(DefaultChannelTest, SetServersCSVTrustAD)
+{
+  const std::string trusted = "1.2.3.4:53,dns://2.3.4.5:53?trust-ad=1,"
+                              "dns://[2001:db8::1]:55?trust-ad=1";
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel_, "1.2.3.4,dns://2.3.4.5?trust-ad=1,"
+                                      "dns://[2001:db8::1]:55?trust-ad=1"));
+  EXPECT_EQ(trusted, GetNameServers(channel_));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, trusted.c_str()));
+  EXPECT_EQ(trusted, GetNameServers(channel_));
+
+  ares_channel_t *dup = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel_));
+  EXPECT_EQ(trusted, GetNameServers(dup));
+  ares_destroy(dup);
+
+  // The servers that were set before are kept
+  for (const char *param :
+       { "trust-ad", "trust-ad=", "trust-ad=0", "trust-ad=2", "trust-ad=true",
+         "trust-ad=11", "tcpport=55&trust-ad=yes" }) {
+    const std::string csv = std::string("dns://1.2.3.4?") + param;
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel_, csv.c_str())) << csv;
+    EXPECT_EQ(trusted, GetNameServers(channel_)) << csv;
+  }
+
+  // The mark of a server that stays in the list can change
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, "dns://1.2.3.4?trust-ad=1,2.3.4.5"));
+  EXPECT_EQ("dns://1.2.3.4:53?trust-ad=1,2.3.4.5:53", GetNameServers(channel_));
 }
 
 TEST_F(DefaultChannelTest, SetServersCSV) {
@@ -220,6 +266,49 @@ TEST_F(DefaultChannelTest, TimeoutValue) {
   EXPECT_EQ(&tinfo, pt);
 
   Process();
+}
+
+TEST_F(DefaultChannelTest, TimeoutAliasedMaxBuffer)
+{
+  struct timeval  tv;
+  struct timeval  tmax;
+  struct timeval  tinfo;
+  struct timeval *pt;
+  HostResult      result;
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER));
+  ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
+                     &result);
+
+  /* Documented form: maxtv and tv may be the same buffer.  The caller's
+   * maximum is far below the query timeout, so it must be returned. */
+  tv.tv_sec  = 0;
+  tv.tv_usec = 10;
+  pt         = ares_timeout(channel_, &tv, &tv);
+  EXPECT_EQ(&tv, pt);
+  EXPECT_EQ(0, pt->tv_sec);
+  EXPECT_EQ(10, pt->tv_usec);
+
+  /* Separate buffers return the caller's maximum as well. */
+  tmax.tv_sec   = 0;
+  tmax.tv_usec  = 10;
+  tinfo.tv_sec  = 0;
+  tinfo.tv_usec = 0;
+  pt            = ares_timeout(channel_, &tmax, &tinfo);
+  EXPECT_EQ(&tmax, pt);
+  EXPECT_EQ(0, pt->tv_sec);
+  EXPECT_EQ(10, pt->tv_usec);
+
+  ares_cancel(channel_);
+  EXPECT_TRUE(result.done_);
+}
+
+TEST_F(LibraryTest, DupNullSourceClearsDest)
+{
+  ares_channel_t *dest = reinterpret_cast<ares_channel_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dup(&dest, nullptr));
+  EXPECT_EQ(nullptr, dest);
 }
 
 TEST_F(LibraryTest, RecordDuplicateNull) {
@@ -345,6 +434,20 @@ TEST_F(LibraryTest, InetNtoP) {
   EXPECT_EQ(nullptr, ares_inet_ntop(AF_UNSPEC, &addr, buffer, sizeof(buffer)));
 }
 
+TEST_F(LibraryTest, DnsPtonInvalidArgsClearLength)
+{
+  struct ares_addr addr;
+  size_t           len = 99;
+
+  memset(&addr, 0, sizeof(addr));
+  EXPECT_EQ(nullptr, ares_dns_pton(nullptr, &addr, &len));
+  EXPECT_EQ((size_t)0, len);
+
+  len = 99;
+  EXPECT_EQ(nullptr, ares_dns_pton("127.0.0.1", nullptr, &len));
+  EXPECT_EQ((size_t)0, len);
+}
+
 TEST_F(LibraryTest, Mkquery) {
   byte* p;
   int len;
@@ -357,6 +460,14 @@ TEST_F(LibraryTest, Mkquery) {
   pkt.set_qid(0x1234).add_question(new DNSQuestion("example.com", T_A));
   std::string expected = PacketToString(pkt.data());
   EXPECT_EQ(expected, actual);
+}
+
+TEST_F(LibraryTest, GetHostByNameFileNullChannelClearsOutput)
+{
+  struct hostent *host = reinterpret_cast<struct hostent *>(0x1);
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_gethostbyname_file(nullptr, "localhost", AF_INET, &host));
+  EXPECT_EQ(nullptr, host);
 }
 
 TEST_F(LibraryTest, CreateQuery) {
@@ -443,6 +554,24 @@ TEST_F(LibraryTest, CreateQueryFailures) {
             ares_create_query(NULL, C_IN, T_A, 0x1234, 0, NULL, NULL, 0));
 }
 
+TEST_F(LibraryTest, CreateQueryNullNameClearsOutputs)
+{
+  byte *p   = reinterpret_cast<byte *>(0x1);
+  int   len = 99;
+
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_create_query(nullptr, C_IN, T_A, 0x1234, 0, &p, &len, 0));
+  EXPECT_EQ(nullptr, p);
+  EXPECT_EQ(0, len);
+
+  p   = reinterpret_cast<byte *>(0x1);
+  len = 99;
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_mkquery(nullptr, C_IN, T_A, 0x1234, 0, &p, &len));
+  EXPECT_EQ(nullptr, p);
+  EXPECT_EQ(0, len);
+}
+
 TEST_F(LibraryTest, CreateQueryOnionDomain) {
   byte* p;
   int len;
@@ -509,6 +638,34 @@ TEST_F(DefaultChannelTest, QueryOnionDomainEscaped)
     EXPECT_TRUE(result.done_) << name;
     EXPECT_EQ(ARES_ENOTFOUND, result.status_) << name;
   }
+}
+
+TEST_F(DefaultChannelTest, DnsrecFailureClearsQid)
+{
+  unsigned short qid = 0x1234;
+  QueryResult    result;
+  EXPECT_EQ(ARES_ENOTFOUND,
+            ares_query_dnsrec(channel_, "dontleak.onion", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &result, &qid));
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, result.status_);
+  EXPECT_EQ(0, qid);
+
+  ares_dns_record_t *rec = NULL;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0x1234, ARES_FLAG_RD,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "bad..name", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+  QueryResult send_result;
+  qid = 0x1234;
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_send_dnsrec(channel_, rec, QueryCallback, &send_result, &qid));
+  EXPECT_TRUE(send_result.done_);
+  EXPECT_EQ(ARES_EBADNAME, send_result.status_);
+  EXPECT_EQ(0, qid);
+  ares_dns_record_destroy(rec);
 }
 
 TEST_F(DefaultChannelTest, HostByNameOnionDomain) {
@@ -1018,6 +1175,63 @@ TEST_F(LibraryTest, ExpandEmptyStringAllocFail)
   EXPECT_EQ(0, len);
 }
 
+TEST_F(LibraryTest, ExpandInvalidArgsClearOutputs)
+{
+  byte  data   = 0;
+  char *name   = reinterpret_cast<char *>(0x1);
+  long  enclen = 99;
+  EXPECT_EQ(ARES_EBADNAME, ares_expand_name(&data, &data, 0, &name, &enclen));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, enclen);
+
+  unsigned char *s   = reinterpret_cast<unsigned char *>(0x1);
+  long           len = 99;
+  EXPECT_EQ(ARES_EBADRESP, ares_expand_string(&data, &data, 0, &s, &len));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_EQ(0, len);
+
+  /* encoded at the end of abuf, as when walking a truncated reply */
+  const byte reply[] = { 0x01, 'a' };
+  name               = reinterpret_cast<char *>(0x1);
+  enclen             = 99;
+  EXPECT_EQ(ARES_EBADNAME,
+            ares_expand_name(reply + sizeof(reply), reply, (int)sizeof(reply),
+                             &name, &enclen));
+  EXPECT_EQ(nullptr, name);
+  EXPECT_EQ(0, enclen);
+
+  s   = reinterpret_cast<unsigned char *>(0x1);
+  len = 99;
+  EXPECT_EQ(ARES_EBADSTR, ares_expand_string(reply + sizeof(reply), reply,
+                                             (int)sizeof(reply), &s, &len));
+  EXPECT_EQ(nullptr, s);
+  EXPECT_EQ(0, len);
+}
+
+TEST_F(LibraryTest, DnsParseWriteInvalidArgsClearOutputs)
+{
+  byte               data = 0;
+
+  ares_dns_record_t *rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(&data, 0, 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  std::vector<byte> big(65536);
+  rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(big.data(), big.size(), 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  rec = reinterpret_cast<ares_dns_record_t *>(0x1);
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_parse(nullptr, 1, 0, &rec));
+  EXPECT_EQ(nullptr, rec);
+
+  unsigned char *wire     = reinterpret_cast<unsigned char *>(0x1);
+  size_t         wire_len = 99;
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_write(nullptr, &wire, &wire_len));
+  EXPECT_EQ(nullptr, wire);
+  EXPECT_EQ(0, wire_len);
+}
+
 TEST_F(LibraryTest, DNSMapping) {
   ares_dns_rec_type_t types[] = {
     ARES_REC_TYPE_A,
@@ -1090,6 +1304,65 @@ TEST_F(LibraryTest, DNSMappingClassRoundTrip)
   EXPECT_EQ(ARES_CLASS_IN, qclass);
   EXPECT_FALSE(ares_dns_class_fromstr(NULL, "IN"));
   EXPECT_FALSE(ares_dns_class_fromstr(&qclass, NULL));
+}
+
+// Both name lists are searched with bsearch(), so an entry out of order can't be
+// found.  Walk every value the library has a name for, rather than a copy of the
+// names, so that a new entry is always covered.
+TEST_F(LibraryTest, DNSMappingFromStrAllNames)
+{
+  auto lower = [](std::string str) {
+    for (char &c : str) {
+      if (c >= 'A' && c <= 'Z') {
+        c = (char)(c - 'A' + 'a');
+      }
+    }
+    return str;
+  };
+  size_t types   = 0;
+  size_t classes = 0;
+
+  for (int i = 0; i <= ARES_REC_TYPE_RAW_RR; i++) {
+    std::string name = ares_dns_rec_type_tostr((ares_dns_rec_type_t)i);
+    if (name == "UNKNOWN") {
+      continue;
+    }
+    types++;
+    for (const std::string &str : { name, lower(name) }) {
+      ares_dns_rec_type_t type = (ares_dns_rec_type_t)0;
+      EXPECT_TRUE(ares_dns_rec_type_fromstr(&type, str.c_str())) << str;
+      EXPECT_EQ(i, (int)type) << str;
+    }
+  }
+
+  for (int i = 0; i <= 65535; i++) {
+    std::string name = ares_dns_class_tostr((ares_dns_class_t)i);
+    if (name == "UNKNOWN") {
+      continue;
+    }
+    classes++;
+    for (const std::string &str : { name, lower(name) }) {
+      ares_dns_class_t qclass = (ares_dns_class_t)0;
+      EXPECT_TRUE(ares_dns_class_fromstr(&qclass, str.c_str())) << str;
+      EXPECT_EQ(i, (int)qclass) << str;
+    }
+  }
+
+  // The walk did find names to check
+  EXPECT_NE((size_t)0, types);
+  EXPECT_NE((size_t)0, classes);
+
+  // Near misses, and names sorting before the first and after the last entry
+  for (const char *name : { "", "0", "AA", "AAA", "AAAAA", "NSEC3PARA",
+                            "NSEC3PARAMS", "RAW", "RAW_RR ", "UR", "URIS",
+                            "ZZZ", "\xff" }) {
+    ares_dns_rec_type_t type   = ARES_REC_TYPE_MX;
+    ares_dns_class_t    qclass = ARES_CLASS_HESIOD;
+    EXPECT_FALSE(ares_dns_rec_type_fromstr(&type, name)) << name;
+    EXPECT_EQ(ARES_REC_TYPE_MX, type) << name;
+    EXPECT_FALSE(ares_dns_class_fromstr(&qclass, name)) << name;
+    EXPECT_EQ(ARES_CLASS_HESIOD, qclass) << name;
+  }
 }
 
 TEST_F(LibraryTest, DNSMappingURITargetIsString)
@@ -1274,6 +1547,72 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceRoundTrip)
     ares_destroy(dup);
   }
 
+  /* Fail each allocation in turn until writing the addr%iface URI host
+   * succeeds; every failure must come back as NULL, not a partial string */
+  bool sweep_done = false;
+  for (int fail = 1; fail <= 64; fail++) {
+    SetAllocFail(fail);
+    char *csv = ares_get_servers_csv(channel);
+    ClearFails();
+    if (csv != nullptr) {
+      EXPECT_EQ("dns://[fe80::1%veth~1]:5353?tcpport=53", std::string(csv));
+      ares_free_string(csv);
+      sweep_done = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(sweep_done);
+
+  ares_destroy(channel);
+}
+
+// Both server syntaxes must accept or refuse the same interface name, and must
+// never cut an accepted name short, as the shortened name could be some other
+// interface.
+TEST_F(LibraryTest, SetServersCsvLinkLocalInterfaceTooLong)
+{
+  struct ares_socket_functions_ex funcs;
+  ares_channel_t                 *channel = nullptr;
+
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = StubSocket;
+  funcs.aclose          = StubClose;
+  funcs.asetsockopt     = StubSetsockopt;
+  funcs.aconnect        = StubConnect;
+  funcs.arecvfrom       = StubRecvfrom;
+  funcs.asendto         = StubSendto;
+  funcs.aif_nametoindex = StubIfNametoindex;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  for (size_t len = 1; len <= 100; len++) {
+    std::string iface(len, 'a');
+    std::string plain = "[fe80::1]:53%" + iface;
+    std::string uri   = "dns://[fe80::1%" + iface + "]:53";
+    SCOPED_TRACE(len);
+
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
+    bool plain_ok =
+      ares_set_servers_ports_csv(channel, plain.c_str()) == ARES_SUCCESS;
+    char *csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(plain_ok ? plain : "1.2.3.4:53", std::string(csv));
+    ares_free_string(csv);
+
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel, "1.2.3.4"));
+    bool uri_ok =
+      ares_set_servers_ports_csv(channel, uri.c_str()) == ARES_SUCCESS;
+    csv = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, csv);
+    EXPECT_EQ(uri_ok ? plain : "1.2.3.4:53", std::string(csv));
+    ares_free_string(csv);
+
+    EXPECT_EQ(plain_ok, uri_ok);
+  }
+
   ares_destroy(channel);
 }
 
@@ -1325,6 +1664,18 @@ TEST_F(LibraryTest, SetServersCsvLinkLocalDistinctInterfaces)
   ares_free_string(csv);
 
   ares_destroy(channel);
+}
+
+TEST_F(LibraryTest, InitOptionsFailureClearsChannel)
+{
+  struct ares_options opts;
+  ares_channel_t     *channel = reinterpret_cast<ares_channel_t *>(0x1);
+
+  memset(&opts, 0, sizeof(opts));
+  EXPECT_NE(ARES_SUCCESS,
+            ares_init_options(&channel, &opts,
+                              ARES_OPT_EVENT_THREAD | ARES_OPT_SOCK_STATE_CB));
+  EXPECT_EQ(nullptr, channel);
 }
 
 TEST_F(LibraryTest, UsageErrors) {

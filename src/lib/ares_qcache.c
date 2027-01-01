@@ -25,20 +25,41 @@
  */
 #include "ares_private.h"
 
+/*! Upper limit on the bytes held by all entries of a query cache, as counted by
+ *  ares_qcache_entry_size().  An entry for an ordinary address lookup counts
+ *  for roughly 470 bytes, so this is room for about 18,000 names. */
+#define ARES_QCACHE_MAX_BYTES ((size_t)8 * 1024 * 1024)
+
+/*! Allowance per entry for the hashtable and list nodes that refer to it, so
+ *  that the limit also holds for a large number of small entries. */
+#define ARES_QCACHE_ENTRY_OVERHEAD 320
+
 struct ares_qcache {
   ares_htable_strvp_t *cache;
   ares_slist_t        *expire;
+  /*! Every entry in expire, least recently used first.  Does not own them. */
+  ares_llist_t        *lru;
   unsigned int         max_ttl;
+  /*! Sum of ares_qcache_entry_size() over every entry in expire */
+  size_t               bytes;
 };
 
 typedef struct {
+  /*! Cache this entry is counted in, NULL until it has been counted */
+  ares_qcache_t     *qcache;
   char              *key;
-  ares_dns_record_t *dnsrec;
+  /*! Response in wire format.  A parsed record takes many times the memory of
+   *  the message it came from (every record holds its own expanded copy of
+   *  each name), and is of no use here: each hit is handed a private copy. */
+  unsigned char     *msg;
+  size_t             msg_len;
   time_t             expire_ts;
   time_t             insert_ts;
   /*! Node owning this entry in ares_qcache_t.expire, so a duplicate insert can
    *  drop the entry it replaces instead of orphaning it. */
   ares_slist_node_t *node;
+  /*! Node of this entry in ares_qcache_t.lru */
+  ares_llist_node_t *lru_node;
 } ares_qcache_entry_t;
 
 char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
@@ -190,6 +211,7 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
     size_t              name_len;
     ares_dns_rec_type_t qtype;
     ares_dns_class_t    qclass;
+    ares_bool_t         is_absolute = ARES_FALSE;
 
     status = ares_dns_record_query_get(dnsrec, i, &name, &qtype, &qclass);
     if (status != ARES_SUCCESS) {
@@ -230,11 +252,13 @@ char *ares_qcache_calc_key(const ares_dns_record_t *dnsrec)
       goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
-    /* On queries, a '.' may be appended to the name to indicate an explicit
-     * name lookup without performing a search.  Strip this since its not part
-     * of a cached response. */
+    /* On queries, an unescaped '.' may be appended to the name to indicate an
+     * explicit name lookup without performing a search.  Strip this since it is
+     * not part of a cached response.  An escaped trailing "\." is part of the
+     * final label and must be preserved. */
     name_len = ares_strlen(name);
-    if (ares_str_caseendswith(name, ".")) {
+    ares_name_dot_cnt(name, &is_absolute);
+    if (is_absolute) {
       name_len--;
     }
 
@@ -270,6 +294,37 @@ fail:
   /* LCOV_EXCL_STOP */
 }
 
+/*! Approximate memory taken up by an entry.  Must return the same value for as
+ *  long as the entry exists. */
+static size_t ares_qcache_entry_size(const ares_qcache_entry_t *entry)
+{
+  return sizeof(*entry) + ARES_QCACHE_ENTRY_OVERHEAD + ares_strlen(entry->key) +
+         1 + entry->msg_len;
+}
+
+/*! Drop one entry.  Destroys the entry itself. */
+static void ares_qcache_remove_node(ares_qcache_t     *cache,
+                                    ares_slist_node_t *node)
+{
+  const ares_qcache_entry_t *entry = ares_slist_node_val(node);
+
+  ares_htable_strvp_remove(cache->cache, entry->key);
+  ares_slist_node_destroy(node);
+}
+
+/*! Make room for an entry of the given size by dropping the least recently used
+ *  entries.  The TTL must not decide: whoever runs the server for a name picks
+ *  it, so names with a long TTL could keep all others out of the cache. */
+static void ares_qcache_make_room(ares_qcache_t *cache, size_t size)
+{
+  const ares_qcache_entry_t *entry;
+
+  while (cache->bytes > ARES_QCACHE_MAX_BYTES - size &&
+         (entry = ares_llist_first_val(cache->lru)) != NULL) {
+    ares_qcache_remove_node(cache, entry->node);
+  }
+}
+
 static void ares_qcache_expire(ares_qcache_t *cache, const ares_timeval_t *now)
 {
   ares_slist_node_t *node;
@@ -286,8 +341,7 @@ static void ares_qcache_expire(ares_qcache_t *cache, const ares_timeval_t *now)
       break;
     }
 
-    ares_htable_strvp_remove(cache->cache, entry->key);
-    ares_slist_node_destroy(node);
+    ares_qcache_remove_node(cache, node);
   }
 }
 
@@ -304,6 +358,7 @@ void ares_qcache_destroy(ares_qcache_t *cache)
 
   ares_htable_strvp_destroy(cache->cache);
   ares_slist_destroy(cache->expire);
+  ares_llist_destroy(cache->lru);
   ares_free(cache);
 }
 
@@ -330,8 +385,13 @@ static void ares_qcache_entry_destroy_cb(void *arg)
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
+  if (entry->qcache != NULL) {
+    entry->qcache->bytes -= ares_qcache_entry_size(entry);
+  }
+
+  ares_llist_node_destroy(entry->lru_node);
   ares_free(entry->key);
-  ares_dns_record_destroy(entry->dnsrec);
+  ares_free(entry->msg);
   ares_free(entry);
 }
 
@@ -361,6 +421,12 @@ ares_status_t ares_qcache_create(ares_rand_state *rand_state,
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  cache->lru = ares_llist_create(NULL);
+  if (cache->lru == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   cache->max_ttl = max_ttl;
 
 done:
@@ -374,7 +440,7 @@ done:
   return status;
 }
 
-static unsigned int ares_qcache_calc_minttl(ares_dns_record_t *dnsrec)
+static unsigned int ares_qcache_calc_minttl(const ares_dns_record_t *dnsrec)
 {
   unsigned int minttl = 0xFFFFFFFF;
   size_t       sect;
@@ -384,7 +450,7 @@ static unsigned int ares_qcache_calc_minttl(ares_dns_record_t *dnsrec)
     for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, (ares_dns_section_t)sect);
          i++) {
       const ares_dns_rr_t *rr =
-        ares_dns_record_rr_get(dnsrec, (ares_dns_section_t)sect, i);
+        ares_dns_record_rr_get_const(dnsrec, (ares_dns_section_t)sect, i);
       ares_dns_rec_type_t type = ares_dns_rr_get_type(rr);
       unsigned int        ttl  = ares_dns_rr_get_ttl(rr);
 
@@ -404,7 +470,7 @@ static unsigned int ares_qcache_calc_minttl(ares_dns_record_t *dnsrec)
   return minttl;
 }
 
-static unsigned int ares_qcache_soa_minimum(ares_dns_record_t *dnsrec)
+static unsigned int ares_qcache_soa_minimum(const ares_dns_record_t *dnsrec)
 {
   size_t i;
 
@@ -412,7 +478,7 @@ static unsigned int ares_qcache_soa_minimum(ares_dns_record_t *dnsrec)
    * record. */
   for (i = 0; i < ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_AUTHORITY); i++) {
     const ares_dns_rr_t *rr =
-      ares_dns_record_rr_get(dnsrec, ARES_SECTION_AUTHORITY, i);
+      ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_AUTHORITY, i);
     ares_dns_rec_type_t type = ares_dns_rr_get_type(rr);
     unsigned int        ttl;
     unsigned int        minimum;
@@ -462,13 +528,14 @@ static ares_bool_t ares_qcache_is_nodata(const ares_dns_record_t *dnsrec)
   return ARES_TRUE;
 }
 
-/* On success, takes ownership of dnsrec */
-static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
-                                            ares_dns_record_t    *qresp,
-                                            const char           *key,
-                                            const ares_timeval_t *now)
+static ares_status_t ares_qcache_insert_int(ares_qcache_t           *qcache,
+                                            const ares_dns_record_t *qresp,
+                                            const char              *key,
+                                            const ares_timeval_t    *now)
 {
   ares_qcache_entry_t *entry;
+  ares_status_t        status;
+  size_t               size;
   unsigned int         ttl;
   ares_dns_rcode_t     rcode = ares_dns_record_get_rcode(qresp);
   ares_dns_flags_t     flags = ares_dns_record_get_flags(qresp);
@@ -519,10 +586,14 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
 
   entry = ares_malloc_zero(sizeof(*entry));
   if (entry == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_write(qresp, &entry->msg, &entry->msg_len);
+  if (status != ARES_SUCCESS) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  entry->dnsrec    = qresp;
   entry->expire_ts = (time_t)now->sec + (time_t)ttl;
   entry->insert_ts = (time_t)now->sec;
 
@@ -532,7 +603,8 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
    * key derived from it would not match the one a later lookup computes. */
   entry->key = ares_strdup(key);
   if (entry->key == NULL) {
-    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* Concurrent identical queries are not merged, so the same key can be
@@ -545,31 +617,46 @@ static ares_status_t ares_qcache_insert_int(ares_qcache_t        *qcache,
       ares_htable_strvp_get_direct(qcache->cache, entry->key);
 
     if (old_entry != NULL) {
-      ares_slist_node_destroy(old_entry->node);
+      ares_qcache_remove_node(qcache, old_entry->node);
     }
   }
 
+  size = ares_qcache_entry_size(entry);
+  if (size > ARES_QCACHE_MAX_BYTES) {
+    status = ARES_ENOTIMP; /* LCOV_EXCL_LINE: DefensiveCoding */
+    goto fail;             /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  ares_qcache_make_room(qcache, size);
+
   if (!ares_htable_strvp_insert(qcache->cache, entry->key, entry)) {
-    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  entry->lru_node = ares_llist_insert_last(qcache->lru, entry);
+  if (entry->lru_node == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   entry->node = ares_slist_insert(qcache->expire, entry);
   if (entry->node == NULL) {
-    goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
+
+  entry->qcache  = qcache;
+  qcache->bytes += size;
 
   return ARES_SUCCESS;
 
 /* LCOV_EXCL_START: OutOfMemory */
 fail:
-  if (entry != NULL) {
-    if (entry->key != NULL) {
-      ares_htable_strvp_remove(qcache->cache, entry->key);
-      ares_free(entry->key);
-    }
-    ares_free(entry);
+  if (entry->key != NULL) {
+    ares_htable_strvp_remove(qcache->cache, entry->key);
   }
-  return ARES_ENOMEM;
+  ares_qcache_entry_destroy_cb(entry);
+  return status;
   /* LCOV_EXCL_STOP */
 }
 
@@ -598,25 +685,25 @@ ares_status_t ares_qcache_fetch(ares_channel_t       *channel,
     goto done;
   }
 
-  ares_dns_record_ttl_decrement(entry->dnsrec,
-                                (unsigned int)(now->sec - entry->insert_ts));
+  ares_llist_node_mvparent_last(entry->lru_node, channel->qcache->lru);
 
-  /* Hand back a copy the caller owns rather than the cache's own record.
+  /* Hand back a record the caller owns, parsed from the stored message.
    * This is passed straight into an application callback, and that callback
    * is allowed to re-enter c-ares.  Any lookup it starts runs the expiry
    * reaper first, and changing the server list flushes the cache outright --
    * either would destroy this entry while the callback still held a pointer
-   * into it.  Mirrors the ownership fix already made on the insert side. */
-  status = ares_dns_record_duplicate_ex(dnsrec_resp, entry->dnsrec);
+   * into it. */
+  status = ares_dns_parse(entry->msg, entry->msg_len, 0, dnsrec_resp);
   if (status != ARES_SUCCESS) {
-    /* Could not hand back a private copy.  Report a miss so the lookup falls
-     * through to a real query rather than failing outright: duplication
-     * writes and re-parses the record, so it can fail for reasons other than
-     * memory exhaustion, and none of them are a reason to fail a lookup that
-     * would have gone to a server a moment earlier. */
+    /* Report a miss so the lookup falls through to a real query rather than
+     * failing outright: nothing that can go wrong here is a reason to fail a
+     * lookup that would have gone to a server a moment earlier. */
     status = ARES_ENOTFOUND; /* LCOV_EXCL_LINE: UntestablePath */
     goto done;               /* LCOV_EXCL_LINE: UntestablePath */
   }
+
+  ares_dns_record_ttl_decrement(*dnsrec_resp,
+                                (unsigned int)(now->sec - entry->insert_ts));
 
 done:
   return status;
@@ -627,11 +714,7 @@ ares_status_t ares_qcache_insert(ares_channel_t          *channel,
                                  const ares_query_t      *query,
                                  const ares_dns_record_t *dnsrec)
 {
-  ares_dns_record_t *dupdns;
-  ares_status_t      status;
-
-  /* Checked before the duplicate below, which is a full write and re-parse:
-   * no key means caching is switched off, so the copy would be thrown away.
+  /* No key means caching is switched off.
    * ares_init_options() always creates the cache object -- it is disabled by
    * a zero maximum TTL, not by a NULL pointer -- so this is the only place
    * the distinction is visible here. */
@@ -639,15 +722,6 @@ ares_status_t ares_qcache_insert(ares_channel_t          *channel,
     return ARES_ENOTIMP;
   }
 
-  dupdns = ares_dns_record_duplicate(dnsrec);
-  if (dupdns == NULL) {
-    return ARES_ENOMEM;
-  }
-
-  status =
-    ares_qcache_insert_int(channel->qcache, dupdns, query->qcache_key, now);
-  if (status != ARES_SUCCESS) {
-    ares_dns_record_destroy(dupdns);
-  }
-  return status;
+  return ares_qcache_insert_int(channel->qcache, dnsrec, query->qcache_key,
+                                now);
 }

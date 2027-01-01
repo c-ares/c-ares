@@ -38,10 +38,14 @@ void ares_destroy_options(struct ares_options *options)
 {
   int i;
 
+  if (options == NULL) {
+    return;
+  }
+
   ares_free(options->servers);
 
   for (i = 0; options->domains && i < options->ndomains; i++) {
-    ares_free(options->domains[i]);
+    ares_free(ARES_UNSAFE_BUFFERS(options->domains[i]));
   }
 
   ares_free(options->domains);
@@ -49,6 +53,15 @@ void ares_destroy_options(struct ares_options *options)
   ares_free(options->lookups);
   ares_free(options->resolvconf_path);
   ares_free(options->hosts_path);
+  options->servers         = NULL;
+  options->domains         = NULL;
+  options->sortlist        = NULL;
+  options->lookups         = NULL;
+  options->resolvconf_path = NULL;
+  options->hosts_path      = NULL;
+  options->nservers        = 0;
+  options->ndomains        = 0;
+  options->nsort           = 0;
 }
 
 static struct in_addr *ares_save_opt_servers(const ares_channel_t *channel,
@@ -72,11 +85,13 @@ static struct in_addr *ares_save_opt_servers(const ares_channel_t *channel,
        snode = ares_slist_node_next(snode)) {
     const ares_server_t *server = ares_slist_node_val(snode);
 
-    if (server->addr.family != AF_INET) {
+    /* Only plaintext IPv4 servers fit; see ares_get_servers() */
+    if (server->addr.family != AF_INET || server->tls.use_tls) {
       continue;
     }
 
-    memcpy(&out[*nservers], &server->addr.addr.addr4, sizeof(*out));
+    memcpy(ARES_UNSAFE_BUFFERS(&out[*nservers]), &server->addr.addr.addr4,
+           sizeof(*out));
     (*nservers)++;
   }
 
@@ -91,6 +106,13 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
 {
   size_t i;
 
+  if (options == NULL || optmask == NULL) {
+    if (optmask != NULL) {
+      *optmask = 0;
+    }
+    return ARES_ENODATA;
+  }
+
   /* NOTE: We can't zero the whole thing out, this is because the size of the
    *       struct ares_options changes over time, so if someone compiled
    *       with an older version, their struct size might be smaller and
@@ -101,12 +123,17 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
    *       there are a few pointers we *must* zero out otherwise we won't
    *       know if they were allocated or not
    */
+  *optmask = 0;
+
   options->servers         = NULL;
   options->domains         = NULL;
   options->sortlist        = NULL;
   options->lookups         = NULL;
   options->resolvconf_path = NULL;
   options->hosts_path      = NULL;
+  options->nservers        = 0;
+  options->ndomains        = 0;
+  options->nsort           = 0;
 
   if (!ARES_CONFIG_CHECK(channel)) {
     return ARES_ENODATA;
@@ -163,9 +190,9 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
       }
 
       for (i = 0; i < ndomains; i++) {
-        options->domains[i] =
-          ares_strdup(ares_str_array_at(channel->domains, i));
-        if (!options->domains[i]) {
+        ARES_UNSAFE_BUFFERS(options->domains[i]) =
+          ares_strdup(ares_array_at_str(channel->domains, i));
+        if (!ARES_UNSAFE_BUFFERS(options->domains[i])) {
           options->ndomains = (int)i;
           return ARES_ENOMEM;
         }
@@ -190,7 +217,8 @@ static ares_status_t ares_save_options_nolock(const ares_channel_t *channel,
         return ARES_ENOMEM;
       }
       for (i = 0; i < channel->nsort; i++) {
-        options->sortlist[i] = channel->sortlist[i];
+        ARES_UNSAFE_BUFFERS(options->sortlist[i]) =
+          ARES_UNSAFE_BUFFERS(channel->sortlist[i]);
       }
     }
     options->nsort = (int)channel->nsort;
@@ -413,7 +441,10 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
   }
 
   /* Caller-supplied domains are copied as-is, including duplicates. */
-  if (optmask & ARES_OPT_DOMAINS && options->ndomains > 0) {
+  if (optmask & ARES_OPT_DOMAINS &&
+      (options->domains == NULL && options->ndomains > 0)) {
+    optmask &= ~(ARES_OPT_DOMAINS);
+  } else if (optmask & ARES_OPT_DOMAINS && options->ndomains > 0) {
     size_t ndomains = (size_t)options->ndomains;
     if (ndomains > ARES_MAX_SEARCH_DOMAINS) {
       ndomains = ARES_MAX_SEARCH_DOMAINS;
@@ -424,8 +455,8 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       return ARES_ENOMEM;
     }
     for (i = 0; i < ndomains; i++) {
-      ares_status_t status =
-        ares_str_array_append(&channel->domains, options->domains[i]);
+      ares_status_t status = ares_array_append_str(
+        &channel->domains, ARES_UNSAFE_BUFFERS(options->domains[i]));
       if (status != ARES_SUCCESS) {
         return status;
       }
@@ -445,7 +476,10 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
   }
 
   /* copy sortlist */
-  if (optmask & ARES_OPT_SORTLIST && options->nsort > 0) {
+  if (optmask & ARES_OPT_SORTLIST &&
+      (options->sortlist == NULL && options->nsort > 0)) {
+    optmask &= ~(ARES_OPT_SORTLIST);
+  } else if (optmask & ARES_OPT_SORTLIST && options->nsort > 0) {
     channel->nsort = (size_t)options->nsort;
     channel->sortlist =
       ares_malloc_array((size_t)options->nsort, sizeof(struct apattern));
@@ -453,7 +487,8 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
     for (i = 0; i < (size_t)options->nsort; i++) {
-      channel->sortlist[i] = options->sortlist[i];
+      ARES_UNSAFE_BUFFERS(channel->sortlist[i]) =
+        ARES_UNSAFE_BUFFERS(options->sortlist[i]);
     }
   }
 
@@ -501,7 +536,7 @@ ares_status_t ares_init_by_options(ares_channel_t            *channel,
 
   /* Initialize the ipv4 servers if provided */
   if (optmask & ARES_OPT_SERVERS) {
-    if (options->nservers <= 0) {
+    if (options->servers == NULL || options->nservers <= 0) {
       optmask &= ~(ARES_OPT_SERVERS);
     } else {
       ares_status_t status;
