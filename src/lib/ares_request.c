@@ -615,8 +615,9 @@ void ares_request_dispatch(ares_channel_t *channel)
    *
    * Retries go first.  Answer, timeout and connection-close processing only
    * recorded them, and this is the first point at which none of it is under
-   * way.  Their queries are still on the wire and hold their active slots, so
-   * they go out again as soon as main sent them, ahead of any waiting query.
+   * way.  Their queries still hold their query IDs and active slots, so they
+   * go out again in the call that recorded them, before any callback runs and
+   * ahead of any waiting query.
    *
    * Continuations go next.  They only advance lookups that have not ended,
    * so each lookup sends its next transaction, or ends, before the callbacks

@@ -722,9 +722,9 @@ TEST_P(RetryAnswerTest, RetriesAreSentAfterTheReadPass)
   EXPECT_EQ(2, script_.Count(Name(2)));
 }
 
-/* AC2: a lookup whose every try fails before the call returns reports it as
- * main does: ares_send_dnsrec() and ares_query_dnsrec() return ARES_ETIMEOUT
- * and clear the query ID, and the callback gets the failure. */
+/* AC2: a lookup whose every try fails before the call returns:
+ * ares_send_dnsrec() and ares_query_dnsrec() return ARES_ETIMEOUT and clear the
+ * query ID, and the callback gets the failure. */
 static void ExpectEveryTryFailsSynchronously(ares_channel_t *channel,
                                              const char     *name)
 {
@@ -810,7 +810,7 @@ TEST_P(RetryUDPTest, PromotedQueryEveryTryFailsAtWrite)
 }
 
 /* AC2: when a later try succeeds before the call returns, the lookup is on
- * the wire: ARES_SUCCESS and the query ID it went out with, as on main. */
+ * the wire: ARES_SUCCESS and the query ID it went out with. */
 TEST_P(RetryTest, FirstTryFailsAtOpen)
 {
   SockLog        log;
@@ -833,9 +833,9 @@ TEST_P(RetryTest, FirstTryFailsAtOpen)
   EXPECT_EQ(1, script_.Count("a.example"));
 }
 
-/* AC2: failover order across three servers matches main.  Each SERVFAIL marks
- * its server failed, so every try goes to the next server: the one with the
- * fewest failures, then the one that failed longest ago. */
+/* AC2: failover order across three servers.  Each SERVFAIL marks its server
+ * failed, so every try goes to the next server: the one with the fewest
+ * failures, then the one that failed longest ago. */
 TEST_P(RetryMultiTest, FailoverOrderAcrossThreeServers)
 {
   RetryResult result;

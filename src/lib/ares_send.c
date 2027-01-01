@@ -291,9 +291,9 @@ static ares_status_t ares_query_activate(ares_query_t   *query,
   status = ares_send_query(server, query, &now);
 
   /* A failed try only records a retry.  A first send is not answer, timeout
-   * or connection-close processing, so send this query's retries now, as
-   * main does, and report ARES_ETIMEOUT, with no query ID, when every try
-   * failed before the call returns.  Each of these tries counts against
+   * or connection-close processing, so send this query's retries now.  The
+   * caller then learns from ARES_ETIMEOUT, with no query ID, that every try
+   * failed before the call returned.  Each of these tries counts against
    * try_count, so the loop ends.  Retries recorded for other queries, such as
    * those on a connection this send closed, wait for
    * ares_request_dispatch(). */

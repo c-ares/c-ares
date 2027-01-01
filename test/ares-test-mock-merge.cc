@@ -318,7 +318,7 @@ TEST_P(MergeTest, IdenticalQueriesShareOneTransaction)
   }
 }
 
-/* AC7: with merging off, each request gets its own transaction, as on main */
+/* AC7: with merging off, each request gets its own transaction */
 TEST_P(MergeTest, MergingOffSendsEveryRequest)
 {
   Wire                     wire(&server_);

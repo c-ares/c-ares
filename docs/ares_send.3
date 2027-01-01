@@ -57,8 +57,8 @@ The \fIares_send_dnsrec(3)\fP also can be supplied an optional output parameter 
 .IR qid
 to populate the query id as it was placed on the wire.
 The query id is not written while the query waits for an active slot because of
-the limits set with \fIares_set_query_queue_options(3)\fP, as it has none until it
-goes on the wire.
+the limits set with \fIares_set_query_queue_options(3)\fP, as it has none until
+it goes on the wire.
 By default, identical QUERY requests that are outstanding at the same time
 share one query on the wire, see \fIares_set_query_queue_options(3)\fP.  Each
 caller then gets the query id of that shared query, and its callback gets the

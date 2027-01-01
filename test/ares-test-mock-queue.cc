@@ -622,8 +622,8 @@ TEST_P(QueueTest, CancelFromCallbackEndsWaitingRequests)
   EXPECT_EQ(std::vector<std::string>({ "a.example" }), log.names);
 }
 
-/* AC4: as on main, a request started from a cancelled request's callback
- * survives the cancel, and one started before a nested cancel does not. */
+/* AC4: a request started from a cancelled request's callback survives the
+ * cancel, and one started before a nested cancel does not. */
 TEST_P(QueueTest, CancelCallbackWorkFollowsNestingRules)
 {
   WireLog     log(&server_, 1);
@@ -735,9 +735,9 @@ TEST_P(QueueTest, DestroyEndsWaitingRequestsWithoutAllocating)
   ExpectResult(c, ARES_EDESTRUCTION);
 }
 
-/* AC4: as on main, a lookup started from the ARES_EDESTRUCTION callback of a
- * waiting request is refused once with ARES_EDESTRUCTION, and the lookup
- * started from that refusal is refused without a callback. */
+/* AC4: a lookup started from the ARES_EDESTRUCTION callback of a waiting
+ * request is refused once with ARES_EDESTRUCTION, and the lookup started from
+ * that refusal is refused without a callback. */
 TEST_P(QueueTest, DestroyRefusesLookupFromWaitingRequestCallback)
 {
   QueueResult a;
