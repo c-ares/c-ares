@@ -141,11 +141,14 @@ servers available.  Instead, fail initialization with \fIARES_ENOSERVER\fP.
 Enable support for DNS 0x20 as per https://datatracker.ietf.org/doc/html/draft-vixie-dnsext-dns0x20-00
 which adds additional entropy to the request by randomizing the case of the
 query name.  The case of the query name is restored in the response before it
-is passed on, but names in a response may still differ in case from the
-request, for example when it comes from the query cache or from the zone's own
-data.  Integrators must treat DNS names as case-insensitive (RFC 4343).  If a
-server does not preserve the case of the query name in its response, the query
-is sent to it again over TCP, which does not use this feature.
+is passed on.  This includes the trailing labels of any other name in the
+response that match the query name when case is ignored, so they take the case
+of the request even where the zone spells them differently.  Names in a
+response may still differ in case from the request, for example when it comes
+from the query cache.  Integrators must treat DNS names as case-insensitive
+(RFC 4343).  If a server does not preserve the case of the query name in its
+response, the query is sent to it again over TCP, which does not use this
+feature.
 .TP 23
 .B ARES_FLAG_NOENV
 Do not read c-ares or resolver environment variables: \fILOCALDOMAIN\fP

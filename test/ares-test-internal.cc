@@ -846,77 +846,68 @@ TEST_F(LibraryTest, DnsNameRestoreCase)
 {
   struct {
     const char *name;
-    const char *sent;
     const char *orig;
     const char *restored; /* NULL if nothing changes */
   } tests[] = {
-    { "wWw.eXample.CoM",     "wWw.eXample.CoM", "Www.Example.com",
-     "Www.Example.com"                                                              },
-    { "a.eXample.CoM",       "wWw.eXample.CoM", "Www.Example.com", "a.Example.com"  },
-    { "eXample.CoM",         "wWw.eXample.CoM", "Www.Example.com", "Example.com"    },
-    { "A.b.wWw.eXample.CoM", "wWw.eXample.CoM", "Www.Example.com",
-     "A.b.Www.Example.com"                                                          },
-    { "a.b.CoM",             "wWw.eXample.CoM", "Www.Example.com", "a.b.com"        },
-    { "Www.eXample.CoM",     "wWw.eXample.CoM", "wwW.Example.com",
-     "Www.Example.com"                                                              },
-    { "wWw.example.CoM",     "wWw.eXample.CoM", "www.Example.com",
-     "wWw.example.com"                                                              },
-    { "www.example.com",     "wWw.eXample.CoM", "Www.Example.com", NULL             },
-    { "eXample.CoM.net",     "eXample.CoM",     "Example.com",     NULL             },
-    { "wWw.CoM.eXample",     "wWw.eXample.CoM", "Www.Example.com", NULL             },
+    { "wWw.eXample.CoM",     "Www.Example.com",  "Www.Example.com"     },
+    { "a.eXample.CoM",       "Www.Example.com",  "a.Example.com"       },
+    { "eXample.CoM",         "Www.Example.com",  "Example.com"         },
+    { "A.b.wWw.eXample.CoM", "Www.Example.com",  "A.b.Www.Example.com" },
+    { "a.b.CoM",             "Www.Example.com",  "a.b.com"             },
+    { "www.example.com",     "Www.Example.com",  "Www.Example.com"     },
+    { "Www.Example.com",     "Www.Example.com",  "Www.Example.com"     },
+    { "wWw.eXamp1e.CoM",     "Www.Example.com",  "wWw.eXamp1e.com"     },
+    { "eXample.CoM.net",     "Example.com",      NULL                  },
+    { "wWw.CoM.eXample",     "Www.Example.com",  NULL                  },
+    /* Bytes that only differ in 0x20 but are not letters */
+    { "a\\@.CoM",            "a`.com",           "a\\@.com"            },
+    { "a\\224.CoM",          "a\\192.com",       "a\\224.com"          },
     /* A part of a label is not enough */
-    { "noteXample.CoM",      "eXample.CoM",     "Example.com",     "noteXample.com" },
-    { "notCoM",              "CoM",             "com",             NULL             },
-    { "CoM",                 "notCoM",          "notcom",          NULL             },
+    { "noteXample.CoM",      "Example.com",      "noteXample.com"      },
+    { "notCoM",              "com",              NULL                  },
+    { "CoM",                 "notcom",           NULL                  },
     /* A '.' that belongs to the label.  In "\\\\" the backslash is escaped. */
-    { "a\\.B.CoM",           "B.CoM",           "b.com",           "a\\.B.com"      },
-    { "a\\.B.CoM",           "x.a\\.B.CoM",     "x.a\\.b.com",     "a\\.b.com"      },
-    { "a\\\\.B.CoM",         "B.CoM",           "b.com",           "a\\\\.b.com"    },
-    { "a\\\\\\.B.CoM",       "B.CoM",           "b.com",           "a\\\\\\.B.com"  },
-    { "\\000\\255.CoM",      "\\000\\255.CoM",  "\\000\\255.com",  "\\000\\255.com" },
+    { "a\\.B.CoM",           "b.com",            "a\\.B.com"           },
+    { "a\\.B.CoM",           "x.a\\.b.com",      "a\\.b.com"           },
+    { "a\\\\.B.CoM",         "b.com",            "a\\\\.b.com"         },
+    { "a\\\\\\.B.CoM",       "b.com",            "a\\\\\\.B.com"       },
+    { "\\000\\255.CoM",      "\\000\\255.com",   "\\000\\255.com"      },
     /* Other spellings of the same labels */
-    { "a.B.CoM.",            "B.CoM",           "b.com",           "a.b.com"        },
-    { "a.B.CoM",             "B.CoM.",          "b.com.",          "a.b.com"        },
-    { "a.\\066.CoM",         "B.CoM",           "b.com",           "a.b.com"        },
-    { "a.\\B.CoM",           "B.CoM",           "b.com",           "a.b.com"        },
+    { "a.B.CoM.",            "b.com",            "a.b.com"             },
+    { "a.B.CoM",             "b.com.",           "a.b.com"             },
+    { "a.\\066.CoM",         "b.com",            "a.b.com"             },
+    { "a.\\B.CoM",           "b.com",            "a.b.com"             },
     /* Names without labels */
-    { "",                    "CoM",             "com",             NULL             },
-    { ".",                   "CoM",             "com",             NULL             },
-    { "CoM",                 "",                "",                NULL             },
-    { "",                    "",                "",                NULL             },
+    { "",                    "com",              NULL                  },
+    { ".",                   "com",              NULL                  },
+    { "CoM",                 "",                 NULL                  },
+    { "",                    "",                 NULL                  },
     /* Not valid */
-    { NULL,                  "a.CoM",           "a.com",           NULL             },
-    { "a..CoM",              "a.CoM",           "a.com",           NULL             },
-    { "a.CoM\\",             "a.CoM",           "a.com",           NULL             }
+    { NULL,                  "a.com",            NULL                  },
+    { "a..CoM",              "a.com",            NULL                  },
+    { "a.CoM\\",             "a.com",            NULL                  }
   };
 
   for (const auto &t : tests) {
-    ares_buf_t *sent = ares_buf_create();
     ares_buf_t *orig = ares_buf_create();
-    std::string desc = std::string(t.name == NULL ? "NULL" : t.name) + " " +
-                       t.sent + " " + t.orig;
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_dns_name_to_wire(sent, ARES_DNS_NAME_CHARS_ANY, t.sent));
+    std::string desc =
+      std::string(t.name == NULL ? "NULL" : t.name) + " " + t.orig;
     EXPECT_EQ(ARES_SUCCESS,
               ares_dns_name_to_wire(orig, ARES_DNS_NAME_CHARS_ANY, t.orig));
-    /* The query names can be used again */
+    /* The query name can be used again */
     for (size_t i = 0; i < 2; i++) {
       char *restored = NULL;
       EXPECT_EQ(ARES_SUCCESS,
-                ares_dns_name_restore_case(t.name, sent, orig, &restored))
+                ares_dns_name_restore_case(t.name, orig, &restored))
         << desc;
       EXPECT_STREQ(t.restored, restored) << desc;
       ares_free(restored);
     }
-    ares_buf_destroy(sent);
     ares_buf_destroy(orig);
   }
 
   /* Every allocation can fail */
-  ares_buf_t *sent = ares_buf_create();
   ares_buf_t *orig = ares_buf_create();
-  EXPECT_EQ(ARES_SUCCESS, ares_dns_name_to_wire(sent, ARES_DNS_NAME_CHARS_ANY,
-                                                "wWw.eXample.CoM"));
   EXPECT_EQ(ARES_SUCCESS, ares_dns_name_to_wire(orig, ARES_DNS_NAME_CHARS_ANY,
                                                 "Www.Example.com"));
   for (int i = 1; i <= 64; i++) {
@@ -924,7 +915,7 @@ TEST_F(LibraryTest, DnsNameRestoreCase)
     ares_status_t status;
     ClearFails();
     SetAllocFail(i);
-    status = ares_dns_name_restore_case("a.eXample.CoM", sent, orig, &restored);
+    status = ares_dns_name_restore_case("a.eXample.CoM", orig, &restored);
     ClearFails();
     if (status == ARES_SUCCESS) {
       EXPECT_GT(i, 5);
@@ -936,7 +927,6 @@ TEST_F(LibraryTest, DnsNameRestoreCase)
     EXPECT_EQ(nullptr, restored);
     EXPECT_LT(i, 64);
   }
-  ares_buf_destroy(sent);
   ares_buf_destroy(orig);
 }
 
@@ -1038,24 +1028,12 @@ TEST_F(LibraryTest, DnsRecordRestoreCase)
                                    "ns.wWw.eXample.CoM", ARES_REC_TYPE_A,
                                    ARES_CLASS_IN, 100));
 
-  /* Nothing happens if the names can't belong together or are not valid */
-  struct {
-    const char *sent;
-    const char *orig;
-  } bad[] = {
-    { sent,       "Www.Example.com.org" },
-    { sent,       "example.com"         },
-    { sent,       NULL                  },
-    { NULL,       orig                  },
-    { NULL,       NULL                  },
-    { "eX..CoM",  "ex..com"             },
-    { "eX.CoM\\", "ex.com\\"            }
-  };
-
-  const char *name = NULL;
-  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(NULL, sent, orig));
-  for (const auto &t : bad) {
-    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, t.sent, t.orig));
+  /* Nothing happens without a valid name */
+  const char *name  = NULL;
+  const char *bad[] = { NULL, "", "www.example..com", "www.example.com\\" };
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(NULL, orig));
+  for (const char *t : bad) {
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, t));
   }
   EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_get(rec, 0, &name, NULL, NULL));
   EXPECT_STREQ(sent, name);
@@ -1067,23 +1045,23 @@ TEST_F(LibraryTest, DnsRecordRestoreCase)
 
   /* It can be repeated after running out of memory */
   SetAllocFail(40);
-  EXPECT_EQ(ARES_ENOMEM, ares_dns_record_restore_case(rec, sent, orig));
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_record_restore_case(rec, orig));
   ClearFails();
-  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, sent, orig));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, orig));
   EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_get(rec, 0, &name, NULL, NULL));
   EXPECT_STREQ(orig, name);
-  /* In the record data, only the names that the parser decompresses change */
+  /* In the record data, all names change except for those in RRSIG and NSEC */
   size_t names = 0;
   for (size_t i = 0; i < types.size(); i++) {
     rr = ares_dns_record_rr_get(rec, ARES_SECTION_ANSWER, i);
     EXPECT_STREQ(orig, ares_dns_rr_get_name(rr));
-    if (ares_dns_rec_allow_name_comp_read(types[i])) {
+    if (types[i] != ARES_REC_TYPE_RRSIG && types[i] != ARES_REC_TYPE_NSEC) {
       names += CheckRestoreCaseData(rr, "a.Www.Example.com", data);
     } else {
       CheckRestoreCaseData(rr, data, data);
     }
   }
-  EXPECT_LE(9U, names);
+  EXPECT_LE(11U, names);
   EXPECT_STREQ("Example.com", ares_dns_rr_get_name(ares_dns_record_rr_get(
                                 rec, ARES_SECTION_AUTHORITY, 0)));
   EXPECT_STREQ("ns.Www.Example.com",
@@ -3282,6 +3260,12 @@ TEST_F(LibraryTest, BufPeekEqual)
   c = ares_buf_create_const((const unsigned char *)"EXAMPLE", 7);
   ASSERT_NE(nullptr, c);
   EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal(a, c));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal_ci(a, c));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal_ci(b, c));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal_ci(a, empty));
+  EXPECT_EQ(ARES_TRUE, ares_buf_peek_equal_ci(empty, empty));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal_ci(a, NULL));
+  EXPECT_EQ(ARES_FALSE, ares_buf_peek_equal_ci(NULL, a));
 
   /* Only unconsumed data is compared: "examples" with 2 bytes consumed equals
    * a fresh "amples" */

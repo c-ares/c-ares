@@ -512,7 +512,8 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
 {
   /* The question has the case of the request.  Like the usual servers do,
    * compress the names in the answer with pointers to it, except in the last
-   * two records. */
+   * three records.  The very last one has the case of an earlier query, from
+   * the cache of the server. */
   std::string sent;
   DNSPacket   reply;
   reply.set_response()
@@ -532,7 +533,9 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
                                     0x04,  // TTL, rdata length
                                     0x01, 0x02, 0x03, 0x04 }))
     .add_answer(new DNSCopyRR("", "a.", &sent))
-    .add_answer(new DNSCopyRR("b.", "c\\.", &sent));
+    .add_answer(new DNSCopyRR("b.", "c\\.", &sent))
+    .add_answer(new DNSCnameRR("wWW.SOMElongDomainNAMEbecausePRNG.cOM", 100,
+                               "d.SOMElongDomainNAMEbecausePRNG.cOM"));
   EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
     .WillOnce(SetReply(&server_, &reply));
 
@@ -551,7 +554,7 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
   EXPECT_EQ(ARES_SUCCESS,
             ares_dns_record_query_get(rec, 0, &qname, NULL, NULL));
   EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com", qname);
-  ASSERT_EQ(4U, ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER));
+  ASSERT_EQ(5U, ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER));
   const ares_dns_rr_t *cname =
     ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 0);
   EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com",
@@ -573,6 +576,11 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
   EXPECT_NE("www.SomeLongDomainnameBecausePRNG.com", sent);
   EXPECT_EQ("c\\." + sent.substr(0, 4) + "SomeLongDomainnameBecausePRNG.com",
             ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
+  cname = ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 4);
+  EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_name(cname));
+  EXPECT_STREQ("d.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
 }
 
 // If the case can't be restored because memory runs out, the query must not be
