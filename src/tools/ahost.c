@@ -152,6 +152,8 @@ int main(int argc, char **argv)
         optmask |= ARES_OPT_DOMAINS;
         if (ares_array_append_str(&domains, state.optarg) != ARES_SUCCESS) {
           fprintf(stderr, "%s\n", ares_strerror(ARES_ENOMEM));
+          ares_array_destroy(domains);
+          free(servers);
           return RV_SYSERR;
         }
         break;
