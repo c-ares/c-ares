@@ -1177,6 +1177,68 @@ TEST_F(DefaultChannelTest, SetSortlistEmptyReplaces) {
   }
 }
 
+TEST_F(DefaultChannelTest, SetServersAtomicOnAllocFail)
+{
+  // A failed update leaves the previous server configuration unchanged.
+  const char *old_csv = "1.1.1.1:53,3.3.3.3:53";
+  const char *new_csv = "3.3.3.3:53,2.2.2.2:53,1.1.1.1:53,4.4.4.4:5353";
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+  char *baseline = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, baseline);
+
+  for (int ii = 1; ii <= 64; ii++) {
+    ClearFails();
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_set_servers_ports_csv(channel_, new_csv);
+    ClearFails();
+    char *after = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, after);
+    if (rc != ARES_SUCCESS) {
+      EXPECT_STREQ(baseline, after) << ii << ": " << rc;
+    } else {
+      EXPECT_STREQ(new_csv, after) << ii;
+    }
+    ares_free_string(after);
+  }
+  ares_free_string(baseline);
+}
+
+TEST_F(DefaultChannelTest, SetServersAtomicTrustAdAllocFail)
+{
+  const char *old_csv = "dns://1.1.1.1:53?trust-ad=1,3.3.3.3:53";
+  const char *new_csv =
+    "3.3.3.3:53,dns://1.1.1.1:53,dns://2.2.2.2:53?trust-ad=1";
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, old_csv));
+  char *baseline = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, baseline);
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, new_csv));
+  char *expected = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, expected);
+
+  for (int ii = 1; ii <= 64; ii++) {
+    ClearFails();
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, old_csv));
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_set_servers_csv(channel_, new_csv);
+    ClearFails();
+    char *after = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, after);
+    if (rc != ARES_SUCCESS) {
+      EXPECT_STREQ(baseline, after) << ii << ": " << rc;
+    } else {
+      EXPECT_STREQ(expected, after) << ii;
+    }
+    ares_free_string(after);
+  }
+  ares_free_string(expected);
+  ares_free_string(baseline);
+}
+
 TEST_F(DefaultChannelTest, SetSortlistAllocFail) {
   for (int ii = 1; ii <= 3; ii++) {
     ClearFails();
