@@ -523,47 +523,15 @@ protected:
                                                          max_pending, merge));
   }
 
-  /* Let the servers answer everything sent to them so far, without letting
-   * the library read any answer. */
-  void ServeAll()
+  /* Let the server answer a.example and b.example, without letting the library
+   * read.  Their queries share a UDP socket, where AnswersWaiting() sees only
+   * that there is an answer. */
+  bool ServeBothOnOneSocket()
   {
-    for (;;) {
-      std::set<ares_socket_t> serverfds = fds();
-      fd_set                  readers;
-      struct timeval          tv   = { 0, 50000 };
-      int                     nfds = 0;
-
-      FD_ZERO(&readers);
-      for (ares_socket_t fd : serverfds) {
-        FD_SET(fd, &readers);
-        nfds = (std::max)(nfds, (int)fd + 1);
-      }
-      if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
-        return;
-      }
-      for (ares_socket_t fd : serverfds) {
-        if (FD_ISSET(fd, &readers)) {
-          ProcessFD(fd);
-        }
-      }
-    }
-  }
-
-  /* One ares_process() over every socket that is ready, so all the answers
-   * that have arrived are handled in the same pass. */
-  void ReadOnce()
-  {
-    fd_set         readers;
-    fd_set         writers;
-    struct timeval tv = { 0, 50000 };
-    int            nfds;
-
-    FD_ZERO(&readers);
-    FD_ZERO(&writers);
-    nfds = ares_fds(channel_, &readers, &writers);
-    ASSERT_GT(nfds, 0);
-    ASSERT_GT(select(nfds, &readers, &writers, nullptr, &tv), 0);
-    ares_process(channel_, &readers, &writers);
+    return ServeWithoutReading([this]() {
+      return script_.Count("a.example") == 1 &&
+             script_.Count("b.example") == 1 && AnswersWaiting() == 1;
+    });
   }
 
   /* "addr:port" of a mock server for ares_set_servers_ports_csv() */
@@ -707,7 +675,7 @@ TEST_P(RetryAnswerTest, RetriesAreSentAfterTheReadPass)
 
   EXPECT_EQ(ARES_SUCCESS, Start(Name(1), &a));
   EXPECT_EQ(ARES_SUCCESS, Start(Name(2), &b));
-  ServeAll();
+  ASSERT_TRUE(ServeWithoutReading([this]() { return AnswersWaiting() == 2; }));
   size_t mark = log.events.size();
   ReadOnce();
   ExpectNothingSentBetweenReads(log, mark);
@@ -1120,11 +1088,12 @@ TEST_P(RetryUDPTest, CancelFromCallbackAfterFailedSendOfSibling)
 
   EXPECT_EQ(ARES_SUCCESS, Start("a.example", &last_try));
   for (int i = 0; i < 2; i++) {
-    ServeAll();
+    ASSERT_TRUE(
+      ServeWithoutReading([this]() { return AnswersWaiting() == 1; }));
     ReadOnce();
   }
-  ServeAll();
-  EXPECT_EQ(3, script_.Count("a.example"));
+  ASSERT_TRUE(
+    ServeWithoutReading([this]() { return script_.Count("a.example") == 3; }));
   EXPECT_EQ(0, last_try.calls);
 
   last_try.on_done = [this, &log, &active, &last_event]() {
@@ -1162,9 +1131,7 @@ TEST_P(RetryUDPTest, CancelDuringResendFreesPendingRetries)
 
   EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
   EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
-  ServeAll();
-  EXPECT_EQ(1, script_.Count("a.example"));
-  EXPECT_EQ(1, script_.Count("b.example"));
+  ASSERT_TRUE(ServeBothOnOneSocket());
 
   log.fail_recv_at = log.recvs + 1;
   log.on_connect   = [this]() { ares_cancel(channel_); };
@@ -1175,7 +1142,7 @@ TEST_P(RetryUDPTest, CancelDuringResendFreesPendingRetries)
   EXPECT_EQ(1, b.calls);
   EXPECT_EQ(ARES_ECANCELLED, b.status);
   EXPECT_FALSE(log.on_connect) << log.Joined();
-  ServeAll();
+  DrainServers();
   EXPECT_EQ(1, script_.Count("a.example"));
   EXPECT_EQ(1, script_.Count("b.example"));
   EXPECT_EQ(1, g_cb_max_depth);
@@ -1198,7 +1165,7 @@ TEST_P(RetryUDPTest, ReplacedTransactionIsNotResent)
 
   EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
   EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
-  ServeAll();
+  ASSERT_TRUE(ServeBothOnOneSocket());
 
   log.fail_recv_at = log.recvs + 1;
   log.on_connect   = [this, &c]() {
@@ -1235,7 +1202,7 @@ TEST_P(RetryUDPTest, QueriesWaitingForResendCount)
 
   EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
   EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
-  ServeAll();
+  ASSERT_TRUE(ServeBothOnOneSocket());
 
   log.fail_recv_at = log.recvs + 1;
   log.on_connect   = [this, &seen]() {
@@ -1269,9 +1236,11 @@ TEST_P(RetryMultiUDPTest, ServerChangeDuringResend)
   script_.Add("b.example", T_A, { NoEdns("b.example"), Ok("b.example") });
   InstallSockLog(&log);
 
+  /* A socket for each query, so the test can see that both answers wait */
+  channel_->udp_max_queries = 1;
   EXPECT_EQ(ARES_SUCCESS, Start("a.example", &a));
   EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
-  ServeAll();
+  ASSERT_TRUE(ServeWithoutReading([this]() { return AnswersWaiting() == 2; }));
   EXPECT_EQ(std::vector<int>({ 0 }), script_.Servers("a.example"));
   EXPECT_EQ(std::vector<int>({ 0 }), script_.Servers("b.example"));
 

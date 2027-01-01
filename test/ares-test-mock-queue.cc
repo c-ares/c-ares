@@ -221,34 +221,6 @@ protected:
                              ARES_REC_TYPE_A, QueueCallback, result, qid);
   }
 
-  /* Let the server read whatever the channel sent it and did not wait for,
-   * such as a query cancelled after it was sent. */
-  void DrainServer()
-  {
-    for (;;) {
-      std::set<ares_socket_t> serverfds = fds();
-      fd_set                  readers;
-      struct timeval          tv   = { 0, 50000 };
-      int                     nfds = 0;
-
-      FD_ZERO(&readers);
-      for (ares_socket_t fd : serverfds) {
-        FD_SET(fd, &readers);
-        if ((int)fd >= nfds) {
-          nfds = (int)fd + 1;
-        }
-      }
-      if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
-        return;
-      }
-      for (ares_socket_t fd : serverfds) {
-        if (FD_ISSET(fd, &readers)) {
-          ProcessFD(fd);
-        }
-      }
-    }
-  }
-
   /* Every A query reaches the server through the log */
   void Route(WireLog *log)
   {
@@ -614,7 +586,7 @@ TEST_P(QueueTest, CancelFromCallbackEndsWaitingRequests)
   EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
   EXPECT_EQ(ARES_SUCCESS, Start("c.example", &c));
   Process();
-  DrainServer();
+  DrainServers();
 
   ExpectResult(a, ARES_SUCCESS);
   ExpectResult(b, ARES_ECANCELLED);
@@ -847,7 +819,7 @@ TEST_P(QueueTest, OptionsRejectedWhileCompletionsAreUndelivered)
   EXPECT_EQ(ARES_SUCCESS, Start("b.example", &b));
   EXPECT_EQ(ARES_SUCCESS, Start("c.example", &c));
   ares_cancel(channel_);
-  DrainServer();
+  DrainServers();
 
   ExpectResult(a, ARES_ECANCELLED);
   ExpectResult(b, ARES_ECANCELLED);
@@ -886,7 +858,7 @@ TEST_P(QueueTest, DuplicateCopiesOptionsButNotWork)
   ares_destroy(dup);
 
   ares_cancel(channel_);
-  DrainServer();
+  DrainServers();
   ExpectResult(a, ARES_ECANCELLED);
   ExpectResult(b, ARES_ECANCELLED);
 }
@@ -1092,7 +1064,6 @@ TEST_P(QueueProbeTest, RecoveryProbeDoesNotMakeTheChannelBusy)
   QueueResult seed;
   QueueResult after;
   bool        probe_seen = false;
-  int         extra      = 3;
 
   /* Make the first server fail once, so it sorts behind the second */
   servfail.set_response().set_aa().set_rcode(SERVFAIL).add_question(
@@ -1119,9 +1090,9 @@ TEST_P(QueueProbeTest, RecoveryProbeDoesNotMakeTheChannelBusy)
     });
   EXPECT_EQ(ARES_SUCCESS, Start("after.example", &after));
 
-  /* Process() would run until the probe times out.  Stop a few rounds after
-   * the lookup is done, so the server has seen the probe. */
-  for (int i = 0; i < 500 && extra > 0; i++) {
+  /* Process() would run until the probe times out.  Stop once the lookup is
+   * done and the server has seen the probe. */
+  for (int i = 0; i < 500 && (after.calls == 0 || !probe_seen); i++) {
     fd_set                  readers;
     fd_set                  writers;
     struct timeval          tv = { 0, 20000 };
@@ -1145,9 +1116,6 @@ TEST_P(QueueProbeTest, RecoveryProbeDoesNotMakeTheChannelBusy)
       }
     }
     ares_process(channel_, &readers, &writers);
-    if (after.calls != 0) {
-      extra--;
-    }
   }
 
   ExpectResult(after, ARES_SUCCESS);

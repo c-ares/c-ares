@@ -362,64 +362,6 @@ protected:
     }
   }
 
-  /* Let the server answer everything sent to it so far, without letting the
-   * library read any answer.  Returns once nothing has arrived for a while, so
-   * the answers have reached the library's socket. */
-  void ServeAll()
-  {
-    for (;;) {
-      std::set<ares_socket_t> serverfds = fds();
-      fd_set                  readers;
-      struct timeval          tv   = { 0, 50000 };
-      int                     nfds = 0;
-
-      FD_ZERO(&readers);
-      for (ares_socket_t fd : serverfds) {
-        FD_SET(fd, &readers);
-        if ((int)fd >= nfds) {
-          nfds = (int)fd + 1;
-        }
-      }
-      if (select(nfds, &readers, nullptr, nullptr, &tv) <= 0) {
-        return;
-      }
-      for (ares_socket_t fd : serverfds) {
-        if (FD_ISSET(fd, &readers)) {
-          ProcessFD(fd);
-        }
-      }
-    }
-  }
-
-  /* Send what still waits for its connection to be ready, and read nothing */
-  void WriteOnly()
-  {
-    fd_set readers;
-    fd_set writers;
-
-    FD_ZERO(&readers);
-    FD_ZERO(&writers);
-    ares_fds(channel_, &readers, &writers);
-    ares_process(channel_, NULL, &writers);
-  }
-
-  /* One ares_process() over every socket that is ready, so all the answers
-   * that have arrived are handled in the same pass. */
-  void ReadOnce()
-  {
-    fd_set         readers;
-    fd_set         writers;
-    struct timeval tv = { 0, 50000 };
-    int            nfds;
-
-    FD_ZERO(&readers);
-    FD_ZERO(&writers);
-    nfds = ares_fds(channel_, &readers, &writers);
-    ASSERT_GT(nfds, 0);
-    ASSERT_GT(select(nfds, &readers, &writers, nullptr, &tv), 0);
-    ares_process(channel_, &readers, &writers);
-  }
-
   Wire wire_;
 
 private:
@@ -519,15 +461,15 @@ TEST_P(CountsTest, AnsweredQueriesCountUntilDelivered)
   Outcome            outcomes[3];
   Seen               seen;
 
+  /* A socket for each UDP query, so the test can see that each answer waits */
+  channel_->udp_max_queries = 1;
   for (size_t i = 0; i < 3; i++) {
     outcomes[i].on_done = [this, &seen]() { seen.Record(channel_); };
     EXPECT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, names[i], ARES_CLASS_IN,
                                               ARES_REC_TYPE_A, DnsrecCallback,
                                               &outcomes[i], NULL));
-    /* One at a time: the server handles one TCP request for each read */
-    WriteOnly();
-    ServeAll();
   }
+  ASSERT_TRUE(ServeWithoutReading([this]() { return AnswersWaiting() == 3; }));
   ASSERT_EQ(size_t{ 3 }, wire_.log.size());
   ReadOnce();
 
