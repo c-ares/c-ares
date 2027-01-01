@@ -2455,11 +2455,17 @@ TEST_F(MockDoTQueuedAnswersTest, TrickledRecordsBoundedPerEvent)
                     QueryCallback, &result, NULL);
   Serve();
 
-  /* First read event must stop at ARES_MAX_READ_ITERS_PER_EVENT (256) */
+  /* First read event must stop at ARES_MAX_READ_ITERS_PER_EVENT (256) on
+   * OpenSSL, which reads one TLS record per SSL_read() call.  Schannel buffers
+   * up to 16 KiB of ciphertext per socket read, so all ~270 tiny records fit in
+   * one buffer and ares_conn_tls_read_pending() drains them without stranding
+   * buffered bytes. */
   ares_process_fd(channel_, fd, ARES_SOCKET_BAD);
+#  ifdef CARES_CRYPTO_OPENSSL
   EXPECT_FALSE(result.done_);
+#  endif
 
-  /* Next event finishes reading the remaining records and completes cleanly */
+  /* Remaining records (if any) complete cleanly on the next event */
   Process();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
