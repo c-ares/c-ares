@@ -149,6 +149,14 @@ from the query cache.  Integrators must treat DNS names as case-insensitive
 (RFC 4343).  If a server does not preserve the case of the query name in its
 response, the query is sent to it again over TCP, which does not use this
 feature.
+.IP
+An administrator can turn this off for all applications with the
+\fIno-dns0x20\fP option in the system configuration (for example
+\fIresolv.conf\fP), or for one with the \fIRES_OPTIONS\fP environment
+variable, even when the application sets this flag.  The option is specific
+to c-ares; other resolvers such as glibc and musl ignore options they don't
+know, so it is safe to put in a shared \fIresolv.conf\fP.  This option was
+added in c-ares 1.35.0.
 .TP 23
 .B ARES_FLAG_NOENV
 Do not read c-ares or resolver environment variables: \fILOCALDOMAIN\fP
