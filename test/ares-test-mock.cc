@@ -1313,19 +1313,39 @@ TEST_P(MockUDPTransientFailureTest, NoSocketExplosionOnTimeout) {
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPTransientFailureTest,
                          ::testing::ValuesIn(ares::test::families), PrintFamily);
 
+// The tests here count the requests that reach the server, so a retry after a
+// runner stall longer than the usual 250ms per-try timeout (seen on macOS CI:
+// the same query ID sent again from a new port) fails them.  Nothing here
+// waits for a timeout, so use the 5000ms cap on the initial timeout.  That
+// covers the first three queries to the server; after that the timeout comes
+// from the measured round trip time, with a floor of 250ms.
 class CacheQueriesTest
     : public MockChannelOptsTest,
       public ::testing::WithParamInterface<int> {
  public:
-  CacheQueriesTest()
-    : MockChannelOptsTest(1, GetParam(), false, false,
-                          FillOptions(&opts_),
-                          ARES_OPT_QUERY_CACHE) {}
-  static struct ares_options* FillOptions(struct ares_options * opts) {
-    memset(opts, 0, sizeof(struct ares_options));
-    opts->qcache_max_ttl = 3600;
-    return opts;
-  }
+   CacheQueriesTest()
+     : MockChannelOptsTest(1, GetParam(), false, false,
+                           FillOptions(&opts_, 5000),
+                           ARES_OPT_QUERY_CACHE | ARES_OPT_TIMEOUTMS)
+   {
+   }
+
+   static struct ares_options *FillOptions(struct ares_options *opts,
+                                           int                  timeout_ms)
+   {
+     memset(opts, 0, sizeof(struct ares_options));
+     opts->qcache_max_ttl = 3600;
+     opts->timeout        = timeout_ms;
+     return opts;
+   }
+
+ protected:
+   explicit CacheQueriesTest(int timeout_ms)
+     : MockChannelOptsTest(1, GetParam(), false, false,
+                           FillOptions(&opts_, timeout_ms),
+                           ARES_OPT_QUERY_CACHE | ARES_OPT_TIMEOUTMS)
+   {
+   }
 
   void CheckNegativeCacheRecovery(DNSPacket *negative, int status,
                                   unsigned int delay_ms)
@@ -1362,6 +1382,14 @@ class CacheQueriesTest
 
  private:
   struct ares_options opts_;
+};
+
+// The tests that wait out a timeout on purpose keep the usual 250ms one.
+class CacheQueriesShortTimeoutTest : public CacheQueriesTest {
+public:
+  CacheQueriesShortTimeoutTest() : CacheQueriesTest(250)
+  {
+  }
 };
 
 // A cache hit used to hand the callback a pointer to the cache's own record.
@@ -1715,7 +1743,7 @@ TEST_P(CacheQueriesTest, CacheHitReportsRemainingTtl) {
 }
 
 // A cached A answer must stop the AAAA query's retries, as a network one does
-TEST_P(CacheQueriesTest, CachedAStopsAAAARetries)
+TEST_P(CacheQueriesShortTimeoutTest, CachedAStopsAAAARetries)
 {
   DNSPacket rsp;
   rsp.set_response()
@@ -2277,7 +2305,7 @@ TEST_P(CacheQueriesTest, EmptyRawAnswerCached)
 // Our own query reflected back (QR clear, same id and question, no answers)
 // used to be taken as a NODATA answer: the lookup failed with ARES_ENODATA and
 // the empty "answer" was cached, hiding the server's real answer.
-TEST_P(CacheQueriesTest, ReflectedQueryIgnored)
+TEST_P(CacheQueriesShortTimeoutTest, ReflectedQueryIgnored)
 {
   DNSPacket reflected;
   reflected.set_rd().add_question(new DNSQuestion("www.google.com", T_A));
@@ -9618,6 +9646,10 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRetryDepthChannelTest, ::testing::
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPMaxQueriesTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, CacheQueriesTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, CacheQueriesShortTimeoutTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPChannelTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 
