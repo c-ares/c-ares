@@ -135,6 +135,22 @@ public:
 
 class TlsServerCtx {
 public:
+  enum Alpn {
+    None,
+    Dot,
+    Other,
+    Unavailable
+  };
+
+  /*! Protocol the mock server should select, if offered ALPN. */
+  Alpn                       alpn = None;
+  /*! Whether the server negotiated dot. */
+  bool                       negotiated_dot = false;
+  /*! Collect the client handshake for extension checks when requested. */
+  bool                       capture_handshake = false;
+  /*! Client handshake bytes received by the mock server. */
+  std::vector<unsigned char> handshake;
+
   virtual ~TlsServerCtx()
   {
   }

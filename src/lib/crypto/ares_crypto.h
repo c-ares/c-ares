@@ -156,14 +156,46 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 
 #ifdef CARES_USE_CRYPTO
 
-/*! Return a connection's effective verification mode: its server's
- *  configured mode passed through ares_tls_verify_resolve_default().  Only
- *  built with crypto support.
+/* RFC 9460 section 7.1.2: offer the supported protocol for this transport. */
+#  define ARES_TLS_ALPN_DOT "dot"
+
+/*! Append one ALPN (Application-Layer Protocol Negotiation) protocol name to
+ *  a protocol name list (RFC 7301 section 3.1): a one-byte length followed by
+ *  the name.
  *
- *  \param[in] conn  Connection to a dns+tls:// server
+ *  \param[in,out] out    Buffer holding the list being built
+ *  \param[in]     proto  Protocol name, 1 to 255 bytes
+ *  \return ARES_SUCCESS, ARES_EBADSTR for an empty name or one over 255 bytes,
+ *          or ARES_ENOMEM
+ */
+ares_status_t ares_tls_alpn_append(ares_buf_t *out, const char *proto);
+
+/*! Check the negotiated protocol for a designated DoT connection.
+ *  \param[in] protocol  Selected protocol, or NULL if none
+ *  \param[in] len  Protocol length, zero if none
+ *  \return ARES_TRUE if the server selected dot or did not negotiate ALPN
+ */
+ares_bool_t ares_tls_alpn_valid(const unsigned char *protocol, size_t len);
+
+/*! Return the name to use for SNI and certificate verification.
+ *  \param[in] conn  TLS connection
+ *  \return Authentication name or NULL for an unnamed or designated server
+ */
+const char *ares_tls_conn_auth_name(const struct ares_conn *conn);
+
+/*! Return a connection's effective verification mode. Designated resolvers
+ *  always use strict verification.
+ *
+ *  \param[in] conn  TLS connection
  *  \return The effective verification mode, never ARES_TLS_VERIFY_DEFAULT
  */
 ares_tls_verify_t ares_tls_effective_verify(const struct ares_conn *conn);
+
+/*! Build the TLS session cache key for a connection.
+ *  \param[in] conn  TLS connection
+ *  \return Key to release with ares_free(), or NULL on allocation failure.
+ */
+char *ares_tls_session_key(const struct ares_conn *conn);
 
 /*! Set the CA certificate(s) in PEM form that are trusted in addition to, or
  *  instead of, the system roots.  They replace the certificates of an earlier

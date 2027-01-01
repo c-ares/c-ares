@@ -2037,7 +2037,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
 
   conn = ares_fetch_connection(channel, server, query);
   if (conn == NULL) {
-    status = ares_open_connection(&conn, channel, server, query->using_tcp);
+    status = ares_open_connection(&conn, channel, server, query->using_tcp, 0);
 
     /* Opening a connection runs application code -- the socket-open function
      * from ares_set_socket_functions_ex(), and the ares_set_socket_callback()

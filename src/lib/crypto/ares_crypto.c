@@ -107,19 +107,59 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
  * context lifecycle and ares_tls_create() are needed, for linking */
 #ifdef CARES_USE_CRYPTO
 
+ares_status_t ares_tls_alpn_append(ares_buf_t *out, const char *proto)
+{
+  size_t        len = ares_strlen(proto);
+  ares_status_t status;
+
+  /* RFC 7301 section 3.1: opaque ProtocolName<1..2^8-1> */
+  if (len == 0 || len > 255) {
+    return ARES_EBADSTR;
+  }
+
+  status = ares_buf_append_byte(out, (unsigned char)(len & 0xFF));
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  return ares_buf_append(out, (const unsigned char *)proto, len);
+}
+
+ares_bool_t ares_tls_alpn_valid(const unsigned char *protocol, size_t len)
+{
+  return len == 0 || (len == sizeof(ARES_TLS_ALPN_DOT) - 1 &&
+                      ares_memeq(protocol,
+                                 (const unsigned char *)ARES_TLS_ALPN_DOT, len))
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+const char *ares_tls_conn_auth_name(const ares_conn_t *conn)
+{
+  /* RFC 9462 sections 4.2 and 6.3: authenticate the original IP, no SNI. */
+  return conn->flags & ARES_CONN_FLAG_DESIGNATED
+           ? NULL
+           : ares_tls_auth_name(&conn->server->tls);
+}
+
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
 {
   const ares_tls_config_t *cfg = &conn->server->tls;
 
+  if (conn->flags & ARES_CONN_FLAG_DESIGNATED) {
+    return ARES_TLS_VERIFY_STRICT;
+  }
   return ares_tls_verify_resolve_default(cfg->verify,
                                          ares_tls_auth_name(cfg) != NULL);
 }
 
-/* Format: verify;hostname@[ip]:port.  The authentication name (blank when
- * none) keeps different names on one ip:port apart, and the effective verify
- * mode keeps an unverified session from being resumed by a strict
- * connection. */
-static char *ares_tls_session_key(ares_conn_t *conn)
+/* Format: verify;hostname@[ip]:port, plus ;protocol when offering ALPN.  The
+ * authentication name (blank when none) keeps different names on one ip:port
+ * apart, and the effective verify mode keeps an unverified session from being
+ * resumed by a strict connection.  A session keeps its ALPN protocol, so a
+ * connection that doesn't offer it can't send early data (RFC 8446 section
+ * 4.2.10). */
+char *ares_tls_session_key(const ares_conn_t *conn)
 {
   ares_buf_t *buf                    = ares_buf_create();
   char        addr[INET6_ADDRSTRLEN] = "";
@@ -135,11 +175,13 @@ static char *ares_tls_session_key(ares_conn_t *conn)
   if (ares_buf_append_num_dec(buf, (size_t)ares_tls_effective_verify(conn),
                               0) != ARES_SUCCESS ||
       ares_buf_append_byte(buf, ';') != ARES_SUCCESS ||
-      ares_buf_append_str(buf, conn->server->tls.hostname) != ARES_SUCCESS ||
+      ares_buf_append_str(buf, ares_tls_conn_auth_name(conn)) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "@[") != ARES_SUCCESS ||
       ares_buf_append_str(buf, addr) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "]:") != ARES_SUCCESS ||
-      ares_buf_append_num_dec(buf, conn->server->tcp_port, 0) != ARES_SUCCESS) {
+      ares_buf_append_num_dec(buf, conn->port, 0) != ARES_SUCCESS ||
+      ((conn->flags & ARES_CONN_FLAG_DESIGNATED) &&
+       ares_buf_append_str(buf, ";" ARES_TLS_ALPN_DOT) != ARES_SUCCESS)) {
     /* Never return a partial key: it could alias another server's sessions */
     ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
     return NULL;           /* LCOV_EXCL_LINE: OutOfMemory */
