@@ -10649,7 +10649,7 @@ TEST_F(DnsNameOnlyTest, ConfiguredServer)
   CheckClientHello(tls_ctx_->handshake, false);
 }
 
-TEST_F(DesignatedTest, ResumeWithoutEarlyData)
+TEST_F(DesignatedTest, ResumeWithEarlyData)
 {
   if (!tls_ctx_->SetEarlyData(16384)) {
     GTEST_SKIP() << "no server-side early data";
@@ -10672,11 +10672,12 @@ TEST_F(DesignatedTest, ResumeWithoutEarlyData)
   lookup.server->tls.hostname[0] = 0;
   lookup.server->tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
   EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
   ASSERT_NO_FATAL_FAILURE(Open());
   Query(true);
   EXPECT_EQ(1, server_.TLSFullHandshakes());
   EXPECT_EQ(1, server_.TLSResumedHandshakes());
-  EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+  EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
 }
 
 /* A configured server can have the same IP, port and verification, but it
