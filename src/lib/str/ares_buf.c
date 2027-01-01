@@ -1445,7 +1445,9 @@ ares_bool_t ares_buf_begins_with_ci(const ares_buf_t    *buf,
   return ares_memeq_ci(ptr, data, data_len);
 }
 
-ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf, const ares_buf_t *other)
+static ares_bool_t ares_buf_peek_equal_int(const ares_buf_t *buf,
+                                           const ares_buf_t *other,
+                                           ares_bool_t       ignore_case)
 {
   size_t               len       = 0;
   size_t               other_len = 0;
@@ -1465,11 +1467,21 @@ ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf, const ares_buf_t *other)
     return ARES_TRUE;
   }
 
-  if (memcmp(ptr, other_ptr, len) != 0) {
-    return ARES_FALSE;
+  if (ignore_case) {
+    return ares_memeq_ci(ptr, other_ptr, len);
   }
+  return ares_memeq(ptr, other_ptr, len);
+}
 
-  return ARES_TRUE;
+ares_bool_t ares_buf_peek_equal(const ares_buf_t *buf, const ares_buf_t *other)
+{
+  return ares_buf_peek_equal_int(buf, other, ARES_FALSE);
+}
+
+ares_bool_t ares_buf_peek_equal_ci(const ares_buf_t *buf,
+                                   const ares_buf_t *other)
+{
+  return ares_buf_peek_equal_int(buf, other, ARES_TRUE);
 }
 
 size_t ares_buf_len(const ares_buf_t *buf)

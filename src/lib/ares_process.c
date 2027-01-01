@@ -1282,22 +1282,6 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
   return ARES_FALSE;
 }
 
-/* The question of the answer has the random case of the query name (DNS 0x20),
- * and so has every name that the server compressed with a pointer into it.
- * Give them the case that the caller asked for. */
-static ares_status_t undo_dns0x20(const ares_query_t *query,
-                                  ares_dns_record_t  *dnsrec)
-{
-  const char *sent_name = NULL;
-
-  if (query->orig_name == NULL) {
-    return ARES_SUCCESS;
-  }
-
-  ares_dns_record_query_get(query->query, 0, &sent_name, NULL, NULL);
-  return ares_dns_record_restore_case(dnsrec, sent_name, query->orig_name);
-}
-
 /* A UDP datagram that ares_dns_parse() rejected.  RFC 5452 section 9.1: a
  * response has to match the query id and question before it is acted on.  If
  * it is a response (RFC 1035 section 4.1.1: QR set) whose header and question
@@ -1472,7 +1456,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   /* Restore the case of the query name (DNS 0x20) while the query is still on
    * the connection's queue: if this fails, closing the connection requeues the
    * query, as for the cookie check above. */
-  status = undo_dns0x20(query, rdnsrec);
+  status = ares_dns_record_restore_case(rdnsrec, query->orig_name);
   if (status != ARES_SUCCESS) {
     goto cleanup; /* LCOV_EXCL_LINE: OutOfMemory */
   }

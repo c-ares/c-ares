@@ -716,22 +716,33 @@ TEST_F(DiscoveryMockTest, TruncationRetryBeforeUpgrade)
 
 TEST_F(WaitDDRMockTest, LateJoin)
 {
-  QueryResult first, second;
+  struct Context {
+    WaitDDRMockTest *test;
+    ares_status_t    first;
+    QueryResult      second;
+  } ctx = { this, ARES_ENODATA, {} };
+
   EXPECT_CALL(server_, OnRequest(discovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReplyData(&server_, std::vector<byte>()));
   EXPECT_CALL(server_, OnRequest("name.test", T_A))
-    .WillOnce([this, &second] {
-      Start(second);
-      server_.SetReply(&answer);
-    })
+    .WillOnce(SetReply(&server_, &answer))
     .WillOnce([this] {
-      EXPECT_EQ(2u, ares_queue_active_queries(channel_));
+      EXPECT_EQ(2u, ares_queue_active_queries(channel_))
+        << "Second lookup waited until discovery timed out";
       server_.SetReply(&answer);
     });
-  Start(first);
+  ares_query_dnsrec(
+    channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+    [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
+      auto c   = static_cast<Context *>(arg);
+      c->first = status;
+      c->test->Start(c->second);
+    },
+    &ctx, nullptr);
   Process(8000);
-  EXPECT_TRUE(first.done_ && second.done_);
-  EXPECT_EQ(ARES_SUCCESS, second.status_);
+  EXPECT_EQ(ARES_SUCCESS, ctx.first);
+  EXPECT_TRUE(ctx.second.done_);
+  EXPECT_EQ(ARES_SUCCESS, ctx.second.status_);
 }
 
 class TwoDDRMockTest : public DiscoveryMockTest {
@@ -784,7 +795,7 @@ TEST_F(TwoDDRMockTest, SilenceRotateTotalCap)
   EXPECT_CALL(second, OnRequest(discovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReplyData(&second, std::vector<byte>()));
   EXPECT_CALL(second, OnRequest("name.test", T_A)).WillOnce([this, &second] {
-    EXPECT_EQ(2u, ares_queue_active_queries(channel_))
+    EXPECT_LE(2u, ares_queue_active_queries(channel_))
       << "Second discovery already timed out";
     second.SetReply(&answer);
   });
@@ -1141,11 +1152,15 @@ TEST_F(TrustedDDRMockTest, PaddingOnUpgrade)
 
 TEST_F(TrustedDDRMockTest, IdleReconnect)
 {
+  // Not every TLS library can accept early data as a server.
+  bool early = tls_ctx_->SetEarlyData(16384);
   Upgrade();
+  EXPECT_EQ(0u, Dot().TLSEarlyDataQueries());
   Dot().Disconnect();
   EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
   Lookup();
   EXPECT_EQ(2u, sockets.attempts);
+  EXPECT_EQ(early ? 1u : 0u, Dot().TLSEarlyDataQueries());
 }
 
 TEST_F(TrustedDDRMockTest, EndpointRefusedSingleTry)

@@ -945,27 +945,25 @@ ares_status_t ares_dns_name_in_tld(const char *name, const char *tld,
 
 /*! Undo the case randomization of the query name (DNS 0x20) in a name of the
  *  answer.  A server can compress a name with a pointer to any label of the
- *  question, so the last labels that the name has in common with the name that
- *  was sent are replaced by those of the name that was requested.  The labels
- *  are compared case-sensitively, in wire form.
+ *  question, so the last labels that the name has in common with the query name
+ *  are replaced by those of the name that was requested.  The labels are
+ *  compared in wire form and without their case: a server that caches names can
+ *  return them with the random case of an earlier query.
  *
  *  \param[in]  name       Name to restore in presentation format, may contain
  *                         escapes.
- *  \param[in,out] sent_wire  Query name as it was sent, converted with
+ *  \param[in,out] orig_wire  Query name as it was requested, converted with
  *                            ares_dns_name_to_wire().  Can be used again for
  *                            the next name, its position is not changed.  Its
  *                            tag is cleared.
- *  \param[in,out] orig_wire  Query name as it was requested, likewise.  Must
- *                            only differ from sent_wire in its case.
  *  \param[out] restored   Set to the new name, which must be ares_free()'d by
  *                         the caller, or to NULL if the name is NULL, if it has
- *                         no label in common with sent_wire, or if it can't be
+ *                         no label in common with orig_wire, or if it can't be
  *                         encoded.
  *  \return ARES_SUCCESS, ARES_ENOMEM on allocation failure, or ARES_EFORMERR if
- *          sent_wire, orig_wire or restored is NULL.
+ *          orig_wire or restored is NULL.
  */
 ares_status_t ares_dns_name_restore_case(const char *name,
-                                         ares_buf_t *sent_wire,
                                          ares_buf_t *orig_wire,
                                          char      **restored);
 

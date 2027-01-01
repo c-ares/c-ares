@@ -484,6 +484,14 @@ static void ddr_send(ares_ddr_t *d, const char *name)
   ares_dns_record_destroy(question);
 }
 
+static unsigned int ddr_clamp_ttl(unsigned int ttl)
+{
+  if (ttl < DDR_MIN_TTL_SEC) {
+    return DDR_MIN_TTL_SEC;
+  }
+  return ttl > DDR_MAX_TTL_SEC ? DDR_MAX_TTL_SEC : ttl;
+}
+
 static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
                        const ares_dns_record_t *rec)
 {
@@ -523,7 +531,7 @@ static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
       }
       /* Count each alias from receipt, including time spent following
        * later aliases and confirming the service (RFC 9460 section 2.4.2). */
-      now.sec += ttl;
+      ares_timeval_add(&now, (size_t)ddr_clamp_ttl(ttl) * 1000);
       if (d->aliases == 1 || ares_timedout(&d->alias_expires, &now)) {
         d->alias_expires = now;
       }
@@ -531,9 +539,7 @@ static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
       return;
     }
     if (usable) {
-      d->ttl = ttl < DDR_MIN_TTL_SEC   ? DDR_MIN_TTL_SEC
-               : ttl > DDR_MAX_TTL_SEC ? DDR_MAX_TTL_SEC
-                                       : ttl;
+      d->ttl = ddr_clamp_ttl(ttl);
       /* All accepted records designate the same IP and port. A positive
        * refresh renews the existing designation without a second connection. */
       if (s->ddr_active) {

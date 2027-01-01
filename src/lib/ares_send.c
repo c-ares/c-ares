@@ -115,11 +115,6 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t *channel,
     remaining_bits--;
   }
 
-  /* Nothing to undo in the answer */
-  if (ares_streq(dns0x20name, name)) {
-    goto done;
-  }
-
   query->orig_name = ares_strdup(name);
   if (query->orig_name == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
