@@ -47,11 +47,6 @@ void ares_htable_dict_destroy(ares_htable_dict_t *htable)
   ares_free(htable);
 }
 
-static unsigned int hash_func(const void *key, unsigned int seed)
-{
-  return ares_htable_hash_FNV1a_casecmp(key, ares_strlen(key), seed);
-}
-
 static const void *bucket_key(const void *bucket)
 {
   const ares_htable_dict_bucket_t *arg = bucket;
@@ -80,7 +75,7 @@ ares_htable_dict_t *ares_htable_dict_create(void)
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  htable->hash = ares_htable_create(hash_func, bucket_key, bucket_free, key_eq);
+  htable->hash = ares_htable_create_str(bucket_key, bucket_free, key_eq);
   if (htable->hash == NULL) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }

@@ -48,13 +48,6 @@ void ares_htable_strvp_destroy(ares_htable_strvp_t *htable)
   ares_free(htable);
 }
 
-static unsigned int hash_func(const void *key, unsigned int seed)
-{
-  const char *arg = key;
-  return ares_htable_hash_FNV1a_casecmp((const unsigned char *)arg,
-                                        ares_strlen(arg), seed);
-}
-
 static const void *bucket_key(const void *bucket)
 {
   const ares_htable_strvp_bucket_t *arg = bucket;
@@ -85,7 +78,7 @@ ares_htable_strvp_t *
     goto fail;
   }
 
-  htable->hash = ares_htable_create(hash_func, bucket_key, bucket_free, key_eq);
+  htable->hash = ares_htable_create_str(bucket_key, bucket_free, key_eq);
   if (htable->hash == NULL) {
     goto fail;
   }

@@ -253,6 +253,7 @@ std::vector<std::pair<int, bool>> families_modes = both_families_both_modes;
 
 unsigned long long LibraryTest::fails_ = 0;
 std::map<size_t, int> LibraryTest::size_fails_;
+size_t                            LibraryTest::allocs_ = 0;
 std::mutex            LibraryTest::lock_;
 bool LibraryTest::failsend_ = false;
 
@@ -393,6 +394,13 @@ bool LibraryTest::AllocSizeFailPending(size_t size) {
 }
 
 // static
+size_t LibraryTest::AllocCount()
+{
+  std::lock_guard<std::mutex> guard(lock_);
+  return allocs_;
+}
+
+// static
 void LibraryTest::ClearFails() {
   lock_.lock();
   fails_ = 0;
@@ -420,6 +428,9 @@ void* LibraryTest::amalloc(size_t size) {
     if (verbose) std::cerr << "Failing malloc(" << size << ") request" << std::endl;
     return nullptr;
   } else {
+    lock_.lock();
+    allocs_++;
+    lock_.unlock();
     return malloc(size);
   }
 }

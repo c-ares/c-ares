@@ -166,6 +166,8 @@ public:
   // Whether a failure armed by SetAllocSizeFail(size) is still pending, i.e.
   // no allocation of exactly that size has been requested since.
   static bool AllocSizeFailPending(size_t size);
+  // Number of successful malloc calls from the library so far.
+  static size_t AllocCount();
   // Remove any pending alloc failures.
   static void  ClearFails();
 
@@ -182,6 +184,7 @@ private:
   static bool                  ShouldAllocFail(size_t size);
   static unsigned long long    fails_;
   static std::map<size_t, int> size_fails_;
+  static size_t                allocs_;
   static std::mutex            lock_;
   static bool                  failsend_;
 };
