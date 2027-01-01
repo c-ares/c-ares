@@ -601,6 +601,235 @@ static const char * const kOtherCA =
   "Vbw=\n"
   "-----END CERTIFICATE-----\n";
 
+/* A separate issuer is required even on Schannel: trust anchors themselves
+ * need not have revocation information.  All queries below use local mock
+ * servers and private certificate stores. */
+class MockDoTCRLTest : public MockDoTServerTest {
+public:
+  MockDoTCRLTest(int flags = ARES_FLAG_EDNS)
+    : MockDoTServerTest(kTlsCertRevocable, true, "strict", kMockDoTHostname,
+                        kDoTTimeoutMs, flags)
+  {
+  }
+
+  void SetUp() override
+  {
+    ASSERT_NE(nullptr, tls_ctx_);
+    ASSERT_FALSE(tls_ctx_->CrlPEM(false).empty());
+    ReplyA(kMockDoTHostname);
+    const std::string ca = tls_ctx_->CaPEM();
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_set_tls_cadata(
+                channel_, reinterpret_cast<const unsigned char *>(ca.data()),
+                ca.size(), ARES_TLS_CADATA_EXCLUSIVE));
+  }
+
+  ares_status_t SetCRL(const std::string &pem)
+  {
+    return ares_set_tls_crldata(
+      channel_, reinterpret_cast<const unsigned char *>(pem.data()),
+      pem.size());
+  }
+
+  void ExpectRefused()
+  {
+    HostResult result;
+    Query(&result);
+    EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+    EXPECT_EQ(0, result.timeouts_);
+  }
+};
+
+TEST_F(MockDoTCRLTest, Current)
+{
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  QueryA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+#  ifdef CARES_CRYPTO_OPENSSL
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
+
+TEST_F(MockDoTCRLTest, Revoked)
+{
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(true)));
+  ExpectRefused();
+  /* Replacing CAs must preserve the revocation policy. */
+  const std::string ca = tls_ctx_->CaPEM();
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_tls_cadata(
+              channel_, reinterpret_cast<const unsigned char *>(ca.data()),
+              ca.size(), ARES_TLS_CADATA_EXCLUSIVE));
+  ExpectRefused();
+}
+
+TEST_F(MockDoTCRLTest, ExpiredAndReplaced)
+{
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false, true)));
+  ExpectRefused();
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  QueryA(kMockDoTHostname);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false, true)));
+  ExpectRefused();
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(true)));
+  ExpectRefused();
+}
+
+TEST_F(MockDoTCRLTest, EnabledAfterSessionCached)
+{
+  QueryA(kMockDoTHostname);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(true)));
+  ExpectRefused();
+}
+
+TEST_F(MockDoTCRLTest, SupplementalCA)
+{
+  const std::string ca = tls_ctx_->CaPEM();
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_tls_cadata(
+              channel_, reinterpret_cast<const unsigned char *>(ca.data()),
+              ca.size(), 0));
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTCRLTest, MissingIssuerCRL)
+{
+  auto other = TlsServerCtx::Create(kTlsCertRevocable);
+  ASSERT_NE(nullptr, other);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(other->CrlPEM(false)));
+  ExpectRefused();
+}
+
+TEST_F(MockDoTCRLTest, Bundle)
+{
+  auto other = TlsServerCtx::Create(kTlsCertRevocable);
+  ASSERT_NE(nullptr, other);
+  const std::string extra = other->CrlPEM(false);
+  ASSERT_EQ(ARES_SUCCESS,
+            SetCRL(extra + tls_ctx_->CaPEM() + tls_ctx_->CrlPEM(false)));
+  QueryA(kMockDoTHostname);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(extra + tls_ctx_->CrlPEM(true)));
+  ExpectRefused();
+}
+
+TEST_F(MockDoTCRLTest, InvalidPreservesPolicy)
+{
+  const std::string revoked = tls_ctx_->CrlPEM(true);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(revoked));
+  EXPECT_EQ(ARES_EFORMERR, SetCRL(""));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_crldata(channel_, nullptr, 1));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_crldata(nullptr, nullptr, 0));
+  EXPECT_EQ(ARES_EBADSTR, SetCRL("not a CRL"));
+  EXPECT_EQ(ARES_EBADSTR,
+            SetCRL("-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n"));
+  EXPECT_EQ(ARES_EBADSTR,
+            SetCRL("-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n"));
+  EXPECT_EQ(ARES_EBADSTR, SetCRL(tls_ctx_->CaPEM()));
+  EXPECT_EQ(ARES_EBADSTR, SetCRL(revoked + "-----BEGIN X509 CRL-----"));
+  EXPECT_EQ(
+    ARES_EBADSTR,
+    SetCRL(revoked +
+           "-----BEGIN X509 CRL-----\ninvalid\n-----END X509 CRL-----\n"));
+  ExpectRefused();
+}
+
+TEST_F(MockDoTCRLTest, AllocationFailurePreservesPolicy)
+{
+  const std::string good    = tls_ctx_->CrlPEM(false);
+  const std::string revoked = tls_ctx_->CrlPEM(true);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(revoked));
+  bool completed = false;
+  for (int i = 1; i < 32; ++i) {
+    SetAllocFail(i);
+    const ares_status_t status = SetCRL(good);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      completed = true;
+      break;
+    }
+    ASSERT_EQ(ARES_ENOMEM, status) << "allocation " << i;
+    ExpectRefused();
+  }
+  ASSERT_TRUE(completed);
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTCRLTest, FileAndReset)
+{
+  TempFile good(tls_ctx_->CrlPEM(false));
+  TempFile empty("");
+  ASSERT_EQ(ARES_SUCCESS, ares_set_tls_crlfile(channel_, good.filename()));
+  QueryA(kMockDoTHostname);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(true)));
+  EXPECT_EQ(ARES_EBADSTR, ares_set_tls_crlfile(channel_, empty.filename()));
+  EXPECT_EQ(ARES_EFILE,
+            ares_set_tls_crlfile(channel_, "c-ares-missing-crl.pem"));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_crlfile(nullptr, good.filename()));
+  ExpectRefused();
+  ASSERT_EQ(ARES_SUCCESS, ares_set_tls_crlfile(channel_, good.filename()));
+  QueryA(kMockDoTHostname);
+  ASSERT_EQ(ARES_SUCCESS, ares_set_tls_crlfile(channel_, nullptr));
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTCRLTest, Dup)
+{
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(true)));
+  ares_channel_t *copy = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  std::swap(copy, channel_);
+  ExpectRefused();
+  std::swap(copy, channel_);
+  ares_destroy(copy);
+  QueryA(kMockDoTHostname);
+}
+
+TEST_F(MockDoTCRLTest, OpportunisticRefused)
+{
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  ares_slist_node_t *node = ares_slist_node_first(channel_->servers);
+  ASSERT_NE(nullptr, node);
+  ares_server_t *server =
+    static_cast<ares_server_t *>(ares_slist_node_val(node));
+  server->tls.hostname[0] = 0;
+  server->tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  ExpectRefused();
+}
+
+class MockDoTCRLStayOpenTest : public MockDoTCRLTest {
+public:
+  MockDoTCRLStayOpenTest() : MockDoTCRLTest(ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+};
+
+TEST_F(MockDoTCRLStayOpenTest, IdleConnectionRetired)
+{
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  QueryA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(true)));
+  ExpectRefused();
+}
+
+TEST_F(MockDoTCRLTest, QueryInFlight)
+{
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  HostResult result;
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  EXPECT_FALSE(result.done_);
+  ASSERT_EQ(ARES_SUCCESS, SetCRL(tls_ctx_->CrlPEM(false)));
+  Process();
+  ASSERT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+}
+
 /* The server's CA is not trusted until ares_set_tls_cadata() is called */
 class MockDoTSetCATest : public MockDoTServerTest {
 public:

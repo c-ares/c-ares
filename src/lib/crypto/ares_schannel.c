@@ -66,6 +66,7 @@ struct ares_cryptoimp_ctx {
   CredHandle  cred;      /* Client credential handle */
   ares_bool_t have_cred; /* Whether cred was acquired */
   HCERTSTORE  ca_store;  /* Custom CA store (set_cadata), or NULL */
+  HCERTSTORE  crl_store; /* Supplied CRLs; NULL disables checking */
   ares_bool_t ca_exclusive; /* Only ca_store is trusted, not the system roots */
 };
 
@@ -482,6 +483,9 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)
   if (ctx->ca_store != NULL) {
     CertCloseStore(ctx->ca_store, 0);
   }
+  if (ctx->crl_store != NULL) {
+    CertCloseStore(ctx->crl_store, 0);
+  }
   ares_free(ctx);
 }
 
@@ -578,6 +582,77 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   return ARES_SUCCESS;
 }
 
+ares_status_t ares_tlsimp_set_crldata(ares_cryptoimp_ctx_t *ctx,
+                                      const unsigned char *pem, size_t len)
+{
+  HCERTSTORE           store = NULL;
+  ares_buf_t          *buf   = NULL;
+  const unsigned char *block;
+  size_t               block_len;
+  size_t               count  = 0;
+  ares_status_t        status = ARES_SUCCESS;
+
+  if (pem != NULL) {
+    store =
+      CertOpenStore(CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0, 0, NULL);
+    buf = ares_buf_create_const(pem, len);
+    if (store == NULL || buf == NULL) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    while ((status = ares_tls_pem_next_crl(buf, &block, &block_len)) ==
+           ARES_SUCCESS) {
+      DWORD          derlen = 0;
+      unsigned char *der;
+      if ((size_t)((DWORD)block_len) != block_len) {
+        status = ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
+        break;                  /* LCOV_EXCL_LINE: DefensiveCoding */
+      }
+      if (!CryptStringToBinaryA((LPCSTR)block, (DWORD)block_len,
+                                CRYPT_STRING_BASE64HEADER, NULL, &derlen, NULL,
+                                NULL) ||
+          derlen == 0) {
+        status = ARES_EBADSTR;
+        break;
+      }
+      der = ares_malloc(derlen);
+      if (der == NULL) {
+        status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+        break;                /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      if (!CryptStringToBinaryA((LPCSTR)block, (DWORD)block_len,
+                                CRYPT_STRING_BASE64HEADER, der, &derlen, NULL,
+                                NULL) ||
+          !CertAddEncodedCRLToStore(store, X509_ASN_ENCODING, der, derlen,
+                                    CERT_STORE_ADD_ALWAYS, NULL)) {
+        status = ARES_EBADSTR;
+      } else {
+        count++;
+      }
+      ares_free(der);
+      if (status != ARES_SUCCESS) {
+        break;
+      }
+    }
+    if (status == ARES_ENOTFOUND) {
+      status = count == 0 ? ARES_EBADSTR : ARES_SUCCESS;
+    }
+  }
+  if (status == ARES_SUCCESS) {
+    if (ctx->crl_store != NULL) {
+      CertCloseStore(ctx->crl_store, 0);
+    }
+    ctx->crl_store = store;
+    store          = NULL;
+  }
+done:
+  ares_buf_destroy(buf);
+  if (store != NULL) {
+    CertCloseStore(store, 0);
+  }
+  return status;
+}
+
 /* ------------------------------------------------------------------------- *
  * Certificate verification
  * ------------------------------------------------------------------------- */
@@ -586,9 +661,13 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
  * the default engine, which trusts the system roots) and check it against
  * the SSL policy, including the server name when one is given. */
 static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
-                                      HCERTCHAINENGINE engine, LPWSTR wname)
+                                      HCERTCHAINENGINE engine, LPWSTR wname,
+                                      HCERTSTORE crls)
 {
   PCCERT_CHAIN_CONTEXT             chain = NULL;
+  HCERTSTORE                       collection = NULL;
+  HCERTSTORE                       additional = cert->hCertStore;
+  DWORD flags = CERT_CHAIN_CACHE_END_CERT | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL;
   CERT_CHAIN_PARA                  chainpara;
   CERT_CHAIN_POLICY_PARA           polpara;
   CERT_CHAIN_POLICY_STATUS         polstatus;
@@ -609,10 +688,22 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
    * (automatic root update), like the OpenSSL backend.  The server must send
    * its full chain.  CERT_CHAIN_CACHE_END_CERT only helps the shared default
    * engine; the engine for supplied CAs is per verification. */
-  if (!CertGetCertificateChain(engine, cert, NULL, cert->hCertStore, &chainpara,
-                               CERT_CHAIN_CACHE_END_CERT |
-                                 CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
-                               NULL, &chain)) {
+  if (crls != NULL) {
+    /* CACHE_ONLY_URL_RETRIEVAL alone does not cover revocation retrieval. */
+    flags      |= CERT_CHAIN_REVOCATION_CHECK_END_CERT |
+                  CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY;
+    collection  = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0,
+                                (HCRYPTPROV_LEGACY)0, 0, NULL);
+    if (collection == NULL ||
+        !CertAddStoreToCollection(collection, crls, 0, 0) ||
+        (cert->hCertStore != NULL &&
+         !CertAddStoreToCollection(collection, cert->hCertStore, 0, 0))) {
+      goto done;
+    }
+    additional = collection;
+  }
+  if (!CertGetCertificateChain(engine, cert, NULL, additional, &chainpara,
+                               flags, NULL, &chain)) {
     goto done;
   }
 
@@ -638,6 +729,9 @@ static ares_bool_t schan_verify_chain(PCCERT_CONTEXT   cert,
 done:
   if (chain != NULL) {
     CertFreeCertificateChain(chain);
+  }
+  if (collection != NULL) {
+    CertCloseStore(collection, 0);
   }
   return ok;
 }
@@ -729,7 +823,8 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
 
   /* System roots first, through the default chain engine (roots already in
    * the store only: see schan_verify_chain()) */
-  if (!tls->ctx->ca_exclusive && schan_verify_chain(cert, NULL, wname)) {
+  if (!tls->ctx->ca_exclusive &&
+      schan_verify_chain(cert, NULL, wname, tls->ctx->crl_store)) {
     rv = ARES_CONN_ERR_SUCCESS;
     goto done;
   }
@@ -748,7 +843,7 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
       rv     = ARES_CONN_ERR_SECURITY;
       goto done;
     }
-    if (schan_verify_chain(cert, engine, wname)) {
+    if (schan_verify_chain(cert, engine, wname, tls->ctx->crl_store)) {
       rv = ARES_CONN_ERR_SUCCESS;
     }
   }

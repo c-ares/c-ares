@@ -630,6 +630,9 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
   memcpy((*dest)->local_ip6, src->local_ip6, sizeof(src->local_ip6));
 #ifdef CARES_USE_CRYPTO
   rc = ares_tls_dup_cadata((*dest)->crypto_ctx, src->crypto_ctx);
+  if (rc == ARES_SUCCESS) {
+    rc = ares_tls_dup_crldata((*dest)->crypto_ctx, src->crypto_ctx);
+  }
 #endif
   ares_channel_unlock(src);
 
@@ -741,25 +744,10 @@ int ares_set_sortlist(ares_channel_t *channel, const char *sortstr)
   return (int)status;
 }
 
-ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
-                                  const unsigned char *pem, size_t pem_len,
-                                  unsigned int flags)
-{
 #ifdef CARES_USE_CRYPTO
-  ares_status_t      status;
+static void ares_tls_retire_conns(ares_channel_t *channel)
+{
   ares_slist_node_t *snode;
-
-  if (channel == NULL) {
-    return ARES_EFORMERR;
-  }
-
-  ares_channel_lock_notify(channel);
-
-  status = ares_tls_set_cadata(channel->crypto_ctx, pem, pem_len, flags);
-  if (status != ARES_SUCCESS) {
-    goto done;
-  }
-
   /* The servers of open connections were verified with the previous
    * certificates.  Retire them: idle ones close below, busy ones once their
    * queries finish. */
@@ -783,6 +771,28 @@ ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
   }
 
   ares_check_cleanup_conns(channel);
+}
+#endif
+
+ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
+                                  const unsigned char *pem, size_t pem_len,
+                                  unsigned int flags)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t status;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock_notify(channel);
+
+  status = ares_tls_set_cadata(channel->crypto_ctx, pem, pem_len, flags);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  ares_tls_retire_conns(channel);
 
 done:
   ares_channel_unlock_notify(channel);
@@ -796,8 +806,32 @@ done:
 #endif
 }
 
-ares_status_t ares_set_tls_cafile(ares_channel_t *channel, const char *path,
-                                  unsigned int flags)
+ares_status_t ares_set_tls_crldata(ares_channel_t      *channel,
+                                   const unsigned char *pem, size_t pem_len)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t status;
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+  ares_channel_lock_notify(channel);
+  status = ares_tls_set_crldata(channel->crypto_ctx, pem, pem_len);
+  if (status == ARES_SUCCESS) {
+    ares_tls_retire_conns(channel);
+  }
+  ares_channel_unlock_notify(channel);
+  return status;
+#else
+  (void)channel;
+  (void)pem;
+  (void)pem_len;
+  return ARES_ENOTIMP;
+#endif
+}
+
+static ares_status_t ares_tls_set_file(ares_channel_t *channel,
+                                       const char *path, unsigned int flags,
+                                       ares_bool_t crl)
 {
 #ifdef CARES_USE_CRYPTO
   ares_status_t        status;
@@ -810,7 +844,8 @@ ares_status_t ares_set_tls_cafile(ares_channel_t *channel, const char *path,
   }
 
   if (path == NULL) {
-    return ares_set_tls_cadata(channel, NULL, 0, flags);
+    return crl ? ares_set_tls_crldata(channel, NULL, 0)
+               : ares_set_tls_cadata(channel, NULL, 0, flags);
   }
 
   buf = ares_buf_create();
@@ -834,7 +869,8 @@ ares_status_t ares_set_tls_cafile(ares_channel_t *channel, const char *path,
     goto done;
   }
 
-  status = ares_set_tls_cadata(channel, pem, pem_len, flags);
+  status = crl ? ares_set_tls_crldata(channel, pem, pem_len)
+               : ares_set_tls_cadata(channel, pem, pem_len, flags);
 
 done:
   ares_buf_destroy(buf);
@@ -843,8 +879,20 @@ done:
   (void)channel;
   (void)path;
   (void)flags;
+  (void)crl;
   return ARES_ENOTIMP;
 #endif
+}
+
+ares_status_t ares_set_tls_cafile(ares_channel_t *channel, const char *path,
+                                  unsigned int flags)
+{
+  return ares_tls_set_file(channel, path, flags, ARES_FALSE);
+}
+
+ares_status_t ares_set_tls_crlfile(ares_channel_t *channel, const char *path)
+{
+  return ares_tls_set_file(channel, path, 0, ARES_TRUE);
 }
 
 void ares_set_query_enqueue_cb(ares_channel_t       *channel,

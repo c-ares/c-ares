@@ -43,6 +43,8 @@ struct ares_crypto_ctx {
   unsigned char        *ca_pem;
   size_t                ca_pem_len;
   unsigned int          ca_flags; /*!< ares_tls_cadata_flags_t */
+  unsigned char        *crl_pem;  /*!< NULL disables offline CRL checking */
+  size_t                crl_pem_len;
 };
 
 ares_status_t ares_crypto_ctx_init(ares_crypto_ctx_t **ctx)
@@ -87,6 +89,7 @@ void ares_crypto_ctx_destroy(ares_crypto_ctx_t *ctx)
   ares_htable_strvp_destroy(ctx->sess_fwd);
   ares_cryptoimp_ctx_destroy(ctx->imp_ctx);
   ares_free(ctx->ca_pem);
+  ares_free(ctx->crl_pem);
   ares_free(ctx);
 }
 
@@ -160,7 +163,7 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
   }
 
   /* Verified with certificates that are no longer trusted */
-  if (conn->flags & ARES_CONN_FLAG_NOSESSION) {
+  if ((conn->flags & ARES_CONN_FLAG_NOSESSION) || crypto_ctx->crl_pem != NULL) {
     ares_free(key);
     return ARES_EREFUSED;
   }
@@ -246,6 +249,13 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+#ifdef CARES_USE_CRYPTO
+  /* A configured revocation policy must never silently skip authentication. */
+  if (crypto_ctx->crl_pem != NULL &&
+      ares_tls_effective_verify(conn) != ARES_TLS_VERIFY_STRICT) {
+    return ARES_ECONNREFUSED;
+  }
+#endif
   return ares_tlsimp_create(tls, crypto_ctx->imp_ctx, conn);
 }
 
@@ -308,29 +318,108 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
   return ARES_SUCCESS;
 }
 
-ares_bool_t ares_tls_pem_next_cert(ares_buf_t *buf, const unsigned char **cert,
-                                   size_t *cert_len)
+static ares_status_t ares_tls_pem_next(ares_buf_t           *buf,
+                                       const char           *begin_marker,
+                                       const char           *end_marker,
+                                       const unsigned char **cert,
+                                       size_t               *cert_len)
 {
-  static const char begin_marker[] = "-----BEGIN CERTIFICATE-----";
-  static const char end_marker[]   = "-----END CERTIFICATE-----";
+  size_t begin_len = ares_strlen(begin_marker);
+  size_t end_len   = ares_strlen(end_marker);
 
   if (ares_buf_consume_until_seq(buf, (const unsigned char *)begin_marker,
-                                 sizeof(begin_marker) - 1,
-                                 ARES_TRUE) == SIZE_MAX) {
-    return ARES_FALSE;
+                                 begin_len, ARES_TRUE) == SIZE_MAX) {
+    return ARES_ENOTFOUND;
   }
 
   ares_buf_tag(buf);
-  if (ares_buf_consume(buf, sizeof(begin_marker) - 1) != ARES_SUCCESS ||
+  if (ares_buf_consume(buf, begin_len) != ARES_SUCCESS ||
       ares_buf_consume_until_seq(buf, (const unsigned char *)end_marker,
-                                 sizeof(end_marker) - 1,
-                                 ARES_TRUE) == SIZE_MAX ||
-      ares_buf_consume(buf, sizeof(end_marker) - 1) != ARES_SUCCESS) {
-    return ARES_FALSE; /* Unterminated block: nothing more to decode */
+                                 end_len, ARES_TRUE) == SIZE_MAX ||
+      ares_buf_consume(buf, end_len) != ARES_SUCCESS) {
+    return ARES_EBADSTR; /* Unterminated PEM block */
   }
 
   *cert = ares_buf_tag_fetch(buf, cert_len);
-  return ARES_TRUE;
+  return ARES_SUCCESS;
+}
+
+ares_bool_t ares_tls_pem_next_cert(ares_buf_t *buf, const unsigned char **cert,
+                                   size_t *cert_len)
+{
+  return ares_tls_pem_next(buf, "-----BEGIN CERTIFICATE-----",
+                           "-----END CERTIFICATE-----", cert,
+                           cert_len) == ARES_SUCCESS
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+ares_status_t ares_tls_pem_next_crl(ares_buf_t *buf, const unsigned char **crl,
+                                    size_t *len)
+{
+  return ares_tls_pem_next(buf, "-----BEGIN X509 CRL-----",
+                           "-----END X509 CRL-----", crl, len);
+}
+
+const unsigned char *ares_tls_get_cadata(const ares_crypto_ctx_t *ctx,
+                                         size_t *len, unsigned int *flags)
+{
+  *len   = ctx->ca_pem_len;
+  *flags = ctx->ca_flags;
+  return ctx->ca_pem;
+}
+
+const unsigned char *ares_tls_get_crldata(const ares_crypto_ctx_t *ctx,
+                                          size_t                  *len)
+{
+  *len = ctx->crl_pem_len;
+  return ctx->crl_pem;
+}
+
+ares_status_t ares_tls_set_crldata(ares_crypto_ctx_t   *ctx,
+                                   const unsigned char *pem, size_t len)
+{
+  unsigned char *copy = NULL;
+  ares_status_t  status;
+
+  if ((pem == NULL) != (len == 0)) {
+    return ARES_EFORMERR;
+  }
+  if (pem == NULL && ctx->crl_pem == NULL) {
+    return ARES_SUCCESS;
+  }
+  status = ares_crypto_ctx_ensure_backend(ctx);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (pem != NULL) {
+    copy = ares_malloc(len);
+    if (copy == NULL) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    memcpy(copy, pem, len);
+  }
+  status = ares_tlsimp_set_crldata(ctx->imp_ctx, pem, len);
+  if (status != ARES_SUCCESS) {
+    ares_free(copy);
+    return status;
+  }
+  ares_free(ctx->crl_pem);
+  ctx->crl_pem     = copy;
+  ctx->crl_pem_len = len;
+
+  /* OpenSSL resumption skips certificate checks, including CRL expiry. */
+  ares_htable_vpstr_destroy(ctx->sess_rev);
+  ctx->sess_rev = NULL;
+  ares_htable_strvp_destroy(ctx->sess_fwd);
+  ctx->sess_fwd = NULL;
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_tls_dup_crldata(ares_crypto_ctx_t       *dest,
+                                   const ares_crypto_ctx_t *src)
+{
+  return ares_tls_set_crldata(dest, src->crl_pem, src->crl_pem_len);
 }
 
 ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
@@ -375,7 +464,7 @@ void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn)
   char *key;
   void *sess;
 
-  if (crypto_ctx->sess_fwd == NULL) {
+  if (crypto_ctx->crl_pem != NULL || crypto_ctx->sess_fwd == NULL) {
     return NULL;
   }
 

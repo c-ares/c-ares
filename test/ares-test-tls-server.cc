@@ -29,11 +29,18 @@
 #ifdef CARES_USE_CRYPTO
 
 #  include <cstring>
+#  include <atomic>
 
 namespace ares {
 namespace test {
 
 namespace {
+
+std::string CrlIssuerName()
+{
+  static std::atomic<unsigned long> next_id{ 0 };
+  return "c-ares CRL test CA " + std::to_string(next_id.fetch_add(1));
+}
 
 struct CertSpec {
   std::string              cn;
@@ -50,6 +57,7 @@ CertSpec GetCertSpec(TlsCertKind kind)
 
   switch (kind) {
     case kTlsCertValid:
+    case kTlsCertRevocable:
       spec.dns_sans.push_back(kMockDoTHostname);
       break;
     case kTlsCertExpired:
@@ -146,7 +154,9 @@ X509 *MkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer, long serial,
   CertSpec        spec       = GetCertSpec(kind);
   long            not_before = is_ca ? -60 : spec.not_before;
   long            not_after  = is_ca ? (60L * 60L) : spec.not_after;
-  std::string     cn         = is_ca ? "c-ares test CA" : spec.cn;
+  std::string     cn =
+    is_ca ? (kind == kTlsCertRevocable ? CrlIssuerName() : "c-ares test CA")
+          : spec.cn;
   std::string     san;
 
   if (x == NULL) {
@@ -428,6 +438,11 @@ public:
     return ca_pem_;
   }
 
+  std::string CrlPEM(bool revoked, bool expired) const override
+  {
+    return pki_.CrlPEM(revoked, expired);
+  }
+
 private:
   TlsTestPki  pki_;
   SSL_CTX    *ctx_ = nullptr;
@@ -451,7 +466,7 @@ bool TlsTestPki::Init(TlsCertKind kind)
   if (ca_key == nullptr || srv_key == nullptr) {
     return false;
   }
-  ca_cert = MkCert(ca_key, ca_key, NULL, 1, true, kTlsCertValid);
+  ca_cert = MkCert(ca_key, ca_key, NULL, 1, true, kind);
   if (ca_cert == nullptr) {
     return false;
   }
@@ -470,6 +485,45 @@ std::string TlsTestPki::CaPEM() const
     pem.assign(data, (size_t)len);
   }
   BIO_free(bio);
+  return pem;
+}
+
+std::string TlsTestPki::CrlPEM(bool revoked, bool expired) const
+{
+  std::string pem;
+  X509_CRL   *crl  = X509_CRL_new();
+  ASN1_TIME  *last = ASN1_TIME_adj(nullptr, time(nullptr), -1, 0);
+  ASN1_TIME  *next =
+    ASN1_TIME_adj(nullptr, time(nullptr), expired ? -1 : 1, expired ? 1 : 0);
+  BIO *bio = BIO_new(BIO_s_mem());
+  bool ok =
+    crl != nullptr && last != nullptr && next != nullptr && bio != nullptr &&
+    X509_CRL_set_version(crl, 1) == 1 &&
+    X509_CRL_set_issuer_name(crl, X509_get_subject_name(ca_cert)) == 1 &&
+    X509_CRL_set1_lastUpdate(crl, last) == 1 &&
+    X509_CRL_set1_nextUpdate(crl, next) == 1;
+  if (ok && revoked) {
+    X509_REVOKED *entry = X509_REVOKED_new();
+    ok = entry != nullptr &&
+         X509_REVOKED_set_serialNumber(entry,
+                                       X509_get_serialNumber(srv_cert)) == 1 &&
+         X509_REVOKED_set_revocationDate(entry, last) == 1 &&
+         X509_CRL_add0_revoked(crl, entry) == 1;
+    if (!ok) {
+      X509_REVOKED_free(entry);
+    }
+  }
+  if (ok && X509_CRL_sort(crl) == 1 &&
+      X509_CRL_sign(crl, ca_key, EVP_sha256()) > 0 &&
+      PEM_write_bio_X509_CRL(bio, crl) == 1) {
+    char *data = nullptr;
+    long  len  = BIO_get_mem_data(bio, &data);
+    pem.assign(data, (size_t)len);
+  }
+  BIO_free(bio);
+  ASN1_TIME_free(last);
+  ASN1_TIME_free(next);
+  X509_CRL_free(crl);
   return pem;
 }
 
@@ -552,7 +606,7 @@ std::string DerToPem(const unsigned char *der, size_t len)
 
 /* Self-signed server certificate with an associated private key so Schannel
  * can present it to the client. */
-PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
+PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind, bool is_ca = false)
 {
   CertSpec                         spec = GetCertSpec(kind);
   BYTE                             name_buf[256];
@@ -566,7 +620,12 @@ PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
   BYTE                            *alt_enc = NULL;
   DWORD                            alt_len = 0;
   PCCERT_CONTEXT                   cert;
-  std::string                      x500 = std::string("CN=") + spec.cn;
+  std::string                      x500 =
+    is_ca ? "CN=" + CrlIssuerName() : std::string("CN=") + spec.cn;
+  CERT_BASIC_CONSTRAINTS2_INFO constraints     = {};
+  BYTE                        *constraints_der = nullptr;
+  DWORD                        constraints_len = 0;
+  CERT_EXTENSION               ca_ext          = {};
 
   subject.pbData = name_buf;
   subject.cbData = sizeof(name_buf);
@@ -634,6 +693,23 @@ PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
     pexts            = &exts;
   }
 
+  if (is_ca) {
+    constraints.fCA = TRUE;
+    if (!CryptEncodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2,
+                             &constraints, CRYPT_ENCODE_ALLOC_FLAG, NULL,
+                             &constraints_der, &constraints_len)) {
+      LocalFree(alt_enc);
+      return nullptr;
+    }
+    ca_ext.pszObjId     = (LPSTR)szOID_BASIC_CONSTRAINTS2;
+    ca_ext.fCritical    = TRUE;
+    ca_ext.Value.pbData = constraints_der;
+    ca_ext.Value.cbData = constraints_len;
+    exts.cExtension     = 1;
+    exts.rgExtension    = &ca_ext;
+    pexts               = &exts;
+  }
+
   /* NULL key handle + NULL key-prov-info: create/persist a key and associate
    * it with the cert so the Schannel server credential can use it. */
   cert =
@@ -642,6 +718,7 @@ PCCERT_CONTEXT MakeSelfSignedCert(TlsCertKind kind)
   if (alt_enc != NULL) {
     LocalFree(alt_enc);
   }
+  LocalFree(constraints_der);
   return cert;
 }
 
@@ -921,6 +998,116 @@ private:
   std::vector<unsigned char> enc_out_;
 };
 
+/* Sign with a fixture certificate's private key using the platform provider. */
+std::vector<BYTE> SignFixture(PCCERT_CONTEXT issuer, LPCSTR type,
+                              const void *info)
+{
+  HCRYPTPROV_OR_NCRYPT_KEY_HANDLE key      = 0;
+  DWORD                           spec     = 0;
+  BOOL                            free_key = FALSE;
+  CRYPT_ALGORITHM_IDENTIFIER      alg      = {};
+  alg.pszObjId                             = (LPSTR)szOID_RSA_SHA256RSA;
+  std::vector<BYTE> der;
+  DWORD             len = 0;
+  if (!CryptAcquireCertificatePrivateKey(issuer, CRYPT_ACQUIRE_SILENT_FLAG,
+                                         NULL, &key, &spec, &free_key)) {
+    return der;
+  }
+  if (CryptSignAndEncodeCertificate(key, spec, X509_ASN_ENCODING, type, info,
+                                    &alg, NULL, NULL, &len)) {
+    der.resize(len);
+    if (CryptSignAndEncodeCertificate(key, spec, X509_ASN_ENCODING, type, info,
+                                      &alg, NULL, der.data(), &len)) {
+      der.resize(len);
+    } else {
+      der.clear();
+    }
+  }
+  if (free_key) {
+    CryptReleaseContext((HCRYPTPROV)key, 0);
+  }
+  return der;
+}
+
+PCCERT_CONTEXT SignLeaf(PCCERT_CONTEXT leaf, PCCERT_CONTEXT issuer)
+{
+  CERT_INFO info                     = *leaf->pCertInfo;
+  info.Issuer                        = issuer->pCertInfo->Subject;
+  info.SignatureAlgorithm.pszObjId   = (LPSTR)szOID_RSA_SHA256RSA;
+  info.SignatureAlgorithm.Parameters = {};
+  std::vector<BYTE> der = SignFixture(issuer, X509_CERT_TO_BE_SIGNED, &info);
+  if (der.empty()) {
+    return nullptr;
+  }
+  PCCERT_CONTEXT cert = CertCreateCertificateContext(
+    X509_ASN_ENCODING, der.data(), (DWORD)der.size());
+  DWORD len = 0;
+  if (cert == nullptr || !CertGetCertificateContextProperty(
+                           leaf, CERT_KEY_PROV_INFO_PROP_ID, NULL, &len)) {
+    CertFreeCertificateContext(cert);
+    return nullptr;
+  }
+  std::vector<BYTE> key_info(len);
+  if (!CertGetCertificateContextProperty(leaf, CERT_KEY_PROV_INFO_PROP_ID,
+                                         key_info.data(), &len) ||
+      !CertSetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, 0,
+                                         key_info.data())) {
+    CertFreeCertificateContext(cert);
+    return nullptr;
+  }
+  return cert;
+}
+
+FILETIME FixtureTime(int days)
+{
+  FILETIME now;
+  GetSystemTimeAsFileTime(&now);
+  ULARGE_INTEGER ticks;
+  ticks.LowPart       = now.dwLowDateTime;
+  ticks.HighPart      = now.dwHighDateTime;
+  ticks.QuadPart     += (LONGLONG)days * 86400 * 10000000;
+  now.dwLowDateTime   = ticks.LowPart;
+  now.dwHighDateTime  = ticks.HighPart;
+  return now;
+}
+
+std::string MakeCrl(PCCERT_CONTEXT ca, PCCERT_CONTEXT leaf, bool revoked,
+                    bool expired)
+{
+  if (ca == nullptr) {
+    return std::string();
+  }
+  CRL_INFO  info                   = {};
+  CRL_ENTRY entry                  = {};
+  info.dwVersion                   = CRL_V2;
+  info.SignatureAlgorithm.pszObjId = (LPSTR)szOID_RSA_SHA256RSA;
+  info.Issuer                      = ca->pCertInfo->Subject;
+  info.ThisUpdate                  = FixtureTime(-2);
+  info.NextUpdate                  = FixtureTime(expired ? -1 : 1);
+  if (revoked) {
+    entry.SerialNumber   = leaf->pCertInfo->SerialNumber;
+    entry.RevocationDate = info.ThisUpdate;
+    info.cCRLEntry       = 1;
+    info.rgCRLEntry      = &entry;
+  }
+  std::vector<BYTE> der = SignFixture(ca, X509_CERT_CRL_TO_BE_SIGNED, &info);
+  if (der.empty()) {
+    return std::string();
+  }
+  DWORD len = 0;
+  if (!CryptBinaryToStringA(der.data(), (DWORD)der.size(), CRYPT_STRING_BASE64,
+                            NULL, &len)) {
+    return std::string();
+  }
+  std::string pem(len, '\0');
+  if (!CryptBinaryToStringA(der.data(), (DWORD)der.size(), CRYPT_STRING_BASE64,
+                            &pem[0], &len)) {
+    return std::string();
+  }
+  pem.resize(len);
+  return "-----BEGIN X509 CRL-----\n" + pem + "-----END X509 CRL-----\n";
+}
+
 class SchannelServerCtx : public TlsServerCtx {
 public:
   ~SchannelServerCtx() override
@@ -931,6 +1118,7 @@ public:
     if (cert_ != NULL) {
       CertFreeCertificateContext(cert_);
     }
+    CertFreeCertificateContext(ca_);
   }
 
   bool Init(TlsCertKind kind)
@@ -942,6 +1130,17 @@ public:
     cert_ = MakeSelfSignedCert(kind);
     if (cert_ == NULL) {
       return false;
+    }
+
+    if (kind == kTlsCertRevocable) {
+      ca_ = MakeSelfSignedCert(kTlsCertValid, true);
+      PCCERT_CONTEXT signed_leaf =
+        ca_ == nullptr ? nullptr : SignLeaf(cert_, ca_);
+      if (signed_leaf == nullptr) {
+        return false;
+      }
+      CertFreeCertificateContext(cert_);
+      cert_ = signed_leaf;
     }
 
     memset(&creds, 0, sizeof(creds));
@@ -958,7 +1157,8 @@ public:
     }
     have_cred_ = true;
 
-    ca_pem_ = DerToPem(cert_->pbCertEncoded, cert_->cbCertEncoded);
+    PCCERT_CONTEXT anchor = ca_ == nullptr ? cert_ : ca_;
+    ca_pem_ = DerToPem(anchor->pbCertEncoded, anchor->cbCertEncoded);
     return !ca_pem_.empty();
   }
 
@@ -972,7 +1172,13 @@ public:
     return ca_pem_;
   }
 
+  std::string CrlPEM(bool revoked, bool expired) const override
+  {
+    return MakeCrl(ca_, cert_, revoked, expired);
+  }
+
 private:
+  PCCERT_CONTEXT ca_ = nullptr;
   CredHandle     cred_;
   bool           have_cred_ = false;
   PCCERT_CONTEXT cert_      = nullptr;

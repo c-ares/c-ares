@@ -612,6 +612,23 @@ CARES_EXTERN ares_status_t ares_set_tls_cafile(ares_channel_t *channel,
                                                const char     *path,
                                                unsigned int    flags);
 
+/*! Require offline CRL checks of DNS over TLS server certificates.  A nonempty
+ *  PEM bundle enables checking on strict TLS connections.  Opportunistic TLS
+ *  connections are refused while this policy is enabled.  NULL with zero
+ *  length disables it.  Successful calls retire existing TLS connections;
+ *  queries already in flight may finish.  No CRLs are downloaded.
+ *
+ *  Returns ARES_SUCCESS, ARES_EFORMERR on misuse, ARES_EBADSTR for invalid CRL
+ *  data, ARES_ENOMEM, or ARES_ENOTIMP without crypto support. */
+CARES_EXTERN ares_status_t ares_set_tls_crldata(ares_channel_t      *channel,
+                                                const unsigned char *pem,
+                                                size_t               pem_len);
+
+/*! Same as ares_set_tls_crldata(), reading the PEM file once.  NULL disables
+ *  checking.  Returns ARES_EFILE if the file cannot be read. */
+CARES_EXTERN ares_status_t ares_set_tls_crlfile(ares_channel_t *channel,
+                                                const char     *path);
+
 CARES_EXTERN void ares_getaddrinfo(ares_channel_t *channel, const char *node,
                                    const char                       *service,
                                    const struct ares_addrinfo_hints *hints,

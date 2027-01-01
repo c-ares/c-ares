@@ -582,42 +582,116 @@ static ares_status_t ares_ossl_store_add_pem(X509_STORE          *store,
   return status;
 }
 
-ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
-                                     const unsigned char *pem, size_t len,
-                                     ares_bool_t exclusive, size_t *count)
+/* Decode only CRLs; malformed CRL blocks leave the active store unchanged. */
+static ares_status_t ares_ossl_store_add_crls(X509_STORE          *store,
+                                              OSSL_LIB_CTX        *libctx,
+                                              const unsigned char *pem,
+                                              size_t               len)
+{
+  ares_buf_t          *buf;
+  const unsigned char *block;
+  size_t               block_len;
+  size_t               count = 0;
+  ares_status_t        status;
+
+  if (len > INT_MAX) {
+    return ARES_EFORMERR;
+  }
+  buf = ares_buf_create_const(pem, len);
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  while ((status = ares_tls_pem_next_crl(buf, &block, &block_len)) ==
+         ARES_SUCCESS) {
+    X509_CRL *crl = X509_CRL_new_ex(libctx, NULL);
+    BIO      *bio = BIO_new_mem_buf(block, (int)block_len);
+    if (crl == NULL || bio == NULL) {
+      X509_CRL_free(crl);   /* LCOV_EXCL_LINE: OutOfMemory */
+      BIO_free(bio);        /* LCOV_EXCL_LINE: OutOfMemory */
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      break;                /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    if (PEM_read_bio_X509_CRL(bio, &crl, NULL, NULL) == NULL) {
+      status = ARES_EBADSTR;
+    } else if (X509_STORE_add_crl(store, crl) != 1) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    } else {
+      count++;
+    }
+    X509_CRL_free(crl);
+    BIO_free(bio);
+    if (status != ARES_SUCCESS) {
+      break;
+    }
+  }
+  ares_buf_destroy(buf);
+  ERR_clear_error();
+  if (status == ARES_ENOTFOUND) {
+    status = count == 0 ? ARES_EBADSTR : ARES_SUCCESS;
+  }
+  if (status == ARES_SUCCESS &&
+      X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK) != 1) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  return status;
+}
+
+/* Rebuild both halves of the trust configuration before publishing either. */
+static ares_status_t ares_ossl_set_trust(ares_cryptoimp_ctx_t *ctx,
+                                         const unsigned char *pem, size_t len,
+                                         ares_bool_t exclusive, size_t *count,
+                                         const unsigned char *crl,
+                                         size_t               crl_len)
 {
   ares_status_t status;
   X509_STORE   *store;
 
   *count = 0;
-
-  /* Certificates can't be taken out of a store.  Fill a new one and replace the
-   * current one when nothing can fail any more, so that a failed call doesn't
-   * change anything. */
   store = X509_STORE_new();
   if (store == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
-
   if (pem != NULL) {
     status = ares_ossl_store_add_pem(store, ctx->libctx, pem, len, count);
     if (status != ARES_SUCCESS || *count == 0) {
-      /* Keep the current store */
+      X509_STORE_free(store);
+      return status == ARES_SUCCESS ? ARES_EBADSTR : status;
+    }
+  }
+  if (crl != NULL) {
+    status = ares_ossl_store_add_crls(store, ctx->libctx, crl, crl_len);
+    if (status != ARES_SUCCESS) {
       X509_STORE_free(store);
       return status;
     }
   }
-
   if (!exclusive) {
-    /* Missing system roots are not fatal, see ares_cryptoimp_ctx_init() */
     (void)ares_ossl_load_caroots(store, ctx->libctx,
                                  ares_crypto_ctx_get_ignore_env(ctx->crypto));
   }
-
-  /* Takes ownership of the new store and releases the previous one */
   SSL_CTX_set_cert_store(ctx->sslctx, store);
-
   return ARES_SUCCESS;
+}
+
+ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
+                                     const unsigned char *pem, size_t len,
+                                     ares_bool_t exclusive, size_t *count)
+{
+  size_t               crl_len;
+  const unsigned char *crl = ares_tls_get_crldata(ctx->crypto, &crl_len);
+  return ares_ossl_set_trust(ctx, pem, len, exclusive, count, crl, crl_len);
+}
+
+ares_status_t ares_tlsimp_set_crldata(ares_cryptoimp_ctx_t *ctx,
+                                      const unsigned char *pem, size_t len)
+{
+  size_t               ca_len;
+  size_t               count;
+  unsigned int         flags;
+  const unsigned char *ca = ares_tls_get_cadata(ctx->crypto, &ca_len, &flags);
+  return ares_ossl_set_trust(ctx, ca, ca_len,
+                             (flags & ARES_TLS_CADATA_EXCLUSIVE) != 0, &count,
+                             pem, len);
 }
 
 void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)

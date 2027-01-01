@@ -120,6 +120,20 @@ static std::string ServersCsvSortQuery(const std::string &csv)
   return out;
 }
 
+TEST_F(LibraryTest, TLSCRLConfigurationAvailability)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+#ifdef CARES_USE_CRYPTO
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_crldata(channel, nullptr, 0));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_crlfile(channel, nullptr));
+#else
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_crldata(channel, nullptr, 0));
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_crlfile(channel, nullptr));
+#endif
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, TLSServersCsvSortQuery)
 {
   /* Only the order of the query parameters is ignored */
@@ -581,6 +595,20 @@ TEST_F(LibraryTest, CryptoManyContexts)
       ares_crypto_ctx_destroy(ctxs[j]);
     }
   }
+}
+
+TEST_F(LibraryTest, CryptoCRLBackendCreationFailure)
+{
+  ares_crypto_ctx_t  *ctx       = nullptr;
+  const unsigned char invalid[] = "not a CRL";
+  ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM,
+            ares_tls_set_crldata(ctx, invalid, sizeof(invalid) - 1));
+  ClearFails();
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_tls_set_crldata(ctx, invalid, sizeof(invalid) - 1));
+  ares_crypto_ctx_destroy(ctx);
 }
 
 /* Crypto context API edge cases: lazily created state, argument checks, and

@@ -186,6 +186,22 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
                                   const unsigned char *pem, size_t len,
                                   unsigned int flags);
 
+/*! Configure and copy the channel's offline leaf-certificate CRL policy. */
+ares_status_t ares_tls_set_crldata(ares_crypto_ctx_t   *ctx,
+                                   const unsigned char *pem, size_t len);
+ares_status_t ares_tls_dup_crldata(ares_crypto_ctx_t       *dest,
+                                   const ares_crypto_ctx_t *src);
+
+/*! Borrow the current PEM configuration while rebuilding a backend store. */
+const unsigned char *ares_tls_get_cadata(const ares_crypto_ctx_t *ctx,
+                                         size_t *len, unsigned int *flags);
+const unsigned char *ares_tls_get_crldata(const ares_crypto_ctx_t *ctx,
+                                          size_t                  *len);
+
+/*! Find a CRL PEM block: SUCCESS, ENOTFOUND at end, EBADSTR if unterminated. */
+ares_status_t ares_tls_pem_next_crl(ares_buf_t *buf, const unsigned char **crl,
+                                    size_t *len);
+
 /*! Find the next certificate in PEM data.  Text around the certificates and
  * other kinds of PEM blocks are skipped.  Both backends use this and decode one
  * block at a time, so a certificate that can't be decoded doesn't hide the ones
@@ -297,6 +313,10 @@ ares_status_t ares_tls_load_ca_store(ares_crypto_ctx_t *crypto_ctx,
 
 struct ares_cryptoimp_ctx;
 typedef struct ares_cryptoimp_ctx ares_cryptoimp_ctx_t;
+
+/*! Replace the backend CRL store atomically, or clear it when pem is NULL. */
+ares_status_t ares_tlsimp_set_crldata(ares_cryptoimp_ctx_t *ctx,
+                                      const unsigned char *pem, size_t len);
 
 /*! Initialize the backend crypto context (SSL_CTX / credential handle, trust
  *  anchors).

@@ -49,10 +49,11 @@ namespace test {
 static const char * const kMockDoTHostname = "dot.example.com";
 
 /* Which server certificate the mock DoT server presents.  Everything but
- * kTlsCertValid is a certificate strict verification must reject even though
- * it chains to the trusted test CA. */
+ * the valid/revocable and matching-IP kinds should fail verification even
+ * though it chains to the trusted test CA. */
 enum TlsCertKind {
   kTlsCertValid,           /* SAN dNSName kMockDoTHostname, currently valid */
+  kTlsCertRevocable,       /* Valid leaf signed by a separate CRL issuer */
   kTlsCertExpired,         /* notAfter in the past */
   kTlsCertNotYetValid,     /* notBefore in the future */
   kTlsCertCNOnly,          /* kMockDoTHostname as subject CN only, no SAN */
@@ -140,6 +141,10 @@ public:
    * strict verification succeeds. */
   virtual std::string CaPEM() const = 0;
 
+  /* Issue a CRL for this server's CA.  Generated at runtime so expiry tests
+   * do not depend on fixed calendar dates. */
+  virtual std::string CrlPEM(bool revoked, bool expired = false) const = 0;
+
   /* Accept TLS 1.3 early data (0-RTT) of up to max_early bytes on
    * connections created from now on, advertised in the session tickets they
    * issue; 0 makes later connections reject it (a session resumes, but its
@@ -172,6 +177,7 @@ public:
 
   /* The CA certificate in PEM form, for ares_tls_set_cadata() */
   std::string CaPEM() const;
+  std::string CrlPEM(bool revoked, bool expired) const;
 
   /* A TLS (1.2 or later) server context presenting the server certificate,
    * accepting TLS 1.3 early data of up to max_early bytes (none if 0).

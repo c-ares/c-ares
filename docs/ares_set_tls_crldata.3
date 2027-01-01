@@ -1,0 +1,96 @@
+.\"
+.\" Copyright 2027 by The c-ares project and its contributors
+.\" SPDX-License-Identifier: MIT
+.\"
+.TH ARES_SET_TLS_CRLDATA 3 "1 January 2027"
+.SH NAME
+ares_set_tls_crldata, ares_set_tls_crlfile \- Configure offline certificate
+revocation checks for DNS over TLS.
+.SH SYNOPSIS
+.nf
+#include <ares.h>
+
+ares_status_t ares_set_tls_crldata(
+  ares_channel_t      *\fIchannel\fP,
+  const unsigned char *\fIpem\fP,
+  size_t               \fIpem_len\fP);
+
+ares_status_t ares_set_tls_crlfile(
+  ares_channel_t *\fIchannel\fP,
+  const char     *\fIpath\fP);
+.fi
+.SH DESCRIPTION
+These functions enable offline revocation checking of DNS over TLS server
+certificates, using certificate revocation lists (CRLs) supplied by the
+application.  They are useful when an application distributes CRLs for its
+resolver's certificate issuer and requires connections to fail when current
+revocation information is unavailable.
+
+\fIpem\fP contains one or more PEM-encoded X.509 CRLs, with
+\fB-----BEGIN X509 CRL-----\fP markers.  The data is copied and need not be NUL
+terminated.  Text and other PEM object types are ignored.  Malformed CRL blocks,
+including unterminated blocks, cause the call to fail.  CRL signatures, issuers,
+and validity periods are checked when authenticating the server, not when
+loading the bundle.  Loading a bundle successfully does not mean it can
+validate a particular server.
+
+\fBares_set_tls_crlfile(3)\fP reads the file \fIpath\fP once, before returning.
+The application must call it again to reload an updated file.  Neither function
+downloads CRLs or OCSP responses.  Schannel may also use locally cached
+revocation information.  Applications are responsible for supplying fresh CRLs
+before they expire.
+
+With a nonempty CRL bundle configured, strict TLS verification checks the leaf
+(server) certificate's revocation status.  A revoked certificate, or unavailable
+or expired revocation information, causes the TLS connection to fail.
+Intermediate and root certificate revocation checks are not enabled by this
+policy.  Existing chain, validity, and hostname or IP address checks still
+apply.  Opportunistic TLS connections are refused while this policy is enabled,
+since they do not authenticate the peer.  Configure \fBverify=strict\fP or a
+\fBhostname\fP in the server URI; see \fBares_set_servers_csv(3)\fP.
+
+The bundle replaces the previous one.  On failure, the previous configuration
+remains active.  Passing NULL for \fIpem\fP with \fIpem_len\fP of zero, or NULL
+for \fIpath\fP, disables this policy.  It is disabled by default.  These calls
+do not change the trusted CA certificates.  Conversely, changing the CA
+certificates with \fBares_set_tls_cadata(3)\fP preserves this policy.
+
+A successful call closes idle TLS connections.  Connections with queries in
+flight are retired after those queries finish; later queries use new
+connections.  Checks take place during connection authentication, not
+continuously during an established connection's lifetime.  OpenSSL session
+resumption and early data are disabled while the policy is enabled, so a new
+connection cannot skip checking CRL validity.  Schannel checks the certificate
+chain after every handshake, including resumed handshakes.
+
+The policy applies to TLS connections only.  It does not enable DNS over TLS,
+remove plaintext servers, or change the explicit
+\fBARES_FLAG_DNS_ALLOW_DOWNGRADE\fP setting.
+
+\fBares_dup(3)\fP copies the CRL bundle and policy into the new channel.
+.SH RETURN VALUES
+.TP 15
+.B ARES_SUCCESS
+The configuration was applied.
+.TP 15
+.B ARES_EFORMERR
+\fIchannel\fP is NULL, only one of \fIpem\fP and \fIpem_len\fP is set, or the
+input is too large for the crypto backend.
+.TP 15
+.B ARES_EBADSTR
+No CRL was found, a CRL block was malformed, or the file was empty.
+.TP 15
+.B ARES_EFILE
+The file does not exist or cannot be read.
+.TP 15
+.B ARES_ENOMEM
+Out of memory.
+.TP 15
+.B ARES_ENOTIMP
+c-ares was built without DNS over TLS support.
+.SH AVAILABILITY
+These functions were first introduced in c-ares version 1.35.0.
+.SH SEE ALSO
+.BR ares_dup (3),
+.BR ares_set_servers_csv (3),
+.BR ares_set_tls_cadata (3)
