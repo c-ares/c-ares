@@ -1001,6 +1001,27 @@ TEST_F(LibraryTest, EnvInitNoDNS0x20)
     ares_destroy(channel);
   }
 }
+
+// The option also applies from a resolv.conf file, and ARES_FLAG_NOENV, which
+// only skips the environment, doesn't change that
+TEST_F(LibraryTest, ResolvConfNoDNS0x20)
+{
+  TempFile            resolvconf("nameserver 1.2.3.4\noptions no-dns0x20\n");
+  struct ares_options opts;
+  ares_channel_t     *channel = nullptr;
+  const int           optmask = ARES_OPT_RESOLVCONF | ARES_OPT_FLAGS;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.resolvconf_path = (char *)resolvconf.filename();
+  opts.flags           = ARES_FLAG_NOENV | ARES_FLAG_DNS0x20;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  if (GetNameServers(channel).find("1.2.3.4") == std::string::npos) {
+    ares_destroy(channel);
+    GTEST_SKIP() << "resolv.conf is not used on this platform";
+  }
+  EXPECT_TRUE(channel->no_dns0x20);
+  ares_destroy(channel);
+}
 #  endif
 
 // ARES_OPT_DOMAINS passed by the application is preserved across reinit even
