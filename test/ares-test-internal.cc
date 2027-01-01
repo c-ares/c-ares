@@ -10983,16 +10983,20 @@ TEST_F(DesignatedTest, ResumeWithEarlyData)
     static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
   lookup.port  = server_.tcpport();
   lookup.flags = ARES_CONN_FLAG_DESIGNATED;
-  EXPECT_NE(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_NE(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.port ^= 1;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.port               = server_.tcpport();
   lookup.flags              = ARES_CONN_FLAG_TLS;
   lookup.server->tls.verify = ARES_TLS_VERIFY_STRICT;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.server->tls.hostname[0] = 0;
   lookup.server->tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
   ASSERT_NO_FATAL_FAILURE(Open());
   Query(true);
