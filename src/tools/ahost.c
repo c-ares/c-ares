@@ -48,11 +48,13 @@ struct SocketIFace *ISocket = NULL;
 #endif
 
 #include "ares.h"
+#include "ares_array.h"
 #include "ares_dns.h"
 #include "ares_getopt.h"
 #include "ares_ipv6.h"
 
 #include "ares_str.h"
+#include "ares_unsafe_buffers.h"
 
 #if defined(__amigaos__) || defined(__amigaos4__)
 #  define select(A, B, C, D, E) WaitSelect(A, B, C, D, E, NULL)
@@ -105,6 +107,7 @@ int main(int argc, char **argv)
   struct ares_in6_addr addr6;
   ares_getopt_state_t  state;
   char                *servers = NULL;
+  ares_array_t        *domains = NULL;
 
 #ifdef USE_WINSOCK
   WORD    wVersionRequested = MAKEWORD(USE_WINSOCK, USE_WINSOCK);
@@ -147,10 +150,10 @@ int main(int argc, char **argv)
         break;
       case 'D':
         optmask |= ARES_OPT_DOMAINS;
-        options.ndomains++;
-        options.domains = (char **)realloc(
-          options.domains, (size_t)options.ndomains * sizeof(char *));
-        options.domains[options.ndomains - 1] = strdup(state.optarg);
+        if (ares_array_append_str(&domains, state.optarg) != ARES_SUCCESS) {
+          fprintf(stderr, "%s\n", ares_strerror(ARES_ENOMEM));
+          return RV_SYSERR;
+        }
         break;
       case 't':
         if (ares_strcaseeq(state.optarg, "a")) {
@@ -184,20 +187,17 @@ int main(int argc, char **argv)
     }
   }
 
-  argc -= state.optind;
-  argv += state.optind;
-  if (argc < 1) {
+  if (state.optind >= argc) {
     usage();
   }
 
+  options.domains  = ares_array_first(domains);
+  options.ndomains = (int)ares_array_len(domains);
+
   status = ares_init_options(&channel, &options, optmask);
 
-  /* ares_init_options() copies the options, so free the domains now, with
-   * the same allocator that created them. */
-  for (i = 0; i < options.ndomains; i++) {
-    free(options.domains[i]);
-  }
-  free(options.domains);
+  /* ares_init_options() copies the options, so free the domains now. */
+  ares_array_destroy(domains);
 
   if (status != ARES_SUCCESS) {
     free(servers);
@@ -217,26 +217,31 @@ int main(int argc, char **argv)
   }
 
   /* Initiate the queries, one per command-line argument. */
-  for (; *argv; argv++) {
-    if (ares_inet_pton(AF_INET, *argv, &addr4) == 1) {
+  for (i = state.optind; i < argc; i++) {
+    /* i is checked against argc */
+    char *arg = ARES_UNSAFE_BUFFERS(argv[i]);
+
+    if (ares_inet_pton(AF_INET, arg, &addr4) == 1) {
       ares_gethostbyaddr(channel, &addr4, sizeof(addr4), AF_INET, callback,
-                         *argv);
-    } else if (ares_inet_pton(AF_INET6, *argv, &addr6) == 1) {
+                         arg);
+    } else if (ares_inet_pton(AF_INET6, arg, &addr6) == 1) {
       ares_gethostbyaddr(channel, &addr6, sizeof(addr6), AF_INET6, callback,
-                         *argv);
+                         arg);
     } else {
       struct ares_addrinfo_hints hints;
       memset(&hints, 0, sizeof(hints));
       hints.ai_family = addr_family;
-      ares_getaddrinfo(channel, *argv, NULL, &hints, ai_callback, *argv);
+      ares_getaddrinfo(channel, arg, NULL, &hints, ai_callback, arg);
     }
   }
 
   /* Wait for all queries to complete. */
   for (;;) {
     int res;
-    FD_ZERO(&read_fds);
-    FD_ZERO(&write_fds);
+
+    /* Not FD_ZERO(), which indexes a raw array in glibc */
+    memset(&read_fds, 0, sizeof(read_fds));
+    memset(&write_fds, 0, sizeof(write_fds));
     nfds = ares_fds(channel, &read_fds, &write_fds);
     if (nfds == 0) {
       break;
@@ -275,7 +280,8 @@ static void callback(void *arg, int status, int timeouts, struct hostent *host)
     return;
   }
 
-  for (p = host->h_addr_list; *p; p++) {
+  /* The list ends with a NULL entry, so only step past entries that are not */
+  for (p = host->h_addr_list; *p; ARES_UNSAFE_BUFFERS(p++)) {
     char addr_buf[46] = "??";
 
     ares_inet_ntop(host->h_addrtype, *p, addr_buf, sizeof(addr_buf));
