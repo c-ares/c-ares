@@ -46,6 +46,9 @@
 #ifndef _WIN32
 #  include <sys/resource.h>
 #endif
+#ifdef HAVE_POLL_H
+#  include <poll.h>
+#endif
 #ifdef __linux__
 #  include <sys/select.h>
 #endif
@@ -4266,6 +4269,64 @@ TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
   ares_htable_asvp_destroy(e.ev_sock_handles);
   close(fds[0]);
   close(fds[1]);
+}
+#  endif
+
+#  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
+    !defined(_WIN32)
+static void EventSaveFlags(ares_event_thread_t *e, ares_socket_t fd, void *data,
+                           ares_event_flags_t flags)
+{
+  (void)e;
+  (void)fd;
+  *static_cast<ares_event_flags_t *>(data) = flags;
+}
+
+/* macOS reports a failed or reset connection as POLLHUP without POLLOUT.  Linux
+ * adds POLLOUT for a connection, but on both the read end of a pipe whose write
+ * end was closed is reported that way. */
+TEST_F(LibraryTest, EventPollHangupWithoutPollout)
+{
+  int                 fds[2];
+  struct pollfd       pfd;
+  ares_event_thread_t e;
+  ares_event_t        ev;
+  ares_event_flags_t  flags = ARES_EVENT_FLAG_NONE;
+
+  ASSERT_EQ(0, pipe(fds));
+  close(fds[1]);
+
+  memset(&pfd, 0, sizeof(pfd));
+  pfd.fd     = fds[0];
+  pfd.events = POLLOUT;
+  ASSERT_EQ(1, poll(&pfd, 1, 0));
+  if (pfd.revents != POLLHUP) {
+    close(fds[0]);
+    GTEST_SKIP() << "poll() doesn't report a pipe hangup alone here";
+  }
+
+  memset(&e, 0, sizeof(e));
+  memset(&ev, 0, sizeof(ev));
+  e.ev_sock_handles = ares_htable_asvp_create(NULL);
+  ASSERT_NE(nullptr, e.ev_sock_handles);
+
+  ev.fd   = fds[0];
+  ev.cb   = EventSaveFlags;
+  ev.data = &flags;
+  ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
+
+  /* Reported as writable if that is what was waited for, and only then */
+  ev.flags = ARES_EVENT_FLAG_WRITE;
+  EXPECT_EQ(1u, ares_evsys_poll.wait(&e, 1000));
+  EXPECT_EQ(ARES_EVENT_FLAG_READ | ARES_EVENT_FLAG_WRITE, (int)flags);
+
+  ev.flags = ARES_EVENT_FLAG_READ;
+  flags    = ARES_EVENT_FLAG_NONE;
+  EXPECT_EQ(1u, ares_evsys_poll.wait(&e, 1000));
+  EXPECT_EQ(ARES_EVENT_FLAG_READ, (int)flags);
+
+  ares_htable_asvp_destroy(e.ev_sock_handles);
+  close(fds[0]);
 }
 #  endif
 

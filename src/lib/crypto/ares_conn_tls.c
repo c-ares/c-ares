@@ -368,12 +368,14 @@ static unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
     }
   }
 
-  /* Before the socket is connected a write event is the connect notification
-   * (with TFO, after the SYN carried the ClientHello).  The remapping above
-   * can swallow it when the handshake already waits to read, leaving the
-   * write event armed and the loop busy-spinning, so pass it through. */
-  if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED) &&
-      (events & ARES_FD_EVENT_WRITE)) {
+  /* Before the socket is connected any event is the connect notification
+   * (with TFO, after the SYN carried the ClientHello), including a read event
+   * alone, which is how an event loop may report that the connect failed.  The
+   * remapping above can swallow it when the handshake already waits for the
+   * other one, leaving the event armed and the loop busy-spinning.  Treat it
+   * as a write event: only a write finds out whether the connect failed, as
+   * the handshake has to send something before it reads. */
+  if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED)) {
     out |= ARES_FD_EVENT_WRITE;
   }
 
