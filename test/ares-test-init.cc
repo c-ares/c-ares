@@ -249,6 +249,24 @@ TEST_F(LibraryTest, DefaultQueryCacheNotSaved) {
   ares_destroy(channel);
 }
 
+TEST_F(LibraryTest, DefaultFlags) {
+  struct ares_options opts;
+  ares_channel_t     *channel = nullptr;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  EXPECT_EQ((unsigned int)(ARES_FLAG_EDNS | ARES_FLAG_DNS0x20), channel->flags);
+  EXPECT_EQ(0U, channel->optmask & ARES_OPT_FLAGS);
+  ares_destroy(channel);
+  channel = nullptr;
+
+  /* The flags of the application replace the default */
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_EDNS;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, ARES_OPT_FLAGS));
+  EXPECT_EQ((unsigned int)ARES_FLAG_EDNS, channel->flags);
+  ares_destroy(channel);
+}
+
 TEST_F(LibraryTest, OptionsDomainOwnership)
 {
   struct ares_options opts      = {};
