@@ -902,9 +902,8 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
 }
 
 static ares_status_t ares_server_create(ares_channel_t       *channel,
-                                         const ares_sconfig_t *sconfig,
-                                         size_t                idx,
-                                         ares_slist_node_t    **snode)
+                                        const ares_sconfig_t *sconfig,
+                                        size_t idx, ares_slist_node_t **snode)
 {
   ares_status_t  status;
   ares_server_t *server = ares_malloc_zero(sizeof(*server));
@@ -1045,16 +1044,16 @@ static void ares_servers_trim_single(ares_channel_t *channel)
 }
 
 ares_status_t ares_servers_update(ares_channel_t *channel,
-                                   ares_llist_t   *server_list,
-                                   ares_bool_t     user_specified)
+                                  ares_llist_t   *server_list,
+                                  ares_bool_t     user_specified)
 {
-  ares_llist_node_t    *node;
-  ares_slist_node_t   **created   = NULL;
-  size_t                ncreated     = 0;
-  size_t                idx          = 0;
-  size_t                i            = 0;
-  ares_status_t         status       = ARES_SUCCESS;
-  ares_bool_t           list_changed   = ARES_FALSE;
+  ares_llist_node_t  *node;
+  ares_slist_node_t **created      = NULL;
+  size_t              ncreated     = 0;
+  size_t              idx          = 0;
+  size_t              i            = 0;
+  ares_status_t       status       = ARES_SUCCESS;
+  ares_bool_t         list_changed = ARES_FALSE;
 
   if (channel == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -1071,8 +1070,8 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
   /* Create new entries first. Existing servers and their order stay untouched
    * until every allocation that could fail has succeeded. */
   if (ares_llist_len(server_list) > 0) {
-    created = ares_malloc_zero_array(ares_llist_len(server_list),
-                                     sizeof(*created));
+    created =
+      ares_malloc_zero_array(ares_llist_len(server_list), sizeof(*created));
     if (created == NULL) {
       status = ARES_ENOMEM;
       goto done;
