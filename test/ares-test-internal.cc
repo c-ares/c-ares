@@ -46,8 +46,10 @@
 #ifndef _WIN32
 #  include <sys/resource.h>
 #endif
-#ifdef __linux__
+#ifdef HAVE_POLL_H
 #  include <poll.h>
+#endif
+#ifdef __linux__
 #  include <sys/select.h>
 #endif
 extern "C" {
@@ -4270,8 +4272,8 @@ TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
 }
 #  endif
 
-#  if defined(__linux__) && defined(HAVE_POLL) && defined(HAVE_PIPE) && \
-    defined(CARES_THREADS)
+#  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
+    !defined(_WIN32)
 static void EventSaveFlags(ares_event_thread_t *e, ares_socket_t fd, void *data,
                            ares_event_flags_t flags)
 {
@@ -4281,8 +4283,8 @@ static void EventSaveFlags(ares_event_thread_t *e, ares_socket_t fd, void *data,
 }
 
 /* macOS reports a failed or reset connection as POLLHUP without POLLOUT.  Linux
- * adds POLLOUT for a connection, but not for the read end of a pipe whose write
- * end was closed. */
+ * adds POLLOUT for a connection, but on both the read end of a pipe whose write
+ * end was closed is reported that way. */
 TEST_F(LibraryTest, EventPollHangupWithoutPollout)
 {
   int                 fds[2];
@@ -4297,8 +4299,11 @@ TEST_F(LibraryTest, EventPollHangupWithoutPollout)
   memset(&pfd, 0, sizeof(pfd));
   pfd.fd     = fds[0];
   pfd.events = POLLOUT;
-  EXPECT_EQ(1, poll(&pfd, 1, 0));
-  EXPECT_EQ(POLLHUP, pfd.revents);
+  ASSERT_EQ(1, poll(&pfd, 1, 0));
+  if (pfd.revents != POLLHUP) {
+    close(fds[0]);
+    GTEST_SKIP() << "poll() doesn't report a pipe hangup alone here";
+  }
 
   memset(&e, 0, sizeof(e));
   memset(&ev, 0, sizeof(ev));
@@ -4318,7 +4323,7 @@ TEST_F(LibraryTest, EventPollHangupWithoutPollout)
   ev.flags = ARES_EVENT_FLAG_READ;
   flags    = ARES_EVENT_FLAG_NONE;
   EXPECT_EQ(1u, ares_evsys_poll.wait(&e, 1000));
-  EXPECT_EQ(ARES_EVENT_FLAG_READ, flags);
+  EXPECT_EQ(ARES_EVENT_FLAG_READ, (int)flags);
 
   ares_htable_asvp_destroy(e.ev_sock_handles);
   close(fds[0]);
