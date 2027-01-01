@@ -1087,7 +1087,8 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
     }
 
     if (ares_server_find(channel, sconfig) == NULL) {
-      status = ares_server_create(channel, sconfig, idx, &created[ncreated]);
+      status = ares_server_create(channel, sconfig, idx,
+                                  ARES_UNSAFE_BUFFERS(&created[ncreated]));
       if (status != ARES_SUCCESS) {
         goto done;
       }
@@ -1149,7 +1150,7 @@ done:
     /* Newly created servers have no connections, so destruction reaches no
      * application callbacks. */
     for (i = 0; i < ncreated; i++) {
-      ares_slist_node_destroy(created[i]);
+      ares_slist_node_destroy(ARES_UNSAFE_BUFFERS(created[i]));
     }
   }
   ares_free(created);
