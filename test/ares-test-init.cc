@@ -1177,6 +1177,40 @@ TEST_F(DefaultChannelTest, SetSortlistEmptyReplaces) {
   }
 }
 
+TEST_F(DefaultChannelTest, SetServersAtomicOnAllocFail)
+{
+  // A failed update leaves the previous server configuration unchanged.
+  const char *old_csv = "1.1.1.1:53,3.3.3.3:53";
+  const char *new_csv =
+    "3.3.3.3:53,2.2.2.2:53,1.1.1.1:53,4.4.4.4:5353";
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+  char *baseline = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, baseline);
+
+  bool succeeded = false;
+  for (int ii = 1; ii <= 128 && !succeeded; ii++) {
+    ClearFails();
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_set_servers_ports_csv(channel_, new_csv);
+    ClearFails();
+    EXPECT_TRUE(rc == ARES_ENOMEM || rc == ARES_SUCCESS) << ii << ": " << rc;
+    char *after = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, after);
+    if (rc == ARES_ENOMEM) {
+      EXPECT_STREQ(baseline, after) << ii;
+    } else {
+      EXPECT_STREQ(new_csv, after) << ii;
+    }
+    succeeded = (rc == ARES_SUCCESS);
+    ares_free_string(after);
+  }
+  EXPECT_TRUE(succeeded);
+  ares_free_string(baseline);
+}
+
 TEST_F(DefaultChannelTest, SetSortlistAllocFail) {
   for (int ii = 1; ii <= 3; ii++) {
     ClearFails();

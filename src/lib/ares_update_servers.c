@@ -902,8 +902,9 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
 }
 
 static ares_status_t ares_server_create(ares_channel_t       *channel,
-                                        const ares_sconfig_t *sconfig,
-                                        size_t                idx)
+                                         const ares_sconfig_t *sconfig,
+                                         size_t                idx,
+                                         ares_slist_node_t    **snode)
 {
   ares_status_t  status;
   ares_server_t *server = ares_malloc_zero(sizeof(*server));
@@ -945,7 +946,8 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  if (ares_slist_insert(channel->servers, server) == NULL) {
+  *snode = ares_slist_insert(channel->servers, server);
+  if (*snode == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -1043,13 +1045,16 @@ static void ares_servers_trim_single(ares_channel_t *channel)
 }
 
 ares_status_t ares_servers_update(ares_channel_t *channel,
-                                  ares_llist_t   *server_list,
-                                  ares_bool_t     user_specified)
+                                   ares_llist_t   *server_list,
+                                   ares_bool_t     user_specified)
 {
-  ares_llist_node_t *node;
-  size_t             idx = 0;
-  ares_status_t      status;
-  ares_bool_t        list_changed = ARES_FALSE;
+  ares_llist_node_t    *node;
+  ares_slist_node_t   **created   = NULL;
+  size_t                ncreated     = 0;
+  size_t                idx          = 0;
+  size_t                i            = 0;
+  ares_status_t         status       = ARES_SUCCESS;
+  ares_bool_t           list_changed   = ARES_FALSE;
 
   if (channel == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -1063,78 +1068,92 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
    * nested reconfiguration is distinguishable from our own work. */
   channel->servers_generation++;
 
-  /* NOTE: a NULL or zero entry server list is considered valid due to
-   *       real-world people needing support for this for their test harnesses
-   */
+  /* Create new entries first. Existing servers and their order stay untouched
+   * until every allocation that could fail has succeeded. */
+  if (ares_llist_len(server_list) > 0) {
+    created = ares_malloc_zero_array(ares_llist_len(server_list),
+                                     sizeof(*created));
+    if (created == NULL) {
+      status = ARES_ENOMEM;
+      goto done;
+    }
+  }
 
-  /* Add new entries */
   for (node = ares_llist_node_first(server_list); node != NULL;
        node = ares_llist_node_next(node)) {
     const ares_sconfig_t *sconfig = ares_llist_node_val(node);
-    ares_slist_node_t    *snode;
 
-    /* If a server has already appeared in the list of new servers, skip it. */
     if (ares_server_isdup(channel, node)) {
       continue;
     }
 
-    snode = ares_server_find(channel, sconfig);
-    if (snode != NULL) {
-      ares_server_t *server = ares_slist_node_val(snode);
-
-      /* The interface name is part of the match, but its index may have
-       * changed if the interface was recreated under the same name. */
-      if (ares_strlen(sconfig->ll_iface)) {
-        server->ll_scope = sconfig->ll_scope;
-      }
-
-      if (server->trust_ad != sconfig->trust_ad) {
-        server->trust_ad = sconfig->trust_ad;
-        /* The AD bit in cached answers belongs to the old setting */
-        list_changed = ARES_TRUE;
-      }
-
-      if (server->idx != idx) {
-        server->idx = idx;
-        /* Index changed, reinsert node, doesn't require any memory
-         * allocations so can't fail. */
-        ares_slist_node_reinsert(snode);
-      }
-    } else {
-      status = ares_server_create(channel, sconfig, idx);
+    if (ares_server_find(channel, sconfig) == NULL) {
+      status = ares_server_create(channel, sconfig, idx, &created[ncreated]);
       if (status != ARES_SUCCESS) {
         goto done;
       }
-
+      ncreated++;
       list_changed = ARES_TRUE;
     }
-
     idx++;
   }
 
-  /* Remove any servers that don't exist in the current configuration */
+  /* Nothing below here can fail while building the requested configuration. */
+  idx = 0;
+  for (node = ares_llist_node_first(server_list); node != NULL;
+       node = ares_llist_node_next(node)) {
+    const ares_sconfig_t *sconfig = ares_llist_node_val(node);
+    ares_slist_node_t    *snode;
+    ares_server_t        *server;
+
+    if (ares_server_isdup(channel, node)) {
+      continue;
+    }
+
+    snode  = ares_server_find(channel, sconfig);
+    server = ares_slist_node_val(snode);
+
+    if (ares_strlen(sconfig->ll_iface)) {
+      server->ll_scope = sconfig->ll_scope;
+    }
+
+    if (server->trust_ad != sconfig->trust_ad) {
+      server->trust_ad = sconfig->trust_ad;
+      list_changed     = ARES_TRUE;
+    }
+
+    if (server->idx != idx) {
+      server->idx = idx;
+      ares_slist_node_reinsert(snode);
+    }
+    idx++;
+  }
+
   if (ares_servers_remove_stale(channel, server_list)) {
     list_changed = ARES_TRUE;
   }
 
-  /* Trim to one server if ARES_FLAG_PRIMARY is set. */
   if (channel->flags & ARES_FLAG_PRIMARY) {
     ares_servers_trim_single(channel);
   }
 
   if (user_specified) {
-    /* Save servers as if they were passed in as an option */
     channel->optmask |= ARES_OPT_SERVERS;
   }
 
-  /* Clear any cached query results only if the server list changed */
   if (list_changed) {
     ares_qcache_flush(channel->qcache);
   }
 
-  status = ARES_SUCCESS;
-
 done:
+  if (status != ARES_SUCCESS) {
+    /* Newly created servers have no connections, so destruction reaches no
+     * application callbacks. */
+    for (i = 0; i < ncreated; i++) {
+      ares_slist_node_destroy(created[i]);
+    }
+  }
+  ares_free(created);
   ares_deferred_cb_leave(channel);
   return status;
 }
