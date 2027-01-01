@@ -89,6 +89,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
   record/ares_dns_name.c		\
   record/ares_dns_parse.c		\
   record/ares_dns_record.c		\
+  record/ares_dns_svcb.c		\
   record/ares_dns_write.c		\
   str/ares_buf.c			\
   str/ares_idnamap.c			\
@@ -128,6 +129,7 @@ HHEADERS = ares_android.h			\
   include/ares_mem.h			\
   include/ares_punycode.h		\
   include/ares_str.h			\
+  include/ares_unsafe_buffers.h		\
   record/ares_dns_multistring.h		\
   record/ares_dns_private.h		\
   str/ares_idnamap.h			\

@@ -73,6 +73,21 @@ struct iovec {
 };
 #endif
 
+/* Addresses of "dead" DNS servers: nothing listens there, so queries sent to
+ * them go unanswered (or are refused).  The ports are below 1024 on purpose:
+ * test shards run as concurrent processes and every MockServer binds port 0,
+ * so it can be given any ephemeral port.  A dead server on an ephemeral port
+ * could therefore be another shard's live MockServer, which would then receive
+ * a stray query.  No supported OS hands out ports below 1024 as ephemeral
+ * ports, so a dead server there can never collide with a concurrently running
+ * MockServer, and nothing listens there either.  The numbered variants are for
+ * tests that need several distinct dead servers. */
+#define ARES_TEST_DEAD_PORT    1
+#define ARES_TEST_DEAD_SERVER  "127.0.0.1:1"
+#define ARES_TEST_DEAD_SERVER2 "127.0.0.1:2"
+#define ARES_TEST_DEAD_SERVER3 "127.0.0.1:3"
+#define ARES_TEST_DEAD_SERVER6 "[::1]:1"
+
 namespace ares {
 
 typedef unsigned char byte;
@@ -314,63 +329,6 @@ public:
     disconnect_after_reply_ = true;
   }
 
-  // Close the TCP listening socket and any active TCP connections so later
-  // TCP/TLS attempts fail with connection refused while UDP remains open.
-  void StopTCP()
-  {
-    Disconnect();
-    if (tcpfd_ != ARES_SOCKET_BAD) {
-      sclose(tcpfd_);
-      tcpfd_ = ARES_SOCKET_BAD;
-    }
-  }
-
-  // When enabled, accept incoming TCP connections and stay completely silent
-  // (no TLS handshake, no DNS reply) until the peer disconnects.
-  void SetTCPAcceptSilent(bool silent)
-  {
-    tcp_accept_silent_ = silent;
-  }
-
-  // When enabled, close any accepted TCP/TLS connection immediately after
-  // receiving a DNS request without sending a reply.
-  void CloseOnRequestWithoutReply(bool enable)
-  {
-    close_on_request_ = enable;
-  }
-
-  size_t TCPAccepted() const
-  {
-    return tcp_accepted_;
-  }
-
-  size_t UDPQueries() const
-  {
-    return udp_queries_;
-  }
-
-  size_t PlainTCPQueries() const
-  {
-    return plain_tcp_queries_;
-  }
-
-  size_t TLSQueries() const
-  {
-    return tls_queries_;
-  }
-
-  size_t PlaintextQueries() const
-  {
-    return udp_queries_ + plain_tcp_queries_;
-  }
-
-  void ResetQueryCounts()
-  {
-    udp_queries_       = 0;
-    plain_tcp_queries_ = 0;
-    tls_queries_       = 0;
-  }
-
   // Send reply, with the given query ID, to the client of the most recent
   // request this server received, on the socket that request arrived on.  The
   // client did not send this server a request with that query ID: this models
@@ -408,14 +366,6 @@ public:
   {
     return last_fd_ != ARES_SOCKET_BAD && last_fd_ != udpfd_;
   }
-#ifdef CARES_USE_CRYPTO
-  // Whether the most recent request arrived over TLS.
-  bool LastRequestTLS() const
-  {
-    return last_fd_ != ARES_SOCKET_BAD && last_fd_ != udpfd_ &&
-           tls_conns_.find(last_fd_) != tls_conns_.end();
-  }
-#endif
 #ifdef CARES_USE_CRYPTO
   // Terminate TLS on accepted TCP connections using the given (backend-
   // agnostic) server context, turning this into a mock DoT server.  Must be
@@ -463,14 +413,24 @@ public:
     }
   }
 
-  // Send a KeyUpdate that requests one in return on every established TLS
-  // connection.  Returns false if there is none or the TLS backend can't.
-  bool RequestKeyUpdate()
+  // Send count KeyUpdates that request one in return on every established TLS
+  // connection, all in one write so the client receives them together.
+  // Returns false if there is none or the TLS backend can't.
+  bool RequestKeyUpdate(size_t count = 1)
   {
     bool sent = false;
     for (auto &it : tls_conns_) {
-      if (it.second->Established() && it.second->RequestKeyUpdate()) {
-        FlushTLS(it.first, it.second.get());
+      size_t i;
+      if (!it.second->Established()) {
+        continue;
+      }
+      for (i = 0; i < count; i++) {
+        if (!it.second->RequestKeyUpdate()) {
+          break;
+        }
+      }
+      FlushTLS(it.first, it.second.get());
+      if (count > 0 && i == count) {
         sent = true;
       }
     }
@@ -487,6 +447,20 @@ public:
       }
     }
     return n;
+  }
+
+  // Send a record without data in it on every established TLS connection.
+  // Returns false if there is none or the TLS backend can't.
+  bool SendEmptyRecord()
+  {
+    bool sent = false;
+    for (auto &it : tls_conns_) {
+      if (it.second->Established() && it.second->WriteEmptyRecord()) {
+        FlushTLS(it.first, it.second.get());
+        sent = true;
+      }
+    }
+    return sent;
   }
 
   // Count of completed TLS handshakes that were full vs. resumed sessions.
@@ -545,12 +519,6 @@ private:
   ares_socket_t           last_fd_;
   struct sockaddr_storage last_addr_;
   ares_socklen_t          last_addrlen_;
-  bool                    tcp_accept_silent_ = false;
-  bool                    close_on_request_  = false;
-  size_t                  tcp_accepted_      = 0;
-  size_t                  udp_queries_       = 0;
-  size_t                  plain_tcp_queries_ = 0;
-  size_t                  tls_queries_       = 0;
 #ifdef CARES_USE_CRYPTO
   std::shared_ptr<test::TlsServerCtx>                           tls_ctx_;
   std::map<ares_socket_t, std::unique_ptr<test::TlsServerConn>> tls_conns_;
@@ -561,6 +529,44 @@ private:
   bool             tls_corrupt_app_        = false;
 #endif
 };
+
+#ifdef CARES_USE_CRYPTO
+/*! Loopback transport shared by public DDR tests and internal CA tests. */
+struct DDRSocket {
+  /*! Redirect loopback TCP ports 853 and 8443 for the lifetime of the channel.
+   *  \param ch   Borrowed test channel, destroyed before this object.
+   *  \param port Listening port of the mock TLS server.
+   */
+  void Install(ares_channel_t *ch, unsigned short port);
+  /*! Destination port on loopback. */
+  unsigned short        target = 0;
+  /*! Number of attempts to open an advertised endpoint, usable or not. */
+  unsigned int          attempts = 0;
+  /*! Borrowed socket used to identify writes to the endpoint. */
+  ares_socket_t         endpoint = ARES_SOCKET_BAD;
+  /*! Simulate connection refusal. */
+  bool                  refuse = false;
+  /*! Fail writes to the designated socket. */
+  bool                  fail_write = false;
+  /*! Hook called during connection setup. */
+  std::function<void()> opening;
+  /*! Hook called during a write. */
+  std::function<void()> writing;
+};
+
+/*! Reply to the last SVCB question with an optional designation.
+ *  \param server Borrowed mock receiving the question.
+ *  \param code   Response code.
+ *  \param target Borrowed target name, or null for no answer record.
+ *  \param port   Service port, or zero for an alias.
+ *  \param ttl    Record lifetime in seconds.
+ *  \param tc     Set the truncated bit.
+ *  \param family Address family for the loopback hint.
+ */
+void ReplySvcb(MockServer &server, ares_dns_rcode_t code = ARES_RCODE_NOERROR,
+               const char *target = nullptr, unsigned short port = 0,
+               unsigned int ttl = 120, bool tc = false, int family = AF_INET);
+#endif
 
 // Optional DNS-over-TLS setup for MockChannelOptsTest.  With a server
 // context, the mock servers terminate TLS with it (a mock DoT server) and the
@@ -1038,7 +1044,7 @@ typedef std::vector<std::pair<std::string, std::string>> NameContentList;
 
 class ContainerFilesystem {
 public:
-  ContainerFilesystem(NameContentList files, const std::string &mountpt);
+  explicit ContainerFilesystem(NameContentList files);
   ~ContainerFilesystem();
 
   std::string root() const
@@ -1046,15 +1052,9 @@ public:
     return rootdir_;
   }
 
-  std::string mountpt() const
-  {
-    return mountpt_;
-  }
-
 private:
   void                   EnsureDirExists(const std::string &dir);
-  std::string            rootdir_;
-  std::string            mountpt_;
+  std::string                                 rootdir_;
   std::list<std::string> dirs_;
   std::vector<std::unique_ptr<TransientFile>> files_;
 };
@@ -1073,7 +1073,7 @@ int RunInContainer(ContainerFilesystem *fs, const std::string &hostname,
     };                                                                        \
     TEST_F(ICLASS_NAME(casename, testname), _)                                \
     {                                                                         \
-      ContainerFilesystem chroot(files, "..");                                \
+      ContainerFilesystem chroot(files);                                      \
       VoidToIntFn         fn(ICLASS_NAME(casename, testname)::InnerTestBody); \
       EXPECT_EQ(0, RunInContainer(&chroot, hostname, domainname, fn));        \
     }                                                                         \
@@ -1097,14 +1097,14 @@ int RunInContainer(ContainerFilesystem *fs, const std::string &hostname,
       GTEST_TEST_CLASS_NAME_(test_suite_name, test_name)()                   \
       {                                                                      \
       }                                                                      \
-      int  InnerTestBody();                                                  \
+      int InnerTestBody();                                                   \
       void TestBody()                                                        \
       {                                                                      \
-        ContainerFilesystem chroot(files, "..");                             \
+        ContainerFilesystem chroot(files);                                   \
         VoidToIntFn         fn = [this](void) -> int {                       \
-          ares_reinit(this->channel_);                               \
-          ares_sleep_time(100);                                      \
-          return this->InnerTestBody();                              \
+          ares_reinit(this->channel_);                                       \
+          ares_sleep_time(100);                                              \
+          return this->InnerTestBody();                                      \
         };                                                                   \
         EXPECT_EQ(0, RunInContainer(&chroot, hostname, domainname, fn));     \
       }                                                                      \

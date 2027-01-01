@@ -883,7 +883,7 @@ const ares_dns_rr_key_t *ares_dns_rr_get_keys(ares_dns_rec_type_t type,
 }
 
 /* Name to value entry.  The lists below must stay sorted by ares_strcasecmp()
- * as they are searched with bsearch(). */
+ * as they are searched with ares_bsearch(). */
 typedef struct {
   const char *name;
   int         value;
@@ -941,9 +941,10 @@ ares_bool_t ares_dns_class_fromstr(ares_dns_class_t *qclass, const char *str)
     return ARES_FALSE;
   }
 
-  entry = bsearch(str, ares_dns_class_names,
-                  sizeof(ares_dns_class_names) / sizeof(*ares_dns_class_names),
-                  sizeof(*ares_dns_class_names), ares_dns_name_map_cmp);
+  entry =
+    ares_bsearch(str, ares_dns_class_names,
+                 sizeof(ares_dns_class_names) / sizeof(*ares_dns_class_names),
+                 sizeof(*ares_dns_class_names), ares_dns_name_map_cmp);
   if (entry == NULL) {
     return ARES_FALSE;
   }
@@ -961,10 +962,10 @@ ares_bool_t ares_dns_rec_type_fromstr(ares_dns_rec_type_t *qtype,
     return ARES_FALSE;
   }
 
-  entry =
-    bsearch(str, ares_dns_rec_type_names,
-            sizeof(ares_dns_rec_type_names) / sizeof(*ares_dns_rec_type_names),
-            sizeof(*ares_dns_rec_type_names), ares_dns_name_map_cmp);
+  entry = ares_bsearch(str, ares_dns_rec_type_names,
+                       sizeof(ares_dns_rec_type_names) /
+                         sizeof(*ares_dns_rec_type_names),
+                       sizeof(*ares_dns_rec_type_names), ares_dns_name_map_cmp);
   if (entry == NULL) {
     return ARES_FALSE;
   }

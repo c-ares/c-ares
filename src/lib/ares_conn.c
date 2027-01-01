@@ -285,8 +285,7 @@ ares_conn_err_t ares_conn_read_raw(ares_conn_t *conn, void *data, size_t len,
      * the server's real port just as easily. */
     if (err == ARES_CONN_ERR_SUCCESS &&
         !ares_sockaddr_addr_port_eq((struct sockaddr *)&sa_storage,
-                                    &conn->server->addr,
-                                    conn->server->udp_port)) {
+                                    &conn->server->addr, conn->port)) {
       err = ARES_CONN_ERR_WOULDBLOCK;
     }
 #endif
@@ -322,7 +321,6 @@ static ares_status_t ares_conn_set_sockaddr(const ares_conn_t *conn,
                                             ares_socklen_t    *salen)
 {
   const ares_server_t *server = conn->server;
-  unsigned short       port   = ares_conn_port(conn);
   struct sockaddr_in  *sin;
   struct sockaddr_in6 *sin6;
 
@@ -335,7 +333,7 @@ static ares_status_t ares_conn_set_sockaddr(const ares_conn_t *conn,
       *salen = sizeof(*sin);
       memset(sin, 0, sizeof(*sin));
       sin->sin_family = AF_INET;
-      sin->sin_port   = htons(port);
+      sin->sin_port   = htons(conn->port);
       memcpy(&sin->sin_addr, &server->addr.addr.addr4, sizeof(sin->sin_addr));
       return ARES_SUCCESS;
     case AF_INET6:
@@ -346,7 +344,7 @@ static ares_status_t ares_conn_set_sockaddr(const ares_conn_t *conn,
       *salen = sizeof(*sin6);
       memset(sin6, 0, sizeof(*sin6));
       sin6->sin6_family = AF_INET6;
-      sin6->sin6_port   = htons(port);
+      sin6->sin6_port   = htons(conn->port);
       memcpy(&sin6->sin6_addr, &server->addr.addr.addr6,
              sizeof(sin6->sin6_addr));
 #ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
@@ -620,40 +618,25 @@ static ares_status_t ares_conn_connect(ares_conn_t           *conn,
   return ARES_SUCCESS;
 }
 
-const ares_tls_config_t *ares_server_tls(const ares_server_t *server)
-{
-  static const ares_tls_config_t strict = { ARES_TRUE,
-                                            ARES_TLS_VERIFY_STRICT,
-                                            { 0 } };
-  return server->ddr_port ? &strict : &server->tls;
-}
-
-unsigned short ares_conn_port(const ares_conn_t *conn)
-{
-  if (conn->ddr_port) {
-    return conn->ddr_port;
-  }
-  return conn->flags & ARES_CONN_FLAG_TCP ? conn->server->tcp_port
-                                          : conn->server->udp_port;
-}
-
 ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
                                    ares_server_t *server, ares_bool_t is_tcp,
-                                   unsigned short ddr_port,
-                                   ares_bool_t    discovery)
+                                   unsigned short designated_port)
 {
   ares_status_t           status;
   struct sockaddr_storage sa_storage;
   ares_socklen_t          salen = sizeof(sa_storage);
   struct sockaddr        *sa    = (struct sockaddr *)&sa_storage;
   ares_conn_t            *conn;
-  ares_ddr_t             *pending = server->pending;
   ares_llist_node_t      *node  = NULL;
-  int                     stype = is_tcp ? SOCK_STREAM : SOCK_DGRAM;
+  int                     stype;
   ares_conn_state_flags_t state_flags;
 
   *conn_out = NULL;
+  if (designated_port != 0) {
+    is_tcp = ARES_TRUE;
+  }
+  stype = is_tcp ? SOCK_STREAM : SOCK_DGRAM;
 
   conn = ares_malloc(sizeof(*conn));
   if (conn == NULL) {
@@ -663,10 +646,14 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   memset(conn, 0, sizeof(*conn));
   conn->fd              = ARES_SOCKET_BAD;
   conn->server          = server;
-  conn->ddr_port        = ddr_port;
-  conn->discovery       = discovery;
   conn->queries_to_conn = ares_llist_create(NULL);
   conn->flags           = is_tcp ? ARES_CONN_FLAG_TCP : ARES_CONN_FLAG_NONE;
+  if (designated_port != 0) {
+    conn->flags |= ARES_CONN_FLAG_DESIGNATED;
+    conn->port   = designated_port;
+  } else {
+    conn->port = is_tcp ? server->tcp_port : server->udp_port;
+  }
   conn->out_buf         = ares_buf_create();
   conn->in_buf          = ares_buf_create();
 
@@ -679,7 +666,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
   }
 
   /* is_tcp is always set for a TLS server: ares_send_query_int() forces TCP */
-  if (server->tls.use_tls || ddr_port) {
+  if (server->tls.use_tls || designated_port != 0) {
     status = ares_conn_tls_create(conn);
     if (status != ARES_SUCCESS) {
       goto done;
@@ -772,7 +759,9 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
     goto done;
   }
 
-  /* Keep TCP behind UDP so the newest datagram socket stays at the front. */
+  /* TCP connections are thrown to the end as we don't spawn multiple TCP
+   * connections. UDP connections are put on front where the newest connection
+   * can be quickly pulled */
   if (is_tcp) {
     node = ares_llist_insert_last(server->connections, conn);
   } else {
@@ -809,16 +798,7 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
     ares_conn_sock_state_cb_update(conn, state_flags);
   }
 
-  if (ddr_port) {
-    ares_conn_t **slot = discovery ? &server->candidate : &server->verified;
-    /* The callbacks above may have filled the slot or replaced the endpoint. */
-    if (*slot || (discovery ? server->pending != pending
-                            : server->ddr_port != ddr_port)) {
-      conn->flags |= ARES_CONN_FLAG_NONEW;
-    } else {
-      *slot = conn;
-    }
-  } else if (is_tcp && !discovery) {
+  if (is_tcp && designated_port == 0) {
     server->tcp_conn = conn;
   }
 

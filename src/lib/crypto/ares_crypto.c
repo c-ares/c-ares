@@ -38,6 +38,11 @@ struct ares_crypto_ctx {
 
   /*! The environment may not select trust anchors (ARES_FLAG_NOENV) */
   ares_bool_t           ignore_env;
+
+  /*! Copy of the certificates set by ares_tls_set_cadata(), or NULL */
+  unsigned char        *ca_pem;
+  size_t                ca_pem_len;
+  unsigned int          ca_flags; /*!< ares_tls_cadata_flags_t */
 };
 
 ares_status_t ares_crypto_ctx_init(ares_crypto_ctx_t **ctx)
@@ -81,6 +86,7 @@ void ares_crypto_ctx_destroy(ares_crypto_ctx_t *ctx)
   ares_htable_vpstr_destroy(ctx->sess_rev);
   ares_htable_strvp_destroy(ctx->sess_fwd);
   ares_cryptoimp_ctx_destroy(ctx->imp_ctx);
+  ares_free(ctx->ca_pem);
   ares_free(ctx);
 }
 
@@ -101,23 +107,59 @@ void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
  * context lifecycle and ares_tls_create() are needed, for linking */
 #ifdef CARES_USE_CRYPTO
 
+ares_status_t ares_tls_alpn_append(ares_buf_t *out, const char *proto)
+{
+  size_t        len = ares_strlen(proto);
+  ares_status_t status;
+
+  /* RFC 7301 section 3.1: opaque ProtocolName<1..2^8-1> */
+  if (len == 0 || len > 255) {
+    return ARES_EBADSTR;
+  }
+
+  status = ares_buf_append_byte(out, (unsigned char)(len & 0xFF));
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  return ares_buf_append(out, (const unsigned char *)proto, len);
+}
+
+ares_bool_t ares_tls_alpn_valid(const unsigned char *protocol, size_t len)
+{
+  return len == 0 || (len == sizeof(ARES_TLS_ALPN_DOT) - 1 &&
+                      ares_memeq(protocol,
+                                 (const unsigned char *)ARES_TLS_ALPN_DOT, len))
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+const char *ares_tls_conn_auth_name(const ares_conn_t *conn)
+{
+  /* RFC 9462 sections 4.2 and 6.3: authenticate the original IP, no SNI. */
+  return conn->flags & ARES_CONN_FLAG_DESIGNATED
+           ? NULL
+           : ares_tls_auth_name(&conn->server->tls);
+}
+
 ares_tls_verify_t ares_tls_effective_verify(const ares_conn_t *conn)
 {
   const ares_tls_config_t *cfg = &conn->server->tls;
 
-  /* RFC 9462 section 4.2: verify the original IP even without a name. */
-  if (conn->ddr_port) {
+  if (conn->flags & ARES_CONN_FLAG_DESIGNATED) {
     return ARES_TLS_VERIFY_STRICT;
   }
   return ares_tls_verify_resolve_default(cfg->verify,
                                          ares_tls_auth_name(cfg) != NULL);
 }
 
-/* Format: verify;hostname@[ip]:port.  The authentication name (blank when
- * none) keeps different names on one ip:port apart, and the effective verify
- * mode keeps an unverified session from being resumed by a strict
- * connection. */
-static char *ares_tls_session_key(ares_conn_t *conn)
+/* Format: verify;hostname@[ip]:port, plus ;protocol when offering ALPN.  The
+ * authentication name (blank when none) keeps different names on one ip:port
+ * apart, and the effective verify mode keeps an unverified session from being
+ * resumed by a strict connection.  A session keeps its ALPN protocol, so a
+ * connection that doesn't offer it can't send early data (RFC 8446 section
+ * 4.2.10). */
+char *ares_tls_session_key(const ares_conn_t *conn)
 {
   ares_buf_t *buf                    = ares_buf_create();
   char        addr[INET6_ADDRSTRLEN] = "";
@@ -133,11 +175,13 @@ static char *ares_tls_session_key(ares_conn_t *conn)
   if (ares_buf_append_num_dec(buf, (size_t)ares_tls_effective_verify(conn),
                               0) != ARES_SUCCESS ||
       ares_buf_append_byte(buf, ';') != ARES_SUCCESS ||
-      ares_buf_append_str(buf, conn->server->tls.hostname) != ARES_SUCCESS ||
+      ares_buf_append_str(buf, ares_tls_conn_auth_name(conn)) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "@[") != ARES_SUCCESS ||
       ares_buf_append_str(buf, addr) != ARES_SUCCESS ||
       ares_buf_append_str(buf, "]:") != ARES_SUCCESS ||
-      ares_buf_append_num_dec(buf, ares_conn_port(conn), 0) != ARES_SUCCESS) {
+      ares_buf_append_num_dec(buf, conn->port, 0) != ARES_SUCCESS ||
+      ((conn->flags & ARES_CONN_FLAG_DESIGNATED) &&
+       ares_buf_append_str(buf, ";" ARES_TLS_ALPN_DOT) != ARES_SUCCESS)) {
     /* Never return a partial key: it could alias another server's sessions */
     ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
     return NULL;           /* LCOV_EXCL_LINE: OutOfMemory */
@@ -155,6 +199,12 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
 
   if (key == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Verified with certificates that are no longer trusted */
+  if (conn->flags & ARES_CONN_FLAG_NOSESSION) {
+    ares_free(key);
+    return ARES_EREFUSED;
   }
 
   /* Created on first insert; only the OpenSSL backend inserts */
@@ -243,13 +293,22 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 
 #ifdef CARES_USE_CRYPTO
 ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
-                                  const unsigned char *pem, size_t len)
+                                  const unsigned char *pem, size_t len,
+                                  unsigned int flags)
 {
-  ares_status_t status;
-  size_t        count = 0;
+  ares_status_t  status;
+  size_t         count     = 0;
+  unsigned char *copy      = NULL;
+  ares_bool_t    exclusive = (flags & ARES_TLS_CADATA_EXCLUSIVE) != 0;
 
-  if (pem == NULL || len == 0) {
+  /* An exclusive but empty set would trust nobody */
+  if ((pem == NULL) != (len == 0) || (pem == NULL && exclusive) ||
+      (flags & ~(unsigned int)ARES_TLS_CADATA_EXCLUSIVE) != 0) {
     return ARES_EFORMERR;
+  }
+
+  if (pem == NULL && crypto_ctx->ca_pem == NULL) {
+    return ARES_SUCCESS; /* The system roots are already the only ones */
   }
 
   status = ares_crypto_ctx_ensure_backend(crypto_ctx);
@@ -257,11 +316,72 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
     return status; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  status = ares_tlsimp_set_cadata(crypto_ctx->imp_ctx, pem, len, &count);
-  if (status != ARES_SUCCESS) {
-    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  /* Before the backend is changed, so that a failure changes nothing */
+  if (pem != NULL) {
+    copy = ares_malloc(len);
+    if (copy == NULL) {
+      return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    memcpy(copy, pem, len);
   }
-  return count == 0 ? ARES_EBADSTR : ARES_SUCCESS;
+
+  status =
+    ares_tlsimp_set_cadata(crypto_ctx->imp_ctx, pem, len, exclusive, &count);
+  if (status == ARES_SUCCESS && pem != NULL && count == 0) {
+    status = ARES_EBADSTR;
+  }
+  if (status != ARES_SUCCESS) {
+    ares_free(copy);
+    return status;
+  }
+
+  ares_free(crypto_ctx->ca_pem);
+  crypto_ctx->ca_pem     = copy;
+  crypto_ctx->ca_pem_len = len;
+  crypto_ctx->ca_flags   = flags;
+
+  /* With OpenSSL a resumed session does not verify the server again.  Schannel
+   * has its own cache, and its backend verifies after each handshake. */
+  ares_htable_vpstr_destroy(crypto_ctx->sess_rev);
+  crypto_ctx->sess_rev = NULL;
+  ares_htable_strvp_destroy(crypto_ctx->sess_fwd);
+  crypto_ctx->sess_fwd = NULL;
+
+  return ARES_SUCCESS;
+}
+
+ares_bool_t ares_tls_pem_next_cert(ares_buf_t *buf, const unsigned char **cert,
+                                   size_t *cert_len)
+{
+  static const char begin_marker[] = "-----BEGIN CERTIFICATE-----";
+  static const char end_marker[]   = "-----END CERTIFICATE-----";
+
+  if (ares_buf_consume_until_seq(buf, (const unsigned char *)begin_marker,
+                                 sizeof(begin_marker) - 1,
+                                 ARES_TRUE) == SIZE_MAX) {
+    return ARES_FALSE;
+  }
+
+  ares_buf_tag(buf);
+  if (ares_buf_consume(buf, sizeof(begin_marker) - 1) != ARES_SUCCESS ||
+      ares_buf_consume_until_seq(buf, (const unsigned char *)end_marker,
+                                 sizeof(end_marker) - 1,
+                                 ARES_TRUE) == SIZE_MAX ||
+      ares_buf_consume(buf, sizeof(end_marker) - 1) != ARES_SUCCESS) {
+    return ARES_FALSE; /* Unterminated block: nothing more to decode */
+  }
+
+  *cert = ares_buf_tag_fetch(buf, cert_len);
+  return ARES_TRUE;
+}
+
+ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
+                                  const ares_crypto_ctx_t *src)
+{
+  if (src->ca_pem == NULL) {
+    return ARES_SUCCESS;
+  }
+  return ares_tls_set_cadata(dest, src->ca_pem, src->ca_pem_len, src->ca_flags);
 }
 
 #  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
@@ -275,6 +395,20 @@ ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
   }
 
   return ares_tlsimp_load_ca_paths(crypto_ctx->imp_ctx, files, dirs);
+}
+#  endif
+
+#  if defined(CARES_CRYPTO_OPENSSL) && defined(_WIN32)
+ares_status_t ares_tls_load_ca_store(ares_crypto_ctx_t *crypto_ctx,
+                                     void              *hstore)
+{
+  ares_status_t status = ares_crypto_ctx_ensure_backend(crypto_ctx);
+
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  return ares_tlsimp_load_ca_store(crypto_ctx->imp_ctx, hstore);
 }
 #  endif
 

@@ -133,8 +133,10 @@ ares_socket_t *ares_htable_asvp_keys(const ares_htable_asvp_t *htable,
     return NULL;        /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  /* Both arrays have cnt entries */
   for (i = 0; i < cnt; i++) {
-    out[i] = ((const ares_htable_asvp_bucket_t *)buckets[i])->key;
+    ARES_UNSAFE_BUFFERS(out[i]) =
+      ((const ares_htable_asvp_bucket_t *)ARES_UNSAFE_BUFFERS(buckets[i]))->key;
   }
 
   ares_free(buckets);

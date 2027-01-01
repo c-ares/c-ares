@@ -57,8 +57,8 @@ static ares_bool_t qids_exhausted(const ares_channel_t *channel)
 }
 
 /* https://datatracker.ietf.org/doc/html/draft-vixie-dnsext-dns0x20-00 */
-static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
-                                        ares_dns_record_t *dnsrec)
+static ares_status_t ares_apply_dns0x20(ares_channel_t *channel,
+                                        ares_query_t   *query)
 {
   ares_status_t status = ARES_SUCCESS;
   const char   *name   = NULL;
@@ -72,7 +72,7 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
   size_t        total_bits;
   size_t        i;
 
-  status = ares_dns_record_query_get(dnsrec, 0, &name, NULL, NULL);
+  status = ares_dns_record_query_get(query->query, 0, &name, NULL, NULL);
   if (status != ARES_SUCCESS) {
     goto done;
   }
@@ -115,7 +115,18 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t    *channel,
     remaining_bits--;
   }
 
-  status = ares_dns_record_query_set_name(dnsrec, 0, dns0x20name);
+  /* Nothing to undo in the answer */
+  if (ares_streq(dns0x20name, name)) {
+    goto done;
+  }
+
+  query->orig_name = ares_strdup(name);
+  if (query->orig_name == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_dns_record_query_set_name(query->query, 0, dns0x20name);
 
 done:
   return status;
@@ -242,17 +253,15 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   query->channel      = channel;
   query->qid          = id;
   query->serial       = ++channel->query_serial;
+  if (flags & ARES_SEND_FLAG_DDR) {
+    query->ddr = arg;
+  }
   query->timeout.sec  = 0;
   query->timeout.usec = 0;
   query->using_tcp =
-    (channel->flags & ARES_FLAG_USEVC) ? ARES_TRUE : ARES_FALSE;
-  if (flags & ARES_SEND_FLAG_DDR) {
-    query->discovery      = ARES_TRUE;
-    query->candidate_port = server->pending->ep.port;
-    if (query->candidate_port) {
-      query->using_tcp = ARES_TRUE;
-    }
-  }
+    (channel->flags & ARES_FLAG_USEVC) || (query->ddr && query->ddr->ttl)
+      ? ARES_TRUE
+      : ARES_FALSE;
 
   /* Duplicate Query */
   /* The query adopts the key derived above; ares_free_query() releases it. */
@@ -278,7 +287,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   ares_dns_record_set_id(query->query, id);
 
   if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
-    status = ares_apply_dns0x20(channel, query->query);
+    status = ares_apply_dns0x20(channel, query);
     if (status != ARES_SUCCESS) {
       /* LCOV_EXCL_START: OutOfMemory */
       callback(arg, status, 0, NULL);

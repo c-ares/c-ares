@@ -86,7 +86,7 @@ jobs:
       - name: "Valgrind: build and test c-ares (no TCP FastOpen)"
         env:
           BUILD_TYPE: "valgrind"
-          TEST_WRAP: "valgrind --leak-check=full"
+          TEST_WRAP: "valgrind --leak-check=full --error-exitcode=99"
           TEST_FILTER: "--gtest_filter=-*Container*:*LiveSearchANY*:*LiveSearchTXT*"
           CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON -DCARES_AUTO_VAR_INIT=OFF"
           TEST_DEBUGGER: none

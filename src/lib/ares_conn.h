@@ -35,6 +35,17 @@ typedef struct ares_conn ares_conn_t;
 struct ares_server;
 typedef struct ares_server ares_server_t;
 
+typedef struct {
+  /*! Original resolver, cleared if the discovery is invalidated. */
+  ares_server_t *server;
+  /*! Number of AliasMode redirects already followed. */
+  unsigned int   aliases;
+  /*! Earliest expiry of the aliases followed during this discovery. */
+  ares_timeval_t alias_expires;
+  /*! Clamped lifetime, nonzero only while confirming a designation. */
+  unsigned int   ttl;
+} ares_ddr_t;
+
 typedef enum {
   /*! No flags */
   ARES_CONN_FLAG_NONE = 0,
@@ -60,7 +71,14 @@ typedef enum {
    *  ares_close_connection() on a dead connection does nothing. */
   ARES_CONN_FLAG_DEAD = 1 << 4,
   /*! Connection uses TLS */
-  ARES_CONN_FLAG_TLS = 1 << 5
+  ARES_CONN_FLAG_TLS = 1 << 5,
+  /*! The TLS sessions of the connection are not cached for resumption: the
+   *  trusted CA certificates have been changed since it was opened */
+  ARES_CONN_FLAG_NOSESSION = 1 << 6,
+  /*! Verified discovery (RFC 9462 section 4.2), using the resolver's IP. */
+  ARES_CONN_FLAG_DESIGNATED = 1 << 7,
+  /*! The TLS handshake succeeded, even if subsequent I/O failed. */
+  ARES_CONN_FLAG_TLS_READY = 1 << 8
 } ares_conn_flags_t;
 
 typedef enum {
@@ -80,13 +98,12 @@ typedef enum {
 struct ares_conn {
   ares_server_t          *server;
   ares_socket_t           fd;
+  /*! Destination port in host byte order, fixed when the connection opens. */
+  unsigned short          port;
   struct ares_addr        self_ip;
   ares_conn_flags_t       flags;
   ares_conn_state_flags_t state_flags;
   ares_tls_t             *tls;
-  unsigned short          ddr_port; /* Nonzero only for a discovered endpoint */
-  ares_bool_t             discovery; /* Reserved for DDR control traffic */
-  ares_bool_t tls_ready; /* Distinguish handshake loss from an idle close. */
   /*! Bytes at the head of out_buf sent as TLS 1.3 early data, kept queued
    *  until the handshake confirms the server accepted them */
   size_t                  tls_earlydata_sent;
@@ -187,6 +204,9 @@ struct ares_server {
 
   ares_tls_config_t     tls; /* DNS-over-TLS (RFC 7858) configuration */
 
+  ares_bool_t           trust_ad; /* The AD bit in responses can be relied on,
+                                   * see ARES_FLAG_CLEAR_UNTRUSTED_AD */
+
   size_t                consec_failures; /* Consecutive query failure count
                                           * can be hard errors or timeouts
                                           */
@@ -194,13 +214,17 @@ struct ares_server {
                                           * server due to prior failures */
   ares_llist_t         *connections;
   ares_conn_t          *tcp_conn;
-  ares_conn_t          *verified;
-  ares_conn_t          *candidate;
-  unsigned short        ddr_port;
-  struct ares_ddr      *pending;
-  ares_array_t         *alternates;
-  ares_timeval_t        expires;
-  unsigned int          ddr_ttl;
+
+  /*! Outstanding discovery, owned by its query callback. */
+  ares_ddr_t           *ddr_pending;
+  /*! First lookup deadline during discovery, next refresh time thereafter. */
+  ares_timeval_t        ddr_expires;
+  /*! Previous transient failure delay, zero after a definite answer. */
+  unsigned int          ddr_backoff_sec;
+  /*! Connection to the designated endpoint, including during confirmation. */
+  ares_conn_t          *ddr_conn;
+  /*! Verified designation, retained across idle connection closures. */
+  ares_bool_t           ddr_active;
 
   /* The next time when we will retry this server if it has hit failures */
   ares_timeval_t        next_retry_time;
@@ -224,21 +248,20 @@ void ares_close_sockets(ares_server_t *server);
 void ares_check_cleanup_conns(const ares_channel_t *channel);
 
 void ares_destroy_servers_state(ares_channel_t *channel);
-/*! Effective transport, without changing the caller's configuration.
- *  \param[in] server Configured resolver
- *  \return TLS policy for user queries */
-const ares_tls_config_t *ares_server_tls(const ares_server_t *server);
 
-/*! Port used for both the socket and TLS session identity.
- *  \param[in] conn Connection to the resolver
- *  \return Destination port in host byte order */
-unsigned short ares_conn_port(const ares_conn_t *conn);
-
+/*! Open a connection to a server.
+ *  \param[out] conn_out  New connection, or NULL on failure
+ *  \param[in] channel  Owning channel
+ *  \param[in] server  Configured server
+ *  \param[in] is_tcp  Use TCP for a configured server
+ *  \param[in] designated_port  Designated DoT port in host byte order,
+ *                              or zero to use the configured transport
+ *  \return ARES_SUCCESS or an error opening the connection
+ */
 ares_status_t ares_open_connection(ares_conn_t   **conn_out,
                                    ares_channel_t *channel,
                                    ares_server_t *server, ares_bool_t is_tcp,
-                                   unsigned short ddr_port,
-                                   ares_bool_t    discovery);
+                                   unsigned short designated_port);
 
 /*! Write data to a connection, through the TLS layer when the connection
  *  uses TLS.

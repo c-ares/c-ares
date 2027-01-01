@@ -182,7 +182,7 @@ ares_status_t ares_init_domains_by_default(ares_channel_t *channel)
   }
   ARES_UNSAFE_BUFFERS(hostname[len - 1]) = '\0';
 
-  dot = strchr(hostname, '.');
+  dot = ares_strchr(hostname, '.');
   if (dot) {
     rc = ares_array_append_str(&channel->domains, ARES_UNSAFE_BUFFERS(dot + 1));
   }
@@ -481,6 +481,7 @@ ares_status_t ares_reinit(ares_channel_t *channel)
   }
 
   ares_ddr_reset(channel, NULL, ARES_FALSE);
+
   /* If a reinit is already in process, don't start another one, but have it
    * read the configuration again as it may have changed since it was read. */
   if (channel->reinit_pending) {
@@ -537,7 +538,6 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
   ares_channel_lock_notify(channel);
 
   ares_rand_state_reinit(channel->rand_state);
-  ares_ddr_reset(channel, NULL, ARES_FALSE);
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
@@ -545,6 +545,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
     ares_llist_node_t *cnode;
 
     ares_cookie_reset_client(server);
+    ares_ddr_reset(channel, server, ARES_FALSE);
 
     /* Every copy shares these source ports: retire them, idle ones close below
      * and busy ones once their queries finish. */
@@ -554,8 +555,6 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
       conn->flags       |= ARES_CONN_FLAG_NONEW;
     }
     server->tcp_conn = NULL;
-    server->verified  = NULL;
-    server->candidate = NULL;
   }
 
   ares_check_cleanup_conns(channel);
@@ -632,7 +631,18 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
               sizeof((*dest)->local_dev_name));
   (*dest)->local_ip4 = src->local_ip4;
   memcpy((*dest)->local_ip6, src->local_ip6, sizeof(src->local_ip6));
+#ifdef CARES_USE_CRYPTO
+  rc = ares_tls_dup_cadata((*dest)->crypto_ctx, src->crypto_ctx);
+#endif
   ares_channel_unlock(src);
+
+  if (rc != ARES_SUCCESS) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    ares_destroy(*dest);
+    *dest = NULL;
+    goto done;
+    /* LCOV_EXCL_STOP */
+  }
 
   /* Servers are a bit unique as ares_init_options() only allows ipv4 servers
    * and not a port per server, but there are other user specified ways, that
@@ -732,6 +742,115 @@ int ares_set_sortlist(ares_channel_t *channel, const char *sortstr)
   }
   ares_channel_unlock(channel);
   return (int)status;
+}
+
+ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
+                                  const unsigned char *pem, size_t pem_len,
+                                  unsigned int flags)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t      status;
+  ares_slist_node_t *snode;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock_notify(channel);
+
+  status = ares_tls_set_cadata(channel->crypto_ctx, pem, pem_len, flags);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  /* Discovered endpoints were verified with the previous certificates, too */
+  ares_ddr_reset(channel, NULL, ARES_FALSE);
+
+  /* The servers of open connections were verified with the previous
+   * certificates.  Retire them: idle ones close below, busy ones once their
+   * queries finish. */
+  for (snode = ares_slist_node_first(channel->servers); snode != NULL;
+       snode = ares_slist_node_next(snode)) {
+    ares_server_t     *server = ares_slist_node_val(snode);
+    ares_llist_node_t *cnode;
+
+    for (cnode = ares_llist_node_first(server->connections); cnode != NULL;
+         cnode = ares_llist_node_next(cnode)) {
+      ares_conn_t *conn = ares_llist_node_val(cnode);
+
+      if (!(conn->flags & ARES_CONN_FLAG_TLS)) {
+        continue;
+      }
+      conn->flags |= ARES_CONN_FLAG_NONEW | ARES_CONN_FLAG_NOSESSION;
+      if (server->tcp_conn == conn) {
+        server->tcp_conn = NULL;
+      }
+    }
+  }
+
+  ares_check_cleanup_conns(channel);
+
+done:
+  ares_channel_unlock_notify(channel);
+  return status;
+#else
+  (void)channel;
+  (void)pem;
+  (void)pem_len;
+  (void)flags;
+  return ARES_ENOTIMP;
+#endif
+}
+
+ares_status_t ares_set_tls_cafile(ares_channel_t *channel, const char *path,
+                                  unsigned int flags)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t        status;
+  ares_buf_t          *buf;
+  const unsigned char *pem;
+  size_t               pem_len = 0;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  if (path == NULL) {
+    return ares_set_tls_cadata(channel, NULL, 0, flags);
+  }
+
+  buf = ares_buf_create();
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_load_file(path, buf);
+  if (status != ARES_SUCCESS) {
+    /* ARES_ENOTFOUND is about domain names in the public API */
+    if (status == ARES_ENOTFOUND) {
+      status = ARES_EFILE;
+    }
+    goto done;
+  }
+
+  pem = ares_buf_peek(buf, &pem_len);
+  if (pem_len == 0) {
+    /* No data would mean to go back to the system certificates */
+    status = ARES_EBADSTR;
+    goto done;
+  }
+
+  status = ares_set_tls_cadata(channel, pem, pem_len, flags);
+
+done:
+  ares_buf_destroy(buf);
+  return status;
+#else
+  (void)channel;
+  (void)path;
+  (void)flags;
+  return ARES_ENOTIMP;
+#endif
 }
 
 void ares_set_query_enqueue_cb(ares_channel_t       *channel,

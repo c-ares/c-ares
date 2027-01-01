@@ -46,6 +46,9 @@
 #ifndef _WIN32
 #  include <sys/resource.h>
 #endif
+#ifdef HAVE_POLL_H
+#  include <poll.h>
+#endif
 #ifdef __linux__
 #  include <sys/select.h>
 #endif
@@ -299,6 +302,77 @@ TEST_F(LibraryTest, StrCharacterChecks)
   EXPECT_TRUE(ares_str_isprint(control, sizeof(control) - 1));
   EXPECT_TRUE(ares_str_isprint(NULL, 0));
   EXPECT_FALSE(ares_str_isprint(NULL, 1));
+}
+
+TEST_F(LibraryTest, StrXdigitVal)
+{
+  unsigned int val;
+  unsigned int c;
+
+  for (c = 0; c < 256; c++) {
+    unsigned int expected;
+    bool         is_xdigit = true;
+
+    if (c >= '0' && c <= '9') {
+      expected = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      expected = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      expected = c - 'A' + 10;
+    } else {
+      expected  = 0xFFFF;
+      is_xdigit = false;
+    }
+
+    val = 0xFFFF;
+    EXPECT_EQ(is_xdigit ? ARES_TRUE : ARES_FALSE,
+              ares_xdigit_val((unsigned char)c, &val))
+      << "character " << c;
+    /* val is left alone for a non hex digit */
+    EXPECT_EQ(expected, val) << "character " << c;
+  }
+
+  EXPECT_FALSE(ares_xdigit_val('a', NULL));
+}
+
+TEST_F(LibraryTest, StrChr)
+{
+  const char str[]    = "a.b.c";
+  char       mstr[]   = "a.b.c";
+  const char empty[]  = "";
+  char       mempty[] = "";
+
+  /* Found, and the first of several */
+  EXPECT_EQ(&str[0], ares_strchr(str, 'a'));
+  EXPECT_EQ(&str[1], ares_strchr(str, '.'));
+  EXPECT_EQ(&str[4], ares_strchr(str, 'c'));
+  EXPECT_EQ(&mstr[0], ares_strchr_mut(mstr, 'a'));
+  EXPECT_EQ(&mstr[1], ares_strchr_mut(mstr, '.'));
+  EXPECT_EQ(&mstr[4], ares_strchr_mut(mstr, 'c'));
+
+  /* The result can be written through */
+  *ares_strchr_mut(mstr, '.') = '\0';
+  EXPECT_STREQ("a", mstr);
+  EXPECT_EQ(nullptr, ares_strchr_mut(mstr, 'b'));
+
+  /* Not found, including in an empty string */
+  EXPECT_EQ(nullptr, ares_strchr(str, 'x'));
+  EXPECT_EQ(nullptr, ares_strchr(empty, 'x'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mempty, 'x'));
+
+  /* NULL string */
+  EXPECT_EQ(nullptr, ares_strchr(NULL, 'a'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(NULL, 'a'));
+
+  /* The terminator is never found */
+  EXPECT_EQ(nullptr, ares_strchr(str, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr(empty, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mstr, '\0'));
+  EXPECT_EQ(nullptr, ares_strchr_mut(mempty, '\0'));
+
+  /* High bit characters are found as themselves */
+  const char hb[] = "x\xe6y";
+  EXPECT_EQ(&hb[1], ares_strchr(hb, (char)0xe6));
 }
 
 TEST_F(LibraryTest, MemEqCaseInsensitive)
@@ -613,6 +687,36 @@ TEST_F(LibraryTest, InetNetPtoN) {
   EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "253", &a4, sizeof(a4) - 1));
 }
 
+// Hex digits of either case parse to the same value, and bytes with the high
+// bit set are never taken as digits.
+TEST_F(LibraryTest, InetNetPtoNDigitValues)
+{
+  unsigned char  a6[16];
+  struct in_addr a4;
+
+  EXPECT_EQ(16 * 8, ares_inet_net_pton(
+                      AF_INET6, "aBcD:EF01:2345:6789:AbCd:eF01:9876:fEdC", a6,
+                      sizeof(a6)));
+  EXPECT_EQ("abcd:ef01:2345:6789:abcd:ef01:9876:fedc", AddressToString(a6, 16));
+  EXPECT_EQ(16 * 8, ares_inet_net_pton(AF_INET6, "FFFF::fFfF", a6, sizeof(a6)));
+  EXPECT_EQ("ffff:0000:0000:0000:0000:0000:0000:ffff", AddressToString(a6, 16));
+  EXPECT_EQ(109, ares_inet_net_pton(AF_INET6, "1::/109", a6, sizeof(a6)));
+
+  EXPECT_EQ(4 * 8, ares_inet_net_pton(AF_INET, "0xaBcDeF09", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xabcdef09), a4.s_addr);
+  EXPECT_EQ(4 * 8,
+            ares_inet_net_pton(AF_INET, "198.51.100.79", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xc633644f), a4.s_addr);
+  EXPECT_EQ(19, ares_inet_net_pton(AF_INET, "198.51.96/19", &a4, sizeof(a4)));
+  EXPECT_EQ(htonl(0xc6336000), a4.s_addr);
+
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "12:34::\xe6", a6, sizeof(a6)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET6, "12:34::/1\xb2", a6, sizeof(a6)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "0x12\xe6", &a4, sizeof(a4)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.\xb4", &a4, sizeof(a4)));
+  EXPECT_EQ(-1, ares_inet_net_pton(AF_INET, "1.2.3.4/\xb2", &a4, sizeof(a4)));
+}
+
 // An IPv6 network with a prefix length only carries (bits+7)/8 bytes; the
 // rest of the destination must be zeroed rather than left as it was.
 TEST_F(LibraryTest, InetNetPtoNPrefixZeroFills) {
@@ -736,6 +840,257 @@ TEST(Misc, DnsNameInTld)
   EXPECT_EQ(ARES_SUCCESS,
             ares_dns_name_in_tld(longname.c_str(), "bar", ARES_TRUE, &match));
   EXPECT_EQ(ARES_FALSE, match);
+}
+
+TEST_F(LibraryTest, DnsNameRestoreCase)
+{
+  struct {
+    const char *name;
+    const char *sent;
+    const char *orig;
+    const char *restored; /* NULL if nothing changes */
+  } tests[] = {
+    { "wWw.eXample.CoM",     "wWw.eXample.CoM", "Www.Example.com",
+     "Www.Example.com"                                                              },
+    { "a.eXample.CoM",       "wWw.eXample.CoM", "Www.Example.com", "a.Example.com"  },
+    { "eXample.CoM",         "wWw.eXample.CoM", "Www.Example.com", "Example.com"    },
+    { "A.b.wWw.eXample.CoM", "wWw.eXample.CoM", "Www.Example.com",
+     "A.b.Www.Example.com"                                                          },
+    { "a.b.CoM",             "wWw.eXample.CoM", "Www.Example.com", "a.b.com"        },
+    { "Www.eXample.CoM",     "wWw.eXample.CoM", "wwW.Example.com",
+     "Www.Example.com"                                                              },
+    { "wWw.example.CoM",     "wWw.eXample.CoM", "www.Example.com",
+     "wWw.example.com"                                                              },
+    { "www.example.com",     "wWw.eXample.CoM", "Www.Example.com", NULL             },
+    { "eXample.CoM.net",     "eXample.CoM",     "Example.com",     NULL             },
+    { "wWw.CoM.eXample",     "wWw.eXample.CoM", "Www.Example.com", NULL             },
+    /* A part of a label is not enough */
+    { "noteXample.CoM",      "eXample.CoM",     "Example.com",     "noteXample.com" },
+    { "notCoM",              "CoM",             "com",             NULL             },
+    { "CoM",                 "notCoM",          "notcom",          NULL             },
+    /* A '.' that belongs to the label.  In "\\\\" the backslash is escaped. */
+    { "a\\.B.CoM",           "B.CoM",           "b.com",           "a\\.B.com"      },
+    { "a\\.B.CoM",           "x.a\\.B.CoM",     "x.a\\.b.com",     "a\\.b.com"      },
+    { "a\\\\.B.CoM",         "B.CoM",           "b.com",           "a\\\\.b.com"    },
+    { "a\\\\\\.B.CoM",       "B.CoM",           "b.com",           "a\\\\\\.B.com"  },
+    { "\\000\\255.CoM",      "\\000\\255.CoM",  "\\000\\255.com",  "\\000\\255.com" },
+    /* Other spellings of the same labels */
+    { "a.B.CoM.",            "B.CoM",           "b.com",           "a.b.com"        },
+    { "a.B.CoM",             "B.CoM.",          "b.com.",          "a.b.com"        },
+    { "a.\\066.CoM",         "B.CoM",           "b.com",           "a.b.com"        },
+    { "a.\\B.CoM",           "B.CoM",           "b.com",           "a.b.com"        },
+    /* Names without labels */
+    { "",                    "CoM",             "com",             NULL             },
+    { ".",                   "CoM",             "com",             NULL             },
+    { "CoM",                 "",                "",                NULL             },
+    { "",                    "",                "",                NULL             },
+    /* Not valid */
+    { NULL,                  "a.CoM",           "a.com",           NULL             },
+    { "a..CoM",              "a.CoM",           "a.com",           NULL             },
+    { "a.CoM\\",             "a.CoM",           "a.com",           NULL             }
+  };
+
+  for (const auto &t : tests) {
+    ares_buf_t *sent = ares_buf_create();
+    ares_buf_t *orig = ares_buf_create();
+    std::string desc = std::string(t.name == NULL ? "NULL" : t.name) + " " +
+                       t.sent + " " + t.orig;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_name_to_wire(sent, ARES_DNS_NAME_CHARS_ANY, t.sent));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_name_to_wire(orig, ARES_DNS_NAME_CHARS_ANY, t.orig));
+    /* The query names can be used again */
+    for (size_t i = 0; i < 2; i++) {
+      char *restored = NULL;
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_dns_name_restore_case(t.name, sent, orig, &restored))
+        << desc;
+      EXPECT_STREQ(t.restored, restored) << desc;
+      ares_free(restored);
+    }
+    ares_buf_destroy(sent);
+    ares_buf_destroy(orig);
+  }
+
+  /* Every allocation can fail */
+  ares_buf_t *sent = ares_buf_create();
+  ares_buf_t *orig = ares_buf_create();
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_name_to_wire(sent, ARES_DNS_NAME_CHARS_ANY,
+                                                "wWw.eXample.CoM"));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_name_to_wire(orig, ARES_DNS_NAME_CHARS_ANY,
+                                                "Www.Example.com"));
+  for (int i = 1; i <= 64; i++) {
+    char         *restored = NULL;
+    ares_status_t status;
+    ClearFails();
+    SetAllocFail(i);
+    status = ares_dns_name_restore_case("a.eXample.CoM", sent, orig, &restored);
+    ClearFails();
+    if (status == ARES_SUCCESS) {
+      EXPECT_GT(i, 5);
+      EXPECT_STREQ("a.Example.com", restored);
+      ares_free(restored);
+      break;
+    }
+    EXPECT_EQ(ARES_ENOMEM, status);
+    EXPECT_EQ(nullptr, restored);
+    EXPECT_LT(i, 64);
+  }
+  ares_buf_destroy(sent);
+  ares_buf_destroy(orig);
+}
+
+/* Fill in the data of a record: the given name in names, the other one in all
+ * keys that can hold it but are not names */
+static void SetRestoreCaseData(ares_dns_rr_t *rr, const char *name,
+                               const char *other)
+{
+  size_t                   cnt = 0;
+  const ares_dns_rr_key_t *keys =
+    ares_dns_rr_get_keys(ares_dns_rr_get_type(rr), &cnt);
+  for (size_t i = 0; i < cnt; i++) {
+    switch (ares_dns_rr_key_datatype(keys[i])) {
+      case ARES_DATATYPE_NAME:
+        EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, keys[i], name));
+        break;
+      case ARES_DATATYPE_STR:
+        EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, keys[i], other));
+        break;
+      case ARES_DATATYPE_BIN:
+      case ARES_DATATYPE_BINP:
+        EXPECT_EQ(ARES_SUCCESS,
+                  ares_dns_rr_set_bin(rr, keys[i], (const unsigned char *)other,
+                                      strlen(other)));
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+/* Check the data that SetRestoreCaseData() filled in.  Returns the number of
+ * names. */
+static size_t CheckRestoreCaseData(const ares_dns_rr_t *rr, const char *name,
+                                   const char *other)
+{
+  size_t      cnt   = 0;
+  size_t      names = 0;
+  const char *type  = ares_dns_rec_type_tostr(ares_dns_rr_get_type(rr));
+  const ares_dns_rr_key_t *keys =
+    ares_dns_rr_get_keys(ares_dns_rr_get_type(rr), &cnt);
+  for (size_t i = 0; i < cnt; i++) {
+    const unsigned char *bin;
+    size_t               len = 0;
+    switch (ares_dns_rr_key_datatype(keys[i])) {
+      case ARES_DATATYPE_NAME:
+        EXPECT_STREQ(name, ares_dns_rr_get_str(rr, keys[i])) << type;
+        names++;
+        break;
+      case ARES_DATATYPE_STR:
+        EXPECT_STREQ(other, ares_dns_rr_get_str(rr, keys[i])) << type;
+        break;
+      case ARES_DATATYPE_BIN:
+      case ARES_DATATYPE_BINP:
+        bin = ares_dns_rr_get_bin(rr, keys[i], &len);
+        EXPECT_EQ(std::string(other), std::string((const char *)bin, len))
+          << type;
+        break;
+      default:
+        break;
+    }
+  }
+  return names;
+}
+
+TEST_F(LibraryTest, DnsRecordRestoreCase)
+{
+  const char        *sent = "wWw.eXample.CoM";
+  const char        *orig = "Www.Example.com";
+  const char        *data = "a.wWw.eXample.CoM"; /* in the record data */
+  ares_dns_record_t *rec  = NULL;
+  ares_dns_rr_t     *rr   = NULL;
+
+  /* One record of each type */
+  std::vector<ares_dns_rec_type_t> types;
+  for (int i = 1; i <= 65535; i++) {
+    ares_dns_rec_type_t type = (ares_dns_rec_type_t)i;
+    if (ares_dns_rec_type_isvalid(type, ARES_FALSE)) {
+      types.push_back(type);
+    }
+  }
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0x1234, ARES_FLAG_QR,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_add(
+                            rec, sent, ARES_REC_TYPE_ANY, ARES_CLASS_IN));
+  for (ares_dns_rec_type_t type : types) {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, rec, ARES_SECTION_ANSWER, sent, type,
+                                     ARES_CLASS_IN, 100));
+    SetRestoreCaseData(rr, data, data);
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
+                            &rr, rec, ARES_SECTION_AUTHORITY, "eXample.CoM",
+                            ARES_REC_TYPE_NS, ARES_CLASS_IN, 100));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_dns_record_rr_add(&rr, rec, ARES_SECTION_ADDITIONAL,
+                                   "ns.wWw.eXample.CoM", ARES_REC_TYPE_A,
+                                   ARES_CLASS_IN, 100));
+
+  /* Nothing happens if the names can't belong together or are not valid */
+  struct {
+    const char *sent;
+    const char *orig;
+  } bad[] = {
+    { sent,       "Www.Example.com.org" },
+    { sent,       "example.com"         },
+    { sent,       NULL                  },
+    { NULL,       orig                  },
+    { NULL,       NULL                  },
+    { "eX..CoM",  "ex..com"             },
+    { "eX.CoM\\", "ex.com\\"            }
+  };
+
+  const char *name = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(NULL, sent, orig));
+  for (const auto &t : bad) {
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, t.sent, t.orig));
+  }
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_get(rec, 0, &name, NULL, NULL));
+  EXPECT_STREQ(sent, name);
+  for (size_t i = 0; i < types.size(); i++) {
+    rr = ares_dns_record_rr_get(rec, ARES_SECTION_ANSWER, i);
+    EXPECT_STREQ(sent, ares_dns_rr_get_name(rr));
+    CheckRestoreCaseData(rr, data, data);
+  }
+
+  /* It can be repeated after running out of memory */
+  SetAllocFail(40);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_record_restore_case(rec, sent, orig));
+  ClearFails();
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_restore_case(rec, sent, orig));
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_record_query_get(rec, 0, &name, NULL, NULL));
+  EXPECT_STREQ(orig, name);
+  /* In the record data, only the names that the parser decompresses change */
+  size_t names = 0;
+  for (size_t i = 0; i < types.size(); i++) {
+    rr = ares_dns_record_rr_get(rec, ARES_SECTION_ANSWER, i);
+    EXPECT_STREQ(orig, ares_dns_rr_get_name(rr));
+    if (ares_dns_rec_allow_name_comp_read(types[i])) {
+      names += CheckRestoreCaseData(rr, "a.Www.Example.com", data);
+    } else {
+      CheckRestoreCaseData(rr, data, data);
+    }
+  }
+  EXPECT_LE(9U, names);
+  EXPECT_STREQ("Example.com", ares_dns_rr_get_name(ares_dns_record_rr_get(
+                                rec, ARES_SECTION_AUTHORITY, 0)));
+  EXPECT_STREQ("ns.Www.Example.com",
+               ares_dns_rr_get_name(
+                 ares_dns_record_rr_get(rec, ARES_SECTION_ADDITIONAL, 0)));
+
+  ares_dns_record_destroy(rec);
 }
 
 TEST_F(LibraryTest, DnsNameValidateLdhHostname)
@@ -1369,6 +1724,33 @@ TEST_F(LibraryTest, URINumQueryKeys)
   ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, "dns://1.2.3.4?a=1&b&c=3"));
   EXPECT_EQ((size_t)3, ares_uri_num_query_keys(uri));
   ares_uri_destroy(uri);
+}
+
+TEST_F(LibraryTest, URIGetQueryKeyWithoutValue)
+{
+  static const struct {
+    const char *uri;
+    const char *val; /* Expected value of the key "a" */
+    const char *out; /* Expected written form */
+  } tests[] = {
+    { "dns://1.2.3.4?a=b", "b",     "dns://1.2.3.4?a=b" },
+    { "dns://1.2.3.4?a=",  "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?a",   "",      "dns://1.2.3.4?a"   },
+    { "dns://1.2.3.4?c=d", nullptr, "dns://1.2.3.4?c=d" },
+    { "dns://1.2.3.4",     nullptr, "dns://1.2.3.4"     }
+  };
+
+  for (const auto &test : tests) {
+    ares_uri_t *uri = nullptr;
+    char       *out = nullptr;
+
+    ASSERT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, test.uri)) << test.uri;
+    EXPECT_STREQ(test.val, ares_uri_get_query_key(uri, "a")) << test.uri;
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri)) << test.uri;
+    EXPECT_STREQ(test.out, out);
+    ares_free(out);
+    ares_uri_destroy(uri);
+  }
 }
 
 TEST_F(LibraryTest, URI) {
@@ -3388,296 +3770,6 @@ TEST_F(LibraryTest, QcacheKeyEscapedTrailingDot)
   EXPECT_NE(CalcSingleQueryCacheKey("\\."), CalcSingleQueryCacheKey("."));
 }
 
-TEST_F(LibraryTest, DDRExpiry)
-{
-  ares_timeval_t now    = { 100, 500 };
-  ares_server_t  server = {};
-  for (unsigned int ttl : { 0u, 1u, 60u, 61u, 3600u, 0xffffffffu }) {
-    ares_ddr_update(&server, 0, ttl, &now);
-    const unsigned int seconds = ttl < 60 ? 60 : ttl > 3600 ? 3600 : ttl;
-    EXPECT_EQ(now.sec + seconds, server.expires.sec);
-    EXPECT_EQ(now.usec, server.expires.usec);
-    auto before = server.expires;
-    before.usec--;
-    EXPECT_FALSE(ares_timedout(&before, &server.expires));
-    EXPECT_TRUE(ares_timedout(&server.expires, &server.expires));
-  }
-}
-
-#  ifdef CARES_USE_CRYPTO
-TEST_F(LibraryTest, DDRUpdatesOnlySelectedServer)
-{
-  ares_channel_t *channel = nullptr;
-  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_set_servers_csv(channel, "127.0.0.1:5301,127.0.0.1:5302"));
-  auto first =
-    static_cast<ares_server_t *>(ares_slist_first_val(channel->servers));
-  auto second =
-    static_cast<ares_server_t *>(ares_slist_last_val(channel->servers));
-  ASSERT_NE(first, second);
-  ares_timeval_t now       = { 100, 500 };
-  ares_conn_t    candidate = {};
-  candidate.discovery      = ARES_TRUE;
-  second->candidate        = &candidate;
-  ares_ddr_update(second, 8853, 120, &now);
-  EXPECT_EQ(0, first->ddr_port);
-  EXPECT_EQ(8853, second->ddr_port);
-  EXPECT_EQ(nullptr, first->verified);
-  EXPECT_EQ(&candidate, second->verified);
-  EXPECT_FALSE(candidate.discovery);
-  EXPECT_EQ(0, first->expires.sec);
-  EXPECT_EQ(220, second->expires.sec);
-  ares_destroy(channel);
-}
-
-TEST_F(LibraryTest, DDRDiscoveryAllocationFailure)
-{
-  ares_channel_t *channel = nullptr;
-  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
-  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "127.0.0.1:5301"));
-  auto server =
-    static_cast<ares_server_t *>(ares_slist_first_val(channel->servers));
-  channel->flags     |= ARES_FLAG_DNS_DDR;
-  ares_query_t   q    = {};
-  ares_timeval_t now  = { 100, 500 };
-  for (int failure : { 1, 2 }) {
-    SetAllocFail(failure);
-    EXPECT_FALSE(ares_ddr_wait(server, &q, &now));
-    EXPECT_EQ(nullptr, server->pending);
-    EXPECT_EQ(0, server->ddr_port);
-    EXPECT_EQ(now.sec + 3600, server->expires.sec);
-    now = server->expires;
-  }
-  ares_destroy(channel);
-}
-#  endif
-
-class DDRSelectTest : public LibraryTest {
-protected:
-  void SetUp() override
-  {
-    LibraryTest::SetUp();
-    rand_ = ares_init_rand_state();
-    ASSERT_NE(nullptr, rand_);
-    ip_.family            = AF_INET;
-    ip_.addr.addr4.s_addr = htonl(0xc6336401);
-    ASSERT_EQ(ARES_SUCCESS, ares_dns_record_create_query(
-                              &rec_, name_, ARES_CLASS_IN, ARES_REC_TYPE_SVCB,
-                              0, ARES_FLAG_QR, 0));
-  }
-
-  void TearDown() override
-  {
-    ares_destroy_rand_state(rand_);
-    ares_dns_record_destroy(rec_);
-    ares_array_destroy(out_);
-    LibraryTest::TearDown();
-  }
-
-  ares_dns_rr_t *Add(unsigned short priority = 1,
-                     const char    *target   = "dns.example",
-                     const char    *owner    = "_dns.resolver.arpa")
-  {
-    ares_dns_rr_t *rr = nullptr;
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_dns_record_rr_add(&rr, rec_, ARES_SECTION_ANSWER, owner,
-                                     ARES_REC_TYPE_SVCB, ARES_CLASS_IN, 300));
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, priority));
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_dns_rr_set_str(rr, ARES_RR_SVCB_TARGET, target));
-    return rr;
-  }
-
-  void Param(ares_dns_rr_t *rr, unsigned short key,
-             std::vector<unsigned char> val)
-  {
-    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_opt(rr, ARES_RR_SVCB_PARAMS, key,
-                                                val.data(), val.size()));
-  }
-
-  void Dot(ares_dns_rr_t *rr)
-  {
-    Param(rr, 1, { 3, 'd', 'o', 't' });
-    Param(rr, 4, { 198, 51, 100, 1 });
-  }
-
-  size_t Select(ares_status_t expected = ARES_SUCCESS)
-  {
-    ares_array_destroy(out_);
-    out_ = ares_array_create(sizeof(ares_ddr_endpoint_t), nullptr);
-    EXPECT_EQ(expected, ares_ddr_select(rec_, &ip_, rand_, out_, &alias_));
-    return ares_array_len(out_);
-  }
-
-  const char        *name_  = "_DNS.resolver.arpa";
-  const char        *alias_ = nullptr;
-  ares_dns_record_t *rec_   = nullptr;
-  struct ares_addr   ip_    = {};
-  ares_rand_state   *rand_  = nullptr;
-  ares_array_t      *out_   = nullptr;
-};
-
-TEST_F(DDRSelectTest, Address)
-{
-  auto rr = Add();
-  Param(rr, 1, { 3, 'd', 'o', 't' });
-  EXPECT_EQ(0u, Select());
-  Param(rr, 4, { 127, 0, 0, 1 });
-  EXPECT_EQ(0u, Select());
-  Param(rr, 4, { 127, 0, 0, 1, 198, 51, 100, 1 });
-  EXPECT_EQ(1u, Select());
-  ares_dns_rr_t *a;
-  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
-                            &a, rec_, ARES_SECTION_ADDITIONAL, "DNS.example",
-                            ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
-  struct in_addr wrong = {};
-  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(a, ARES_RR_A_ADDR, &wrong));
-  EXPECT_EQ(0u, Select());
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_rr_set_addr(a, ARES_RR_A_ADDR, &ip_.addr.addr4));
-  EXPECT_EQ(1u, Select());
-}
-
-TEST_F(DDRSelectTest, IPv6)
-{
-  auto rr = Add();
-  Dot(rr);
-  ip_.family = AF_INET6;
-  ASSERT_EQ(1, ares_inet_pton(AF_INET6, "::1", &ip_.addr.addr6));
-  EXPECT_EQ(0u, Select());
-  std::vector<unsigned char> hint(16, 0);
-  hint.back() = 1;
-  Param(rr, 6, hint);
-  EXPECT_EQ(1u, Select());
-  ares_dns_rr_t *a;
-  ASSERT_EQ(ARES_SUCCESS, ares_dns_record_rr_add(
-                            &a, rec_, ARES_SECTION_ADDITIONAL, "DNS.example",
-                            ARES_REC_TYPE_AAAA, ARES_CLASS_IN, 300));
-  struct ares_in6_addr wrong = {};
-  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr6(a, ARES_RR_AAAA_ADDR, &wrong));
-  EXPECT_EQ(0u, Select());
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_rr_set_addr6(a, ARES_RR_AAAA_ADDR, &ip_.addr.addr6));
-  EXPECT_EQ(1u, Select());
-}
-
-TEST_F(DDRSelectTest, Parameters)
-{
-  auto rr = Add();
-  Param(rr, 4, { 198, 51, 100, 1 });
-  EXPECT_EQ(0u, Select());
-  Param(rr, 1, { 4, 'd', 'o', 't', 'x' });
-  EXPECT_EQ(0u, Select());
-  Param(rr, 1, { 3, 'd', 'o', 'q', 3, 'd', 'o', 't' });
-  Param(rr, 65300, { 1 });
-  EXPECT_EQ(1u, Select());
-  Param(rr, 0, { 255, 20 });
-  EXPECT_EQ(0u, Select());
-  Param(rr, 0, { 0, 1, 0, 3 });
-  EXPECT_EQ(0u, Select());
-  for (unsigned port :
-       { 0u, 25u, 53u, 443u, 853u, 1023u, 1024u, 8530u, 65535u }) {
-    Param(rr, 3, { (unsigned char)(port >> 8), (unsigned char)port });
-    EXPECT_EQ(port == 853 || port >= 1024 ? 1u : 0u, Select());
-  }
-  Param(rr, 2, {});
-  EXPECT_EQ(1u, Select());
-  Param(rr, 2, { 1 });
-  Select(ARES_EBADRESP);
-}
-
-TEST_F(DDRSelectTest, SkipIncompatible)
-{
-  auto first = Add();
-  Dot(first);
-  Param(first, 0, { 0, 5 });
-  Param(first, 5, { 1 });
-  Dot(Add(2));
-  ASSERT_EQ(1u, Select());
-  EXPECT_EQ(
-    2, static_cast<ares_ddr_endpoint_t *>(ares_array_first(out_))->priority);
-}
-
-TEST_F(DDRSelectTest, RootAlias)
-{
-  Dot(Add(1));
-  Add(0, "");
-  EXPECT_EQ(0u, Select());
-  EXPECT_STREQ("", alias_);
-}
-
-TEST_F(DDRSelectTest, Malformed)
-{
-  auto rr = Add();
-  Dot(rr);
-  Param(rr, 1, { 3, 'd', 'o', 't', 2, 'h' });
-  Select(ARES_EBADRESP);
-  Dot(rr);
-  Param(rr, 0, { 0, 0 });
-  Select(ARES_EBADRESP);
-  Param(rr, 0, { 0, 1, 0, 1 });
-  Select(ARES_EBADRESP);
-  Param(rr, 0, { 0 });
-  Select(ARES_EBADRESP);
-  Param(rr, 0, { 0, 1 });
-  Param(rr, 4, { 1 });
-  Select(ARES_EBADRESP);
-  Dot(rr);
-  Param(rr, 3, { 1 });
-  Select(ARES_EBADRESP);
-  Param(rr, 3, {});
-  Select(ARES_EBADRESP);
-  Param(rr, 1, { 0 });
-  Select(ARES_EBADRESP);
-}
-
-TEST_F(DDRSelectTest, PriorityAndAlias)
-{
-  Dot(Add(1, ""));
-  Dot(Add(1, "resolver.arpa"));
-  Dot(Add(1, "x", "other.example"));
-  ASSERT_EQ(0u, Select());
-  Dot(Add(10));
-  Dot(Add(5));
-  Dot(Add(5));
-  ASSERT_EQ(3u, Select());
-  auto first = static_cast<ares_ddr_endpoint_t *>(ares_array_first(out_));
-  EXPECT_EQ(5, first->priority);
-  EXPECT_EQ(853, first->port);
-  EXPECT_EQ(300u, first->ttl);
-  EXPECT_EQ(
-    10, static_cast<ares_ddr_endpoint_t *>(ares_array_last(out_))->priority);
-  Dot(Add(0, "cfg.example"));
-  EXPECT_EQ(0u, Select());
-  EXPECT_STREQ("cfg.example", alias_);
-}
-
-TEST_F(DDRSelectTest, CnameAndRoot)
-{
-  Dot(Add(1, "", "cfg.example"));
-  ares_dns_rr_t *rr;
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_record_rr_add(&rr, rec_, ARES_SECTION_ANSWER, name_,
-                                   ARES_REC_TYPE_CNAME, ARES_CLASS_IN, 60));
-  ASSERT_EQ(ARES_SUCCESS,
-            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "CFG.example"));
-  EXPECT_EQ(1u, Select());
-  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, name_));
-  Select(ARES_EBADRESP);
-}
-
-TEST_F(DDRSelectTest, Limit)
-{
-  for (int i = 0; i < 64; i++) {
-    Dot(Add());
-  }
-  EXPECT_EQ(64u, Select());
-  Dot(Add());
-  Select(ARES_EBADRESP);
-}
-
 /* Cache a response for name holding data_len bytes of TXT data */
 static void QcacheInsertTxt(ares_channel_t *channel, const ares_timeval_t *now,
                             const std::string &name, size_t data_len,
@@ -3797,80 +3889,139 @@ TEST_F(LibraryTest, QcacheMemoryLimit)
 }
 
 #if !defined(_WIN32) && defined(HAVE_UNISTD_H)
+/* Read or write all of len bytes on a pipe.  A signal can interrupt the call
+ * (EINTR) and a pipe may move fewer bytes than asked for, so loop on both.
+ * Returns false on an error, with errno set, or at end of file. */
+static bool PipeReadAll(int fd, unsigned char *buf, size_t len)
+{
+  size_t done = 0;
+
+  while (done < len) {
+    ssize_t rv = read(fd, buf + done, len - done);
+    if (rv < 0 && errno == EINTR) {
+      continue;
+    }
+    if (rv <= 0) {
+      return false;
+    }
+    done += (size_t)rv;
+  }
+  return true;
+}
+
+static bool PipeWriteAll(int fd, const unsigned char *buf, size_t len)
+{
+  size_t done = 0;
+
+  while (done < len) {
+    ssize_t rv = write(fd, buf + done, len - done);
+    if (rv < 0 && errno == EINTR) {
+      continue;
+    }
+    if (rv <= 0) {
+      return false;
+    }
+    done += (size_t)rv;
+  }
+  return true;
+}
+
+/* Fork a child that draws 16 bytes from state, optionally after reinit_cb,
+ * while the parent draws 16 from its own copy.  Returns whether the two
+ * differ, or -1 if the bytes could not be exchanged. */
+static int RandDiffersInChild(ares_rand_state      *state,
+                              std::function<bool()> reinit_cb)
+{
+  unsigned char mine[16];
+  unsigned char theirs[16];
+  int           fds[2];
+  pid_t         pid;
+  int           wstatus = 0;
+  bool          got;
+
+  if (pipe(fds) != 0) {
+    ADD_FAILURE() << "pipe: " << strerror(errno);
+    return -1;
+  }
+  pid = fork();
+  if (pid == 0) {
+    close(fds[0]);
+    if (reinit_cb && !reinit_cb()) {
+      _exit(1);
+    }
+    ares_rand_bytes(state, theirs, sizeof(theirs));
+    _exit(PipeWriteAll(fds[1], theirs, sizeof(theirs)) ? 0 : 2);
+  }
+  /* Close our copy of the write end, so a child that exits early gives end of
+   * file rather than leaving the read below blocked */
+  close(fds[1]);
+  if (pid < 0) {
+    ADD_FAILURE() << "fork: " << strerror(errno);
+    close(fds[0]);
+    return -1;
+  }
+  ares_rand_bytes(state, mine, sizeof(mine));
+  errno = 0;
+  got   = PipeReadAll(fds[0], theirs, sizeof(theirs));
+  EXPECT_TRUE(got) << "read: " << (errno ? strerror(errno) : "end of file");
+  close(fds[0]);
+  while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+  }
+  EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0)
+    << "child status " << wstatus;
+  if (!got) {
+    return -1;
+  }
+  return memcmp(mine, theirs, sizeof(mine)) != 0 ? 1 : 0;
+}
+
 /* A child created by fork() holds a copy of the parent's random byte cache,
  * exactly like a process restored from a snapshot.  Without a reinit, both
  * draw the same bytes; ares_rand_state_reinit() must make them differ. */
-static bool RandDiffersAfterFork(bool reinit_in_child)
+static int RandDiffersAfterFork(bool reinit_in_child)
 {
   ares_rand_state *state = ares_init_rand_state();
   unsigned char    warm[2];
-  unsigned char    mine[16];
-  unsigned char    theirs[16];
-  int              fds[2];
-  pid_t            pid;
-  bool             differs;
+  int              differs;
 
   ares_rand_bytes(state, warm, sizeof(warm)); /* fill the cache */
-  EXPECT_EQ(0, pipe(fds));
-  pid = fork();
-  if (pid == 0) {
+  differs = RandDiffersInChild(state, [state, reinit_in_child]() {
     if (reinit_in_child) {
       ares_rand_state_reinit(state);
     }
-    ares_rand_bytes(state, theirs, sizeof(theirs));
-    ssize_t rv = write(fds[1], theirs, sizeof(theirs));
-    _exit(rv == (ssize_t)sizeof(theirs) ? 0 : 1);
-  }
-  ares_rand_bytes(state, mine, sizeof(mine));
-  EXPECT_EQ((ssize_t)sizeof(theirs), read(fds[0], theirs, sizeof(theirs)));
-  waitpid(pid, NULL, 0);
-  close(fds[0]);
-  close(fds[1]);
-  differs = memcmp(mine, theirs, sizeof(mine)) != 0;
+    return true;
+  });
   ares_destroy_rand_state(state);
   return differs;
 }
 
 TEST_F(LibraryTest, RandStateReinitAfterClone) {
-  EXPECT_FALSE(RandDiffersAfterFork(false));
-  EXPECT_TRUE(RandDiffersAfterFork(true));
+  EXPECT_EQ(0, RandDiffersAfterFork(false));
+  EXPECT_EQ(1, RandDiffersAfterFork(true));
 }
 
 /* The same through the public call: a forked child that calls
  * ares_reinit_after_restore() must draw different bytes from the channel. */
-static bool ChannelRandDiffersAfterFork(bool reinit_in_child)
+static int ChannelRandDiffersAfterFork(bool reinit_in_child)
 {
   ares_channel_t *channel = NULL;
   unsigned char   warm[2];
-  unsigned char   mine[16];
-  unsigned char   theirs[16];
-  int             fds[2];
-  pid_t           pid;
+  int             differs;
 
   EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
   ares_rand_bytes(channel->rand_state, warm, sizeof(warm)); /* fill the cache */
-  EXPECT_EQ(0, pipe(fds));
-  pid = fork();
-  if (pid == 0) {
-    if (reinit_in_child && ares_reinit_after_restore(channel) != ARES_SUCCESS) {
-      _exit(1);
-    }
-    ares_rand_bytes(channel->rand_state, theirs, sizeof(theirs));
-    ssize_t rv = write(fds[1], theirs, sizeof(theirs));
-    _exit(rv == (ssize_t)sizeof(theirs) ? 0 : 1);
-  }
-  ares_rand_bytes(channel->rand_state, mine, sizeof(mine));
-  EXPECT_EQ((ssize_t)sizeof(theirs), read(fds[0], theirs, sizeof(theirs)));
-  waitpid(pid, NULL, 0);
-  close(fds[0]);
-  close(fds[1]);
+  differs =
+    RandDiffersInChild(channel->rand_state, [channel, reinit_in_child]() {
+      return !reinit_in_child ||
+             ares_reinit_after_restore(channel) == ARES_SUCCESS;
+    });
   ares_destroy(channel);
-  return memcmp(mine, theirs, sizeof(mine)) != 0;
+  return differs;
 }
 
 TEST_F(LibraryTest, ReinitAfterRestoreReseedsAfterClone) {
-  EXPECT_FALSE(ChannelRandDiffersAfterFork(false));
-  EXPECT_TRUE(ChannelRandDiffersAfterFork(true));
+  EXPECT_EQ(0, ChannelRandDiffersAfterFork(false));
+  EXPECT_EQ(1, ChannelRandDiffersAfterFork(true));
 }
 
 #  if defined(CARES_TEST_HAVE_SECCOMP_HEADERS) && defined(__NR_getrandom) && \
@@ -4118,6 +4269,64 @@ TEST_F(LibraryTest, EventPollWaitAllocFailNoLeak)
   ares_htable_asvp_destroy(e.ev_sock_handles);
   close(fds[0]);
   close(fds[1]);
+}
+#  endif
+
+#  if defined(HAVE_POLL) && defined(HAVE_PIPE) && defined(CARES_THREADS) && \
+    !defined(_WIN32)
+static void EventSaveFlags(ares_event_thread_t *e, ares_socket_t fd, void *data,
+                           ares_event_flags_t flags)
+{
+  (void)e;
+  (void)fd;
+  *static_cast<ares_event_flags_t *>(data) = flags;
+}
+
+/* macOS reports a failed or reset connection as POLLHUP without POLLOUT.  Linux
+ * adds POLLOUT for a connection, but on both the read end of a pipe whose write
+ * end was closed is reported that way. */
+TEST_F(LibraryTest, EventPollHangupWithoutPollout)
+{
+  int                 fds[2];
+  struct pollfd       pfd;
+  ares_event_thread_t e;
+  ares_event_t        ev;
+  ares_event_flags_t  flags = ARES_EVENT_FLAG_NONE;
+
+  ASSERT_EQ(0, pipe(fds));
+  close(fds[1]);
+
+  memset(&pfd, 0, sizeof(pfd));
+  pfd.fd     = fds[0];
+  pfd.events = POLLOUT;
+  ASSERT_EQ(1, poll(&pfd, 1, 0));
+  if (pfd.revents != POLLHUP) {
+    close(fds[0]);
+    GTEST_SKIP() << "poll() doesn't report a pipe hangup alone here";
+  }
+
+  memset(&e, 0, sizeof(e));
+  memset(&ev, 0, sizeof(ev));
+  e.ev_sock_handles = ares_htable_asvp_create(NULL);
+  ASSERT_NE(nullptr, e.ev_sock_handles);
+
+  ev.fd   = fds[0];
+  ev.cb   = EventSaveFlags;
+  ev.data = &flags;
+  ASSERT_TRUE(ares_htable_asvp_insert(e.ev_sock_handles, ev.fd, &ev));
+
+  /* Reported as writable if that is what was waited for, and only then */
+  ev.flags = ARES_EVENT_FLAG_WRITE;
+  EXPECT_EQ(1u, ares_evsys_poll.wait(&e, 1000));
+  EXPECT_EQ(ARES_EVENT_FLAG_READ | ARES_EVENT_FLAG_WRITE, (int)flags);
+
+  ev.flags = ARES_EVENT_FLAG_READ;
+  flags    = ARES_EVENT_FLAG_NONE;
+  EXPECT_EQ(1u, ares_evsys_poll.wait(&e, 1000));
+  EXPECT_EQ(ARES_EVENT_FLAG_READ, (int)flags);
+
+  ares_htable_asvp_destroy(e.ev_sock_handles);
+  close(fds[0]);
 }
 #  endif
 
@@ -8632,6 +8841,61 @@ static int array_sort_cmp(const void *data1, const void *data2)
   return 0;
 }
 
+static int bsearch_int_cmp(const void *key, const void *member)
+{
+  int k = *(const int *)key;
+  int m = *(const int *)member;
+  if (k > m) {
+    return 1;
+  }
+  if (k < m) {
+    return -1;
+  }
+  return 0;
+}
+
+TEST_F(LibraryTest, Bsearch)
+{
+  static const int sorted[] = { -40, -3, 0, 2, 5, 8, 13, 21, 34, 1000 };
+  const size_t     cnt      = sizeof(sorted) / sizeof(*sorted);
+  size_t           n;
+  size_t           i;
+  int              key;
+
+  /* Every prefix length, so both odd and even counts and a single member are
+   * covered, and every member of each is found at its own position */
+  for (n = 0; n <= cnt; n++) {
+    for (i = 0; i < n; i++) {
+      key = sorted[i];
+      EXPECT_EQ(&sorted[i], ares_bsearch(&key, sorted, n, sizeof(*sorted),
+                                         bsearch_int_cmp));
+    }
+
+    /* Below, between and above the members are not found */
+    key = -41;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 1;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 999;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+    key = 1001;
+    EXPECT_EQ(nullptr,
+              ares_bsearch(&key, sorted, n, sizeof(*sorted), bsearch_int_cmp));
+  }
+
+  /* Misuse */
+  key = 5;
+  EXPECT_EQ(nullptr,
+            ares_bsearch(NULL, sorted, cnt, sizeof(*sorted), bsearch_int_cmp));
+  EXPECT_EQ(nullptr,
+            ares_bsearch(&key, NULL, cnt, sizeof(*sorted), bsearch_int_cmp));
+  EXPECT_EQ(nullptr, ares_bsearch(&key, sorted, cnt, 0, bsearch_int_cmp));
+  EXPECT_EQ(nullptr, ares_bsearch(&key, sorted, cnt, sizeof(*sorted), NULL));
+}
+
 TEST_F(LibraryTest, Array) {
   ares_array_t   *a       = NULL;
   array_member_t *m       = NULL;
@@ -10435,6 +10699,872 @@ static struct ares_addr TestAddr(const std::string &ip)
   return addr;
 }
 
+#  ifdef CARES_USE_CRYPTO
+TEST_F(LibraryTest, TlsSessionKeyPort)
+{
+  ares_server_t server = {};
+  ares_conn_t   conn   = {};
+  server.addr          = TestAddr("192.0.2.1");
+  server.tcp_port      = 853;
+  server.tls.use_tls   = ARES_TRUE;
+  ares_strcpy(server.tls.hostname, "dns.example", sizeof(server.tls.hostname));
+  conn.server = &server;
+  conn.port   = server.tcp_port;
+  char *key   = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;dns.example@[192.0.2.1]:853", key);
+  ares_free(key);
+
+  conn.port = 8853;
+  key       = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;dns.example@[192.0.2.1]:8853", key);
+  ares_free(key);
+}
+
+TEST_F(LibraryTest, DesignatedSessionKey)
+{
+  ares_server_t server = {};
+  ares_conn_t   conn   = {};
+  server.addr          = TestAddr("192.0.2.1");
+  server.tcp_port      = 853;
+  server.tls.use_tls   = ARES_TRUE;
+  ares_strcpy(server.tls.hostname, "dns.example", sizeof(server.tls.hostname));
+  conn.server = &server;
+  conn.port   = server.tcp_port;
+  conn.flags  = ARES_CONN_FLAG_DESIGNATED;
+  char *key   = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;@[192.0.2.1]:853;dot", key);
+  ares_free(key);
+
+  server.tls.hostname[0] = 0;
+  server.tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  key                    = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;@[192.0.2.1]:853;dot", key);
+  ares_free(key);
+  conn.flags = ARES_CONN_FLAG_TLS;
+  key        = ares_tls_session_key(&conn);
+  EXPECT_STREQ("2;@[192.0.2.1]:853", key);
+  ares_free(key);
+  server.tls.verify = ARES_TLS_VERIFY_STRICT;
+  key               = ares_tls_session_key(&conn);
+  EXPECT_STREQ("1;@[192.0.2.1]:853", key);
+  ares_free(key);
+}
+
+/* RFC 7301 section 3.1: names of 1 to 255 bytes, each after its length */
+TEST_F(LibraryTest, TlsAlpnAppend)
+{
+  const std::string longest(255, 'a');
+  const std::string too_long(256, 'a');
+
+  const struct {
+    std::string   proto;
+    ares_status_t status;
+    std::string   wire; /* The list after the call, starting with h2 */
+  } tests[] = {
+    { "dot",    ARES_SUCCESS, "\002h2\003dot"        },
+    { longest,  ARES_SUCCESS, "\002h2\377" + longest },
+    { "",       ARES_EBADSTR, "\002h2"               },
+    { too_long, ARES_EBADSTR, "\002h2"               },
+  };
+
+  for (const auto &test : tests) {
+    ares_buf_t *buf = ares_buf_create();
+    ASSERT_NE(nullptr, buf);
+    EXPECT_EQ(ARES_SUCCESS, ares_tls_alpn_append(buf, "h2"));
+    EXPECT_EQ(test.status, ares_tls_alpn_append(buf, test.proto.c_str()));
+
+    size_t               len  = 0;
+    const unsigned char *data = ares_buf_peek(buf, &len);
+    EXPECT_EQ(test.wire,
+              std::string(reinterpret_cast<const char *>(data), len));
+    ares_buf_destroy(buf);
+  }
+}
+
+/* Both backends may reject an unsolicited selection before it reaches
+ * the post-handshake check. Exercise that check separately too. */
+TEST_F(LibraryTest, DesignatedAlpn)
+{
+  const unsigned char dot[] = "dot";
+  const unsigned char doq[] = "doq";
+  EXPECT_TRUE(ares_tls_alpn_valid(nullptr, 0));
+  EXPECT_TRUE(ares_tls_alpn_valid(dot, 3));
+  EXPECT_FALSE(ares_tls_alpn_valid(doq, 3));
+  EXPECT_FALSE(ares_tls_alpn_valid(dot, 2));
+}
+
+/* Inspect the actual ClientHello, including when the server ignores ALPN.
+ * The mock receives a single-record ClientHello (RFC 8446 sections 4.1.2,
+ * 4.2 and 5.1), possibly spread over several socket reads. */
+static void CheckClientHello(const std::vector<unsigned char> &data,
+                             bool                              designated)
+{
+  std::unique_ptr<ares_buf_t, decltype(&ares_buf_destroy)> holder(
+    ares_buf_create_const(data.data(), data.size()), ares_buf_destroy);
+  auto buf = holder.get();
+  ASSERT_NE(nullptr, buf);
+  unsigned char  n;
+  unsigned short len;
+  bool           sni  = false;
+  bool           alpn = false;
+  // Record and handshake headers, legacy_version and random.
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, 5 + 4 + 2 + 32));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(buf, &n, 1));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, n));    // session ID
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &len));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, len));  // cipher suites
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_bytes(buf, &n, 1));
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, n));    // compression methods
+  ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &len));
+  ASSERT_LE(len, ares_buf_len(buf));
+  const size_t remaining = ares_buf_len(buf) - len;
+  while (ares_buf_len(buf) > remaining) {
+    unsigned short type;
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &type));
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_fetch_be16(buf, &len));
+    if (type == 0) {
+      sni = true;
+    } else if (type == 16) {
+      const unsigned char protocols[] = { 0, 4, 3, 'd', 'o', 't' };
+      alpn                            = true;
+      EXPECT_EQ(sizeof(protocols), len);
+      EXPECT_TRUE(ares_buf_begins_with(buf, protocols, sizeof(protocols)));
+    }
+    ASSERT_EQ(ARES_SUCCESS, ares_buf_consume(buf, len));
+  }
+  EXPECT_EQ(remaining, ares_buf_len(buf));
+  EXPECT_EQ(designated, alpn);
+  EXPECT_EQ(!designated, sni);
+}
+
+class DesignatedTest : public MockChannelOptsTest {
+public:
+  explicit DesignatedTest(TlsCertKind kind = kTlsCertIPv4)
+    : MockChannelOptsTest(1, AF_INET, true, false, nullptr, 0,
+                          MockTLSConfig(TlsServerCtx::Create(kind), true,
+                                        "strict", kMockDoTHostname))
+  {
+  }
+
+  void SetUp() override
+  {
+    if (tls_ctx_ == nullptr) {
+      GTEST_SKIP() << "no mock TLS server";
+    }
+    channel_->tries             = 1;
+    channel_->timeout           = 5000;
+    tls_ctx_->capture_handshake = true;
+    if (tls_ctx_->alpn == TlsServerCtx::Unavailable) {
+      auto server =
+        static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+      ares_conn_t *conn = nullptr;
+      ares_deferred_cb_enter(channel_);
+      auto status = ares_open_connection(&conn, channel_, server, ARES_TRUE,
+                                         server_.tcpport());
+      ares_deferred_cb_leave(channel_);
+      ASSERT_EQ(ARES_ENOTIMP, status);
+      ASSERT_EQ(nullptr, conn);
+      GTEST_SKIP() << "no ALPN support in the SDK";
+    }
+  }
+
+  void Open()
+  {
+    auto server =
+      static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+    // Only the designated port reaches the mock. Neither the configured
+    // hostname nor opportunistic verification may apply to this connection.
+    server->tcp_port    = 0;
+    server->tls.use_tls = ARES_FALSE;
+    server->tls.verify  = ARES_TLS_VERIFY_OPPORTUNISTIC;
+    ares_conn_t *conn   = nullptr;
+    ares_deferred_cb_enter(channel_);
+    auto status = ares_open_connection(&conn, channel_, server, ARES_FALSE,
+                                       server_.tcpport());
+    ares_deferred_cb_leave(channel_);
+    ASSERT_EQ(ARES_SUCCESS, status);
+    ASSERT_NE(nullptr, conn);
+    EXPECT_EQ(nullptr, server->tcp_conn);
+    EXPECT_EQ(server_.tcpport(), conn->port);
+    EXPECT_TRUE(conn->flags & ARES_CONN_FLAG_TCP);
+    EXPECT_TRUE(conn->flags & ARES_CONN_FLAG_TLS);
+    EXPECT_TRUE(conn->flags & ARES_CONN_FLAG_DESIGNATED);
+    // Route one test query through the normal TCP send and receive loop.
+    server->tcp_conn = conn;
+  }
+
+  void Query(bool success)
+  {
+    DNSPacket rsp;
+    rsp.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(kMockDoTHostname, T_A))
+      .add_answer(new DNSARR(kMockDoTHostname, 60, { 1, 2, 3, 4 }));
+    if (success) {
+      EXPECT_CALL(server_, OnRequest(kMockDoTHostname, T_A))
+        .WillOnce(SetReply(&server_, &rsp));
+    } else {
+      EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+    }
+    QueryResult result;
+    ASSERT_EQ(ARES_SUCCESS, ares_query_dnsrec(channel_, kMockDoTHostname,
+                                              ARES_CLASS_IN, ARES_REC_TYPE_A,
+                                              QueryCallback, &result, nullptr));
+    Process();
+    ASSERT_TRUE(result.done_);
+    EXPECT_EQ(success ? ARES_SUCCESS : ARES_ECONNREFUSED, result.status_);
+    EXPECT_EQ((size_t)0, result.timeouts_);
+  }
+};
+
+TEST_F(DesignatedTest, SelectDot)
+{
+  tls_ctx_->alpn = TlsServerCtx::Dot;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  CheckClientHello(tls_ctx_->handshake, true);
+  EXPECT_TRUE(tls_ctx_->negotiated_dot);
+}
+
+TEST_F(DesignatedTest, NoSelection)
+{
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  CheckClientHello(tls_ctx_->handshake, true);
+}
+
+TEST_F(DesignatedTest, WrongProtocol)
+{
+  tls_ctx_->alpn = TlsServerCtx::Other;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(false);
+  CheckClientHello(tls_ctx_->handshake, true);
+}
+
+class DnsNameOnlyTest : public DesignatedTest {
+public:
+  DnsNameOnlyTest() : DesignatedTest(kTlsCertValid)
+  {
+  }
+};
+
+TEST_F(DnsNameOnlyTest, RejectMissingIP)
+{
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(false);
+  CheckClientHello(tls_ctx_->handshake, true);
+}
+
+TEST_F(DnsNameOnlyTest, ConfiguredServer)
+{
+  Query(true);
+  CheckClientHello(tls_ctx_->handshake, false);
+}
+
+TEST_F(DesignatedTest, ResumeWithEarlyData)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data";
+  }
+  tls_ctx_->alpn = TlsServerCtx::Dot;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  ares_conn_t lookup = {};
+  lookup.server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  lookup.port  = server_.tcpport();
+  lookup.flags = ARES_CONN_FLAG_DESIGNATED;
+  EXPECT_NE(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  lookup.port ^= 1;
+  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  lookup.port               = server_.tcpport();
+  lookup.flags              = ARES_CONN_FLAG_TLS;
+  lookup.server->tls.verify = ARES_TLS_VERIFY_STRICT;
+  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  lookup.server->tls.hostname[0] = 0;
+  lookup.server->tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+  EXPECT_EQ((size_t)1, server_.TLSEarlyDataQueries());
+}
+
+/* A configured server can have the same IP, port and verification, but it
+ * doesn't offer ALPN and can't use the session for its early data. */
+TEST_F(DesignatedTest, ConfiguredServerSession)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data";
+  }
+  tls_ctx_->alpn = TlsServerCtx::Dot;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  server->tcp_port        = server_.tcpport();
+  server->tls.use_tls     = ARES_TRUE;
+  server->tls.verify      = ARES_TLS_VERIFY_STRICT;
+  server->tls.hostname[0] = 0;
+  Query(true);
+  EXPECT_EQ(2, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+}
+#  else
+class NoCryptoEndpointTest : public MockChannelOptsTest {
+public:
+  NoCryptoEndpointTest()
+    : MockChannelOptsTest(1, AF_INET, true, false, nullptr, 0)
+  {
+  }
+};
+
+TEST_F(NoCryptoEndpointTest, NeverPlaintext)
+{
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  ares_conn_t *conn = nullptr;
+  ares_deferred_cb_enter(channel_);
+  auto status =
+    ares_open_connection(&conn, channel_, server, ARES_TRUE, server_.tcpport());
+  ares_deferred_cb_leave(channel_);
+  EXPECT_EQ(ARES_ENOTIMP, status);
+  EXPECT_EQ(nullptr, conn);
+  EXPECT_EQ(nullptr, server->tcp_conn);
+}
+#  endif
+
+class DDRStateTest : public MockChannelOptsTest {
+public:
+  DDRStateTest() : MockChannelOptsTest(1, AF_INET, false, false, nullptr, 0)
+  {
+    channel_->flags |= ARES_FLAG_DNS_DDR;
+  }
+
+  ares_server_t *Resolver()
+  {
+    return static_cast<ares_server_t *>(
+      ares_slist_first_val(channel_->servers));
+  }
+};
+
+#  ifdef CARES_USE_CRYPTO
+class DDRTrustedTest : public DDRStateTest {
+public:
+  void SetUp() override
+  {
+    tls_ctx_ = TlsServerCtx::Create(kTlsCertIPv4);
+    if (!tls_ctx_ || tls_ctx_->alpn == TlsServerCtx::Unavailable) {
+      GTEST_SKIP() << "Mock TLS with ALPN unavailable";
+    }
+    channel_->flags = ARES_FLAG_DNS_DDR | ARES_FLAG_STAYOPEN;
+    // Leave a slow CI leg all of the library's two-second first wait.
+    channel_->timeout = 3000;
+    channel_->tries   = 1;
+    tls_ctx_->alpn    = TlsServerCtx::Dot;
+    auto ca           = tls_ctx_->CaPEM();
+    ASSERT_EQ(
+      ARES_SUCCESS,
+      ares_tls_set_cadata(channel_->crypto_ctx,
+                          reinterpret_cast<const unsigned char *>(ca.data()),
+                          ca.size(), 0));
+    servers_.emplace_back(new NiceMockServer(AF_INET, 0));
+    Dot().SetTLSCtx(tls_ctx_);
+    sockets.Install(channel_, Dot().tcpport());
+    answer.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("name.test", T_A))
+      .add_answer(new DNSARR("name.test", 120, { 1, 2, 3, 4 }));
+    ON_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+      .WillByDefault([this] {
+        ReplySvcb(server_, ARES_RCODE_NOERROR, "dot.test", 853, ttl);
+      });
+    ON_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+      .WillByDefault([this] { ReplySvcb(Dot(), ARES_RCODE_REFUSED); });
+    ON_CALL(Dot(), OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(&Dot(), &answer));
+    ON_CALL(server_, OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(&server_, &answer));
+  }
+
+  ~DDRTrustedTest() override
+  {
+    ares_destroy(channel_);
+    channel_ = nullptr;
+  }
+
+  ares_status_t SetCA(const std::string &pem)
+  {
+    return ares_set_tls_cadata(
+      channel_, reinterpret_cast<const unsigned char *>(pem.data()), pem.size(),
+      0);
+  }
+
+  MockServer &Dot()
+  {
+    return *servers_.back();
+  }
+
+  // A few quick plain answers cut the server's timeout to its 250 ms minimum.
+  // Drop them, as a slow CI leg needs longer than that for a TLS handshake.
+  void ForgetLatency()
+  {
+    for (auto &metrics : Resolver()->metrics) {
+      metrics = {};
+    }
+  }
+
+  void Lookup()
+  {
+    QueryResult q;
+    ares_query_dnsrec(channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &q, nullptr);
+    Process(8000);
+    ASSERT_TRUE(q.done_) << "Missing lookup callback";
+    EXPECT_EQ(ARES_SUCCESS, q.status_);
+  }
+
+  unsigned int ttl = 120;
+  DDRSocket    sockets;
+  DNSPacket    answer;
+};
+
+TEST_F(DDRTrustedTest, WindowsTrustedUpgrade)
+{
+  testing::InSequence seq;
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_TRUE(tls_ctx_->negotiated_dot);
+  EXPECT_EQ(nullptr, Resolver()->tcp_conn);
+}
+
+TEST_F(DDRTrustedTest, RefusalCertWrongIP)
+{
+  auto wrong = TlsServerCtx::Create(kTlsCertIPv4Wrong);
+  ASSERT_NE(nullptr, wrong);
+  auto ca = wrong->CaPEM();
+  ASSERT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
+                            channel_->crypto_ctx,
+                            reinterpret_cast<const unsigned char *>(ca.data()),
+                            ca.size(), 0));
+  Dot().SetTLSCtx(std::move(wrong));
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(Dot(), OnRequest(testing::_, testing::_)).Times(0);
+  Lookup();
+  EXPECT_EQ(1u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(60u, Resolver()->ddr_backoff_sec);
+}
+
+TEST_F(DDRTrustedTest, EndpointLostPortClosed)
+{
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  Dot().Disconnect();
+  sockets.refuse = true;
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(2u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(0u, Resolver()->consec_failures);
+}
+
+/* The idle connection turns out to be lost when the next query is sent on it:
+ * the query reconnects, and goes out as early data. */
+TEST_F(DDRTrustedTest, ReconnectWithEarlyData)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data";
+  }
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ((size_t)0, Dot().TLSEarlyDataQueries());
+  sockets.fail_write = true;
+  sockets.opening    = [this] { sockets.fail_write = false; };
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(2u, sockets.attempts);
+  EXPECT_EQ(1, Dot().TLSResumedHandshakes());
+  EXPECT_EQ((size_t)1, Dot().TLSEarlyDataQueries());
+  EXPECT_TRUE(Resolver()->ddr_active);
+}
+
+TEST_F(DDRTrustedTest, EndpointWriteFailsSingleTry)
+{
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  sockets.fail_write = true;
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(0u, Resolver()->consec_failures);
+}
+
+TEST_F(DDRTrustedTest, SlowNameKeepsEndpoint)
+{
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  QueryResult q;
+  EXPECT_CALL(Dot(), OnRequest("silent.test", T_A)).WillOnce([this] {
+    Dot().SetReplyData({});
+  });
+  ares_query_dnsrec(channel_, "silent.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &q, nullptr);
+  Process(6000);
+  EXPECT_TRUE(q.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, q.status_);
+  EXPECT_EQ(1u, q.timeouts_);
+  EXPECT_EQ(1u, Resolver()->consec_failures);
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+}
+
+TEST_F(DDRTrustedTest, ClampTTL)
+{
+  for (unsigned int value : { 0u, 7200u }) {
+    ttl                         = value;
+    Resolver()->ddr_expires.sec = 1;
+    ares_timeval_t before, after;
+    ares_tvnow(&before);
+    Lookup();
+    ares_tvnow(&after);
+    ASSERT_TRUE(Resolver()->ddr_active);
+    auto delay = value ? 3600 : 60;
+    EXPECT_GE(Resolver()->ddr_expires.sec, before.sec + delay);
+    EXPECT_LE(Resolver()->ddr_expires.sec, after.sec + delay);
+  }
+}
+
+TEST_F(DDRTrustedTest, AliasLifetime)
+{
+  // The shortest TTL is neither the first nor the last in the chain.
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "a.test", 0, 90); });
+  EXPECT_CALL(server_, OnRequest("a.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "b.test", 0, 30); });
+  EXPECT_CALL(server_, OnRequest("b.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "c.test", 0, 75); });
+  EXPECT_CALL(server_, OnRequest("c.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "dot.test", 853, 120); });
+  ares_timeval_t before, after;
+  ares_tvnow(&before);
+  Lookup();
+  ares_tvnow(&after);
+  ASSERT_TRUE(Resolver()->ddr_active);
+  EXPECT_GE(Resolver()->ddr_expires.sec, before.sec + 30);
+  EXPECT_LE(Resolver()->ddr_expires.sec, after.sec + 30);
+}
+
+TEST_F(DDRTrustedTest, NegativeHour)
+{
+  Lookup();
+  for (auto code : { ARES_RCODE_NXDOMAIN, ARES_RCODE_NOERROR }) {
+    Resolver()->ddr_expires.sec = 1;
+    EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+      .WillOnce([this, code] { ReplySvcb(server_, code); });
+    EXPECT_CALL(server_, OnRequest("name.test", T_A))
+      .Times(testing::AnyNumber());
+    ares_timeval_t before, after;
+    ares_tvnow(&before);
+    Lookup();
+    ares_tvnow(&after);
+    EXPECT_FALSE(Resolver()->ddr_active);
+    EXPECT_EQ(nullptr, Resolver()->ddr_conn);
+    EXPECT_GE(Resolver()->ddr_expires.sec, before.sec + 3600);
+    EXPECT_LE(Resolver()->ddr_expires.sec, after.sec + 3600);
+    Lookup();
+  }
+}
+
+TEST_F(DDRTrustedTest, Backoff)
+{
+  sockets.refuse = true;
+  for (auto delay : { 60u, 120u, 240u, 480u, 960u, 1920u, 3600u, 3600u }) {
+    Resolver()->ddr_expires.sec = 1;
+    Lookup();
+    EXPECT_EQ(delay, Resolver()->ddr_backoff_sec);
+  }
+  ForgetLatency();
+  sockets.refuse              = false;
+  Resolver()->ddr_expires.sec = 1;
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(0u, Resolver()->ddr_backoff_sec);
+}
+
+TEST_F(DDRTrustedTest, ConfirmThenClose)
+{
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([this] {
+      ReplySvcb(Dot(), ARES_RCODE_REFUSED);
+      Dot().DisconnectAfterReply();
+    });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(2u, sockets.attempts);
+}
+
+TEST_F(DDRTrustedTest, ConfirmThenBadData)
+{
+  // Schannel reads both messages at once, so the connection is torn down before
+  // the answer is delivered.  OpenSSL may first send the lookup on it.
+  DNSPacket reply;
+  reply.set_response().set_rcode(REFUSED).add_question(
+    new DNSQuestion("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([this, &reply] {
+      const auto &wire = Dot().LastRequest();
+      Dot().SendUnsolicited(
+        &reply, static_cast<unsigned short>((wire[0] << 8) | wire[1]));
+      Dot().SetReplyData({ 0, 0, 0 });
+    });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(testing::AtLeast(1));
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(2u, sockets.attempts);
+}
+
+TEST_F(DDRTrustedTest, RenewDesignation)
+{
+  Lookup();
+  auto conn = Resolver()->ddr_conn;
+  ASSERT_NE(nullptr, conn);
+  Resolver()->ddr_expires.sec = 1;
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .Times(0);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(conn, Resolver()->ddr_conn);
+  EXPECT_GT(Resolver()->ddr_expires.sec, 1);
+}
+
+TEST_F(DDRTrustedTest, RefreshTransient)
+{
+  Lookup();
+  Resolver()->ddr_expires.sec = 1;
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([this] { server_.SetReplyData({}); });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).WillOnce([this] {
+    EXPECT_NE(nullptr, Resolver()->ddr_pending);
+    Dot().SetReply(&answer);
+  });
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(60u, Resolver()->ddr_backoff_sec);
+}
+
+TEST_F(DDRTrustedTest, QueueRefresh)
+{
+  Lookup();
+  Resolver()->ddr_expires.sec = 1;
+  ares_timeval_t now;
+  ares_tvnow(&now);
+  ares_channel_lock_notify(channel_);
+  ares_ddr_wait(Resolver(), nullptr, &now);
+  ares_channel_unlock_notify(channel_);
+  EXPECT_EQ(1u, ares_queue_active_queries(channel_));
+  if (ares_threadsafety()) {
+    EXPECT_EQ(ARES_ETIMEOUT, ares_queue_wait_empty(channel_, 1));
+  }
+  ares_cancel(channel_);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+  EXPECT_EQ(nullptr, Resolver()->ddr_pending);
+  EXPECT_TRUE(Resolver()->ddr_active);
+}
+
+TEST_F(DDRTrustedTest, RemoveDuringRefresh)
+{
+  Lookup();
+  // A stale discovery would have another try on the replacement server.
+  channel_->tries             = 2;
+  Resolver()->ddr_expires.sec = 1;
+  ares_timeval_t now;
+  ares_tvnow(&now);
+  ares_channel_lock_notify(channel_);
+  ares_ddr_wait(Resolver(), nullptr, &now);
+  ares_channel_unlock_notify(channel_);
+  ASSERT_NE(nullptr, Resolver()->ddr_pending);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER));
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(nullptr, Resolver()->ddr_pending);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
+TEST_F(DDRTrustedTest, SetSameServersKeepsState)
+{
+  Lookup();
+  char *csv = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv));
+  ares_free_string(csv);
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_NE(nullptr, Resolver()->ddr_conn);
+}
+
+TEST_F(DDRTrustedTest, StaleSlot)
+{
+  Lookup();
+  auto retired = Resolver()->ddr_conn;
+  ASSERT_NE(nullptr, retired);
+  retired->flags =
+    static_cast<ares_conn_flags_t>(retired->flags | ARES_CONN_FLAG_NONEW);
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_NE(nullptr, Resolver()->ddr_conn);
+  EXPECT_NE(retired, Resolver()->ddr_conn);
+  EXPECT_EQ(2u, sockets.attempts);
+}
+
+/* An endpoint was verified with the CA certificates of that time, so it can't
+ * be used once they are replaced. */
+TEST_F(DDRTrustedTest, ReplaceCA)
+{
+  auto other = TlsServerCtx::Create(kTlsCertIPv4);
+  ASSERT_NE(nullptr, other);
+  Lookup();
+  auto conn = Resolver()->ddr_conn;
+  ASSERT_NE(nullptr, conn);
+
+  /* Nothing has changed if the new certificates are refused */
+  EXPECT_EQ(ARES_EBADSTR, SetCA("none"));
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(conn, Resolver()->ddr_conn);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(other->CaPEM()));
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(nullptr, Resolver()->ddr_conn);
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(Dot(), OnRequest(testing::_, testing::_)).Times(0);
+  Lookup();
+  EXPECT_EQ(2u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  testing::Mock::VerifyAndClearExpectations(&server_);
+  testing::Mock::VerifyAndClearExpectations(&Dot());
+
+  /* This also ends the backoff after the failed verification */
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  ForgetLatency();
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(3u, sockets.attempts);
+  EXPECT_TRUE(Resolver()->ddr_active);
+}
+
+/* The answer that confirms the endpoint arrives on a connection that was
+ * verified with the previous CA certificates. */
+TEST_F(DDRTrustedTest, ReplaceCADuringConfirm)
+{
+  auto other = TlsServerCtx::Create(kTlsCertIPv4);
+  ASSERT_NE(nullptr, other);
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([&] {
+      EXPECT_EQ(ARES_SUCCESS, SetCA(other->CaPEM()));
+      ReplySvcb(Dot(), ARES_RCODE_REFUSED);
+    });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(0);
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(1u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(nullptr, Resolver()->ddr_conn);
+}
+
+TEST_F(DDRStateTest, ShortDeadline)
+{
+  // ares_timeout() alone could report the discovery query's own timer.
+  channel_->timeout = 500;
+  ares_timeval_t now;
+  ares_tvnow(&now);
+  ares_channel_lock_notify(channel_);
+  ares_ddr_wait(Resolver(), nullptr, &now);
+  ares_channel_unlock_notify(channel_);
+  ares_timeval_add(&now, 500);
+  EXPECT_EQ(now.sec, Resolver()->ddr_expires.sec);
+  EXPECT_EQ(now.usec, Resolver()->ddr_expires.usec);
+  ares_cancel(channel_);
+}
+
+TEST_F(DDRStateTest, AllocationFailure)
+{
+  auto server = Resolver();
+  for (int fail : { 1, 2, 3, 4 }) {
+    ares_query_t   q = {};
+    ares_timeval_t now;
+    ares_tvnow(&now);
+    ares_channel_lock_notify(channel_);
+    ares_ddr_reset(channel_, server, ARES_FALSE);
+    SetAllocFail(fail);
+    auto wait = ares_ddr_wait(server, &q, &now);
+    ClearFails();
+    ares_channel_unlock_notify(channel_);
+    EXPECT_FALSE(wait);
+    EXPECT_EQ(nullptr, q.waiting);
+    EXPECT_EQ(nullptr, q.node_queries_by_timeout);
+    if (fail == 1) {
+      EXPECT_EQ(60u, server->ddr_backoff_sec);
+      EXPECT_EQ(nullptr, server->ddr_pending);
+    } else {
+      EXPECT_NE(nullptr, server->ddr_pending);
+    }
+    ares_cancel(channel_);
+  }
+}
+#  endif
+
+TEST_F(DDRStateTest, ResetState)
+{
+  ares_ddr_t pending = {};
+  for (bool restore : { false, true }) {
+    auto server             = Resolver();
+    pending.server          = server;
+    server->ddr_pending     = &pending;
+    server->ddr_expires.sec = 42;
+    server->ddr_backoff_sec = 120;
+    server->ddr_active      = ARES_TRUE;
+    auto status =
+      restore ? ares_reinit_after_restore(channel_) : ares_reinit(channel_);
+    EXPECT_EQ(ARES_SUCCESS, status);
+    EXPECT_EQ(nullptr, pending.server);
+    EXPECT_EQ(nullptr, server->ddr_pending);
+    EXPECT_EQ(0, server->ddr_expires.sec);
+    EXPECT_EQ(0u, server->ddr_backoff_sec);
+    EXPECT_FALSE(server->ddr_active);
+    server->ddr_pending = nullptr;
+  }
+}
+
+TEST_F(DDRStateTest, DupCopiesFlagNotDDRState)
+{
+  Resolver()->ddr_expires.sec = 42;
+  ares_channel_t *copy        = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  EXPECT_TRUE(copy->flags & ARES_FLAG_DNS_DDR);
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(copy->servers));
+  EXPECT_EQ(0, server->ddr_expires.sec);
+  ares_destroy(copy);
+}
+
 /* Return base with one bit inverted, bit 0 being the most significant */
 static struct ares_addr TestAddrFlipBit(struct ares_addr base, size_t bit)
 {
@@ -10476,6 +11606,516 @@ static ares_bool_t TestSubnetMatchReference(const struct ares_addr *addr,
     }
   }
   return ARES_TRUE;
+}
+
+class SvcbTest : public LibraryTest {
+protected:
+  SvcbTest()
+  {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_create(&rec, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                     ARES_RCODE_NOERROR));
+  }
+
+  ~SvcbTest() override
+  {
+    ares_dns_record_destroy(rec);
+  }
+
+  ares_dns_rr_t *Add(ares_dns_rec_type_t type = ARES_REC_TYPE_SVCB,
+                     const char *owner = "svc.example", unsigned int ttl = 60,
+                     ares_dns_section_t section = ARES_SECTION_ANSWER,
+                     ares_dns_class_t   cls     = ARES_CLASS_IN)
+  {
+    ares_dns_rr_t *rr = nullptr;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, rec, section, owner, type, cls, ttl));
+    return rr;
+  }
+
+  void Param(ares_dns_rr_t *rr, unsigned short key,
+             const std::vector<unsigned char> &value)
+  {
+    auto params = ares_dns_rr_get_type(rr) == ARES_REC_TYPE_HTTPS
+                    ? ARES_RR_HTTPS_PARAMS
+                    : ARES_RR_SVCB_PARAMS;
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_opt(rr, params, key, value.data(), value.size()));
+  }
+
+  ares_dns_record_t *rec = nullptr;
+};
+
+TEST_F(SvcbTest, Alpn)
+{
+  auto        rr = Add(ARES_REC_TYPE_HTTPS);
+  ares_bool_t found;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_alpn(rr, "dot", &found));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2', 3, 'd', 'o', 't' });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "dot", &found));
+  EXPECT_TRUE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "Dot", &found));
+  EXPECT_FALSE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "do", &found));
+  EXPECT_FALSE(found);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_alpn(rr, "dots", &found));
+  EXPECT_FALSE(found);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 0 },
+         { 4, 'd', 'o', 't' },
+         { 3, 'd', 'o', 't', 0 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_ALPN, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_alpn(rr, "dot", &found));
+  }
+}
+
+TEST_F(SvcbTest, Port)
+{
+  auto           rr   = Add();
+  unsigned short port = 853;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_port(rr, &port));
+  EXPECT_EQ(853, port);
+  Param(rr, ARES_SVCB_PARAM_PORT, { 1, 2 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_port(rr, &port));
+  EXPECT_EQ(258, port);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1 },
+         { 1, 2, 3 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_PORT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_port(rr, &port));
+  }
+}
+
+TEST_F(SvcbTest, AddressHints)
+{
+  auto        rr = Add();
+  auto        v4 = TestAddr("192.0.2.1");
+  auto        v6 = TestAddr("2001:db8::1");
+  ares_bool_t found;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_hint(rr, &v4, &found));
+  Param(rr, ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2, 2, 192, 0, 2, 1 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  EXPECT_TRUE(found);
+  v4 = TestAddr("192.0.2.3");
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  EXPECT_FALSE(found);
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT,
+        { 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v6, &found));
+  EXPECT_TRUE(found);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1, 2, 3, 4 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_IPV6HINT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v6, &found));
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_hint(rr, &v4, &found));
+  }
+  rr = Add();
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 1, 2, 3 },
+         { 192, 0, 2, 3, 1 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_IPV4HINT, v);
+    EXPECT_EQ(ARES_EBADRESP, ares_dns_svcb_hint(rr, &v4, &found));
+    EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_hint(rr, &v6, &found));
+  }
+  v4.family = AF_UNSPEC;
+  EXPECT_EQ(ARES_EFORMERR, ares_dns_svcb_hint(rr, &v4, &found));
+}
+
+static ares_bool_t AlpnOnly(unsigned short key)
+{
+  return key == ARES_SVCB_PARAM_ALPN ? ARES_TRUE : ARES_FALSE;
+}
+
+static ares_bool_t AlpnOrPort(unsigned short key)
+{
+  return AlpnOnly(key) || key == ARES_SVCB_PARAM_PORT ? ARES_TRUE : ARES_FALSE;
+}
+
+TEST_F(SvcbTest, Mandatory)
+{
+  auto        rr = Add();
+  ares_bool_t supported;
+  EXPECT_EQ(ARES_ENODATA, ares_dns_svcb_mandatory(rr, AlpnOrPort, &supported));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2' });
+  Param(rr, ARES_SVCB_PARAM_PORT, { 0, 80 });
+  Param(rr, ARES_SVCB_PARAM_MANDATORY, { 0, 1, 0, 3 });
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_mandatory(rr, AlpnOrPort, &supported));
+  EXPECT_TRUE(supported);
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_svcb_mandatory(rr, AlpnOnly, &supported));
+  EXPECT_FALSE(supported);
+  for (const auto &v : std::vector<std::vector<unsigned char>>{
+         {},
+         { 0 },
+         { 0, 0 },
+         { 0, 3, 0, 1 },
+         { 0, 1, 0, 1 },
+         { 0, 4 }
+  }) {
+    Param(rr, ARES_SVCB_PARAM_MANDATORY, v);
+    EXPECT_EQ(ARES_EBADRESP,
+              ares_dns_svcb_mandatory(rr, AlpnOrPort, &supported));
+  }
+}
+
+TEST_F(SvcbTest, AllocationFailure)
+{
+  auto           rr = Add();
+  unsigned short port;
+  Param(rr, ARES_SVCB_PARAM_PORT, { 3, 85 });
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_dns_svcb_port(rr, &port));
+}
+
+class DdrTest : public SvcbTest {
+protected:
+  DdrTest()
+  {
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                        ARES_CLASS_IN));
+  }
+
+  ares_dns_rr_t *Service(unsigned int lifetime = 60,
+                         const char  *target   = "dns.example",
+                         const char  *owner    = "svc.example")
+  {
+    auto rr = Add(ARES_REC_TYPE_SVCB, owner, lifetime);
+    EXPECT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, 1));
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_str(rr, ARES_RR_SVCB_TARGET, target));
+    Param(rr, ARES_SVCB_PARAM_ALPN, { 3, 'd', 'o', 't' });
+    Param(rr, ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2, 1 });
+    return rr;
+  }
+
+  void Alias(const char *target, unsigned int lifetime = 60,
+             const char *owner = "svc.example")
+  {
+    auto rr = Add(ARES_REC_TYPE_SVCB, owner, lifetime);
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_rr_set_str(rr, ARES_RR_SVCB_TARGET, target));
+  }
+
+  void Address(const char *ip, const char *name = "dns.example")
+  {
+    auto a = TestAddr(ip);
+    if (a.family == AF_INET) {
+      auto rr = Add(ARES_REC_TYPE_A, name, 60, ARES_SECTION_ADDITIONAL);
+      ASSERT_EQ(ARES_SUCCESS,
+                ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &a.addr.addr4));
+    } else {
+      auto rr = Add(ARES_REC_TYPE_AAAA, name, 60, ARES_SECTION_ADDITIONAL);
+      ASSERT_EQ(ARES_SUCCESS,
+                ares_dns_rr_set_addr6(rr, ARES_RR_AAAA_ADDR, &a.addr.addr6));
+    }
+  }
+
+  void Check(bool usable, unsigned int ttl = 0, const char *alias = nullptr,
+             ares_status_t status = ARES_SUCCESS)
+  {
+    ares_bool_t  result   = ARES_TRUE;
+    unsigned int lifetime = 123;
+    const char  *next     = "unset";
+    EXPECT_EQ(status, ares_ddr_select(rec, &addr, &result, &lifetime, &next));
+    EXPECT_EQ(usable, result == ARES_TRUE);
+    EXPECT_EQ(ttl, lifetime);
+    EXPECT_STREQ(alias, next);
+  }
+
+  struct ares_addr addr = TestAddr("192.0.2.1");
+};
+
+TEST_F(DdrTest, DefaultAndExplicitPort)
+{
+  Service(90);
+  Check(true, 90);
+  Param(Service(30), ARES_SVCB_PARAM_PORT, { 3, 85 });
+  Check(true, 30);
+  Service(50);
+  Check(true, 30);
+}
+
+TEST_F(DdrTest, Question)
+{
+  Service();
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_set_type(rec, 0, ARES_REC_TYPE_HTTPS));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_set_type(rec, 0, ARES_REC_TYPE_SVCB));
+  Check(true, 60);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                      ARES_CLASS_IN));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, QuestionClass)
+{
+  ares_dns_record_destroy(rec);
+  rec = nullptr;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&rec, 0, ARES_FLAG_QR, ARES_OPCODE_QUERY,
+                                   ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(rec, "svc.example", ARES_REC_TYPE_SVCB,
+                                      ARES_CLASS_CHAOS));
+  Service();
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+/* Records with another owner or class aren't part of the RRset */
+TEST_F(DdrTest, OtherRecordSets)
+{
+  Service(90);
+  Service(10, "dns.example", "other.example");
+  Add(ARES_REC_TYPE_SVCB, "svc.example", 60, ARES_SECTION_ANSWER,
+      ARES_CLASS_CHAOS);
+  Add(ARES_REC_TYPE_A, "dns.example", 60, ARES_SECTION_ADDITIONAL,
+      ARES_CLASS_CHAOS);
+  Check(true, 90);
+}
+
+TEST_F(DdrTest, OtherPorts)
+{
+  Param(Service(1), ARES_SVCB_PARAM_PORT, { 0, 53 });
+  Param(Service(2), ARES_SVCB_PARAM_PORT, { 0x20, 0x55 });
+  Check(false);
+  Service();
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, NoDot)
+{
+  Param(Service(), ARES_SVCB_PARAM_ALPN, { 2, 'h', '2' });
+  Check(false);
+}
+
+TEST_F(DdrTest, UnsupportedMandatory)
+{
+  auto rr = Service();
+  Param(rr, ARES_SVCB_PARAM_MANDATORY, { 0, 7 });
+  Param(rr, ARES_SVCB_PARAM_DOHPATH, { '/' });
+  Check(false);
+}
+
+TEST_F(DdrTest, MalformedSibling)
+{
+  Service();
+  auto rr = Service();
+  Param(rr, ARES_SVCB_PARAM_PORT, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  Param(rr, ARES_SVCB_PARAM_PORT, { 0, 53 });
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 0 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 2, 'h', '2' });
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+/* A hint of either family must hold complete addresses, whichever family the
+ * resolver has. */
+TEST_F(DdrTest, MalformedHint)
+{
+  auto rr = Service();
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT, { 192, 0, 2, 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  addr = TestAddr("2001:db8::1");
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  Param(rr, ARES_SVCB_PARAM_IPV6HINT,
+        { 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+  Check(true, 60);
+  Param(rr, ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  addr = TestAddr("192.0.2.1");
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AddressFamily)
+{
+  Service();
+  addr.family = AF_UNSPEC;
+  Check(false, 0, nullptr, ARES_EFORMERR);
+}
+
+TEST_F(DdrTest, MissingMandatoryKey)
+{
+  Service();
+  Param(Service(), ARES_SVCB_PARAM_MANDATORY, { 0, 3 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, InvalidNoDefaultAlpn)
+{
+  Param(Service(), ARES_SVCB_PARAM_NO_DEFAULT_ALPN, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, ResolverArpa)
+{
+  Service(10, "resolver.arpa");
+  Service(20, "dns.Resolver.Arpa");
+  Check(false);
+}
+
+TEST_F(DdrTest, MismatchedHint)
+{
+  Param(Service(), ARES_SVCB_PARAM_IPV4HINT, { 192, 0, 2, 2 });
+  Check(false);
+  Address("192.0.2.1");
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, AdditionalByFamily)
+{
+  Service();
+  Address("2001:db8::1");
+  Address("192.0.2.2", "other.example");
+  Check(true, 60);
+  Address("192.0.2.2");
+  Check(false);
+  addr = TestAddr("2001:db8::1");
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, ServiceRoot)
+{
+  Service(60, ".");
+  Address("192.0.2.2", "svc.example");
+  Check(false);
+  Address("192.0.2.1", "svc.example");
+  Check(true, 60);
+}
+
+TEST_F(DdrTest, AliasFirst)
+{
+  Service(10);
+  Alias("other.example");
+  Check(false, 60, "other.example");
+}
+
+TEST_F(DdrTest, AliasTTL)
+{
+  Alias("other.example", 40, "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME, "svc.example", 50);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "mid.example"));
+  Check(false);
+  rr = Add(ARES_REC_TYPE_CNAME, "mid.example", 45);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "next.example"));
+  Check(false, 40, "other.example");
+}
+
+TEST_F(DdrTest, AliasCnameTTL)
+{
+  Alias("other.example", 40, "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME, "svc.example", 20);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "next.example"));
+  Check(false, 20, "other.example");
+}
+
+/* RFC 9460 sections 2.4.1 and 2.4.2 */
+TEST_F(DdrTest, AliasIgnoresParameters)
+{
+  Param(Service(), ARES_SVCB_PARAM_PORT, { 1 });
+  Check(false, 0, nullptr, ARES_EBADRESP);
+  auto rr = Service(60, "other.example");
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_u16(rr, ARES_RR_SVCB_PRIORITY, 0));
+  Param(rr, ARES_SVCB_PARAM_ALPN, { 0 });
+  Check(false, 60, "other.example");
+}
+
+TEST_F(DdrTest, AliasRoot)
+{
+  Alias("");
+  Service();
+  Check(false, 60);
+}
+
+TEST_F(DdrTest, CnameFirst)
+{
+  Alias("alias.example");
+  Service(15, "dns.example", "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "Next.example"));
+  Check(true, 15);
+}
+
+TEST_F(DdrTest, CnameTTL)
+{
+  Service(90, "dns.example", "next.example");
+  auto rr = Add(ARES_REC_TYPE_CNAME, "svc.example", 20);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "next.example"));
+  Check(true, 20);
+  Param(Service(10, "dns.example", "next.example"), ARES_SVCB_PARAM_PORT,
+        { 0, 53 });
+  Check(true, 20);
+}
+
+TEST_F(DdrTest, CnameLoop)
+{
+  auto rr = Add(ARES_REC_TYPE_CNAME);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_rr_set_str(rr, ARES_RR_CNAME_CNAME, "svc.example"));
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AnswerLimit)
+{
+  for (int i = 0; i < 64; i++) {
+    Service();
+  }
+  Check(true, 60);
+  Service();
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AdditionalLimit)
+{
+  Service();
+  for (int i = 0; i < 64; i++) {
+    Address("192.0.2.1");
+  }
+  Check(true, 60);
+  Address("192.0.2.1");
+  Check(false, 0, nullptr, ARES_EBADRESP);
+}
+
+TEST_F(DdrTest, AllocationFailure)
+{
+  Service();
+  SetAllocFail(1);
+  Check(false, 0, nullptr, ARES_ENOMEM);
+}
+
+TEST_F(LibraryTest, AddrEqual)
+{
+  auto a = TestAddr("192.0.2.1");
+  auto b = TestAddr("192.0.2.2");
+  auto c = TestAddr("2001:db8::1");
+  auto d = TestAddr("2001:db8::2");
+  EXPECT_TRUE(ares_addr_equal(&a, &a));
+  EXPECT_TRUE(ares_addr_equal(&c, &c));
+  EXPECT_FALSE(ares_addr_equal(&a, &b));
+  EXPECT_FALSE(ares_addr_equal(&c, &d));
+  EXPECT_FALSE(ares_addr_equal(&a, &c));
+  EXPECT_FALSE(ares_addr_equal(&a, nullptr));
+  EXPECT_FALSE(ares_addr_equal(nullptr, &a));
+  EXPECT_TRUE(ares_addr_equal(nullptr, nullptr));
+  a.family = b.family = AF_UNSPEC;
+  EXPECT_TRUE(ares_addr_equal(&a, &b));
 }
 
 TEST_F(LibraryTest, AddrBytes)

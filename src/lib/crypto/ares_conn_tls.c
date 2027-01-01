@@ -100,17 +100,18 @@ void ares_conn_tls_destroy(ares_conn_t *conn)
  *  session is established and application I/O may proceed */
 static ares_conn_err_t ares_conn_tls_advance_handshake(ares_conn_t *conn)
 {
+  ares_conn_err_t err;
+
   switch (ares_tlsimp_get_state(conn->tls)) {
     case ARES_TLS_STATE_INIT:
     case ARES_TLS_STATE_EARLYDATA:
     case ARES_TLS_STATE_CONNECT:
-      {
-        ares_conn_err_t err = ares_tlsimp_connect(conn->tls);
-        if (err == ARES_CONN_ERR_SUCCESS) {
-          conn->tls_ready = ARES_TRUE;
-        }
-        return err;
+      err = ares_tlsimp_connect(conn->tls);
+      if (err == ARES_CONN_ERR_SUCCESS &&
+          (conn->flags & ARES_CONN_FLAG_DESIGNATED)) {
+        conn->flags |= ARES_CONN_FLAG_TLS_READY;
       }
+      return err;
     case ARES_TLS_STATE_ESTABLISHED:
       return ARES_CONN_ERR_SUCCESS;
     case ARES_TLS_STATE_SHUTDOWN:
@@ -374,12 +375,14 @@ static unsigned int ares_conn_tls_interpret_event(const ares_conn_t *conn,
     }
   }
 
-  /* Before the socket is connected a write event is the connect notification
-   * (with TFO, after the SYN carried the ClientHello).  The remapping above
-   * can swallow it when the handshake already waits to read, leaving the
-   * write event armed and the loop busy-spinning, so pass it through. */
-  if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED) &&
-      (events & ARES_FD_EVENT_WRITE)) {
+  /* Before the socket is connected any event is the connect notification
+   * (with TFO, after the SYN carried the ClientHello), including a read event
+   * alone, which is how an event loop may report that the connect failed.  The
+   * remapping above can swallow it when the handshake already waits for the
+   * other one, leaving the event armed and the loop busy-spinning.  Treat it
+   * as a write event: only a write finds out whether the connect failed, as
+   * the handshake has to send something before it reads. */
+  if (!(conn->state_flags & ARES_CONN_STATE_CONNECTED)) {
     out |= ARES_FD_EVENT_WRITE;
   }
 

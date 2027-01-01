@@ -260,6 +260,19 @@ or the Android system CA directories).  If the environment is honored and
 and the well-known locations are not searched.  OpenSSL keeps its built-in
 default for the one that is not set, so set both to replace the system's CAs.
 
+With the OpenSSL backend on Windows, a root in the system store is skipped if
+Windows limits it to other purposes, such as code signing, or if Microsoft has
+disabled it.  Not every kind of distrust that Windows knows is checked, for
+example roots that are only distrusted for certificates issued after a certain
+date, and the *Untrusted Certificates* store.  With Schannel, Windows applies
+all of these itself.
+
+`ares_set_tls_cadata()` and `ares_set_tls_cafile()` set further CA certificates
+for a channel from memory or from a PEM file, for example the private CA of an
+organization that runs its own DoT servers.  They are trusted in addition to the
+system trust anchors or, with `ARES_TLS_CADATA_EXCLUSIVE`, instead of them.  Then
+no other CA can issue a certificate that the channel accepts.
+
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
 (AIA) or roots (automatic root update): the server must send its full
@@ -267,12 +280,11 @@ certificate chain, and the root must already be in the system store.
 
 On iOS, tvOS, watchOS, visionOS and Mac Catalyst, the OpenSSL backend has no
 access to the system trust anchors: those platforms don't let applications
-enumerate them.  Only certificates found through OpenSSL's defaults (for
-example a bundle the application ships and points `SSL_CERT_FILE` at) are
-trusted, and c-ares has no API yet for supplying CA certificates, so without
-such a bundle `strict` verification always fails and only `opportunistic`
-DoT works there.  A channel with `ARES_FLAG_NOENV` ignores `SSL_CERT_FILE`, so
-there `strict` verification always fails.
+enumerate them.  Only certificates set with `ares_set_tls_cadata()` or
+`ares_set_tls_cafile()`, or found through OpenSSL's defaults (for example a
+bundle the application ships and points `SSL_CERT_FILE` at) are trusted.
+Without them `strict` verification always fails and only `opportunistic` DoT
+works there.
 
 TLS 1.3 Early Data (0-RTT), which lets a resumed connection carry its first
 query without an extra round trip, is available **only with the OpenSSL
@@ -316,47 +328,6 @@ with everything queued behind it.
   OpenSSL 3.6 and later, and glibc (1024 keys, a far higher limit), are not
   affected in practice.
 
-
-### Verified Discovery of Designated Resolvers
-
-With TLS support, set `ARES_FLAG_DNS_DDR` to try upgrading plaintext servers
-to DoT ([RFC 9462, Section
-4](https://www.rfc-editor.org/rfc/rfc9462#section-4)). This is off by default.
-On first use, c-ares asks the server for `_dns.resolver.arpa` over plaintext
-UDP, retrying over TCP on truncation or a DNS 0x20 case mismatch. With
-`ARES_FLAG_USEVC` it starts with TCP. Application queries wait for
-discovery for at most two seconds or the server timeout, whichever is shorter.
-They can then use plaintext while discovery continues.
-
-Only endpoints advertising the configured IP address and ALPN `dot` on port
-853 or a port above 1023 are considered. c-ares uses additional addresses or
-hints and does no address lookups. It follows at most four SVCB aliases and
-tries at most four endpoints per discovery. The TLS certificate must chain to
-a trusted root and cover the configured IP address. A DNS reply over that
-connection confirms the endpoint. This protects upgraded queries from passive
-monitoring and rejects impostors. An attacker who drops or modifies packets
-can force plaintext.
-
-The server stays in its configured plaintext [tier](#no-silent-downgrade).
-With a configured DoT server, discovery of plaintext servers requires
-`ARES_FLAG_DNS_ALLOW_DOWNGRADE`. Plaintext discovery omits EDNS. The TLS
-confirmation and subsequent queries use the same [padding](#padding) rules
-as configured DoT servers. Discovered endpoints never use TLS early data,
-even when resuming a session.
-
-Discovery is refreshed on use after the SVCB TTL, bounded to 60–3600 seconds.
-If a refresh times out or returns a server error, c-ares keeps the current
-endpoint. An explicit withdrawal restores plaintext. After either of these, or
-a first discovery without a usable result, c-ares waits an hour before trying
-discovery again. If all candidates fail verification, c-ares falls back to
-plaintext for the bounded TTL.
-
-If an established connection closes before a reply, c-ares retries without
-charging the query's normal retry budget. Each query gets as many extra
-attempts as there are configured servers. A further close or a failed
-handshake allows fallback. Server lists and status callbacks still identify
-the configured server. Reinitializing a channel clears discovery state.
-A duplicate starts fresh.
 
 ## TCP FastOpen (0-RTT)
 

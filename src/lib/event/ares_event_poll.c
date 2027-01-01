@@ -85,14 +85,16 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
     goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }
   for (i = 0; i < num_fds; i++) {
-    const ares_event_t *ev =
-      ares_htable_asvp_get_direct(e->ev_sock_handles, fdlist[i]);
-    pollfd[i].fd = ev->fd;
+    /* Both arrays have num_fds entries */
+    struct pollfd      *pfd = ARES_UNSAFE_BUFFERS(&pollfd[i]);
+    const ares_event_t *ev  = ares_htable_asvp_get_direct(
+      e->ev_sock_handles, ARES_UNSAFE_BUFFERS(fdlist[i]));
+    pfd->fd = ev->fd;
     if (ev->flags & ARES_EVENT_FLAG_READ) {
-      pollfd[i].events |= POLLIN;
+      pfd->events |= POLLIN;
     }
     if (ev->flags & ARES_EVENT_FLAG_WRITE) {
-      pollfd[i].events |= POLLOUT;
+      pfd->events |= POLLOUT;
     }
   }
 
@@ -104,29 +106,34 @@ static size_t ares_evsys_poll_wait(ares_event_thread_t *e,
   }
 
   for (i = 0; i < num_fds; i++) {
-    ares_event_t      *ev;
-    ares_event_flags_t flags = 0;
+    /* pollfd has num_fds entries */
+    const struct pollfd *pfd = ARES_UNSAFE_BUFFERS(&pollfd[i]);
+    ares_event_t        *ev;
+    ares_event_flags_t   flags = 0;
 
-    if (pollfd[i].revents == 0) {
+    if (pfd->revents == 0) {
       continue;
     }
 
     cnt++;
 
-    ev = ares_htable_asvp_get_direct(e->ev_sock_handles, pollfd[i].fd);
+    ev = ares_htable_asvp_get_direct(e->ev_sock_handles, pfd->fd);
     if (ev == NULL || ev->cb == NULL) {
       continue; /* LCOV_EXCL_LINE: DefensiveCoding */
     }
 
-    if (pollfd[i].revents & (POLLERR | POLLHUP | POLLIN)) {
+    if (pfd->revents & (POLLERR | POLLHUP | POLLIN)) {
       flags |= ARES_EVENT_FLAG_READ;
     }
 
-    if (pollfd[i].revents & POLLOUT) {
+    /* Some systems (macOS) report a failed or reset connection as POLLHUP
+     * alone, without POLLOUT, also when only POLLOUT was asked for */
+    if (pfd->revents & POLLOUT ||
+        (pfd->revents & (POLLERR | POLLHUP) && pfd->events & POLLOUT)) {
       flags |= ARES_EVENT_FLAG_WRITE;
     }
 
-    ev->cb(e, pollfd[i].fd, ev->data, flags);
+    ev->cb(e, pfd->fd, ev->data, flags);
   }
 
 done:

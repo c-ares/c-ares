@@ -439,7 +439,7 @@ Finally, the `DJ_PREFIX` and `WATT_ROOT` environment variables must be set
 appropriately before calling `make Makefile.dj` to build c-ares.
 
 Please refer to our CI
-[GitHub Actions Workflow](https://github.com/c-ares/c-ares/blob/main/.github/workflows/djgpp.yml)
+[GitHub Actions Workflow](https://github.com/c-ares/c-ares/blob/main/.github/workflows/dos.yml)
 for a full build example, including building the latest Watt-32 release.
 
 

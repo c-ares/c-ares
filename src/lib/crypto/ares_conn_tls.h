@@ -153,8 +153,9 @@ ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
 ares_conn_state_flags_t ares_conn_tls_wait_flags(const ares_conn_t *conn);
 
 /*! Whether the TLS backend holds buffered decrypted data or complete records
- *  that won't refire a socket read event; the read loop must keep reading
- *  while this is true.
+ *  that won't refire a socket read event, or a close or an error behind the
+ *  data it returned, which the next read reports; the read loop must keep
+ *  reading while this is true.
  *
  *  \param[in] conn TLS connection to check
  *  \return ARES_TRUE if data is pending, ARES_FALSE otherwise

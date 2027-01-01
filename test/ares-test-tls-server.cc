@@ -28,6 +28,7 @@
 
 #ifdef CARES_USE_CRYPTO
 
+#  include <cstddef>
 #  include <cstring>
 
 namespace ares {
@@ -124,7 +125,6 @@ CertSpec GetCertSpec(TlsCertKind kind)
  * ========================================================================= */
 #  ifdef CARES_CRYPTO_OPENSSL
 
-#    include <atomic>
 #    include <openssl/ssl.h>
 #    include <openssl/bio.h>
 #    include <openssl/pem.h>
@@ -147,8 +147,8 @@ X509 *MkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer, long serial,
   CertSpec        spec       = GetCertSpec(kind);
   long            not_before = is_ca ? -60 : spec.not_before;
   long            not_after  = is_ca ? (60L * 60L) : spec.not_after;
-  std::string cn = is_ca ? "c-ares test CA " + std::to_string(serial) : spec.cn;
-  std::string san;
+  std::string     cn         = is_ca ? "c-ares test CA" : spec.cn;
+  std::string     san;
 
   if (x == NULL) {
     return NULL;
@@ -434,13 +434,16 @@ private:
   static int Select(SSL *, const unsigned char **out, unsigned char *len,
                     const unsigned char *in, unsigned int size, void *arg)
   {
-    auto ctx     = static_cast<OpenSSLServerCtx *>(arg);
-    ctx->saw_dot = size == 4 && memcmp(in, "\003dot", 4) == 0;
+    auto ctx = static_cast<OpenSSLServerCtx *>(arg);
     if (ctx->alpn == None) {
       return SSL_TLSEXT_ERR_NOACK;
     }
-    *out =
-      reinterpret_cast<const unsigned char *>(ctx->alpn == Dot ? "dot" : "doq");
+    if (size != 4 || memcmp(in, "\003dot", 4) != 0) {
+      return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    ctx->negotiated_dot = ctx->alpn == Dot;
+    *out = reinterpret_cast<const unsigned char *>(ctx->negotiated_dot ? "dot"
+                                                                       : "doq");
     *len = 3;
     return SSL_TLSEXT_ERR_OK;
   }
@@ -462,14 +465,12 @@ TlsTestPki::~TlsTestPki()
 
 bool TlsTestPki::Init(TlsCertKind kind)
 {
-  // Distinguish issuers when a channel trusts several mock servers.
-  static std::atomic<long> next_ca_serial{ 3 };
   ca_key  = EVP_EC_gen("P-256");
   srv_key = EVP_EC_gen("P-256");
   if (ca_key == nullptr || srv_key == nullptr) {
     return false;
   }
-  ca_cert = MkCert(ca_key, ca_key, NULL, next_ca_serial++, true, kTlsCertValid);
+  ca_cert = MkCert(ca_key, ca_key, NULL, 1, true, kTlsCertValid);
   if (ca_cert == nullptr) {
     return false;
   }
@@ -538,6 +539,11 @@ std::unique_ptr<TlsServerCtx> TlsServerCtx::Create(TlsCertKind kind)
 #    include <security.h>
 #    include <sspi.h>
 #    include <schannel.h>
+
+#    if defined(SECBUFFER_APPLICATION_PROTOCOLS) && \
+      defined(SECPKG_ATTR_APPLICATION_PROTOCOL)
+#      define CARES_TEST_SCHANNEL_ALPN
+#    endif
 
 #    define ARES_SCHAN_ASC_FLAGS                          \
       (ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |  \
@@ -768,7 +774,7 @@ public:
     if (!have_sizes_) {
       return false;
     }
-    while (off < len) {
+    do {
       size_t                     chunk = len - off;
       std::vector<unsigned char> buf;
       SecBuffer                  bufs[4];
@@ -806,8 +812,14 @@ public:
               (size_t)bufs[2].cbBuffer;
       enc_out_.insert(enc_out_.end(), buf.data(), buf.data() + total);
       off += chunk;
-    }
+    } while (off < len);
     return true;
+  }
+
+  bool WriteEmptyRecord() override
+  {
+    const unsigned char none = 0;
+    return WritePlain(&none, 0);
   }
 
   bool WasResumed() override
@@ -878,16 +890,35 @@ private:
       indesc.ulVersion    = SECBUFFER_VERSION;
       indesc.cBuffers     = 2;
       indesc.pBuffers     = inbuf;
-      unsigned char protocols[] = { 10, 0, 0, 0, 2,   0,   0,
-                                    0,  4, 0, 3, 'd', 'o', 't' };
+
+#    ifdef CARES_TEST_SCHANNEL_ALPN
+      /* SEC_APPLICATION_PROTOCOLS with one length-prefixed protocol. */
+      struct {
+        /*! List header and protocol bytes, excluding padding. */
+        ULONG                                    size;
+        /*! Negotiation mechanism. */
+        SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT extension;
+        /*! Protocol list length. */
+        USHORT                                   len;
+        /*! Length-prefixed protocol selected by the mock. */
+        unsigned char                            protocol[4];
+      } protocols = {
+        offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList) + 4,
+        SecApplicationProtocolNegotiationExt_ALPN,
+        4,
+        { 3, 'd', 'o', 't' }
+      };
+
       if (!have_ctxt_ && ctx_->alpn != TlsServerCtx::None) {
         if (ctx_->alpn == TlsServerCtx::Other) {
-          protocols[13] = 'q';
+          protocols.protocol[3] = 'q';
         }
-        inbuf[2]        = { sizeof(protocols), SECBUFFER_APPLICATION_PROTOCOLS,
-                            protocols };
-        indesc.cBuffers = 3;
+        inbuf[2].cbBuffer   = (ULONG)sizeof(protocols.size) + protocols.size;
+        inbuf[2].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+        inbuf[2].pvBuffer   = &protocols;
+        indesc.cBuffers     = 3;
       }
+#    endif
 
       outbuf[0].BufferType = SECBUFFER_TOKEN;
       outbuf[0].pvBuffer   = NULL;
@@ -899,8 +930,7 @@ private:
       ss = AcceptSecurityContext(cred_, have_ctxt_ ? &ctxt_ : NULL, &indesc,
                                  ARES_SCHAN_ASC_FLAGS, 0, &ctxt_, &outdesc,
                                  &ret_flags, &ts);
-      /* A failed first call leaves the handle invalid, so do not reuse or
-       * delete it. */
+      /* A failed initial handshake can leave the context handle invalid. */
       if (ss == SEC_E_OK || ss == SEC_I_CONTINUE_NEEDED) {
         have_ctxt_ = true;
       }
@@ -926,13 +956,15 @@ private:
 
         if (ss == SEC_E_OK) {
           if (!reneg) {
+#    ifdef CARES_TEST_SCHANNEL_ALPN
             SecPkgContext_ApplicationProtocol proto = {};
             if (ctx_->alpn != TlsServerCtx::None &&
                 QueryContextAttributes(&ctxt_, SECPKG_ATTR_APPLICATION_PROTOCOL,
                                        &proto) == SEC_E_OK) {
-              ctx_->saw_dot = proto.ProtocolIdSize == 3 &&
-                              memcmp(proto.ProtocolId, "dot", 3) == 0;
+              ctx_->negotiated_dot = proto.ProtocolIdSize == 3 &&
+                                     memcmp(proto.ProtocolId, "dot", 3) == 0;
             }
+#    endif
             QueryContextAttributes(&ctxt_, SECPKG_ATTR_STREAM_SIZES, &sizes_);
             have_sizes_  = true;
             established_ = true;
@@ -952,6 +984,7 @@ private:
   }
 
   CredHandle                *cred_;
+  /*! ALPN selection and observation for this server. */
   TlsServerCtx              *ctx_;
   CtxtHandle                 ctxt_;
   bool                       have_ctxt_   = false;
@@ -980,6 +1013,9 @@ public:
     SECURITY_STATUS ss;
     TimeStamp       ts;
 
+#    ifndef CARES_TEST_SCHANNEL_ALPN
+    alpn = Unavailable;
+#    endif
     cert_ = MakeSelfSignedCert(kind);
     if (cert_ == NULL) {
       return false;

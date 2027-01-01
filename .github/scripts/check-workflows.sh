@@ -8,7 +8,8 @@
 # of the needs list, would silently not gate merges.  Neither would an
 # "All Checks" job that is renamed (the ruleset requires that name) or that
 # lacks 'if: always()' (a skipped required check counts as passing).  Fail on
-# any of those.
+# any of those, and on a ci.yml job that does not wait for the prechecks job
+# (a lint failure should start no builds).
 #
 # Usage: check-workflows.sh [workflow-dir]   (default .github/workflows)
 # Requires mikefarah yq v4 (preinstalled on GitHub-hosted runners).
@@ -29,8 +30,11 @@ ci="${dir}/ci.yml"
 # they are not checks (e.g. they need write permissions ci.yml must not have).
 allow_pr=(dependabot-automerge.yml)
 
-# The aggregator job in ci.yml, and ci.yml jobs deliberately not gated by it.
+# The aggregator job in ci.yml, the light-checks job every other job waits
+# for, and ci.yml jobs deliberately not gated by the aggregator (which also
+# need not wait for prechecks).
 aggregator="all-checks"
+prechecks="prechecks"
 nongating=(coveralls)
 
 errors=0
@@ -54,6 +58,13 @@ triggers() {
   yq '.on | ((select(tag == "!!map") | keys | .[]),
              (select(tag == "!!seq") | .[]),
              select(tag == "!!str"))' "$1"
+}
+
+# Jobs a ci.yml job needs ("needs:" is a string or a list).  The outer
+# parentheses matter: without them yq applies the string branch to the
+# whole document, so a string "needs:" yields nothing.
+needs_of() {
+  yq ".jobs.\"$1\".needs | ((select(tag == \"!!seq\") | .[]), select(tag == \"!!str\"))" "${ci}"
 }
 
 if [ ! -f "${ci}" ]; then
@@ -106,16 +117,24 @@ if [ "${agg_runs_on}" != "ubuntu-slim" ]; then
   fail "${ci}" "ci.yml job '${aggregator}' must run on ubuntu-slim, not '${agg_runs_on}'."
 fi
 
-needs=$(yq ".jobs.\"${aggregator}\".needs | (select(tag == \"!!seq\") | .[]), select(tag == \"!!str\")" "${ci}")
+needs=$(needs_of "${aggregator}")
 if [ -z "${needs}" ]; then
   fail "${ci}" "ci.yml has no '${aggregator}' job with needs."
 fi
 jobs=$(yq '.jobs | keys | .[]' "${ci}")
+if ! grep -qxF "${prechecks}" <<<"${jobs}"; then
+  fail "${ci}" "ci.yml has no '${prechecks}' job."
+fi
 while IFS= read -r job; do
   [ "${job}" = "${aggregator}" ] && continue
   in_list "${job}" ${nongating[@]+"${nongating[@]}"} && continue
   if ! grep -qxF "${job}" <<<"${needs}"; then
     fail "${ci}" "ci.yml job '${job}' is missing from '${aggregator}' needs, so it does not gate merges."
+  fi
+  [ "${job}" = "${prechecks}" ] && continue
+  job_needs=$(needs_of "${job}")
+  if ! grep -qxF "${prechecks}" <<<"${job_needs}"; then
+    fail "${ci}" "ci.yml job '${job}' must have 'needs: ${prechecks}', so a lint failure starts no builds."
   fi
 done <<<"${jobs}"
 

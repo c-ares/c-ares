@@ -100,7 +100,6 @@ void ares_destroy(ares_channel_t *channel)
    * be ended and their nodes destroyed.  No list swap is needed: sys_up is
    * already cleared above, so ares_send_nolock() refuses new queries and
    * nothing can be added while we drain. */
-  ares_ddr_reset(channel, NULL, ARES_TRUE);
   while ((node = ares_llist_node_first(channel->all_queries)) != NULL) {
     ares_finish_query(ares_llist_node_val(node), ARES_EDESTRUCTION, 0, NULL);
   }
@@ -199,10 +198,10 @@ void ares_destroy_server(ares_server_t *server)
   }
 
   channel = server->channel;
+  ares_ddr_reset(channel, server, ARES_FALSE);
 
   /* Closes and unlinks every connection; each is deferred or reaped by
    * ares_close_connection() on the same rule applied below. */
-  ares_ddr_reset(channel, server, ARES_FALSE);
   ares_close_sockets(server);
 
   /* The caller has already unlinked this server from channel->servers, so it

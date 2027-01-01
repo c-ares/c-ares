@@ -34,31 +34,13 @@ static void ares_requeue_queries(ares_conn_t  *conn,
   ares_query_t  *query;
   ares_timeval_t now;
 
-  ares_bool_t    charge = ARES_TRUE;
   ares_tvnow(&now);
 
-  /* A deliberate close, such as after ares_cancel(), reports ARES_SUCCESS and
-   * says nothing about the endpoint. */
-  if (requeue_status != ARES_SUCCESS && conn->ddr_port && !conn->discovery) {
-    ares_llist_node_t *node;
-    ares_bool_t        lost = conn->tls_ready ? ARES_FALSE : ARES_TRUE;
-    charge                  = ARES_FALSE;
-    /* Decide once for the entire connection before retrying any query. */
-    for (node = ares_llist_node_first(conn->queries_to_conn); node;
-         node = ares_llist_node_next(node)) {
-      query = ares_llist_node_val(node);
-      if (ares_ddr_retry_used(query)) {
-        lost = ARES_TRUE;
-      }
-    }
-    if (lost && conn->server->ddr_port == conn->ddr_port &&
-        !conn->server->verified) {
-      ares_ddr_failed(conn->server);
-    }
-  }
-
   while ((query = ares_llist_first_val(conn->queries_to_conn)) != NULL) {
-    ares_requeue_query(query, &now, requeue_status, charge, NULL, NULL);
+    ares_requeue_query(query, &now, requeue_status,
+                       conn->flags & ARES_CONN_FLAG_DESIGNATED ? ARES_FALSE
+                                                               : ARES_TRUE,
+                       NULL, NULL);
   }
 }
 
@@ -121,11 +103,8 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
   if (conn->flags & ARES_CONN_FLAG_TCP && server->tcp_conn == conn) {
     server->tcp_conn = NULL;
   }
-  if (server->verified == conn) {
-    server->verified = NULL;
-  }
-  if (server->candidate == conn) {
-    server->candidate = NULL;
+  if (server->ddr_conn == conn) {
+    server->ddr_conn = NULL;
   }
 
   /* Marked dead as soon as it is unlinked, before anything below can run
@@ -219,9 +198,7 @@ restart:
        * idle.  Resetting the connection (and specifically the source port
        * number) can help resolve situations where packets are being dropped.
        */
-      /* Plaintext discovery sockets are single-use, even on a TCP retry. */
-      if (conn->flags & ARES_CONN_FLAG_NONEW ||
-          (conn->discovery && !conn->ddr_port)) {
+      if (conn->flags & ARES_CONN_FLAG_NONEW) {
         do_cleanup = ARES_TRUE;
       }
 

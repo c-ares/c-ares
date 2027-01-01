@@ -40,9 +40,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "ares_setup.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ares.h"
+#include "ares_str.h"
 #include "ares_getopt.h"
 
 #define BADCH  (int)'?'
@@ -95,7 +98,7 @@ int ares_getopt(ares_getopt_state_t *state, const char *ostr)
   /* option letter okay? */
   state->optopt = *(state->place);
   state->place++;
-  oli = strchr(ostr, state->optopt);
+  oli = ares_strchr(ostr, (char)state->optopt);
 
   if (oli == NULL) {
     if (!(*state->place)) {

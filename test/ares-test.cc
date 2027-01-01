@@ -576,9 +576,7 @@ MockServer::~MockServer() {
   for (ares_socket_t fd : connfds_) {
     sclose(fd);
   }
-  if (tcpfd_ != ARES_SOCKET_BAD) {
-    sclose(tcpfd_);
-  }
+  sclose(tcpfd_);
   sclose(udpfd_);
   free(tcp_data_);
 }
@@ -670,7 +668,7 @@ void MockServer::ProcessFD(ares_socket_t fd) {
     // Not one of our FDs.
     return;
   }
-  if (tcpfd_ != ARES_SOCKET_BAD && fd == tcpfd_) {
+  if (fd == tcpfd_) {
     ares_socket_t connfd = accept(tcpfd_, NULL, NULL);
     if (connfd == ARES_SOCKET_BAD) {
       std::cerr << "Error accepting connection on fd " << fd << std::endl;
@@ -687,11 +685,9 @@ void MockServer::ProcessFD(ares_socket_t fd) {
       setsockopt(connfd, SOL_SOCKET, SO_SNDBUF, BYTE_CAST &sndbuf,
                  sizeof(sndbuf));
       connfds_.insert(connfd);
-      tcp_accepted_++;
 #ifdef CARES_USE_CRYPTO
-      /* DoT: wrap the connection in server-side TLS unless silent-accept mode
-       * is active (accept TCP and never respond). */
-      if (tls_ctx_ != nullptr && !tcp_accept_silent_) {
+      /* DoT: wrap the connection in server-side TLS */
+      if (tls_ctx_ != nullptr) {
         tls_conns_[connfd] = tls_ctx_->NewConn();
       }
 #endif
@@ -712,14 +708,15 @@ void MockServer::ProcessFD(ares_socket_t fd) {
       CloseConn(fd);
       return;
     }
-    if (tcp_accept_silent_) {
-      return;
-    }
 
 #ifdef CARES_USE_CRYPTO
     auto tls_it = tls_conns_.find(fd);
     if (tls_it != tls_conns_.end()) {
       test::TlsServerConn *conn = tls_it->second.get();
+      if (tls_ctx_->capture_handshake && !conn->Established()) {
+        tls_ctx_->handshake.insert(tls_ctx_->handshake.end(), buffer,
+                                   buffer + len);
+      }
       conn->FeedCipher(buffer, (size_t)len);
 
       /* Test-injected server misbehavior during the handshake */
@@ -866,9 +863,7 @@ void MockServer::FlushTLS(ares_socket_t fd, test::TlsServerConn *conn,
 
 std::set<ares_socket_t> MockServer::fds() const {
   std::set<ares_socket_t> result = connfds_;
-  if (tcpfd_ != ARES_SOCKET_BAD) {
-    result.insert(tcpfd_);
-  }
+  result.insert(tcpfd_);
   result.insert(udpfd_);
   return result;
 }
@@ -955,26 +950,8 @@ void MockServer::ProcessRequest(ares_socket_t fd, struct sockaddr_storage* addr,
   memcpy(&last_addr_, addr, sizeof(last_addr_));
   last_addrlen_ = addrlen;
 
-  if (fd == udpfd_) {
-    udp_queries_++;
-  } else {
-#ifdef CARES_USE_CRYPTO
-    if (tls_conns_.find(fd) != tls_conns_.end()) {
-      tls_queries_++;
-    } else
-#endif
-    {
-      plain_tcp_queries_++;
-    }
-  }
-
   // Before processing, let gMock know the request is happening.
   OnRequest(lower_name, rrtype);
-
-  if (close_on_request_ && fd != udpfd_) {
-    CloseConn(fd);
-    return;
-  }
 
   // If we are expecting a specific request then check it matches here.
   if (expected_request_.length() > 0) {
@@ -1161,9 +1138,9 @@ void MockChannelOptsTest::ConfigureDoTServers(int                  family,
 
   if (tls.trust) {
     std::string ca = tls_ctx_->CaPEM();
-    EXPECT_EQ(ARES_SUCCESS,
-              ares_tls_set_cadata(channel_->crypto_ctx,
-                                  (const unsigned char *)ca.data(), ca.size()));
+    EXPECT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
+                              channel_->crypto_ctx,
+                              (const unsigned char *)ca.data(), ca.size(), 0));
   }
   EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv.str().c_str()));
 #else

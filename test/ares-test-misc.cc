@@ -132,6 +132,39 @@ TEST_F(DefaultChannelTest, SetServersPorts) {
   EXPECT_EQ(expected, GetNameServers(channel_));
 }
 
+// trust-ad=1 marks a single server.  It is written back, and nothing else than
+// "1" is accepted.
+TEST_F(DefaultChannelTest, SetServersCSVTrustAD)
+{
+  const std::string trusted = "1.2.3.4:53,dns://2.3.4.5:53?trust-ad=1,"
+                              "dns://[2001:db8::1]:55?trust-ad=1";
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel_, "1.2.3.4,dns://2.3.4.5?trust-ad=1,"
+                                      "dns://[2001:db8::1]:55?trust-ad=1"));
+  EXPECT_EQ(trusted, GetNameServers(channel_));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, trusted.c_str()));
+  EXPECT_EQ(trusted, GetNameServers(channel_));
+
+  ares_channel_t *dup = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&dup, channel_));
+  EXPECT_EQ(trusted, GetNameServers(dup));
+  ares_destroy(dup);
+
+  // The servers that were set before are kept
+  for (const char *param :
+       { "trust-ad", "trust-ad=", "trust-ad=0", "trust-ad=2", "trust-ad=true",
+         "trust-ad=11", "tcpport=55&trust-ad=yes" }) {
+    const std::string csv = std::string("dns://1.2.3.4?") + param;
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel_, csv.c_str())) << csv;
+    EXPECT_EQ(trusted, GetNameServers(channel_)) << csv;
+  }
+
+  // The mark of a server that stays in the list can change
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, "dns://1.2.3.4?trust-ad=1,2.3.4.5"));
+  EXPECT_EQ("dns://1.2.3.4:53?trust-ad=1,2.3.4.5:53", GetNameServers(channel_));
+}
+
 TEST_F(DefaultChannelTest, SetServersCSV) {
   EXPECT_EQ(ARES_ENODATA, ares_set_servers_csv(nullptr, "1.2.3.4"));
   EXPECT_EQ(ARES_ENODATA, ares_set_servers_csv(nullptr, "xyzzy,plugh"));
@@ -243,7 +276,8 @@ TEST_F(DefaultChannelTest, TimeoutAliasedMaxBuffer)
   struct timeval *pt;
   HostResult      result;
 
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, "127.0.0.1:65000"));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER));
   ares_gethostbyname(channel_, "www.example.com.", AF_INET, HostCallback,
                      &result);
 

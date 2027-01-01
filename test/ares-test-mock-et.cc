@@ -122,8 +122,8 @@ private:
 // c-ares issue #819
 TEST_P(MockUDPLongTimeoutEventThreadTest, BadLoopbackServerNoTimeouts)
 {
-  ares_set_servers_csv(channel_, "127.0.0.1:12345");
-#define BADLOOPBACK_TESTCNT 5
+  ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER);
+#  define BADLOOPBACK_TESTCNT 5
   HostResult result[BADLOOPBACK_TESTCNT];
   for (size_t i=0; i<BADLOOPBACK_TESTCNT; i++) {
     ares_gethostbyname(channel_, "www.google.com.", AF_UNSPEC, HostCallback, &result[i]);
@@ -2043,7 +2043,7 @@ TEST_F(LibraryTest, EventThreadStaleEventAfterFdReuse)
     ares_set_socket_functions_ex(data.channel, &funcs, &data);
     ares_set_server_state_callback(data.channel, StaleFdServerState, &data);
     // Nothing listens on port 1, so the first connection is refused.
-    ares_set_servers_ports_csv(data.channel, "127.0.0.1:1");
+    ares_set_servers_ports_csv(data.channel, ARES_TEST_DEAD_SERVER);
     ares_query_dnsrec(data.channel, "www.google.com", ARES_CLASS_IN,
                       ARES_REC_TYPE_A, QueryCallback, &result1, NULL);
     ares_queue_wait_empty(data.channel, -1);

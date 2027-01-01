@@ -57,8 +57,8 @@
 #include "ares_data.h"
 #include "ares_inet_net_pton.h"
 
-static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
-                                   const struct ares_addr *addr2)
+ares_bool_t ares_addr_equal(const struct ares_addr *addr1,
+                            const struct ares_addr *addr2)
 {
   const unsigned char *bytes1;
   const unsigned char *bytes2;
@@ -74,6 +74,13 @@ static ares_bool_t ares_addr_match(const struct ares_addr *addr1,
 
   if (addr1->family != addr2->family) {
     return ARES_FALSE;
+  }
+
+  /* Both addresses are unknown, e.g. a cookie's source IP when there's no
+   * getsockname socket callback to fetch it.  They haven't changed relative to
+   * each other, so treat them as equal to keep cookies usable */
+  if (addr1->family == AF_UNSPEC) {
+    return ARES_TRUE;
   }
 
   /* Same family, so the same length */
@@ -276,14 +283,17 @@ static ares_status_t ares_sconfig_tls_query_keys_known(const ares_uri_t *uri)
 {
   size_t known = 0;
 
-  if (ares_uri_get_query_key(uri, "hostname") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "hostname")) != 0) {
     known++;
   }
-  if (ares_uri_get_query_key(uri, "verify") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "verify")) != 0) {
     known++;
   }
   /* Documented as accepted and ignored until domain-specific servers exist */
-  if (ares_uri_get_query_key(uri, "domain") != NULL) {
+  if (ares_strlen(ares_uri_get_query_key(uri, "domain")) != 0) {
+    known++;
+  }
+  if (ares_strlen(ares_uri_get_query_key(uri, "trust-ad")) != 0) {
     known++;
   }
 
@@ -296,6 +306,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   ares_uri_t   *uri    = NULL;
   ares_status_t status = ARES_SUCCESS;
   const char   *port;
+  const char   *trust_ad;
   char         *ll_scope;
   char          hoststr[256];
   size_t        addrlen;
@@ -321,7 +332,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   }
 
   ares_strcpy(hoststr, ares_uri_get_host(uri), sizeof(hoststr));
-  ll_scope = strchr(hoststr, '%');
+  ll_scope = ares_strchr_mut(hoststr, '%');
   if (ll_scope != NULL) {
     *ll_scope = 0;
     ARES_UNSAFE_BUFFERS(ll_scope++);
@@ -344,7 +355,7 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   sconfig->udp_port = ares_uri_get_port(uri);
   sconfig->tcp_port = sconfig->udp_port;
   port              = ares_uri_get_query_key(uri, "tcpport");
-  if (port != NULL) {
+  if (ares_strlen(port) != 0) {
     /* Meaningless for DoT, which only uses TCP on the authority port */
     if (sconfig->tls.use_tls) {
       status = ARES_EBADSTR;
@@ -354,6 +365,16 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       status = ARES_EBADSTR;
       goto done;
     }
+  }
+
+  trust_ad = ares_uri_get_query_key(uri, "trust-ad");
+  if (trust_ad != NULL) {
+    /* Refuse anything else instead of silently clearing the AD bit */
+    if (!ares_streq(trust_ad, "1")) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+    sconfig->trust_ad = ARES_TRUE;
   }
 
   if (sconfig->tls.use_tls) {
@@ -430,6 +451,13 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     /* verify=strict without a hostname authenticates the server by its IP
      * address against certificate SAN iPAddress entries (RFC 9525 sections 6.4
      * and 7.4) */
+  } else if (ares_uri_get_query_key(uri, "hostname") != NULL ||
+             ares_uri_get_query_key(uri, "verify") != NULL ||
+             ares_uri_get_query_key(uri, "domain") != NULL) {
+    /* Ignoring these could send queries in plaintext or use a domain-specific
+     * server for unrelated queries. */
+    status = ARES_EBADSTR;
+    goto done;
   }
 
 done:
@@ -807,7 +835,7 @@ static ares_slist_node_t *ares_server_find(const ares_channel_t *channel,
        node = ares_slist_node_next(node)) {
     const ares_server_t *server = ares_slist_node_val(node);
 
-    if (!ares_addr_match(&server->addr, &s->addr)) {
+    if (!ares_addr_equal(&server->addr, &s->addr)) {
       continue;
     }
 
@@ -843,7 +871,7 @@ static ares_bool_t ares_server_isdup(const ares_channel_t *channel,
        prev = ares_llist_node_prev(prev)) {
     const ares_sconfig_t *p = ares_llist_node_val(prev);
 
-    if (!ares_addr_match(&server->addr, &p->addr)) {
+    if (!ares_addr_equal(&server->addr, &p->addr)) {
       continue;
     }
 
@@ -909,6 +937,8 @@ static ares_status_t ares_server_create(ares_channel_t       *channel,
   /* Copy over DNS-over-TLS settings */
   server->tls = sconfig->tls;
 
+  server->trust_ad = sconfig->trust_ad;
+
   server->connections = ares_llist_create(NULL);
   if (server->connections == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -940,7 +970,7 @@ static ares_bool_t ares_server_in_newconfig(const ares_server_t *server,
        node = ares_llist_node_next(node)) {
     const ares_sconfig_t *s = ares_llist_node_val(node);
 
-    if (!ares_addr_match(&server->addr, &s->addr)) {
+    if (!ares_addr_equal(&server->addr, &s->addr)) {
       continue;
     }
 
@@ -1056,6 +1086,12 @@ ares_status_t ares_servers_update(ares_channel_t *channel,
        * changed if the interface was recreated under the same name. */
       if (ares_strlen(sconfig->ll_iface)) {
         server->ll_scope = sconfig->ll_scope;
+      }
+
+      if (server->trust_ad != sconfig->trust_ad) {
+        server->trust_ad = sconfig->trust_ad;
+        /* The AD bit in cached answers belongs to the old setting */
+        list_changed = ARES_TRUE;
       }
 
       if (server->idx != idx) {
@@ -1255,11 +1291,11 @@ fail:
 static ares_bool_t ares_server_use_uri(const ares_server_t *server)
 {
   /* The URI format is needed if the udp and tcp ports differ, or the server
-   * carries TLS settings */
+   * carries settings that only exist as URI parameters */
   if (server->tcp_port != server->udp_port) {
     return ARES_TRUE;
   }
-  if (server->tls.use_tls) {
+  if (server->tls.use_tls || server->trust_ad) {
     return ARES_TRUE;
   }
   return ARES_FALSE;
@@ -1354,6 +1390,13 @@ static ares_status_t ares_get_server_addr_uri(const ares_server_t *server,
       if (status != ARES_SUCCESS) {
         goto done;
       }
+    }
+  }
+
+  if (server->trust_ad) {
+    status = ares_uri_set_query_key(uri, "trust-ad", "1");
+    if (status != ARES_SUCCESS) {
+      goto done;
     }
   }
 
