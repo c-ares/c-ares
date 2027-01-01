@@ -46,6 +46,7 @@
 #include <string.h>
 #include "ares.h"
 #include "ares_str.h"
+#include "ares_unsafe_buffers.h"
 #include "ares_getopt.h"
 
 #define BADCH  (int)'?'
@@ -76,11 +77,12 @@ int ares_getopt(ares_getopt_state_t *state, const char *ostr)
     if (state->optind >= state->argc) {
       return -1;
     }
-    state->place = state->argv[state->optind];
+    /* optind is checked against argc above */
+    state->place = ARES_UNSAFE_BUFFERS(state->argv[state->optind]);
     if (*(state->place) != '-') {
       return -1;
     }
-    state->place++;
+    ARES_UNSAFE_BUFFERS(state->place++); /* past the '-' */
 
     /* found "--" */
     if (*(state->place) == '-') {
@@ -97,7 +99,7 @@ int ares_getopt(ares_getopt_state_t *state, const char *ostr)
 
   /* option letter okay? */
   state->optopt = *(state->place);
-  state->place++;
+  ARES_UNSAFE_BUFFERS(state->place++); /* not at the terminator, see above */
   oli = ares_strchr(ostr, (char)state->optopt);
 
   if (oli == NULL) {
@@ -112,7 +114,8 @@ int ares_getopt(ares_getopt_state_t *state, const char *ostr)
   }
 
   /* don't need argument */
-  if (*++oli != ':') {
+  /* oli is at the letter found in ostr, so at most this is the terminator */
+  if (*ARES_UNSAFE_BUFFERS(++oli) != ':') {
     state->optarg = NULL;
     if (!*state->place) {
       ++state->optind;
@@ -132,7 +135,8 @@ int ares_getopt(ares_getopt_state_t *state, const char *ostr)
       }
       return BADARG;
     } else { /* white space */
-      state->optarg = state->argv[state->optind];
+      /* optind is checked against argc above */
+      state->optarg = ARES_UNSAFE_BUFFERS(state->argv[state->optind]);
     }
     state->place = EMSG;
     ++state->optind;
