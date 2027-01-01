@@ -5320,7 +5320,7 @@ TEST_F(LibraryTest, SconfigFromStrIgnoreInvalidOom)
     if (status == ARES_SUCCESS) {
       // Invalid servers may be ignored, but OOM must not drop a valid server.
       EXPECT_EQ(1u, ares_llist_len(slist)) << ii;
-      succeeded         = true;
+      succeeded = true;
     }
     ares_llist_destroy(slist);
   }
