@@ -6447,7 +6447,7 @@ TEST_F(LibraryTest, SockStateCloseReportedWithoutMemory)
   opts.sock_state_cb      = FakeSockStateRequeryCallback;
   opts.sock_state_cb_data = &a;
   ASSERT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
-  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
   a.channel = chan;
   a.next_fd = 100;
   FakeSockMakeFuncs(&funcs, 0);
@@ -6494,7 +6494,7 @@ TEST_F(LibraryTest, SockStateCloseReportedAfterOtherChanges)
     opts.sock_state_cb      = FakeSockStateCallback;
     opts.sock_state_cb_data = &a;
     ASSERT_EQ(ARES_SUCCESS, ares_init_options(&chan, &opts, optmask));
-    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, "127.0.0.1:53055"));
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(chan, ARES_TEST_DEAD_SERVER));
     a.channel = chan;
     a.next_fd = 100;
     FakeSockMakeFuncs(&funcs, 0);
