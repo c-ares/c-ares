@@ -24,17 +24,7 @@
  * SPDX-License-Identifier: MIT
  */
 /* Discovery of Designated Resolvers: what is asked, and when */
-#include "ares-test.h"
-#include "dns-proto.h"
-
-#ifndef CARES_SYMBOL_HIDING
-extern "C" {
-#  include "ares_private.h"
-}
-#endif
-
-#include <string>
-#include <vector>
+#include "ares-test-ddr.h"
 
 using testing::DoAll;
 using testing::InSequence;
@@ -43,82 +33,142 @@ using testing::InvokeWithoutArgs;
 namespace ares {
 namespace test {
 
-static const char * const kDiscovery = "_dns.resolver.arpa";
+DDRSocket::DDRSocket()
+{
+  memset(&funcs_, 0, sizeof(funcs_));
+  funcs_.aconnect = Connect;
+  funcs_.asendv   = Send;
+  funcs_.aclose   = Close;
+}
 
-/* One server, or more, that answer an address query for name.test and have no
- * designation */
-class DDRMockTest : public MockChannelOptsTest {
-public:
-  explicit DDRMockTest(int count = 1,
-                       int flags = ARES_FLAG_DNS_DDR | ARES_FLAG_EDNS,
-                       int tries = 1, int family = AF_INET,
-                       unsigned int cache_ttl = 0)
-    : MockChannelOptsTest(count, family, false, false,
-                          FillOptions(&opts_, flags, tries, cache_ttl),
-                          ARES_OPT_FLAGS | ARES_OPT_EDNSPSZ | ARES_OPT_TRIES |
-                            ARES_OPT_TIMEOUTMS | ARES_OPT_QUERY_CACHE |
-                            ARES_OPT_NOROTATE)
-  {
-    answer_.set_response()
-      .set_aa()
-      .add_question(new DNSQuestion("name.test", T_A))
-      .add_answer(new DNSARR("name.test", 100, { 1, 2, 3, 4 }));
-    nodata_.set_response().set_aa().add_question(
-      new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
-    for (auto &server : servers_) {
-      ON_CALL(*server, OnRequest("name.test", T_A))
-        .WillByDefault(SetReply(server.get(), &answer_));
-      ON_CALL(*server, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
-        .WillByDefault(SetReply(server.get(), &nodata_));
+int DDRSocket::Connect(ares_socket_t sock, const struct sockaddr *addr,
+                       ares_socklen_t len, void *arg)
+{
+  DDRSocket              *self = static_cast<DDRSocket *>(arg);
+  struct sockaddr_storage storage;
+  unsigned short         *port;
+
+  memcpy(&storage, addr, static_cast<size_t>(len));
+  port = addr->sa_family == AF_INET
+           ? &reinterpret_cast<struct sockaddr_in *>(&storage)->sin_port
+           : &reinterpret_cast<struct sockaddr_in6 *>(&storage)->sin6_port;
+  if (*port == htons(853)) {
+    self->attempts++;
+    if (self->on_connect) {
+      self->on_connect();
     }
-  }
-
-  void Start(QueryResult *result)
-  {
-    ares_query_dnsrec(channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
-                      QueryCallback, result, NULL);
-  }
-
-  void Lookup()
-  {
-    QueryResult result;
-    Start(&result);
-    Process();
-    EXPECT_TRUE(result.done_);
-    EXPECT_EQ(ARES_SUCCESS, result.status_);
-    EXPECT_EQ(0, result.timeouts_);
-  }
-
-  void ExpectCandidate(bool expected)
-  {
-#ifndef CARES_SYMBOL_HIDING
-    const ares_server_t *server = static_cast<const ares_server_t *>(
-      ares_slist_first_val(channel_->servers));
-    EXPECT_EQ(expected, ares_ddr_is_candidate(server) ? true : false);
+    if (self->port == 0) {
+#ifdef USE_WINSOCK
+      WSASetLastError(WSAECONNREFUSED);
 #else
-    (void)expected;
+      errno = ECONNREFUSED;
 #endif
+      return -1;
+    }
+    *port = htons(self->port);
+    self->tls_.insert(sock);
   }
+  return connect(sock, reinterpret_cast<struct sockaddr *>(&storage), len);
+}
 
-protected:
-  DNSPacket answer_;
-  DNSPacket nodata_;
+ares_ssize_t DDRSocket::Send(ares_socket_t sock, const struct iovec *vec,
+                             int len, void *arg)
+{
+  DDRSocket *self = static_cast<DDRSocket *>(arg);
+  bool       fail = self->fail_send > 0 && --self->fail_send == 0;
 
-private:
-  static struct ares_options *FillOptions(struct ares_options *opts, int flags,
-                                          int tries, unsigned int cache_ttl)
-  {
-    memset(opts, 0, sizeof(*opts));
-    opts->flags          = flags;
-    opts->ednspsz        = 1400;
-    opts->tries          = tries;
-    opts->timeout        = 1000;
-    opts->qcache_max_ttl = cache_ttl;
-    return opts;
+  if (self->tls_.count(sock) != 0) {
+    if (self->on_tls_send) {
+      self->on_tls_send();
+    }
+    /* That may have closed the connection */
+    fail = fail || self->fail_tls_send || self->tls_.count(sock) == 0;
+  } else {
+    fail = fail || self->fail_plain_send;
   }
+  if (fail) {
+    LibraryTest::SetFailSend();
+  }
+  return LibraryTest::ares_sendv_fail(sock, vec, len, NULL);
+}
 
-  struct ares_options opts_;
-};
+int DDRSocket::Close(ares_socket_t sock, void *arg)
+{
+  static_cast<DDRSocket *>(arg)->tls_.erase(sock);
+  return sclose(sock);
+}
+
+struct ares_options *DDRMockTest::FillOptions(struct ares_options *opts,
+                                              int flags, int tries,
+                                              unsigned int cache_ttl)
+{
+  memset(opts, 0, sizeof(*opts));
+  opts->flags          = flags;
+  opts->ednspsz        = 1400;
+  opts->tries          = tries;
+  opts->timeout        = 1000;
+  opts->qcache_max_ttl = cache_ttl;
+  return opts;
+}
+
+DDRMockTest::DDRMockTest(int count, int flags, int tries, int family,
+                         unsigned int cache_ttl)
+  : MockChannelOptsTest(
+      count, family, false, false, FillOptions(&opts_, flags, tries, cache_ttl),
+      ARES_OPT_FLAGS | ARES_OPT_EDNSPSZ | ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS |
+        ARES_OPT_QUERY_CACHE | ARES_OPT_NOROTATE)
+{
+  answer_.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("name.test", T_A))
+    .add_answer(new DNSARR("name.test", 100, { 1, 2, 3, 4 }));
+  nodata_.set_response().set_aa().add_question(
+    new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  for (auto &server : servers_) {
+    ON_CALL(*server, OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(server.get(), &answer_));
+    ON_CALL(*server, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillByDefault(SetReply(server.get(), &nodata_));
+  }
+  socket_.Install(channel_);
+  ares_set_server_state_callback(
+    channel_,
+    [](const char *, ares_bool_t success, int state_flags, void *arg) {
+      ServerStates *states = static_cast<ServerStates *>(arg);
+      if (success) {
+        states->good++;
+      } else {
+        states->failed++;
+      }
+      states->flags = state_flags;
+    },
+    &states_);
+}
+
+/* The channel uses the members of this class until it is destroyed */
+DDRMockTest::~DDRMockTest()
+{
+  if (channel_ != NULL) {
+    ares_destroy(channel_);
+    channel_ = NULL;
+  }
+}
+
+void DDRMockTest::Start(QueryResult *result)
+{
+  ares_query_dnsrec(channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, result, NULL);
+}
+
+void DDRMockTest::Lookup()
+{
+  QueryResult result;
+  Start(&result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+}
 
 class DDRFlagOffMockTest : public DDRMockTest {
 public:
@@ -187,8 +237,8 @@ private:
   int         port_;
 };
 
-static void SetDesignation(DNSPacket *rsp, const std::string &name,
-                           const std::string &target, int port)
+void SetDesignation(DNSPacket *rsp, const std::string &name,
+                    const std::string &target, int port)
 {
   rsp->set_response()
     .set_aa()
@@ -205,8 +255,8 @@ public:
   }
 };
 
-/* The server is asked once, after the query of the application was sent.  That
- * it offers DNS over TLS does not change how queries are sent. */
+/* The server is asked once, after the query of the application was sent.  A
+ * designation that doesn't work does not change how queries are sent. */
 TEST_P(DDRFamilyMockTest, Candidate)
 {
   InSequence seq;
@@ -218,11 +268,10 @@ TEST_P(DDRFamilyMockTest, Candidate)
     .WillOnce(SetReply(&server_, &designation));
   EXPECT_CALL(server_, OnRequest("name.test", T_A));
 
-  ExpectCandidate(false);
   Lookup();
-  ExpectCandidate(true);
+  EXPECT_EQ(1, socket_.attempts);
   Lookup();
-  ExpectCandidate(true);
+  EXPECT_EQ(1, socket_.attempts);
   EXPECT_FALSE(server_.LastRequestTCP());
 }
 
@@ -236,7 +285,7 @@ TEST_F(DDRMockTest, NoDesignation)
   EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
   Lookup();
   Lookup();
-  ExpectCandidate(false);
+  EXPECT_EQ(0, socket_.attempts);
 }
 
 /* RFC 9461 section 4.2 */
@@ -248,7 +297,7 @@ TEST_F(DDRMockTest, OtherPort)
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &designation));
   Lookup();
-  ExpectCandidate(false);
+  EXPECT_EQ(0, socket_.attempts);
 }
 
 TEST_F(DDRMockTest, ChannelEDNS)
@@ -304,7 +353,7 @@ TEST_F(DDRMockTest, Concurrent)
   EXPECT_EQ(2, result.done);
   /* Only the discovery was left when the last one was answered */
   EXPECT_EQ(1, result.last_active);
-  ExpectCandidate(false);
+  EXPECT_EQ(0, socket_.attempts);
 }
 
 /* RFC 9460 section 2.4.2 */
@@ -322,7 +371,7 @@ TEST_F(DDRMockTest, Alias)
   EXPECT_CALL(server_, OnRequest("alias.test", ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &designation));
   Lookup();
-  ExpectCandidate(true);
+  EXPECT_EQ(1, socket_.attempts);
 }
 
 TEST_F(DDRMockTest, AliasLimit)
@@ -339,7 +388,7 @@ TEST_F(DDRMockTest, AliasLimit)
     .Times(4)
     .WillRepeatedly(SetReply(&server_, &loop));
   Lookup();
-  ExpectCandidate(false);
+  EXPECT_EQ(0, socket_.attempts);
 }
 
 TEST_F(DDRMockTest, CancelThenDiscoverAgain)
@@ -417,7 +466,7 @@ TEST_F(DDRMockTest, ReinitWhileDiscovering)
   Lookup();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
-  ExpectCandidate(false);
+  EXPECT_EQ(0, socket_.attempts);
 }
 
 TEST_F(DDRMockTest, RestoreDiscoversAgain)
@@ -497,24 +546,8 @@ public:
   explicit DDRTwoServersMockTest(int flags = ARES_FLAG_DNS_DDR, int tries = 4)
     : DDRMockTest(2, flags, tries)
   {
-    ares_set_server_state_callback(
-      channel_,
-      [](const char *, ares_bool_t success, int, void *arg) {
-        ServerStates *states = static_cast<ServerStates *>(arg);
-        if (success) {
-          states->good++;
-        } else {
-          states->failed++;
-        }
-      },
-      &states_);
     truncated_.set_response().set_aa().set_tc().add_question(
       new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
-  }
-
-  ~DDRTwoServersMockTest()
-  {
-    ares_set_server_state_callback(channel_, NULL, NULL);
   }
 
   /* Discovery failed, which must not have had an effect on the order of the
@@ -524,18 +557,13 @@ public:
     EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
     EXPECT_CALL(*servers_[1], OnRequest(testing::_, testing::_)).Times(0);
     Lookup();
-    ExpectCandidate(false);
+    EXPECT_EQ(0, socket_.attempts);
     Lookup();
     EXPECT_EQ(2, states_.good);
     EXPECT_EQ(0, states_.failed);
   }
 
 protected:
-  struct ServerStates {
-    int good;
-    int failed;
-  } states_ = { 0, 0 };
-
   DNSPacket truncated_;
 };
 
@@ -571,7 +599,7 @@ TEST_F(DDRTwoServersMockTest, AliasUnanswered)
   EXPECT_CALL(server_, OnRequest("alias.test", ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &designation));
   Lookup();
-  ExpectCandidate(true);
+  EXPECT_EQ(1, socket_.attempts);
 }
 
 TEST_F(DDRTwoServersMockTest, TCPOpenFailureKeepsOrder)
@@ -615,7 +643,7 @@ TEST_F(DDRTwoServersMockTest, TruncatedReply)
   EXPECT_CALL(*servers_[1], OnRequest(testing::_, testing::_)).Times(0);
   Lookup();
   EXPECT_TRUE(server_.LastRequestTCP());
-  ExpectCandidate(true);
+  EXPECT_EQ(1, socket_.attempts);
 }
 
 /* Each server is asked itself, when a query is first sent to it */
@@ -642,6 +670,7 @@ TEST_F(DDRMockTest, DiscoverAgainAfterOutOfMemory)
     .WillRepeatedly(SetReply(&server_, &designation));
   for (int i = 1; i <= 64; i++) {
     QueryResult result;
+    const int   attempts = socket_.attempts;
     ASSERT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
     SetAllocFail(i);
     Start(&result);
@@ -649,7 +678,7 @@ TEST_F(DDRMockTest, DiscoverAgainAfterOutOfMemory)
     ClearFails();
     EXPECT_TRUE(result.done_);
     Lookup();
-    ExpectCandidate(true);
+    EXPECT_LT(attempts, socket_.attempts);
   }
 }
 
@@ -716,40 +745,17 @@ class DDRSendFailureMockTest : public DDRTwoServersMockTest {
 public:
   DDRSendFailureMockTest() : DDRTwoServersMockTest(ARES_FLAG_DNS_DDR, 1)
   {
-    memset(&funcs_, 0, sizeof(funcs_));
-    funcs_.asendv = Send;
-    ares_set_socket_functions(channel_, &funcs_, this);
     EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(1);
     EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A)).Times(1);
     EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
       .Times(1);
   }
-
-  /* 1 is the next one */
-  void FailSend(int nth)
-  {
-    fail_ = nth;
-  }
-
-private:
-  static ares_ssize_t Send(ares_socket_t sock, const struct iovec *vec, int len,
-                           void *arg)
-  {
-    DDRSendFailureMockTest *test = static_cast<DDRSendFailureMockTest *>(arg);
-    if (test->fail_ > 0 && --test->fail_ == 0) {
-      SetFailSend();
-    }
-    return ares_sendv_fail(sock, vec, len, NULL);
-  }
-
-  struct ares_socket_functions funcs_;
-  int                          fail_ = 0;
 };
 
 TEST_F(DDRSendFailureMockTest, SendDiscovery)
 {
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(0);
-  FailSend(2);
+  socket_.fail_send = 2;
   Lookup();
   EXPECT_EQ(1, states_.failed);
   EXPECT_EQ(1, states_.good);
@@ -759,8 +765,9 @@ TEST_F(DDRSendFailureMockTest, SendQueryWhileDiscovering)
 {
   struct Second {
     DDRSendFailureMockTest *test;
+    DDRSocket              *socket;
     QueryResult             result;
-  } second = { this, {} };
+  } second = { this, &socket_, {} };
 
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReplyData(&server_, std::vector<byte>()));
@@ -769,7 +776,7 @@ TEST_F(DDRSendFailureMockTest, SendQueryWhileDiscovering)
     [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
       Second *next = static_cast<Second *>(arg);
       EXPECT_EQ(ARES_SUCCESS, status);
-      next->test->FailSend(1);
+      next->socket->fail_send = 1;
       next->test->Start(&next->result);
     },
     &second, NULL);

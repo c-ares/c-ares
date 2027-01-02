@@ -226,6 +226,11 @@ static void server_increment_failures(ares_server_t *server,
                                                : ARES_SERV_STATE_UDP);
 }
 
+static ares_bool_t conn_uses_tcp(const ares_conn_t *conn)
+{
+  return conn->flags & ARES_CONN_FLAG_TCP ? ARES_TRUE : ARES_FALSE;
+}
+
 /* A query failed on this server.  Counts against the server unless the query
  * was sent without health accounting. */
 static void query_server_failed(const ares_query_t *query,
@@ -1194,13 +1199,19 @@ static ares_status_t process_timeouts(ares_channel_t       *channel,
     query->timeouts++;
 
     conn = query->conn;
+    /* All queries on the connection wait for the same handshake */
+    if (ares_ddr_handshake_timeout(conn)) {
+      handle_conn_error(conn, ARES_TRUE, ARES_ETIMEOUT);
+      continue;
+    }
+
     /* Retire this connection for NEW queries.  A timeout suggests packets are
      * being dropped on it, so route new queries to a fresh source port while
      * the in-flight queries here drain (it is cleaned up once idle).  This is
      * per-connection so a transient failure doesn't stop reuse of healthy
      * connections to the same server. */
     conn->flags |= ARES_CONN_FLAG_NONEW;
-    query_server_failed(query, conn->server, query->using_tcp);
+    query_server_failed(query, conn->server, conn_uses_tcp(conn));
     status =
       ares_requeue_query(query, now, ARES_ETIMEOUT, ARES_TRUE, NULL, &requeue);
     if (status == ARES_ENOMEM) {
@@ -1340,7 +1351,7 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(qrec));
   if (query == NULL || query->conn != conn ||
-      !same_questions(query, qrec, ares_query_uses_dns0x20(query)) ||
+      !same_questions(query, qrec, ares_query_uses_dns0x20(query, conn)) ||
       ares_cookie_expected(query, conn)) {
     status = ARES_SUCCESS;
     goto done;
@@ -1429,7 +1440,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* Both the query id and the questions must be the same. We will drop any
    * replies that aren't for the same query as this is considered invalid. */
-  if (!same_questions(query, rdnsrec, ares_query_uses_dns0x20(query))) {
+  if (!same_questions(query, rdnsrec, ares_query_uses_dns0x20(query, conn))) {
     /* Possible qid conflict due to delayed response, that's ok */
     status = ARES_SUCCESS;
 
@@ -1543,7 +1554,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
           break;
       }
 
-      query_server_failed(query, server, query->using_tcp);
+      query_server_failed(query, server, conn_uses_tcp(conn));
       status =
         ares_requeue_query(query, now, status, ARES_TRUE, rdnsrec, requeue);
       rdnsrec = NULL; /* Free'd by ares_requeue_query() */
@@ -1562,7 +1573,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   ares_qcache_insert(channel, now, query, rdnsrec);
 
   if (!query->no_health) {
-    server_set_good(server, query->using_tcp);
+    server_set_good(server, conn_uses_tcp(conn));
   }
   end_query(channel, server, query, ARES_SUCCESS, rdnsrec, requeue);
   rdnsrec = NULL; /* Free'd by the requeue */
@@ -1594,9 +1605,8 @@ static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
 
   /* Increment failures first before requeue so it is unlikely to requeue
    * to the same server */
-  if (critical_failure) {
-    server_increment_failures(
-      server, (conn->flags & ARES_CONN_FLAG_TCP) ? ARES_TRUE : ARES_FALSE);
+  if (critical_failure && !ares_ddr_conn_failed(conn)) {
+    server_increment_failures(server, conn_uses_tcp(conn));
   }
 
   /* This will requeue any connections automatically */
@@ -2025,6 +2035,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   size_t          timeplus;
   ares_status_t   status;
   ares_bool_t     probe_downed_server = ARES_TRUE;
+  unsigned short  designated_port;
   /* Captured before any application callback below, which may free the query */
   unsigned short  qid    = query->qid;
   size_t          serial = query->serial;
@@ -2061,9 +2072,12 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
     probe_downed_server = ARES_FALSE;
   }
 
-  conn = ares_fetch_connection(channel, server, query);
+  designated_port = ares_ddr_port(server, query);
+  conn = designated_port != 0 ? ares_ddr_connection(server)
+                              : ares_fetch_connection(channel, server, query);
   if (conn == NULL) {
-    status = ares_open_connection(&conn, channel, server, query->using_tcp, 0);
+    status = ares_open_connection(&conn, channel, server, query->using_tcp,
+                                  designated_port);
 
     /* Opening a connection runs application code -- the socket-open function
      * from ares_set_socket_functions_ex(), and the ares_set_socket_callback()
@@ -2088,6 +2102,10 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
     if (!ares_server_in_channel(channel, server)) {
       return ares_requeue_query(query, now, ARES_ECONNREFUSED, ARES_TRUE, NULL,
                                 requeue);
+    }
+
+    if (ares_ddr_open_failed(server, designated_port, status)) {
+      return ares_requeue_query(query, now, status, ARES_FALSE, NULL, requeue);
     }
 
     switch (status) {
@@ -2150,14 +2168,15 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
       if (!ares_query_is_live(channel, qid, serial)) {
         return ARES_ECONNREFUSED;
       }
-      status = ares_requeue_query(query, now, status, ARES_TRUE, NULL, requeue);
+      status = ares_requeue_query(query, now, status,
+                                  ares_ddr_retry_counts(conn), NULL, requeue);
       if (status == ARES_ETIMEOUT) {
         status = ARES_ECONNREFUSED;
       }
       return status;
 
     default:
-      query_server_failed(query, server, query->using_tcp);
+      query_server_failed(query, server, conn_uses_tcp(conn));
       status = ares_requeue_query(query, now, status, ARES_TRUE, NULL, requeue);
       return status;
   }
@@ -2210,12 +2229,17 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   return ARES_SUCCESS;
 }
 
-ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query)
+ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query,
+                                    const ares_conn_t  *conn)
 {
   const ares_channel_t *channel = query->channel;
+  ares_bool_t           is_tcp  = query->using_tcp;
 
-  return (channel->flags & ARES_FLAG_DNS0x20 && !channel->no_dns0x20 &&
-          !query->using_tcp)
+  if (conn != NULL) {
+    is_tcp = conn_uses_tcp(conn);
+  }
+
+  return (channel->flags & ARES_FLAG_DNS0x20 && !channel->no_dns0x20 && !is_tcp)
            ? ARES_TRUE
            : ARES_FALSE;
 }

@@ -66,7 +66,7 @@ typedef enum {
   /*! Connection uses TLS */
   ARES_CONN_FLAG_TLS = 1 << 5,
   /*! The TLS sessions of the connection are not cached for resumption: the
-   *  trusted CA certificates have been changed since it was opened */
+   *  trusted CA certificates may have been changed since it was opened */
   ARES_CONN_FLAG_NOSESSION = 1 << 6,
   /*! Verified discovery (RFC 9462 section 4.2), using the resolver's IP. */
   ARES_CONN_FLAG_DESIGNATED = 1 << 7
@@ -206,7 +206,7 @@ struct ares_server {
   ares_llist_t         *connections;
   ares_conn_t          *tcp_conn;
 
-  /*! Discovery state, NULL until it is first needed */
+  /*! Discovery state, see ares_ddr.h.  NULL until it is first needed. */
   ares_ddr_server_t    *ddr;
 
   /* The next time when we will retry this server if it has hit failures */

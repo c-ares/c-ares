@@ -21,8 +21,9 @@ active queries pending answers from servers. Some c-ares requests may spawn
 multiple queries, such as \fIares_getaddrinfo(3)\fP when using \fIAF_UNSPEC\fP,
 which will be reflected in this number. The \fBchannel\fP parameter must be set
 to an initialized channel.
-With \fBARES_FLAG_DNS_DDR\fP, this count includes the discovery queries c-ares
-sends on its own, even after the application has received its last answer.
+With \fBARES_FLAG_DNS_DDR\fP, this count includes the queries c-ares sends on
+its own to discover and verify a DNS over TLS service, even after the
+application has received its last answer.
 
 The \fBares_queue_wait_empty(3)\fP function blocks until notified that there are
 no longer any queries in queue, or the specified timeout has expired. The

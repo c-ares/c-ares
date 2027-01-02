@@ -478,9 +478,12 @@ void ares_free_query(ares_query_t *query);
  *  system configuration must not have turned it off.
  *
  *  \param[in] query  Query object, its channel has to be set
+ *  \param[in] conn   Connection that an answer was received on, or NULL if the
+ *                    query is about to be sent
  *  \return ARES_TRUE if DNS 0x20 is used for the query, ARES_FALSE otherwise
  */
-ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query);
+ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query,
+                                    const ares_conn_t  *conn);
 
 unsigned short ares_generate_new_id(ares_rand_state *state);
 ares_status_t ares_expand_name_validated(const unsigned char *encoded,

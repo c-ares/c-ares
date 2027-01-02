@@ -200,16 +200,26 @@ the local host that is used if no server is configured.
 This flag was added in c-ares 1.35.0.
 .TP 23
 .B ARES_FLAG_DNS_DDR
-Ask each plaintext server whether it also offers DNS over TLS (RFC 9462 section
-4).  This is off by default and has no effect without TLS support.
+Ask each plaintext server whether it also offers DNS over TLS at the same IP
+address (RFC 9462 section 4), and use that if so.  This is off by default and
+has no effect without TLS support.
 .IP
 The question is sent in the background when a query is first sent to a server.
-No query waits for the answer, and a server that does not answer it is not
-considered to have failed.  It is asked again after \fIares_reinit(3)\fP or
-\fIares_reinit_after_restore(3)\fP.
+If there is such a service, it is sent the question as well, and it is used for
+queries once it has answered.  Its certificate must be valid for the IP address
+of the server and issued by a CA that is trusted, see
+\fIares_set_tls_cadata(3)\fP.  No query waits for any of this, and a server
+without a service that can be used is not considered to have failed.
 .IP
-c-ares does not use the answers yet: queries are still sent in plain text.  Use
-a DNS over TLS server in the configuration if encryption is required.
+When the service can't be reached any more or a connection to it breaks, queries
+are sent in plain text again, including those that were using it.  Discovery
+starts over after \fIares_reinit(3)\fP, \fIares_reinit_after_restore(3)\fP or
+\fIares_set_tls_cadata(3)\fP.
+.IP
+Somebody who can tamper with the plaintext answers can also prevent the use of
+DNS over TLS.  Use a DNS over TLS server in the configuration if encryption is
+required.  \fIares_get_servers_csv(3)\fP returns the servers as they are
+configured.
 .IP
 The discovery queries count towards
 .BR ares_queue_active_queries (3),

@@ -29,8 +29,8 @@
 /*! \addtogroup ares_ddr Discovery of Designated Resolvers
  *
  * Finds out which plaintext servers also offer DNS over TLS at the same IP
- * address (RFC 9462 section 4).  The state of a server is private to
- * ares_ddr.c, which also describes it.  Nothing is discovered unless
+ * address (RFC 9462 section 4) and uses that.  The state of a server is private
+ * to ares_ddr.c, which also describes it.  Nothing is discovered unless
  * ARES_FLAG_DNS_DDR is set and c-ares is built with TLS support.
  *
  * @{
@@ -58,7 +58,8 @@ void ares_ddr_send_pending(ares_channel_t *channel);
 void ares_ddr_cancel_pending(ares_channel_t *channel);
 
 /*! Forget what was discovered about every server, for example because the
- *  network changed.  Discovery starts over with the next query.
+ *  network changed.  Discovery starts over with the next query.  Connections to
+ *  a service are closed once the queries on them are done.
  *
  *  \param[in] channel  Initialized ares channel
  */
@@ -70,13 +71,76 @@ void ares_ddr_reset_all(ares_channel_t *channel);
  */
 void ares_ddr_server_destroy(ares_server_t *server);
 
-/*! Whether a server was discovered to offer DNS over TLS.  Nothing but the
- *  tests uses this yet.
+struct ares_query;
+
+/*! Where to send a query.
  *
- *  \param[in] server  Server to look at
- *  \return ARES_TRUE if so, the service itself has not been verified
+ *  \param[in] server  Server that was chosen for the query
+ *  \param[in] query   Query about to be sent
+ *  \return Port of the DNS over TLS service of the server that the query is to
+ *          be sent to instead, or 0 to send it to the server as configured
  */
-ares_bool_t ares_ddr_is_candidate(const ares_server_t *server);
+unsigned short ares_ddr_port(const ares_server_t     *server,
+                             const struct ares_query *query);
+
+/*! Connection to the DNS over TLS service of a server.
+ *
+ *  \param[in] server  Server that ares_ddr_port() returned a port for
+ *  \return Connection that takes new queries, or NULL to open one
+ */
+ares_conn_t *ares_ddr_connection(const ares_server_t *server);
+
+/*! A designated connection was opened.
+ *
+ *  \param[in] conn  Designated connection, already in the list of the server
+ */
+void ares_ddr_conn_opened(ares_conn_t *conn);
+
+/*! A connection is being closed, which has to be known before its queries are
+ *  sent again.
+ *
+ *  \param[in] conn  Any connection
+ */
+void ares_ddr_conn_closed(const ares_conn_t *conn);
+
+/*! Whether a connection to a DNS over TLS service could not be opened.  The
+ *  service is not used any more in that case.
+ *
+ *  \param[in] server  Server that is still in the channel
+ *  \param[in] port    What ares_ddr_port() returned
+ *  \param[in] status  What ares_open_connection() returned
+ *  \return ARES_TRUE if so, then the query is sent again in plain text
+ *          without counting this attempt or a failure of the server
+ */
+ares_bool_t ares_ddr_open_failed(ares_server_t *server, unsigned short port,
+                                 ares_status_t status);
+
+/*! A connection failed while it was needed.  If it is the current one to a DNS
+ *  over TLS service, that is not used any more.
+ *
+ *  \param[in] conn  Any connection that is about to be closed
+ *  \return ARES_TRUE if this does not count as a failure of the server
+ */
+ares_bool_t ares_ddr_conn_failed(const ares_conn_t *conn);
+
+/*! Whether a query that timed out was waiting for a DNS over TLS service to
+ *  complete the handshake, so that the connection failed rather than the query.
+ *  One that is being closed already has queries only until they are sent again.
+ *
+ *  \param[in] conn  Connection the query was sent on
+ *  \return ARES_TRUE if so
+ */
+ares_bool_t ares_ddr_handshake_timeout(const ares_conn_t *conn);
+
+/*! Whether the attempt to send a query on a connection that was closed counts
+ *  towards the number of tries.  It doesn't after a DNS over TLS service was
+ *  lost, as long as the next attempt is certain to be in plain text.  There is
+ *  no more than one of these for each time the service was confirmed.
+ *
+ *  \param[in] conn  Any connection that was closed
+ *  \return ARES_TRUE if it counts
+ */
+ares_bool_t ares_ddr_retry_counts(const ares_conn_t *conn);
 
 /*! Select a same-address DNS over TLS designation (RFC 9462 section 4).
  *  \param[in] rec Parsed response to an SVCB query

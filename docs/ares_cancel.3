@@ -23,7 +23,8 @@ request to the channel, that request will \fInot\fP be cancelled by the
 current invocation of \fBares_cancel(3)\fP.
 
 With \fBARES_FLAG_DNS_DDR\fP, outstanding discovery queries are cancelled as
-well.  Discovery starts over with the next query.
+well.  Discovery starts over with the next query.  A DNS over TLS service that
+was discovered before stays in use.
 .SH REENTRANCY
 A callback invoked by
 .BR ares_cancel (3)

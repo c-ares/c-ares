@@ -763,6 +763,9 @@ ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
     goto done;
   }
 
+  /* What these servers offer has to be verified again, too */
+  ares_ddr_reset_all(channel);
+
   /* The servers of open connections were verified with the previous
    * certificates.  Retire them: idle ones close below, busy ones once their
    * queries finish. */

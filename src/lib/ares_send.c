@@ -276,7 +276,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
 
   ares_dns_record_set_id(query->query, id);
 
-  if (ares_query_uses_dns0x20(query)) {
+  if (ares_query_uses_dns0x20(query, NULL)) {
     status = ares_apply_dns0x20(channel, query);
     if (status != ARES_SUCCESS) {
       /* LCOV_EXCL_START: OutOfMemory */
