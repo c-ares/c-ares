@@ -73,6 +73,25 @@ enum TlsCertKind {
   kTlsCertMultiSANLastIPv6  /* multiple SANs, IP ::1 last */
 };
 
+/* Kind of private key of a client certificate */
+enum TlsKeyKind {
+  kTlsKeyP256,
+  kTlsKeyEd25519,
+  kTlsKeyRSA2048,
+  kTlsKeyRSA1024 /* Too weak for the client's security level */
+};
+
+/* A client certificate for ares_set_tls_client_cert(), in PEM form */
+struct TlsClientCert {
+  std::string cert;
+  std::string chain; /* Certificate of the intermediate CA that issued it */
+  std::string key;
+  std::string encrypted_key; /* The same key, with kTlsKeyPassword */
+  std::string public_key;
+};
+
+static const char * const kTlsKeyPassword = "test password";
+
 /* Server-side TLS termination for the mock DoT server.
  *
  * Driven entirely by in-memory buffers so it fits the single-threaded,
@@ -150,6 +169,9 @@ public:
   bool                       capture_handshake = false;
   /*! Client handshake bytes received by the mock server. */
   std::vector<unsigned char> handshake;
+  /*! Subject CN of the certificate the client had in each completed handshake,
+   *  empty if it had none.  Only recorded after AskClientCert(). */
+  std::vector<std::string>   clients;
 
   virtual ~TlsServerCtx()
   {
@@ -171,6 +193,32 @@ public:
   virtual bool SetEarlyData(unsigned int max_early)
   {
     (void)max_early;
+    return false;
+  }
+
+  /* Ask the clients of connections created from now on for a certificate issued
+   * by the CA, and refuse those without one if require is set.  Returns false
+   * if the backend can't. */
+  virtual bool AskClientCert(bool require)
+  {
+    (void)require;
+    return false;
+  }
+
+  /* Don't accept TLS 1.3.  Returns false if the backend can't. */
+  virtual bool SetTLS12Only()
+  {
+    return false;
+  }
+
+  /* Issue a client certificate with cn as the subject CN.  Returns false on
+   * failure or if the backend can't. */
+  virtual bool NewClientCert(const std::string &cn, TlsKeyKind kind,
+                             TlsClientCert *out) const
+  {
+    (void)cn;
+    (void)kind;
+    (void)out;
     return false;
   }
 

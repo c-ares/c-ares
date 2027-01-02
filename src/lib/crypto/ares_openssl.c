@@ -65,12 +65,21 @@
  * handshake, not from the last ticket. */
 #  define ARES_OSSL_SESSION_LIFETIME_MS ((size_t)7 * 24 * 60 * 60 * 1000)
 
+typedef STACK_OF(X509) ares_ossl_certs_t;
+
 struct ares_cryptoimp_ctx {
   OSSL_LIB_CTX      *libctx;
   OSSL_PROVIDER     *default_provider;
   SSL_CTX           *sslctx;
   BIO_METHOD        *bio_method;
   ares_crypto_ctx_t *crypto; /* Owning channel crypto context */
+
+  /* Client certificate with its private key and the intermediate certificates,
+   * all NULL if there is none.  Not set on sslctx, as only some connections may
+   * use it. */
+  X509              *client_cert;
+  EVP_PKEY          *client_key;
+  ares_ossl_certs_t *client_chain;
 };
 
 struct ares_tls {
@@ -546,6 +555,32 @@ static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
 }
 #  endif
 
+/*! Decode one certificate found by ares_tls_pem_next_cert().
+ *  \return ARES_SUCCESS, ARES_EBADSTR if it can't be decoded, or ARES_ENOMEM */
+static ares_status_t ares_ossl_pem_cert(OSSL_LIB_CTX        *libctx,
+                                        const unsigned char *block,
+                                        size_t block_len, X509 **cert)
+{
+  /* Allocated first so the certificate belongs to the private library
+   * context.  A failed decode frees it and clears the pointer. */
+  X509         *x509   = X509_new_ex(libctx, NULL);
+  BIO          *bio    = BIO_new_mem_buf(block, (int)block_len);
+  ares_status_t status = ARES_SUCCESS;
+
+  if (x509 == NULL || bio == NULL) {
+    X509_free(x509);    /* LCOV_EXCL_LINE: OutOfMemory */
+    BIO_free(bio);      /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (PEM_read_bio_X509(bio, &x509, NULL, NULL) == NULL) {
+    status = ARES_EBADSTR;
+  }
+  BIO_free(bio);
+
+  *cert = x509;
+  return status;
+}
+
 /*! Add the PEM certificates to the store.  Sets count to the number added. */
 static ares_status_t ares_ossl_store_add_pem(X509_STORE          *store,
                                              OSSL_LIB_CTX        *libctx,
@@ -568,24 +603,17 @@ static ares_status_t ares_ossl_store_add_pem(X509_STORE          *store,
   }
 
   while (ares_tls_pem_next_cert(buf, &block, &block_len)) {
-    /* Allocated first so the certificate belongs to the private library
-     * context.  A failed decode frees it and clears the pointer. */
-    X509 *x509 = X509_new_ex(libctx, NULL);
-    BIO  *bio  = BIO_new_mem_buf(block, (int)block_len);
+    X509 *x509 = NULL;
 
-    if (x509 == NULL || bio == NULL) {
-      X509_free(x509);      /* LCOV_EXCL_LINE: OutOfMemory */
-      BIO_free(bio);        /* LCOV_EXCL_LINE: OutOfMemory */
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      break;                /* LCOV_EXCL_LINE: OutOfMemory */
+    status = ares_ossl_pem_cert(libctx, block, block_len, &x509);
+    if (status == ARES_ENOMEM) {
+      break; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    if (PEM_read_bio_X509(bio, &x509, NULL, NULL) != NULL) {
-      if (X509_STORE_add_cert(store, x509)) {
-        (*count)++;
-      }
+    if (status == ARES_SUCCESS && X509_STORE_add_cert(store, x509)) {
+      (*count)++;
     }
     X509_free(x509);
-    BIO_free(bio);
+    status = ARES_SUCCESS;
   }
   ERR_clear_error();
   ares_buf_destroy(buf);
@@ -631,11 +659,247 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   return ARES_SUCCESS;
 }
 
+/*! Decode the client certificate and the intermediate certificates after it.
+ *  Unlike a CA certificate, one that can't be decoded is not skipped.  The
+ *  server would get another certificate than intended, or an incomplete
+ *  chain. */
+static ares_status_t ares_ossl_client_certs(OSSL_LIB_CTX        *libctx,
+                                            const unsigned char *pem,
+                                            size_t len, X509 **cert,
+                                            ares_ossl_certs_t **chain)
+{
+  ares_buf_t          *buf;
+  const unsigned char *block     = NULL;
+  size_t               block_len = 0;
+  ares_status_t        status    = ARES_SUCCESS;
+
+  /* A memory BIO takes an int length */
+  if (len > INT_MAX) {
+    return ARES_EFORMERR;
+  }
+
+  buf    = ares_buf_create_const(pem, len);
+  *chain = sk_X509_new_null();
+  if (buf == NULL || *chain == NULL) {
+    ares_buf_destroy(buf); /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM;    /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  while (status == ARES_SUCCESS &&
+         ares_tls_pem_next_cert(buf, &block, &block_len)) {
+    X509 *x509 = NULL;
+
+    status = ares_ossl_pem_cert(libctx, block, block_len, &x509);
+    if (status != ARES_SUCCESS) {
+      break;
+    }
+    if (*cert == NULL) {
+      *cert = x509;
+    } else if (sk_X509_push(*chain, x509) <= 0) {
+      X509_free(x509);      /* LCOV_EXCL_LINE: OutOfMemory */
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+  ares_buf_destroy(buf);
+
+  if (status == ARES_SUCCESS && *cert == NULL) {
+    status = ARES_EBADSTR;
+  }
+  return status;
+}
+
+typedef struct {
+  const char *password; /* NULL if there is none */
+} ares_ossl_password_t;
+
+/* Without a callback of its own, OpenSSL asks for the password of an encrypted
+ * key on the terminal */
+static int ares_ossl_password_cb(char *buf, int size, int rwflag, void *arg)
+{
+  const ares_ossl_password_t *pw  = arg;
+  size_t                      len = ares_strlen(pw->password);
+
+  (void)rwflag;
+  if (pw->password == NULL || size < 0 || len > (size_t)size) {
+    return -1;
+  }
+  memcpy(buf, pw->password, len);
+  return (int)len;
+}
+
+static ares_status_t ares_ossl_client_key(OSSL_LIB_CTX        *libctx,
+                                          const unsigned char *pem, size_t len,
+                                          const char *password, EVP_PKEY **key)
+{
+  ares_ossl_password_t pw;
+  BIO                 *bio;
+
+  if (len > INT_MAX) {
+    return ARES_EFORMERR;
+  }
+
+  bio = BIO_new_mem_buf(pem, (int)len);
+  if (bio == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  pw.password = password;
+  *key = PEM_read_bio_PrivateKey_ex(bio, NULL, ares_ossl_password_cb, &pw,
+                                    libctx, NULL);
+  BIO_free(bio);
+  return *key == NULL ? ARES_EBADSTR : ARES_SUCCESS;
+}
+
+static void ares_ossl_clear_client_cert(ares_cryptoimp_ctx_t *ctx)
+{
+  X509_free(ctx->client_cert);
+  ctx->client_cert = NULL;
+  /* OpenSSL overwrites the private key before it frees the memory */
+  EVP_PKEY_free(ctx->client_key);
+  ctx->client_key = NULL;
+  sk_X509_pop_free(ctx->client_chain, X509_free);
+  ctx->client_chain = NULL;
+}
+
+ares_status_t ares_tlsimp_set_client_cert(ares_cryptoimp_ctx_t *ctx,
+                                          const unsigned char  *cert,
+                                          size_t                cert_len,
+                                          const unsigned char  *key,
+                                          size_t key_len, const char *password)
+{
+  ares_status_t      status;
+  SSL               *ssl   = NULL;
+  X509              *x509  = NULL;
+  EVP_PKEY          *pkey  = NULL;
+  ares_ossl_certs_t *chain = NULL;
+
+  if (cert == NULL) {
+    ares_ossl_clear_client_cert(ctx);
+    return ARES_SUCCESS;
+  }
+
+  status = ares_ossl_client_certs(ctx->libctx, cert, cert_len, &x509, &chain);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+  status = ares_ossl_client_key(ctx->libctx, key, key_len, password, &pkey);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  /* Try it out, so that an unusable certificate is reported here and doesn't
+   * fail each connection: the key may belong to another certificate, or be too
+   * weak for the security level */
+  ssl = SSL_new(ctx->sslctx);
+  if (ssl == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  if (SSL_use_cert_and_key(ssl, x509, pkey, chain, 1) != 1) {
+    status = ARES_EBADSTR;
+    goto done;
+  }
+
+  ares_ossl_clear_client_cert(ctx);
+  ctx->client_cert  = x509;
+  ctx->client_key   = pkey;
+  ctx->client_chain = chain;
+  x509              = NULL;
+  pkey              = NULL;
+  chain             = NULL;
+
+done:
+  ERR_clear_error();
+  SSL_free(ssl);
+  X509_free(x509);
+  EVP_PKEY_free(pkey);
+  sk_X509_pop_free(chain, X509_free);
+  return status;
+}
+
+ares_bool_t ares_tlsimp_has_client_cert(const ares_cryptoimp_ctx_t *ctx)
+{
+  return ctx->client_cert != NULL ? ARES_TRUE : ARES_FALSE;
+}
+
+/*! Copy a certificate into another library context */
+static X509 *ares_ossl_dup_cert(OSSL_LIB_CTX *libctx, const X509 *cert)
+{
+  X509                *copy = X509_new_ex(libctx, NULL);
+  unsigned char       *der  = NULL;
+  const unsigned char *ptr;
+  int                  len = i2d_X509(cert, &der);
+
+  if (len > 0) {
+    ptr = der;
+    /* Frees copy and clears the pointer on failure */
+    (void)d2i_X509(&copy, &ptr, len);
+    OPENSSL_free(der);
+  }
+  return copy;
+}
+
+/*! Copy a private key into another library context */
+static EVP_PKEY *ares_ossl_dup_key(OSSL_LIB_CTX *libctx, const EVP_PKEY *key)
+{
+  EVP_PKEY            *copy = NULL;
+  unsigned char       *der  = NULL;
+  const unsigned char *ptr;
+  int                  len = i2d_PrivateKey(key, &der);
+
+  if (len > 0) {
+    ptr  = der;
+    copy = d2i_AutoPrivateKey_ex(NULL, &ptr, len, libctx, NULL);
+    OPENSSL_clear_free(der, (size_t)len);
+  }
+  return copy;
+}
+
+ares_status_t ares_tlsimp_dup_client_cert(ares_cryptoimp_ctx_t       *dest,
+                                          const ares_cryptoimp_ctx_t *src)
+{
+  ares_status_t status = ARES_ENOMEM;
+  int           i;
+
+  /* Not shared by reference: the objects belong to the library context of src,
+   * which may be destroyed first */
+  dest->client_cert  = ares_ossl_dup_cert(dest->libctx, src->client_cert);
+  dest->client_key   = ares_ossl_dup_key(dest->libctx, src->client_key);
+  dest->client_chain = sk_X509_new_null();
+  if (dest->client_cert == NULL || dest->client_key == NULL ||
+      dest->client_chain == NULL) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  for (i = 0; i < sk_X509_num(src->client_chain); i++) {
+    X509 *x509 =
+      ares_ossl_dup_cert(dest->libctx, sk_X509_value(src->client_chain, i));
+    if (x509 == NULL || sk_X509_push(dest->client_chain, x509) <= 0) {
+      X509_free(x509); /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;       /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+  status = ARES_SUCCESS;
+
+done:
+  ERR_clear_error();
+  if (status != ARES_SUCCESS) {
+    ares_ossl_clear_client_cert(dest); /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  return status;
+}
+
+void ares_cryptoimp_cleanse(void *ptr, size_t len)
+{
+  OPENSSL_cleanse(ptr, len);
+}
+
 void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)
 {
   if (ctx == NULL) {
     return;
   }
+  ares_ossl_clear_client_cert(ctx);
   BIO_meth_free(ctx->bio_method);
   SSL_CTX_free(ctx->sslctx);
   if (ctx->default_provider != NULL) {
@@ -1010,6 +1274,19 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   /* Strict keeps the context's SSL_VERIFY_PEER */
   if (ares_tls_effective_verify(conn) == ARES_TLS_VERIFY_OPPORTUNISTIC) {
     SSL_set_verify(state->ssl, SSL_VERIFY_NONE, NULL);
+  }
+
+  /* The client certificate is not for a server that isn't verified, as anyone
+   * can answer in its place.  Nor is it for one that was discovered (RFC 9462):
+   * its address may come from the local network. */
+  if (crypto_ctx->client_cert != NULL &&
+      ares_tls_effective_verify(conn) == ARES_TLS_VERIFY_STRICT &&
+      !(conn->flags & ARES_CONN_FLAG_DESIGNATED) &&
+      SSL_use_cert_and_key(state->ssl, crypto_ctx->client_cert,
+                           crypto_ctx->client_key, crypto_ctx->client_chain,
+                           1) != 1) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   sess = ares_tls_session_get(crypto_ctx->crypto, conn, &state->resume_expire);

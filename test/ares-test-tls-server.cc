@@ -213,6 +213,105 @@ X509 *MkCert(EVP_PKEY *pubkey, EVP_PKEY *signkey, X509 *issuer, long serial,
   return x;
 }
 
+/* A certificate with cn as the subject and no subjectAltName */
+X509 *MkNamedCert(EVP_PKEY *pubkey, const std::string &cn, EVP_PKEY *signkey,
+                  const X509 *issuer, bool is_ca)
+{
+  X509           *x    = X509_new();
+  X509_NAME      *name = X509_NAME_new();
+  X509_EXTENSION *ext;
+  X509V3_CTX      v3ctx;
+  bool            ok;
+
+  X509V3_set_ctx_nodb(&v3ctx);
+  X509V3_set_ctx(&v3ctx, NULL, NULL, NULL, NULL, 0);
+  ext = X509V3_EXT_conf_nid(NULL, &v3ctx, NID_basic_constraints,
+                            is_ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
+  ok  = x != NULL && name != NULL && ext != NULL;
+
+  if (ok) {
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), is_ca ? 3 : 4);
+    X509_gmtime_adj(X509_getm_notBefore(x), -60);
+    X509_gmtime_adj(X509_getm_notAfter(x), 60L * 60L);
+    X509_set_pubkey(x, pubkey);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               (const unsigned char *)cn.c_str(), -1, -1, 0);
+    X509_set_subject_name(x, name);
+    X509_set_issuer_name(x, X509_get_subject_name(issuer));
+    X509_add_ext(x, ext, -1);
+    ok = X509_sign(x, signkey, EVP_sha256()) > 0;
+  }
+  X509_EXTENSION_free(ext);
+  X509_NAME_free(name);
+  if (!ok) {
+    X509_free(x);
+    return NULL;
+  }
+  return x;
+}
+
+EVP_PKEY *MkKey(TlsKeyKind kind)
+{
+  switch (kind) {
+    case kTlsKeyEd25519:
+      return EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    case kTlsKeyRSA2048:
+      return EVP_RSA_gen(2048);
+    case kTlsKeyRSA1024:
+      return EVP_RSA_gen(1024);
+    case kTlsKeyP256:
+      break;
+  }
+  return EVP_EC_gen("P-256");
+}
+
+/* The contents of a memory BIO, which is freed */
+std::string BioString(BIO *bio)
+{
+  char       *data = nullptr;
+  long        len  = BIO_get_mem_data(bio, &data);
+  std::string out(data, (size_t)len);
+  BIO_free(bio);
+  return out;
+}
+
+std::string CertPEM(const X509 *cert)
+{
+  BIO *bio = BIO_new(BIO_s_mem());
+  PEM_write_bio_X509(bio, cert);
+  return BioString(bio);
+}
+
+std::string KeyPEM(const EVP_PKEY *key, const char *password)
+{
+  BIO *bio = BIO_new(BIO_s_mem());
+  PEM_write_bio_PKCS8PrivateKey(
+    bio, key, password != nullptr ? EVP_aes_256_cbc() : nullptr, password,
+    password != nullptr ? (int)strlen(password) : 0, nullptr, nullptr);
+  return BioString(bio);
+}
+
+std::string PublicKeyPEM(const EVP_PKEY *key)
+{
+  BIO *bio = BIO_new(BIO_s_mem());
+  PEM_write_bio_PUBKEY(bio, key);
+  return BioString(bio);
+}
+
+/* Subject CN of the certificate the peer has, also in a resumed session */
+std::string PeerCN(const SSL *ssl)
+{
+  const X509 *cert    = SSL_get0_peer_certificate(ssl);
+  char        cn[256] = "";
+
+  if (cert != nullptr) {
+    X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn,
+                              (int)sizeof(cn));
+  }
+  return cn;
+}
+
 /* Accept TLS 1.3 early data of up to max_early bytes (0: refuse it) */
 void ConfigureEarlyData(SSL_CTX *ctx, unsigned int max_early)
 {
@@ -227,7 +326,9 @@ void ConfigureEarlyData(SSL_CTX *ctx, unsigned int max_early)
 
 class OpenSSLServerConn : public TlsServerConn {
 public:
-  explicit OpenSSLServerConn(SSL_CTX *ctx)
+  /* Adds the client of the connection to clients, unless it is a nullptr */
+  explicit OpenSSLServerConn(SSL_CTX *ctx, std::vector<std::string> *clients)
+    : clients_(clients)
   {
     ssl_  = SSL_new(ctx);
     rbio_ = BIO_new(BIO_s_mem());
@@ -306,6 +407,9 @@ public:
     }
     rv = SSL_do_handshake(ssl_);
     if (rv == 1) {
+      if (!established_ && clients_ != nullptr) {
+        clients_->push_back(PeerCN(ssl_));
+      }
       established_ = true;
       return true;
     }
@@ -391,6 +495,7 @@ private:
   bool                       established_ = false;
   bool                       early_       = false;
   std::vector<unsigned char> early_data_;
+  std::vector<std::string>  *clients_;
 };
 
 class OpenSSLServerCtx : public TlsServerCtx {
@@ -422,7 +527,52 @@ public:
 
   std::unique_ptr<TlsServerConn> NewConn() override
   {
-    return std::unique_ptr<TlsServerConn>(new OpenSSLServerConn(ctx_));
+    return std::unique_ptr<TlsServerConn>(
+      new OpenSSLServerConn(ctx_, ask_client_ ? &clients : nullptr));
+  }
+
+  bool AskClientCert(bool require) override
+  {
+    static const unsigned char sid_ctx[] = "c-ares test";
+
+    SSL_CTX_set_verify(
+      ctx_, SSL_VERIFY_PEER | (require ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0),
+      nullptr);
+    X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx_), pki_.ca_cert);
+    /* Without it OpenSSL refuses to resume the session of a client that was
+     * asked for a certificate */
+    SSL_CTX_set_session_id_context(ctx_, sid_ctx, sizeof(sid_ctx) - 1);
+    ask_client_ = true;
+    return true;
+  }
+
+  bool SetTLS12Only() override
+  {
+    return SSL_CTX_set_max_proto_version(ctx_, TLS1_2_VERSION) == 1;
+  }
+
+  bool NewClientCert(const std::string &cn, TlsKeyKind kind,
+                     TlsClientCert *out) const override
+  {
+    EVP_PKEY *ca_key = MkKey(kTlsKeyP256);
+    EVP_PKEY *key    = MkKey(kind);
+    X509     *ca     = MkNamedCert(ca_key, "c-ares test client CA", pki_.ca_key,
+                                   pki_.ca_cert, true);
+    X509     *cert =
+      ca == nullptr ? nullptr : MkNamedCert(key, cn, ca_key, ca, false);
+
+    if (cert != nullptr) {
+      out->cert          = CertPEM(cert);
+      out->chain         = CertPEM(ca);
+      out->key           = KeyPEM(key, nullptr);
+      out->encrypted_key = KeyPEM(key, kTlsKeyPassword);
+      out->public_key    = PublicKeyPEM(key);
+    }
+    X509_free(cert);
+    X509_free(ca);
+    EVP_PKEY_free(key);
+    EVP_PKEY_free(ca_key);
+    return cert != nullptr;
   }
 
   std::string CaPEM() const override
@@ -449,7 +599,8 @@ private:
   }
 
   TlsTestPki  pki_;
-  SSL_CTX    *ctx_ = nullptr;
+  SSL_CTX    *ctx_        = nullptr;
+  bool        ask_client_ = false;
   std::string ca_pem_;
 };
 
@@ -480,16 +631,7 @@ bool TlsTestPki::Init(TlsCertKind kind)
 
 std::string TlsTestPki::CaPEM() const
 {
-  std::string pem;
-  BIO        *bio  = BIO_new(BIO_s_mem());
-  char       *data = nullptr;
-
-  if (bio != nullptr && PEM_write_bio_X509(bio, ca_cert)) {
-    long len = BIO_get_mem_data(bio, &data);
-    pem.assign(data, (size_t)len);
-  }
-  BIO_free(bio);
-  return pem;
+  return CertPEM(ca_cert);
 }
 
 SSL_CTX *TlsTestPki::NewServerCtx(unsigned int max_early) const

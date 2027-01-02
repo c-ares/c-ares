@@ -147,6 +147,8 @@ MANPAGES = ares_cancel.3		\
   ares_set_sortlist.3			\
   ares_set_tls_cadata.3			\
   ares_set_tls_cafile.3			\
+  ares_set_tls_client_cert.3		\
+  ares_set_tls_client_certfile.3	\
   ares_strerror.3			\
   ares_svcb_param_t.3			\
   ares_threadsafety.3			\

@@ -595,6 +595,42 @@ ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
   return ARES_SUCCESS;
 }
 
+/* Not supported: Schannel doesn't work with a private key that is only in the
+ * memory of the process.  It would have to be stored in a key container. */
+ares_status_t ares_tlsimp_set_client_cert(ares_cryptoimp_ctx_t *ctx,
+                                          const unsigned char  *cert,
+                                          size_t                cert_len,
+                                          const unsigned char  *key,
+                                          size_t key_len, const char *password)
+{
+  (void)ctx;
+  (void)cert_len;
+  (void)key;
+  (void)key_len;
+  (void)password;
+  /* There never is a certificate to remove */
+  return cert == NULL ? ARES_SUCCESS : ARES_ENOTIMP;
+}
+
+ares_bool_t ares_tlsimp_has_client_cert(const ares_cryptoimp_ctx_t *ctx)
+{
+  (void)ctx;
+  return ARES_FALSE;
+}
+
+ares_status_t ares_tlsimp_dup_client_cert(ares_cryptoimp_ctx_t       *dest,
+                                          const ares_cryptoimp_ctx_t *src)
+{
+  (void)dest;          /* LCOV_EXCL_LINE: DefensiveCoding */
+  (void)src;           /* LCOV_EXCL_LINE: DefensiveCoding */
+  return ARES_ENOTIMP; /* LCOV_EXCL_LINE: DefensiveCoding */
+}
+
+void ares_cryptoimp_cleanse(void *ptr, size_t len)
+{
+  SecureZeroMemory(ptr, len);
+}
+
 /* ------------------------------------------------------------------------- *
  * Certificate verification
  * ------------------------------------------------------------------------- */

@@ -854,6 +854,338 @@ TEST_F(MockDoTSetCATest, SystemCertificates)
 }
 #  endif
 
+#  if defined(CARES_CRYPTO_OPENSSL)
+/* The server asks for a client certificate, with TLS 1.3 or only TLS 1.2 (the
+ * parameter).  In TLS 1.3 the client completes the handshake before the server
+ * has seen its certificate. */
+class MockDoTClientCertTest : public MockDoTServerTest,
+                              public ::testing::WithParamInterface<bool> {
+public:
+  MockDoTClientCertTest(const char *verify   = "strict",
+                        const char *hostname = kMockDoTHostname,
+                        int         flags    = ARES_FLAG_EDNS)
+    : MockDoTServerTest(kTlsCertValid, true, verify, hostname, kDoTTimeoutMs,
+                        flags)
+  {
+  }
+
+  void SetUp() override
+  {
+    ASSERT_NE(nullptr, tls_ctx_);
+    if (GetParam()) {
+      ASSERT_TRUE(tls_ctx_->SetTLS12Only());
+    }
+    ASSERT_TRUE(tls_ctx_->AskClientCert(true));
+    ASSERT_TRUE(tls_ctx_->NewClientCert("one", kTlsKeyP256, &one_));
+    ASSERT_TRUE(tls_ctx_->NewClientCert("two", kTlsKeyRSA2048, &two_));
+    ReplyA(kMockDoTHostname);
+  }
+
+  ares_status_t SetCert(const std::string &cert, const std::string &key,
+                        const char *password = nullptr)
+  {
+    return ares_set_tls_client_cert(
+      channel_, reinterpret_cast<const unsigned char *>(cert.data()),
+      cert.size(), reinterpret_cast<const unsigned char *>(key.data()),
+      key.size(), password);
+  }
+
+  ares_status_t SetCert(const TlsClientCert &cert)
+  {
+    return SetCert(cert.cert + cert.chain, cert.key);
+  }
+
+  /* The server must accept the query and take the client for cn */
+  void QueryAs(const std::string &cn)
+  {
+    size_t handshakes = tls_ctx_->clients.size();
+    QueryA(kMockDoTHostname);
+    ASSERT_EQ(handshakes + 1, tls_ctx_->clients.size());
+    EXPECT_EQ(cn, tls_ctx_->clients.back());
+  }
+
+  /* The server must refuse the client */
+  void ExpectRefused()
+  {
+    size_t handshakes = tls_ctx_->clients.size();
+    ExpectPromptFailure(kDoTTimeoutMs);
+    EXPECT_EQ(handshakes, tls_ctx_->clients.size());
+  }
+
+protected:
+  TlsClientCert one_;
+  TlsClientCert two_;
+};
+
+static std::string TLSVersionName(const ::testing::TestParamInfo<bool> &info)
+{
+  return info.param ? "TLS12" : "TLS13";
+}
+
+INSTANTIATE_TEST_SUITE_P(TLSVersion, MockDoTClientCertTest, ::testing::Bool(),
+                         TLSVersionName);
+
+/* The intermediate certificate has to be sent along, as the server only knows
+ * the root */
+TEST_P(MockDoTClientCertTest, Sent)
+{
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_.cert, one_.key));
+  ExpectRefused();
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+  QueryAs("one");
+}
+
+/* The server resumes sessions, which must not carry the previous identity over.
+ * The keys are of different types, which OpenSSL can hold side by side. */
+TEST_P(MockDoTClientCertTest, Replaced)
+{
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+  QueryAs("one");
+  EXPECT_EQ(ARES_SUCCESS, SetCert(two_));
+  QueryAs("two");
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+  QueryAs("one");
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_client_cert(channel_, nullptr, 0,
+                                                   nullptr, 0, nullptr));
+  ExpectRefused();
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+}
+
+/* Sessions are still resumed as long as the certificate stays the same */
+TEST_P(MockDoTClientCertTest, SessionResumption)
+{
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+  QueryAs("one");
+  QueryAs("one");
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(1, server_.TLSResumedHandshakes());
+}
+
+/* A query in flight finishes on its connection, later ones use a new one */
+TEST_P(MockDoTClientCertTest, QueryInFlight)
+{
+  HostResult result;
+
+  ReplyA("again.test");
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  EXPECT_FALSE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, SetCert(two_));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+
+  QueryA("again.test");
+  EXPECT_EQ((std::vector<std::string>{ "one", "two" }), tls_ctx_->clients);
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+}
+
+/* A failed call leaves the certificate as it is */
+TEST_P(MockDoTClientCertTest, Invalid)
+{
+  const std::string    bad = "-----BEGIN CERTIFICATE-----\nAAAA\n"
+                             "-----END CERTIFICATE-----\n";
+  const unsigned char *cert =
+    reinterpret_cast<const unsigned char *>(one_.cert.data());
+  const unsigned char *key =
+    reinterpret_cast<const unsigned char *>(one_.key.data());
+  TlsClientCert weak;
+
+  ASSERT_TRUE(tls_ctx_->NewClientCert("weak", kTlsKeyRSA1024, &weak));
+  EXPECT_EQ(ARES_SUCCESS, SetCert(two_));
+
+  EXPECT_EQ(ARES_EBADSTR, SetCert("not a certificate", one_.key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(one_.key, one_.key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(bad, one_.key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(one_.cert + bad, one_.key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(one_.cert, "not a key"));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(one_.cert, one_.cert));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(one_.cert, one_.public_key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(two_.cert, two_.public_key));
+  /* The key of another certificate, also of the same type */
+  EXPECT_EQ(ARES_EBADSTR, SetCert(one_.cert, two_.key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(one_.chain, one_.key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(weak));
+
+  EXPECT_EQ(ARES_EFORMERR, SetCert("", one_.key));
+  EXPECT_EQ(ARES_EFORMERR, SetCert(one_.cert, ""));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_client_cert(channel_, cert, one_.cert.size(), nullptr,
+                                     0, nullptr));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_client_cert(channel_, nullptr, 0, key,
+                                                    one_.key.size(), nullptr));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_client_cert(channel_, nullptr, 0,
+                                                    nullptr, 0, "password"));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_client_cert(nullptr, cert, one_.cert.size(), key,
+                                     one_.key.size(), nullptr));
+  QueryAs("two");
+}
+
+/* Without the password OpenSSL would ask for it on the terminal */
+TEST_P(MockDoTClientCertTest, EncryptedKey)
+{
+  std::string cert = one_.cert + one_.chain;
+
+  EXPECT_EQ(ARES_EBADSTR, SetCert(cert, one_.encrypted_key));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(cert, one_.encrypted_key, "wrong"));
+  EXPECT_EQ(ARES_EBADSTR, SetCert(cert, one_.encrypted_key,
+                                  std::string(100000, 'x').c_str()));
+  EXPECT_EQ(ARES_SUCCESS, SetCert(cert, one_.encrypted_key, kTlsKeyPassword));
+  QueryAs("one");
+  /* Not needed, but not wrong */
+  EXPECT_EQ(ARES_SUCCESS, SetCert(two_.cert + two_.chain, two_.key, "unused"));
+  QueryAs("two");
+}
+
+TEST_P(MockDoTClientCertTest, File)
+{
+  TempFile    cert(one_.cert + one_.chain);
+  TempFile    key(one_.encrypted_key);
+  TempFile    both(two_.cert + two_.chain + two_.key);
+  TempFile    key_first(two_.key + two_.cert + two_.chain);
+  TempFile    empty("");
+  std::string missing = std::string(cert.filename()) + ".missing";
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_tls_client_certfile(channel_, cert.filename(),
+                                         key.filename(), kTlsKeyPassword));
+  QueryAs("one");
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_tls_client_certfile(channel_, both.filename(),
+                                         both.filename(), nullptr));
+  QueryAs("two");
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_tls_client_certfile(channel_, key_first.filename(),
+                                         key_first.filename(), nullptr));
+  QueryAs("two");
+
+  /* A failed call leaves the certificate as it is */
+  EXPECT_EQ(ARES_EFILE, ares_set_tls_client_certfile(channel_, missing.c_str(),
+                                                     key.filename(), nullptr));
+  EXPECT_EQ(ARES_EFILE, ares_set_tls_client_certfile(channel_, cert.filename(),
+                                                     missing.c_str(), nullptr));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_tls_client_certfile(channel_, empty.filename(),
+                                         key.filename(), nullptr));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_tls_client_certfile(channel_, cert.filename(),
+                                         empty.filename(), nullptr));
+  EXPECT_EQ(ARES_EBADSTR,
+            ares_set_tls_client_certfile(channel_, cert.filename(),
+                                         key.filename(), nullptr));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_client_certfile(
+                             channel_, cert.filename(), nullptr, nullptr));
+  EXPECT_EQ(ARES_EFORMERR, ares_set_tls_client_certfile(
+                             channel_, nullptr, key.filename(), nullptr));
+  EXPECT_EQ(ARES_EFORMERR,
+            ares_set_tls_client_certfile(nullptr, both.filename(),
+                                         both.filename(), nullptr));
+  QueryAs("two");
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_tls_client_certfile(channel_, nullptr, nullptr, nullptr));
+  ExpectRefused();
+}
+
+/* ares_dup() copies the certificate, which then no longer depends on the first
+ * channel */
+TEST_P(MockDoTClientCertTest, Dup)
+{
+  for (TlsKeyKind kind : { kTlsKeyP256, kTlsKeyEd25519, kTlsKeyRSA2048 }) {
+    ares_channel_t *copy = nullptr;
+    TlsClientCert   cert;
+
+    ASSERT_TRUE(tls_ctx_->NewClientCert("copied", kind, &cert));
+    EXPECT_EQ(ARES_SUCCESS, SetCert(cert));
+    ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+    EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+    QueryAs("one");
+    std::swap(copy, channel_);
+    ares_destroy(copy);
+    QueryAs("copied");
+  }
+}
+
+/* Nothing else changes for a server that doesn't ask for a certificate */
+TEST_F(MockDoTServerTest, ClientCertNotAsked)
+{
+  TlsClientCert cert;
+
+  ReplyA(kMockDoTHostname);
+  ASSERT_TRUE(tls_ctx_->NewClientCert("client", kTlsKeyP256, &cert));
+  std::string chain = cert.cert + cert.chain;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_tls_client_cert(
+              channel_, reinterpret_cast<const unsigned char *>(chain.data()),
+              chain.size(),
+              reinterpret_cast<const unsigned char *>(cert.key.data()),
+              cert.key.size(), nullptr));
+  QueryA(kMockDoTHostname);
+}
+
+/* The certificate is not for a server that wasn't verified.  It gets a
+ * handshake without one. */
+class MockDoTClientCertOpportunisticTest : public MockDoTClientCertTest {
+public:
+  MockDoTClientCertOpportunisticTest()
+    : MockDoTClientCertTest("opportunistic", nullptr)
+  {
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(TLSVersion, MockDoTClientCertOpportunisticTest,
+                         ::testing::Bool(), TLSVersionName);
+
+TEST_P(MockDoTClientCertOpportunisticTest, NotSent)
+{
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+  ExpectRefused();
+  ASSERT_TRUE(tls_ctx_->AskClientCert(false));
+  QueryAs("");
+}
+
+class MockDoTClientCertStayOpenTest : public MockDoTClientCertTest {
+public:
+  MockDoTClientCertStayOpenTest()
+    : MockDoTClientCertTest("strict", kMockDoTHostname,
+                            ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN)
+  {
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(TLSVersion, MockDoTClientCertStayOpenTest,
+                         ::testing::Bool(), TLSVersionName);
+
+/* An idle connection is closed, so that the server doesn't take later queries
+ * for those of the previous certificate */
+TEST_P(MockDoTClientCertStayOpenTest, IdleConnection)
+{
+  EXPECT_EQ(ARES_SUCCESS, SetCert(one_));
+  QueryA(kMockDoTHostname);
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ((std::vector<std::string>{ "one" }), tls_ctx_->clients);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCert(two_));
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ((std::vector<std::string>{ "one", "two" }), tls_ctx_->clients);
+}
+#  elif defined(CARES_CRYPTO_SCHANNEL)
+TEST_F(MockDoTServerTest, ClientCertNotSupported)
+{
+  static const unsigned char pem[] = "-----BEGIN CERTIFICATE-----";
+
+  EXPECT_EQ(ARES_ENOTIMP,
+            ares_set_tls_client_cert(channel_, pem, sizeof(pem) - 1, pem,
+                                     sizeof(pem) - 1, nullptr));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_tls_client_cert(channel_, nullptr, 0,
+                                                   nullptr, 0, nullptr));
+}
+#  endif
+
 /* The channel's send function before DoTFailEstablishedSendto() replaced it
  * (the default one, which ignores its user data) */
 static decltype(ares_socket_functions_ex::asendto) dot_orig_asendto = nullptr;

@@ -10950,6 +10950,28 @@ TEST_F(DesignatedTest, WrongProtocol)
   CheckClientHello(tls_ctx_->handshake, true);
 }
 
+#    ifdef CARES_CRYPTO_OPENSSL
+/* The server was not chosen by the application, so it isn't told who the client
+ * is, although it is verified */
+TEST_F(DesignatedTest, NoClientCert)
+{
+  TlsClientCert cert;
+
+  ASSERT_TRUE(tls_ctx_->AskClientCert(false));
+  ASSERT_TRUE(tls_ctx_->NewClientCert("client", kTlsKeyP256, &cert));
+  std::string chain = cert.cert + cert.chain;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_tls_client_cert(
+              channel_, reinterpret_cast<const unsigned char *>(chain.data()),
+              chain.size(),
+              reinterpret_cast<const unsigned char *>(cert.key.data()),
+              cert.key.size(), nullptr));
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Query(true);
+  EXPECT_EQ(std::vector<std::string>{ "" }, tls_ctx_->clients);
+}
+#    endif
+
 class DnsNameOnlyTest : public DesignatedTest {
 public:
   DnsNameOnlyTest() : DesignatedTest(kTlsCertValid)
