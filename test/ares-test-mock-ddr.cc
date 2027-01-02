@@ -180,7 +180,9 @@ void DDRMockTest::ProcessServers()
     FD_ZERO(&readers);
     for (ares_socket_t fd : server_fds) {
       FD_SET(fd, &readers);
-      nfds = std::max(nfds, static_cast<int>(fd) + 1);
+      if (static_cast<int>(fd) >= nfds) {
+        nfds = static_cast<int>(fd) + 1;
+      }
     }
     tv.tv_sec  = 0;
     tv.tv_usec = 20000;
