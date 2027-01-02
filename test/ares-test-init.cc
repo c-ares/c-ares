@@ -1249,6 +1249,49 @@ CONTAINED_TEST_F(LibraryTest, ContainerChannelInit,
   return HasFailure();
 }
 
+// ARES_NI_NOFQDN removes our own domain from a name, unless what remains would
+// pass for an IPv4 address.  A container has a known host name.
+NameContentList nofqdn_files = {
+  { "/etc/resolv.conf",   "nameserver 1.2.3.4\n"                      },
+  { "/etc/hosts",         "192.0.2.1 host.example.com\n"
+                  "192.0.2.2 10.1.1.1.example.com\n" },
+  { "/etc/nsswitch.conf", "hosts: files\n"                            }
+};
+
+CONTAINED_TEST_F(LibraryTest, ContainerNameInfoNoFQDN, "myhost.example.com", "",
+                 nofqdn_files)
+{
+  const struct {
+    const char *addr;
+    const char *node;
+  } tests[] = {
+    { "192.0.2.1", "host"                 },
+    { "192.0.2.2", "10.1.1.1.example.com" }
+  };
+
+  ares_channel_t *channel = nullptr;
+
+  EXPECT_EQ(ARES_SUCCESS, ares_init(&channel));
+  for (const auto &test : tests) {
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    EXPECT_EQ(1, ares_inet_pton(AF_INET, test.addr, &sa4.sin_addr));
+
+    NameInfoResult result;
+    ares_getnameinfo(channel, (const struct sockaddr *)&sa4, sizeof(sa4),
+                     ARES_NI_LOOKUPHOST | ARES_NI_NOFQDN, NameInfoCallback,
+                     &result);
+    ProcessWork(channel, NoExtraFDs, nullptr);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(test.node, result.node_);
+  }
+
+  ares_destroy(channel);
+  return HasFailure();
+}
+
 CONTAINED_TEST_F(LibraryTest, ContainerSortlistOptionInit,
                  "myhostname", "mydomainname.org", filelist) {
   ares_channel_t *channel = nullptr;

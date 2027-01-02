@@ -4251,8 +4251,8 @@ TEST_P(MockChannelTest, GetNameInfoMockPTRAndFallback)
   }
 }
 
-/* A PTR record can't make one address look like another: a name with the form of
- * an IPv4 address is not used. */
+/* A PTR record can't make one address look like another: a name with the form
+ * of an IPv4 address is not used. */
 TEST_P(MockChannelTest, GetNameInfoPTRWithIPv4Name)
 {
   const char *ptr_name = "1.2.0.192.in-addr.arpa";
@@ -4286,44 +4286,6 @@ TEST_P(MockChannelTest, GetNameInfoPTRWithIPv4Name)
   EXPECT_EQ(ARES_ENOTFOUND, required.status_);
   EXPECT_EQ("", required.node_);
 }
-
-#ifdef HAVE_GETHOSTNAME
-/* Nor can ARES_NI_NOFQDN leave such a form behind. */
-TEST_P(MockChannelTest, GetNameInfoNoFQDNKeepsIPv4LikeName)
-{
-  char hbuf[255];
-  memset(hbuf, 0, sizeof(hbuf));
-  ASSERT_EQ(0, gethostname(hbuf, (GETHOSTNAME_TYPE_ARG2)(sizeof(hbuf) - 1)));
-  const char *dot = strchr(hbuf, '.');
-  if (dot == nullptr || dot[1] == '\0' || dot[strlen(dot) - 1] == '.') {
-    GTEST_SKIP() << "the host name has no domain";
-  }
-
-  const char *ptr_name = "1.2.0.192.in-addr.arpa";
-  std::string fqdn     = std::string("10.1.1.1") + dot;
-  DNSPacket   reply;
-  reply.set_response()
-    .set_aa()
-    .add_question(new DNSQuestion(ptr_name, T_PTR))
-    .add_answer(new DNSPtrRR(ptr_name, 60, fqdn));
-  EXPECT_CALL(server_, OnRequest(ptr_name, T_PTR))
-    .WillOnce(SetReply(&server_, &reply));
-
-  struct sockaddr_in sa4;
-  memset(&sa4, 0, sizeof(sa4));
-  sa4.sin_family = AF_INET;
-  ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
-
-  NameInfoResult result;
-  ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
-                   ARES_NI_LOOKUPHOST | ARES_NI_NOFQDN, NameInfoCallback,
-                   &result);
-  Process();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
-  EXPECT_EQ(fqdn, result.node_);
-}
-#endif
 
 TEST_P(MockChannelTest, CancelImmediateGetHostByAddr) {
   HostResult result;

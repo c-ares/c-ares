@@ -277,6 +277,48 @@ TEST_F(LibraryTest, StrTrim)
   }
 }
 
+TEST_F(LibraryTest, StrIsIPv4Form)
+{
+  const char *yes[] = { "10.1.1.1",      "999.1.1.1", "10.1",    "167837953",
+                        "0x0a.01.0X1.1", "0xA010101", "0x.1.1.1" };
+  const char *no[]  = { "",
+                        ".",
+                        "10.1.1.1.",
+                        "10..1.1",
+                        "0a.1.1.1",
+                        "10.1.1.1.1",
+                        "10.1.1.1a",
+                        "a.1.1.1",
+                        "10.1.1.example",
+                        "0x1g.1.1.1",
+                        "10-1-1-1.example.com",
+                        "1.1.1.10.in-addr.arpa" };
+  ares_bool_t result;
+
+  for (const char *str : yes) {
+    result = ARES_FALSE;
+    EXPECT_EQ(ARES_SUCCESS, ares_str_is_ipv4_form(str, strlen(str), &result));
+    EXPECT_TRUE(result) << str;
+  }
+  for (const char *str : no) {
+    result = ARES_TRUE;
+    EXPECT_EQ(ARES_SUCCESS, ares_str_is_ipv4_form(str, strlen(str), &result));
+    EXPECT_FALSE(result) << str;
+  }
+
+  // Only the given length counts
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_str_is_ipv4_form("10.1.1.1.example.com", 8, &result));
+  EXPECT_TRUE(result);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_str_is_ipv4_form(nullptr, 0, &result));
+  EXPECT_FALSE(result);
+  EXPECT_EQ(ARES_EFORMERR, ares_str_is_ipv4_form(nullptr, 1, &result));
+  EXPECT_EQ(ARES_EFORMERR, ares_str_is_ipv4_form("10.1.1.1", 8, nullptr));
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_str_is_ipv4_form("10.1.1.1", 8, &result));
+}
+
 TEST_F(LibraryTest, StrCharacterChecks)
 {
   EXPECT_FALSE(ares_str_isnum(NULL));
@@ -289,24 +331,6 @@ TEST_F(LibraryTest, StrCharacterChecks)
   EXPECT_FALSE(ares_str_isalnum(""));
   EXPECT_TRUE(ares_str_isalnum("azAZ09"));
   EXPECT_FALSE(ares_str_isalnum("az-"));
-
-  EXPECT_TRUE(ares_str_is_ipv4_form("10.1.1.1"));
-  EXPECT_TRUE(ares_str_is_ipv4_form("999.1.1.1"));
-  EXPECT_TRUE(ares_str_is_ipv4_form("10.1"));
-  EXPECT_TRUE(ares_str_is_ipv4_form("167837953"));
-  EXPECT_TRUE(ares_str_is_ipv4_form("0x0a.01.0X1.1"));
-  EXPECT_TRUE(ares_str_is_ipv4_form("0xA010101"));
-  EXPECT_FALSE(ares_str_is_ipv4_form(nullptr));
-  EXPECT_FALSE(ares_str_is_ipv4_form(""));
-  EXPECT_FALSE(ares_str_is_ipv4_form("."));
-  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.1."));
-  EXPECT_FALSE(ares_str_is_ipv4_form("10..1.1"));
-  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.1.1"));
-  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.1a"));
-  EXPECT_FALSE(ares_str_is_ipv4_form("a.1.1.1"));
-  EXPECT_FALSE(ares_str_is_ipv4_form("10.1.1.example"));
-  EXPECT_FALSE(ares_str_is_ipv4_form("10-1-1-1.example.com"));
-  EXPECT_FALSE(ares_str_is_ipv4_form("1.1.1.10.in-addr.arpa"));
 
   EXPECT_TRUE(ares_is_hostname("_a-b.example*"));
   EXPECT_FALSE(ares_is_hostname("a b"));

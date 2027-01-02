@@ -101,6 +101,7 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
   /* Cycle through answers */
   for (i = 0; i < ancount; i++) {
     const char          *target;
+    ares_bool_t          is_ipv4_form;
     const ares_dns_rr_t *rr =
       ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, i);
 
@@ -160,7 +161,11 @@ ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,
      * address of the peer, e.g. in the node returned by ares_getnameinfo(),
      * which is also where the real address goes if there is no name.  It can't
      * be a hostname (RFC 1123 section 2.1), so ignore the record. */
-    if (ares_str_is_ipv4_form(target)) {
+    status = ares_str_is_ipv4_form(target, ares_strlen(target), &is_ipv4_form);
+    if (status != ARES_SUCCESS) {
+      goto done;
+    }
+    if (is_ipv4_form) {
       continue;
     }
 

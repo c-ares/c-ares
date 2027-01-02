@@ -408,40 +408,55 @@ ares_bool_t ares_is_hostname(const char *str)
   return ARES_TRUE;
 }
 
-ares_bool_t ares_str_is_ipv4_form(const char *str)
+ares_status_t ares_str_is_ipv4_form(const char *str, size_t len,
+                                    ares_bool_t *is_ipv4_form)
 {
-  size_t i       = 0;
-  size_t numbers = 0;
+  static const unsigned char dec_digits[] = "0123456789";
+  static const unsigned char hex_digits[] = "0123456789abcdefABCDEF";
+  ares_buf_t                *buf;
+  size_t                     numbers;
 
-  if (str == NULL) {
-    return ARES_FALSE;
+  if (is_ipv4_form == NULL || (str == NULL && len != 0)) {
+    return ARES_EFORMERR;
   }
 
-  while (ares_isdigit(str[i])) {
-    unsigned int val;
+  *is_ipv4_form = ARES_FALSE;
 
-    numbers++;
-    if (str[i] == '0' && (str[i + 1] == 'x' || str[i + 1] == 'X')) {
-      i += 2;
-      while (ares_xdigit_val((unsigned char)str[i], &val)) {
-        i++;
-      }
-    } else {
-      while (ares_isdigit(str[i])) {
-        i++;
-      }
-    }
-
-    if (str[i] == 0) {
-      return numbers <= 4 ? ARES_TRUE : ARES_FALSE;
-    }
-    if (str[i] != '.') {
-      return ARES_FALSE;
-    }
-    i++;
+  /* ares_buf_create_const() can't represent zero-length data */
+  if (len == 0) {
+    return ARES_SUCCESS;
   }
 
-  return ARES_FALSE;
+  buf = ares_buf_create_const((const unsigned char *)str, len);
+  if (buf == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  for (numbers = 1; numbers <= 4; numbers++) {
+    unsigned char sep;
+
+    if (ares_buf_begins_with_ci(buf, (const unsigned char *)"0x", 2)) {
+      /* Some implementations read a prefix without digits as 0 */
+      ares_buf_consume(buf, 2);
+      ares_buf_consume_charset(buf, hex_digits, sizeof(hex_digits) - 1);
+    } else if (ares_buf_consume_charset(buf, dec_digits,
+                                        sizeof(dec_digits) - 1) == 0) {
+      break;
+    }
+
+    if (ares_buf_len(buf) == 0) {
+      *is_ipv4_form = ARES_TRUE;
+      break;
+    }
+
+    if (ares_buf_peek_byte(buf, &sep) != ARES_SUCCESS || sep != '.') {
+      break;
+    }
+    ares_buf_consume(buf, 1);
+  }
+
+  ares_buf_destroy(buf);
+  return ARES_SUCCESS;
 }
 
 ares_bool_t ares_str_isprint(const char *str, size_t len)

@@ -131,10 +131,15 @@ CARES_EXTERN ares_bool_t ares_is_hostname(const char *str);
  *  inet_aton() accepts.  The numbers are not range checked, since RFC 1123
  *  section 2.1 rules out the form itself for a hostname.
  *
- *  \param[in] str  NULL-terminated string to evaluate, may be NULL
- *  \return ARES_TRUE if str has the form of an IPv4 address, ARES_FALSE if not
+ *  \param[in]  str           String to evaluate, may be NULL if len is 0
+ *  \param[in]  len           Number of characters of the string to evaluate
+ *  \param[out] is_ipv4_form  ARES_TRUE if these characters have the form of an
+ *                            IPv4 address, ARES_FALSE if not
+ *  \return ARES_SUCCESS, ARES_ENOMEM if out of memory, or ARES_EFORMERR on
+ *          misuse
  */
-CARES_EXTERN ares_bool_t ares_str_is_ipv4_form(const char *str);
+CARES_EXTERN ares_status_t ares_str_is_ipv4_form(const char *str, size_t len,
+                                                 ares_bool_t *is_ipv4_form);
 
 /*! Validate the string provided is printable.  The length specified must be
  *  at least the size of the buffer provided.  If a NULL-terminator is hit

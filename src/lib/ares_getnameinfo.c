@@ -234,12 +234,24 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
       ARES_UNSAFE_BUFFERS(buf[sizeof(buf) - 1]) = '\0';
       /* Our domain is everything from the first dot of our own name on */
       domain = ares_strchr(buf, '.');
-      /* "10.1.1.1.example.com" must not become "10.1.1.1": that would pass for
-       * an address, see ares_parse_ptr_reply_dnsrec().  If it did, put back the
-       * dot that the suffix began with. */
-      if (ares_str_casestrip_suffix(host->h_name, domain) &&
-          ares_str_is_ipv4_form(host->h_name)) {
-        ARES_UNSAFE_BUFFERS(host->h_name[ares_strlen(host->h_name)]) = '.';
+      if (domain != NULL && ares_str_caseendswith(host->h_name, domain)) {
+        ares_bool_t   is_ipv4_form;
+        /* "10.1.1.1.example.com" must not become "10.1.1.1": that would pass
+         * for an address, see ares_parse_ptr_reply_dnsrec(). */
+        ares_status_t rv = ares_str_is_ipv4_form(
+          host->h_name, ares_strlen(host->h_name) - ares_strlen(domain),
+          &is_ipv4_form);
+        if (rv != ARES_SUCCESS) {
+          /* LCOV_EXCL_START: OutOfMemory */
+          niquery->callback(niquery->arg, (int)rv, (int)niquery->timeouts, NULL,
+                            NULL);
+          ares_free(niquery);
+          return;
+          /* LCOV_EXCL_STOP */
+        }
+        if (!is_ipv4_form) {
+          ares_str_casestrip_suffix(host->h_name, domain);
+        }
       }
     }
 #endif
