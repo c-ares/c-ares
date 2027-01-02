@@ -600,7 +600,7 @@ TEST_F(LibraryTest, CryptoContextAPI)
   ASSERT_EQ(ARES_SUCCESS, ares_crypto_ctx_init(&ctx));
   /* No backend yet: nothing to release, no session cache to consult */
   ares_crypto_thread_cleanup(ctx);
-  EXPECT_EQ(nullptr, ares_tls_session_get(ctx, nullptr));
+  EXPECT_EQ(nullptr, ares_tls_session_get(ctx, nullptr, nullptr));
   EXPECT_EQ(ARES_ENOTFOUND, ares_tls_session_remove(ctx, &dummy));
 
   /* Backend creation fails cleanly when out of memory, and is retried by the
@@ -816,7 +816,38 @@ public:
     return PumpHandshake() == ARES_CONN_ERR_SUCCESS &&
            ServerWrite(m, sizeof(m)) &&
            ClientRead(rbuf, &rlen) == ARES_CONN_ERR_SUCCESS &&
-           ares_tls_session_get(channel_->crypto_ctx, &conn_) != nullptr;
+           ares_tls_session_get(channel_->crypto_ctx, &conn_, nullptr) !=
+             nullptr;
+  }
+
+  /* Cache the cached session again with another expiry */
+  bool SetSessionExpire(const ares_timeval_t *expire)
+  {
+    SSL_SESSION *sess = static_cast<SSL_SESSION *>(
+      ares_tls_session_get(channel_->crypto_ctx, &conn_, nullptr));
+
+    if (sess == NULL || SSL_SESSION_up_ref(sess) != 1) {
+      return false;
+    }
+    if (ares_tls_session_insert(channel_->crypto_ctx, &conn_, sess, expire) !=
+        ARES_SUCCESS) {
+      SSL_SESSION_free(sess);
+      return false;
+    }
+    return true;
+  }
+
+  /* Move the notAfter of the certificate kept in the cached session into the
+   * past.  The server's own copy is a separate object and stays valid. */
+  bool ExpireSessionCert()
+  {
+    SSL_SESSION *sess = static_cast<SSL_SESSION *>(
+      ares_tls_session_get(channel_->crypto_ctx, &conn_, nullptr));
+    X509 *cert =
+      sess == NULL ? NULL : const_cast<X509 *>(SSL_SESSION_get0_peer(sess));
+
+    return cert != NULL &&
+           X509_gmtime_adj(X509_getm_notAfter(cert), -60) != NULL;
   }
 
   /* Pump both ends until established or client-side failure.  Returns the
@@ -1438,13 +1469,15 @@ TEST_F(LibraryTest, CryptoTLSSessionResumption)
 
   ASSERT_EQ(ARES_TLS_VERIFY_STRICT, h.server_.tls.verify);
   h.server_.tls.verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
-  EXPECT_EQ(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, nullptr));
   h.server_.tls.verify = ARES_TLS_VERIFY_STRICT;
 
   /* A second connection to the same server consumes the cached session
    * (single-use, per TLSv1.3 guidance) and resumes */
   ASSERT_TRUE(h.Reconnect(false));
-  EXPECT_EQ(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, nullptr));
   EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
   EXPECT_EQ(1, SSL_session_reused(h.sssl_));
 
@@ -1454,7 +1487,85 @@ TEST_F(LibraryTest, CryptoTLSSessionResumption)
   size_t        rlen = sizeof(rbuf);
   ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
   EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
-  EXPECT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  EXPECT_NE(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, nullptr));
+}
+
+/* A session expires a fixed time after the full handshake that verified the
+ * server (RFC 8446 section 4.6.1).  Tickets from a resumed connection keep the
+ * expiry of the session it offered, those from a full handshake start anew. */
+TEST_F(LibraryTest, CryptoTLSSessionExpiry)
+{
+  const ares_int64_t week = 7 * 24 * 60 * 60;
+  TLSHarness         h;
+  ares_timeval_t     before;
+  ares_timeval_t     after;
+  ares_timeval_t     expire;
+
+  ares_tvnow(&before);
+  ASSERT_TRUE(h.Init(true));
+  ares_tvnow(&after);
+  ASSERT_TRUE(h.PrimeSession());
+  ASSERT_NE(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, &expire));
+  EXPECT_GE(expire.sec, before.sec + week);
+  EXPECT_LE(expire.sec, after.sec + week);
+
+  /* Resumed: the new session has the expiry of the one before it */
+  ares_timeval_t soon  = after;
+  soon.sec            += 1000;
+  ASSERT_TRUE(h.SetSessionExpire(&soon));
+  ASSERT_TRUE(h.Reconnect(false));
+  ASSERT_TRUE(h.PrimeSession());
+  EXPECT_EQ(1, SSL_session_reused(h.sssl_));
+  ASSERT_NE(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, &expire));
+  EXPECT_EQ(soon.sec, expire.sec);
+  EXPECT_EQ(soon.usec, expire.usec);
+
+  /* Offered but not accepted, so the server was verified again */
+  ASSERT_TRUE(h.Reconnect(true));
+  ASSERT_TRUE(h.PrimeSession());
+  EXPECT_EQ(0, SSL_session_reused(h.sssl_));
+  ASSERT_NE(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, &expire));
+  EXPECT_GE(expire.sec, before.sec + week);
+
+  /* Expired: dropped from the cache and not offered */
+  ares_timeval_t past  = before;
+  past.sec            -= 1;
+  ASSERT_TRUE(h.SetSessionExpire(&past));
+  ASSERT_TRUE(h.Reconnect(false));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  EXPECT_EQ(0, SSL_session_reused(h.sssl_));
+}
+
+/* A strict connection doesn't resume a session once the certificate it was
+ * verified with has expired.  An opportunistic one never verified it. */
+TEST_F(LibraryTest, CryptoTLSSessionCertExpired)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true));
+  ASSERT_TRUE(h.PrimeSession());
+
+  /* The certificate is also kept when the session was itself resumed */
+  ASSERT_TRUE(h.Reconnect(false));
+  ASSERT_TRUE(h.PrimeSession());
+  ASSERT_EQ(1, SSL_session_reused(h.sssl_));
+  ASSERT_TRUE(h.ExpireSessionCert());
+  ASSERT_TRUE(h.Reconnect(false));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, nullptr));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  EXPECT_EQ(0, SSL_session_reused(h.sssl_));
+
+  h.server_.tls.verify = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  ASSERT_TRUE(h.Reconnect(false));
+  ASSERT_TRUE(h.PrimeSession());
+  ASSERT_TRUE(h.ExpireSessionCert());
+  ASSERT_TRUE(h.Reconnect(false));
+  EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  EXPECT_EQ(1, SSL_session_reused(h.sssl_));
 }
 
 /* Strict IP-SAN mode verifies the server's IP without sending SNI (RFC 9525
@@ -1503,7 +1614,8 @@ TEST_F(LibraryTest, CryptoTLSSessionResumptionIPOnlyIsolation)
 
   /* Strict without hostname must not see the opportunistic session */
   h.server_.tls.verify = ARES_TLS_VERIFY_STRICT;
-  EXPECT_EQ(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_, nullptr));
 }
 
 TEST_F(LibraryTest, CryptoTLSEarlyDataAccept)

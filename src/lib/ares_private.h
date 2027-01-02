@@ -215,6 +215,7 @@ struct ares_channeldata {
   int                  socket_receive_buffer_size; /* setsockopt takes int */
   ares_array_t        *domains;                    /* owns char * members */
   ares_bool_t          domains_from_sysconfig;     /* set by system config */
+  ares_bool_t          no_dns0x20; /* system config turns DNS 0x20 off */
   struct apattern     *sortlist;
   size_t               nsort;
   char                *lookups;
@@ -468,6 +469,15 @@ void ares_finish_query(ares_query_t *query, ares_status_t status,
 
 void ares_free_query(ares_query_t *query);
 
+/*! Whether the case of the query name is randomized (DNS 0x20) and has to be
+ *  the same in the answer.  That needs ARES_FLAG_DNS0x20 and UDP, and the
+ *  system configuration must not have turned it off.
+ *
+ *  \param[in] query  Query object, its channel has to be set
+ *  \return ARES_TRUE if DNS 0x20 is used for the query, ARES_FALSE otherwise
+ */
+ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query);
+
 unsigned short ares_generate_new_id(ares_rand_state *state);
 ares_status_t ares_expand_name_validated(const unsigned char *encoded,
                                          const unsigned char *abuf, size_t alen,
@@ -505,6 +515,7 @@ typedef struct {
   size_t           timeout_ms;
   ares_bool_t      usevc;
   ares_bool_t      trust_ad;
+  ares_bool_t      no_dns0x20;
 } ares_sysconfig_t;
 
 ares_status_t ares_sysconfig_set_options(ares_sysconfig_t *sysconfig,

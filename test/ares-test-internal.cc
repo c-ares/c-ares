@@ -6054,6 +6054,31 @@ TEST_F(LibraryTest, GetHostByNameHostsFile)
 }
 
 #ifndef CARES_SYMBOL_HIDING
+TEST_F(LibraryTest, SconfigFromStrIgnoreInvalidOom)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, nullptr, 0));
+
+  bool succeeded = false;
+  for (int ii = 1; ii <= 64 && !succeeded; ii++) {
+    ares_llist_t *slist = nullptr;
+    ClearFails();
+    SetAllocFail(ii);
+    ares_status_t status = ares_sconfig_append_fromstr(
+      channel, &slist, "dns://8.8.8.8:53?tcpport=5353", ARES_TRUE);
+    ClearFails();
+    EXPECT_TRUE(status == ARES_ENOMEM || status == ARES_SUCCESS) << ii;
+    if (status == ARES_SUCCESS) {
+      // Invalid servers may be ignored, but OOM must not drop a valid server.
+      EXPECT_EQ(1u, ares_llist_len(slist)) << ii;
+      succeeded = true;
+    }
+    ares_llist_destroy(slist);
+  }
+  EXPECT_TRUE(succeeded);
+  ares_destroy(channel);
+}
+
 static bool IsLocalhost(const char *name)
 {
   ares_bool_t is_localhost = ARES_TRUE;
@@ -11768,16 +11793,20 @@ TEST_F(DesignatedTest, ResumeWithEarlyData)
     static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
   lookup.port  = server_.tcpport();
   lookup.flags = ARES_CONN_FLAG_DESIGNATED;
-  EXPECT_NE(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_NE(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.port ^= 1;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.port               = server_.tcpport();
   lookup.flags              = ARES_CONN_FLAG_TLS;
   lookup.server->tls.verify = ARES_TLS_VERIFY_STRICT;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.server->tls.hostname[0] = 0;
   lookup.server->tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
   ASSERT_NO_FATAL_FAILURE(Open());
   Query(true);

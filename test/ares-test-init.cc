@@ -968,6 +968,62 @@ TEST_F(LibraryTest, ResolvConfTrustAD)
   ares_destroy(channel);
 }
 
+#  ifndef CARES_SYMBOL_HIDING
+// "options no-dns0x20" applies whether or not the application passes flags,
+// doesn't change them, and removing it takes effect on reinit
+TEST_F(LibraryTest, EnvInitNoDNS0x20)
+{
+  struct ares_options opts;
+  const int           optmasks[] = { 0, ARES_OPT_FLAGS };
+
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = ARES_FLAG_DNS0x20;
+
+  for (const int optmask : optmasks) {
+    EnvValue            v1("RES_OPTIONS", "options no-dns0x20");
+    ares_channel_t     *channel = nullptr;
+    struct ares_options saved;
+    int                 saved_mask = 0;
+
+    ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+    EXPECT_TRUE(channel->no_dns0x20);
+    memset(&saved, 0, sizeof(saved));
+    EXPECT_EQ(ARES_SUCCESS, ares_save_options(channel, &saved, &saved_mask));
+    EXPECT_EQ(optmask, saved_mask & ARES_OPT_FLAGS);
+    if (optmask & ARES_OPT_FLAGS) {
+      EXPECT_EQ(ARES_FLAG_DNS0x20, saved.flags);
+    }
+    ares_destroy_options(&saved);
+
+    EnvValue v2("RES_OPTIONS", "options ndots:1");
+    ReinitAndWait(channel);
+    EXPECT_FALSE(channel->no_dns0x20);
+    ares_destroy(channel);
+  }
+}
+
+// The option also applies from a resolv.conf file, and ARES_FLAG_NOENV, which
+// only skips the environment, doesn't change that
+TEST_F(LibraryTest, ResolvConfNoDNS0x20)
+{
+  TempFile            resolvconf("nameserver 1.2.3.4\noptions no-dns0x20\n");
+  struct ares_options opts;
+  ares_channel_t     *channel = nullptr;
+  const int           optmask = ARES_OPT_RESOLVCONF | ARES_OPT_FLAGS;
+
+  memset(&opts, 0, sizeof(opts));
+  opts.resolvconf_path = (char *)resolvconf.filename();
+  opts.flags           = ARES_FLAG_NOENV | ARES_FLAG_DNS0x20;
+  ASSERT_EQ(ARES_SUCCESS, ares_init_options(&channel, &opts, optmask));
+  if (GetNameServers(channel).find("1.2.3.4") == std::string::npos) {
+    ares_destroy(channel);
+    GTEST_SKIP() << "resolv.conf is not used on this platform";
+  }
+  EXPECT_TRUE(channel->no_dns0x20);
+  ares_destroy(channel);
+}
+#  endif
+
 // ARES_OPT_DOMAINS passed by the application is preserved across reinit even
 // when the system configuration has different search domains or none.
 TEST_F(LibraryTest, EnvInitOptionDomainsPreservedOnReinit)
@@ -1177,12 +1233,102 @@ TEST_F(DefaultChannelTest, SetSortlistEmptyReplaces) {
   }
 }
 
+TEST_F(DefaultChannelTest, SetServersAtomicOnAllocFail)
+{
+  // A failed update leaves the previous server configuration unchanged.
+  const char *old_csv = "1.1.1.1:53,3.3.3.3:53";
+  const char *new_csv = "3.3.3.3:53,2.2.2.2:53,1.1.1.1:53,4.4.4.4:5353";
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+  char *baseline = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, baseline);
+
+  for (int ii = 1; ii <= 64; ii++) {
+    ClearFails();
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, old_csv));
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_set_servers_ports_csv(channel_, new_csv);
+    ClearFails();
+    char *after = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, after);
+    if (rc != ARES_SUCCESS) {
+      EXPECT_STREQ(baseline, after) << ii << ": " << rc;
+    } else {
+      EXPECT_STREQ(new_csv, after) << ii;
+    }
+    ares_free_string(after);
+  }
+  ares_free_string(baseline);
+}
+
+TEST_F(DefaultChannelTest, SetServersAtomicTrustAdAllocFail)
+{
+  const char *old_csv = "dns://1.1.1.1:53?trust-ad=1,3.3.3.3:53";
+  const char *new_csv =
+    "3.3.3.3:53,dns://1.1.1.1:53,dns://2.2.2.2:53?trust-ad=1";
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, old_csv));
+  char *baseline = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, baseline);
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, new_csv));
+  char *expected = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, expected);
+
+  for (int ii = 1; ii <= 64; ii++) {
+    ClearFails();
+    ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, old_csv));
+    ClearFails();
+    SetAllocFail(ii);
+    int rc = ares_set_servers_csv(channel_, new_csv);
+    ClearFails();
+    char *after = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, after);
+    if (rc != ARES_SUCCESS) {
+      EXPECT_STREQ(baseline, after) << ii << ": " << rc;
+    } else {
+      EXPECT_STREQ(expected, after) << ii;
+    }
+    ares_free_string(after);
+  }
+  ares_free_string(expected);
+  ares_free_string(baseline);
+}
+
 TEST_F(DefaultChannelTest, SetSortlistAllocFail) {
   for (int ii = 1; ii <= 3; ii++) {
     ClearFails();
     SetAllocFail(ii);
     EXPECT_EQ(ARES_ENOMEM, ares_set_sortlist(channel_, "12.13.0.0/16 1234::5678/40 1.2.3.4")) << ii;
   }
+}
+
+TEST_F(DefaultChannelTest, SetServersCsvUriAllocFail)
+{
+  // Valid dns:// server URIs must report ARES_ENOMEM on allocation failure,
+  // never ARES_EBADSTR, and must not partially apply a failed update.
+  bool succeeded = false;
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, "1.1.1.1:53"));
+
+  for (int ii = 1; ii <= 64 && !succeeded; ii++) {
+    char *before = ares_get_servers_csv(channel_);
+    ASSERT_NE(nullptr, before);
+    ClearFails();
+    SetAllocFail(ii);
+    int rc =
+      ares_set_servers_ports_csv(channel_, "dns://8.8.8.8:53?tcpport=5353");
+    ClearFails();
+    EXPECT_TRUE(rc == ARES_ENOMEM || rc == ARES_SUCCESS) << ii << ": " << rc;
+    if (rc == ARES_ENOMEM) {
+      char *after = ares_get_servers_csv(channel_);
+      ASSERT_NE(nullptr, after);
+      EXPECT_STREQ(before, after) << ii;
+      ares_free_string(after);
+    }
+    succeeded = (rc == ARES_SUCCESS);
+    ares_free_string(before);
+  }
+  EXPECT_TRUE(succeeded);
 }
 
 #ifdef USE_WINSOCK
