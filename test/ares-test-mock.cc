@@ -4335,6 +4335,42 @@ TEST_P(MockChannelTest, GetNameInfoMockPTRAndFallback)
   }
 }
 
+/* A PTR record can't make one address look like another: a name with the form
+ * of an IPv4 address is not used. */
+TEST_P(MockChannelTest, GetNameInfoPTRWithIPv4Name)
+{
+  const char *ptr_name = "1.2.0.192.in-addr.arpa";
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion(ptr_name, T_PTR))
+    .add_answer(new DNSPtrRR(ptr_name, 60, "10.1.1.1"));
+  ON_CALL(server_, OnRequest(ptr_name, T_PTR))
+    .WillByDefault(SetReply(&server_, &reply));
+
+  struct sockaddr_in sa4;
+  memset(&sa4, 0, sizeof(sa4));
+  sa4.sin_family = AF_INET;
+  ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+  NameInfoResult numeric;
+  ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                   ARES_NI_LOOKUPHOST, NameInfoCallback, &numeric);
+  Process();
+  EXPECT_TRUE(numeric.done_);
+  EXPECT_EQ(ARES_SUCCESS, numeric.status_);
+  EXPECT_EQ("192.0.2.1", numeric.node_);
+
+  NameInfoResult required;
+  ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                   ARES_NI_LOOKUPHOST | ARES_NI_NAMEREQD, NameInfoCallback,
+                   &required);
+  Process();
+  EXPECT_TRUE(required.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, required.status_);
+  EXPECT_EQ("", required.node_);
+}
+
 TEST_P(MockChannelTest, CancelImmediateGetHostByAddr) {
   HostResult result;
   struct in_addr addr;

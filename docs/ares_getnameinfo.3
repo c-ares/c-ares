@@ -141,6 +141,12 @@ was specified). Additionally,
 contains a string representing the service name (assuming
 .B ARES_NI_LOOKUPSERVICE
 was specified).
+A name from the DNS that has the form of an IPv4 address, such as 10.1.1.1, is
+ignored as if it did not exist: whoever controls the reverse zone of an address
+could otherwise make it look like another address.
+.B ARES_NI_NOFQDN
+likewise keeps the full name if only such a form would remain.  The name is
+otherwise not verified, so look up its addresses before relying on it.
 If the query did not complete successfully, or one of the values
 was not requested,
 .I node

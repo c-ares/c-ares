@@ -408,6 +408,57 @@ ares_bool_t ares_is_hostname(const char *str)
   return ARES_TRUE;
 }
 
+ares_status_t ares_str_is_ipv4_form(const char *str, size_t len,
+                                    ares_bool_t *is_ipv4_form)
+{
+  static const unsigned char dec_digits[] = "0123456789";
+  static const unsigned char hex_digits[] = "0123456789abcdefABCDEF";
+  ares_buf_t                *buf;
+  size_t                     numbers;
+
+  if (is_ipv4_form == NULL || (str == NULL && len != 0)) {
+    return ARES_EFORMERR;
+  }
+
+  *is_ipv4_form = ARES_FALSE;
+
+  /* ares_buf_create_const() can't represent zero-length data */
+  if (len == 0) {
+    return ARES_SUCCESS;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)str, len);
+  if (buf == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  for (numbers = 1; numbers <= 4; numbers++) {
+    unsigned char sep;
+
+    if (ares_buf_begins_with_ci(buf, (const unsigned char *)"0x", 2)) {
+      /* Some implementations read a prefix without digits as 0 */
+      ares_buf_consume(buf, 2);
+      ares_buf_consume_charset(buf, hex_digits, sizeof(hex_digits) - 1);
+    } else if (ares_buf_consume_charset(buf, dec_digits,
+                                        sizeof(dec_digits) - 1) == 0) {
+      break;
+    }
+
+    if (ares_buf_len(buf) == 0) {
+      *is_ipv4_form = ARES_TRUE;
+      break;
+    }
+
+    if (ares_buf_peek_byte(buf, &sep) != ARES_SUCCESS || sep != '.') {
+      break;
+    }
+    ares_buf_consume(buf, 1);
+  }
+
+  ares_buf_destroy(buf);
+  return ARES_SUCCESS;
+}
+
 ares_bool_t ares_str_isprint(const char *str, size_t len)
 {
   size_t i;
