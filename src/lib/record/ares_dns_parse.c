@@ -852,19 +852,24 @@ static ares_status_t ares_dns_parse_rr_tlsa(ares_buf_t *buf, ares_dns_rr_t *rr,
                                               orig_len, rdlength);
 }
 
-static ares_status_t ares_dns_parse_rr_svcb(ares_buf_t *buf, ares_dns_rr_t *rr,
-                                            size_t rdlength)
+static ares_status_t
+ares_dns_parse_rr_svcb_https(ares_buf_t *buf, ares_dns_rr_t *rr,
+                             size_t rdlength, ares_dns_rr_key_t priority_key,
+                             ares_dns_rr_key_t target_key,
+                             ares_dns_rr_key_t params_key)
 {
   ares_status_t status;
   size_t        orig_len = ares_buf_len(buf);
 
-  status = ares_dns_parse_and_set_be16(buf, rr, ARES_RR_SVCB_PRIORITY);
+  int           prev_key = -1;
+
+  status = ares_dns_parse_and_set_be16(buf, rr, priority_key);
   if (status != ARES_SUCCESS) {
     return status;
   }
 
   status =
-    ares_dns_parse_and_set_dns_name(buf, ARES_FALSE, rr, ARES_RR_SVCB_TARGET);
+    ares_dns_parse_and_set_dns_name(buf, ARES_FALSE, rr, target_key);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -881,6 +886,14 @@ static ares_status_t ares_dns_parse_rr_svcb(ares_buf_t *buf, ares_dns_rr_t *rr,
       return status;
     }
 
+    /* RFC 9460 section 2.2: SvcParamKeys must be in strictly increasing
+     * numeric order, so a duplicate or out-of-order key makes the RR
+     * malformed.  prev_key is tracked per RR, starting below key 0. */
+    if ((int)opt <= prev_key) {
+      return ARES_EBADRESP;
+    }
+    prev_key = (int)opt;
+
     /* Fetch be16 length */
     status = ares_buf_fetch_be16(buf, &len);
     if (status != ARES_SUCCESS) {
@@ -894,7 +907,7 @@ static ares_status_t ares_dns_parse_rr_svcb(ares_buf_t *buf, ares_dns_rr_t *rr,
       }
     }
 
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_SVCB_PARAMS, opt, val, len);
+    status = ares_dns_rr_set_opt_own(rr, params_key, opt, val, len);
     if (status != ARES_SUCCESS) {
       ares_free(val);
       return status;
@@ -904,56 +917,21 @@ static ares_status_t ares_dns_parse_rr_svcb(ares_buf_t *buf, ares_dns_rr_t *rr,
   return ARES_SUCCESS;
 }
 
+static ares_status_t ares_dns_parse_rr_svcb(ares_buf_t *buf, ares_dns_rr_t *rr,
+                                            size_t rdlength)
+{
+  return ares_dns_parse_rr_svcb_https(buf, rr, rdlength,
+                                      ARES_RR_SVCB_PRIORITY,
+                                      ARES_RR_SVCB_TARGET, ARES_RR_SVCB_PARAMS);
+}
+
 static ares_status_t ares_dns_parse_rr_https(ares_buf_t *buf, ares_dns_rr_t *rr,
                                              size_t rdlength)
 {
-  ares_status_t status;
-  size_t        orig_len = ares_buf_len(buf);
-
-  status = ares_dns_parse_and_set_be16(buf, rr, ARES_RR_HTTPS_PRIORITY);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
-
-  status =
-    ares_dns_parse_and_set_dns_name(buf, ARES_FALSE, rr, ARES_RR_HTTPS_TARGET);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
-
-  /* Parse params */
-  while (ares_dns_rr_remaining_len(buf, orig_len, rdlength)) {
-    unsigned short opt = 0;
-    unsigned short len = 0;
-    unsigned char *val = NULL;
-
-    /* Fetch be16 option */
-    status = ares_buf_fetch_be16(buf, &opt);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    /* Fetch be16 length */
-    status = ares_buf_fetch_be16(buf, &len);
-    if (status != ARES_SUCCESS) {
-      return status;
-    }
-
-    if (len) {
-      status = ares_buf_fetch_bytes_dup(buf, len, ARES_TRUE, &val);
-      if (status != ARES_SUCCESS) {
-        return status;
-      }
-    }
-
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_HTTPS_PARAMS, opt, val, len);
-    if (status != ARES_SUCCESS) {
-      ares_free(val);
-      return status;
-    }
-  }
-
-  return ARES_SUCCESS;
+  return ares_dns_parse_rr_svcb_https(buf, rr, rdlength,
+                                      ARES_RR_HTTPS_PRIORITY,
+                                      ARES_RR_HTTPS_TARGET,
+                                      ARES_RR_HTTPS_PARAMS);
 }
 
 static ares_status_t ares_dns_parse_rr_uri(ares_buf_t *buf, ares_dns_rr_t *rr,
