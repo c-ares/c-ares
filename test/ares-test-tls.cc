@@ -45,6 +45,7 @@ extern "C" {
 #if defined(CARES_USE_CRYPTO) && defined(CARES_CRYPTO_OPENSSL) && \
   !defined(CARES_SYMBOL_HIDING) && !defined(_WIN32)
 #  define CARES_TEST_TLS_HARNESS 1
+#  include <openssl/conf.h>
 #  include <openssl/ssl.h>
 #  include <openssl/pem.h>
 #  include <openssl/x509v3.h>
@@ -1156,8 +1157,7 @@ public:
 
   ~HostTLSConfig()
   {
-    /* It needs a command, this one is the default */
-    Load("MaxProtocol = None\n");
+    CONF_modules_finish();
   }
 
 private:
@@ -1168,6 +1168,8 @@ private:
                   commands);
     /* So that the real configuration isn't loaded later on */
     ASSERT_EQ(1, OPENSSL_init_ssl(0, nullptr));
+    /* OpenSSL 4 doesn't replace a configuration that is in use */
+    CONF_modules_finish();
     ASSERT_EQ(1, OSSL_LIB_CTX_load_config(nullptr, conf.filename()));
   }
 };
