@@ -186,6 +186,7 @@ void ares_server_reap(ares_server_t *server)
   }
 
   ares_llist_destroy(server->connections);
+  ares_ddr_server_destroy(server);
   ares_free(server);
 }
 

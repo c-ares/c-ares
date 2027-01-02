@@ -37,7 +37,8 @@ static void ares_requeue_queries(ares_conn_t  *conn,
   ares_tvnow(&now);
 
   while ((query = ares_llist_first_val(conn->queries_to_conn)) != NULL) {
-    ares_requeue_query(query, &now, requeue_status, ARES_TRUE, NULL, NULL);
+    ares_requeue_query(query, &now, requeue_status,
+                       ares_ddr_retry_counts(conn, query), NULL, NULL);
   }
 }
 
@@ -100,6 +101,7 @@ void ares_close_connection(ares_conn_t *conn, ares_status_t requeue_status)
   if (conn->flags & ARES_CONN_FLAG_TCP && server->tcp_conn == conn) {
     server->tcp_conn = NULL;
   }
+  ares_ddr_conn_closed(conn);
 
   /* Marked dead as soon as it is unlinked, before anything below can run
    * application code.  ares_requeue_queries() ends queries terminally once

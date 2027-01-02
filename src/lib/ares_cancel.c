@@ -39,6 +39,9 @@ void ares_cancel(ares_channel_t *channel)
 
   ares_channel_lock_notify(channel);
 
+  /* Before the callbacks, which may add new queries */
+  ares_ddr_cancel_pending(channel);
+
   if (ares_llist_len(channel->all_queries) > 0) {
     ares_llist_node_t *node = NULL;
 

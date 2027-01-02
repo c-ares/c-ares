@@ -230,6 +230,26 @@ Applications that prefer an answer over privacy can set
 tier while every server of the better ones is failing.  Failed servers are tried
 again as described in [Failed Server Isolation](#failed-server-isolation).
 
+### Upgrade of plaintext servers
+
+With `ARES_FLAG_DNS_DDR`, c-ares asks each plaintext server whether it also
+offers DoT at the same IP address
+([RFC9462 section 4](https://datatracker.ietf.org/doc/html/rfc9462#section-4)),
+and uses that after it has been verified.  This is off by default.
+
+The certificate is verified as with `strict` and no `hostname`: it must include
+the IP address of the server.  No query waits for the discovery.  Queries are
+sent in plain text until the service has been verified.  A query that loses its
+connection to the service is sent again on another one, which also covers a
+server that closes idle connections.  If that fails too, queries are sent in
+plain text again.  Then discovery only starts over when the channel is
+reinitialized, with `ares_reinit()` for example, or gets other CA certificates.
+
+This protects against somebody who only listens.  Somebody who can change the
+plaintext answers can prevent the upgrade, so configure a `dns+tls://` server if
+encryption is required.  A server that has been upgraded stays in the third
+[tier](#no-silent-downgrade).
+
 ### Padding
 
 The size of an encrypted message is still visible, and can leak information

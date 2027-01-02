@@ -244,6 +244,8 @@ typedef enum {
 #define ARES_FLAG_DNS_ALLOW_DOWNGRADE (1 << 12)
 /* Clear the AD bit from servers that are not marked with trust-ad */
 #define ARES_FLAG_CLEAR_UNTRUSTED_AD (1 << 13)
+/* Discover DNS over TLS for plaintext servers (RFC 9462 section 4) */
+#define ARES_FLAG_DNS_DDR (1 << 14)
 
 /* Option mask values */
 #define ARES_OPT_FLAGS           (1 << 0)

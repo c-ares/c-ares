@@ -185,7 +185,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
    * Only QUERY responses are cached.  The other opcodes are not identified by
    * the question alone: an UPDATE (RFC 2136) also carries its prerequisites
    * and changes in the update section. */
-  if (channel->qcache_max_ttl > 0 &&
+  if (channel->qcache_max_ttl > 0 && !(flags & ARES_SEND_FLAG_NOSTORE) &&
       ares_dns_record_get_opcode(dnsrec) == ARES_OPCODE_QUERY) {
     qcache_key = ares_qcache_calc_key(dnsrec);
     if (qcache_key == NULL) {
@@ -276,7 +276,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
 
   ares_dns_record_set_id(query->query, id);
 
-  if (ares_query_uses_dns0x20(query)) {
+  if (ares_query_uses_dns0x20(query, NULL)) {
     status = ares_apply_dns0x20(channel, query);
     if (status != ARES_SUCCESS) {
       /* LCOV_EXCL_START: OutOfMemory */
@@ -296,6 +296,10 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
 
   if (flags & ARES_SEND_FLAG_NORETRY) {
     query->no_retries = ARES_TRUE;
+  }
+
+  if (flags & ARES_SEND_FLAG_NOHEALTH) {
+    query->no_health = ARES_TRUE;
   }
 
   query->error_status = ARES_SUCCESS;
