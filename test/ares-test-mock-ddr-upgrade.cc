@@ -489,33 +489,65 @@ TEST_F(DDRUpgradeMockTest, LostReconnectStall)
   EXPECT_EQ(0, states_.failed);
 }
 
-/* The application handles events while it is told about one of the queries.  By
- * then the other one has timed out as well, and it still is on the connection
- * that is being closed. */
-TEST_F(DDRUpgradeMockTest, LostStallProcessInCallback)
+/* Callbacks that run because the handshake timed out don't run until the
+ * connection has been dealt with */
+TEST_F(DDRUpgradeMockTest, LostStallDeferred)
+{
+  struct Lost {
+    const DDRSocket *socket;
+    int              done;
+  } lost = { &socket_, 0 };
+
+  Upgrade();
+  DisconnectIdle();
+  Dot().SetTLSHandshakeMode(MockServer::kTlsHsStall);
+  socket_.fail_plain_send = true;
+  for (int i = 0; i < 2; i++) {
+    ares_query_dnsrec(
+      channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+      [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
+        Lost *l = static_cast<Lost *>(arg);
+        l->done++;
+        EXPECT_NE(ARES_SUCCESS, status);
+        EXPECT_FALSE(l->socket->TLSOpen());
+      },
+      &lost, NULL);
+  }
+  EXPECT_TRUE(socket_.TLSOpen());
+  Process();
+  EXPECT_EQ(2, lost.done);
+}
+
+/* The application handles events while it is told about one of the queries of a
+ * server that is being removed.  By then the other one has timed out, and it
+ * still is on the connection that is being closed. */
+TEST_F(DDRUpgradeMockTest, RemoveWhileStalledProcessInCallback)
 {
   struct Nested {
     ares_channel_t *channel;
     int             done;
   } nested = { channel_, 0 };
 
-  auto callback = [](void *arg, ares_status_t status, size_t,
-                     const ares_dns_record_t *) {
-    Nested *n = static_cast<Nested *>(arg);
-    n->done++;
-    EXPECT_NE(ARES_SUCCESS, status);
-    ares_sleep_time(20);
-    ares_process_fd(n->channel, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
-  };
   Upgrade();
   DisconnectIdle();
   Dot().SetTLSHandshakeMode(MockServer::kTlsHsStall);
-  socket_.fail_plain_send = true;
   for (int i = 0; i < 2; i++) {
-    ares_query_dnsrec(channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
-                      callback, &nested, NULL);
+    ares_query_dnsrec(
+      channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+      [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
+        Nested *n = static_cast<Nested *>(arg);
+        EXPECT_NE(ARES_SUCCESS, status);
+        if (n->done++ == 0) {
+          ares_sleep_time(1100);
+          ares_process_fd(n->channel, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
+          EXPECT_EQ(2, n->done);
+        }
+      },
+      &nested, NULL);
   }
-  Process();
+  socket_.fail_plain_send = true;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER));
   EXPECT_EQ(2, nested.done);
 }
 
@@ -820,6 +852,33 @@ public:
   {
   }
 };
+
+/* The service is not contacted before the callbacks for the answers that
+ * arrived together with the designation, and one of those may cancel that */
+TEST_F(DDRUpgradeTCPMockTest, CancelBeforeConfirming)
+{
+  QueryResult result;
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  Start(&result);
+  ares_query_dnsrec(
+    channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+    [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
+      EXPECT_EQ(ARES_SUCCESS, status);
+      ares_cancel(static_cast<ares_channel_t *>(arg));
+    },
+    channel_, NULL);
+  for (int i = 0; i < 20 && !result.done_; i++) {
+    ProcessTogether();
+  }
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
+  EXPECT_EQ(0, socket_.attempts);
+  Verify();
+  Upgrade();
+  LookupTLS();
+}
 
 TEST_F(DDRUpgradeTCPMockTest, PlainTCPAfterLoss)
 {

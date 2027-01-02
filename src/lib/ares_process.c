@@ -602,6 +602,9 @@ void ares_process_pending_write(ares_channel_t *channel)
     node = ares_slist_node_next(node);
   }
 
+  /* A discovery that ended above may have another question to ask */
+  ares_ddr_send_pending(channel);
+
 done:
   ares_channel_unlock_notify(channel);
 }
@@ -1175,6 +1178,27 @@ static ares_status_t process_read(ares_channel_t       *channel,
   return status;
 }
 
+/* Close a connection that did not complete the TLS handshake in time.  All its
+ * queries wait for that, so they time out together.  They go to the list of the
+ * caller, as handle_conn_error() would send them again or end them here. */
+static ares_status_t handle_handshake_timeout(ares_conn_t          *conn,
+                                              const ares_timeval_t *now,
+                                              ares_array_t        **requeue)
+{
+  ares_query_t *query;
+
+  while ((query = ares_llist_first_val(conn->queries_to_conn)) != NULL) {
+    if (ares_requeue_query(query, now, ARES_ETIMEOUT,
+                           ares_ddr_retry_counts(conn, query), NULL,
+                           requeue) == ARES_ENOMEM) {
+      return ARES_ENOMEM;
+    }
+  }
+
+  ares_close_connection(conn, ARES_ETIMEOUT);
+  return ARES_SUCCESS;
+}
+
 /* If any queries have timed out, note the timeout and move them on. */
 static ares_status_t process_timeouts(ares_channel_t       *channel,
                                       const ares_timeval_t *now)
@@ -1199,9 +1223,11 @@ static ares_status_t process_timeouts(ares_channel_t       *channel,
     query->timeouts++;
 
     conn = query->conn;
-    /* All queries on the connection wait for the same handshake */
     if (ares_ddr_handshake_timeout(conn)) {
-      handle_conn_error(conn, ARES_TRUE, ARES_ETIMEOUT);
+      status = handle_handshake_timeout(conn, now, &requeue);
+      if (status == ARES_ENOMEM) {
+        goto done;
+      }
       continue;
     }
 
