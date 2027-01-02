@@ -308,9 +308,10 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   }
 
   /* A fragment has no meaning for a server and everything after the '#' is
-   * dropped, so a query written as "#?verify=strict" would get past
-   * ares_sconfig_tls_query_keys_known() and silently leave the default
-   * verification mode in place */
+   * dropped, so a TLS server name written as "#one.one.one.one", the way
+   * systemd-resolved and Unbound spell it, or a query written as
+   * "#?verify=strict" would get past ares_sconfig_tls_query_keys_known() and
+   * silently leave the default verification mode in place */
   if (ares_uri_get_fragment(uri) != NULL) {
     status = ARES_EBADSTR;
     goto done;

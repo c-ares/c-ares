@@ -351,7 +351,8 @@ TEST_F(LibraryTest, ServerURIFragmentRejected)
     ,
     "dns+tls://1.2.3.4#?verify=strict",
     "dns+tls://1.2.3.4#verify=strict",
-    "dns+tls://1.2.3.4?hostname=one.example#?verify=strict"
+    "dns+tls://1.2.3.4?hostname=one.example#?verify=strict",
+    "dns+tls://1.1.1.1#one.one.one.one"
 #endif
   };
   for (const char *csv : bad) {
@@ -361,6 +362,9 @@ TEST_F(LibraryTest, ServerURIFragmentRejected)
     EXPECT_STREQ("dns://5.6.7.8:53?tcpport=5353", out) << csv;
     ares_free_string(out);
   }
+
+  /* A bare trailing '#' drops nothing, so it is still accepted */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "dns://1.2.3.4#"));
 
   ares_destroy(channel);
 }

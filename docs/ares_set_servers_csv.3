@@ -118,9 +118,10 @@ parameter cannot silently weaken certificate verification.
 For \fIdns://\fP, \fIhostname\fP and \fIverify\fP are rejected with
 \fIARES_EBADSTR\fP, with or without a value, so a missing \fI+tls\fP cannot
 silently turn a verified server into a plaintext one.
-A URI carrying a fragment is rejected with \fIARES_EBADSTR\fP for the same
-reason: everything after the \fI#\fP is dropped before the query parameters are
-read, so a query written as \fI#?verify=strict\fP would otherwise be ignored.
+A URI carrying a fragment (anything after a \fI#\fP) is rejected with
+\fIARES_EBADSTR\fP rather than ignored, so neither a TLS server name written
+as \fIdns+tls://1.1.1.1#one.one.one.one\fP, as some resolvers spell it, nor a
+query written as \fI#?verify=strict\fP can be silently dropped.
 
 \fIURI\fP format Examples:
 .nf
