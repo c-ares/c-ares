@@ -1456,7 +1456,7 @@ static ares_status_t ares_dns_write_buf_int(const ares_dns_record_t *dnsrec,
    * data such as a TCP length prefix or previously queued messages. */
   ctx.namelist  = NULL;
   ctx.msg_start = orig_len;
-  ctx.pad       = pad;
+  ctx.compression_budget = 4194304; ctx.pad       = pad;
 
   status = ares_dns_write_header(dnsrec, buf);
   if (status != ARES_SUCCESS) {
