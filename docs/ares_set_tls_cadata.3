@@ -54,7 +54,9 @@ certificates of the system are used again.
 The functions can be called at any time.  Idle DNS over TLS connections are
 closed.  Connections with queries in flight are closed once those queries
 finish.  Later queries use new connections, and the server is verified again
-with the new certificates.
+with the new certificates.  With \fBARES_FLAG_DNS_DDR\fP, queries to a plaintext
+server are sent in plain text until its DNS over TLS service has been discovered
+and verified again.
 
 \fBares_dup(3)\fP copies the certificates to the new channel.
 .SH RETURN VALUES

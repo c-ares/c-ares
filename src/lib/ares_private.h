@@ -61,6 +61,7 @@
 #include "util/ares_threads.h"
 #include "ares_socket.h"
 #include "ares_conn.h"
+#include "ares_ddr.h"
 #include "crypto/ares_conn_tls.h"
 #include "ares_str.h"
 #include "ares_punycode.h"
@@ -188,6 +189,8 @@ struct ares_query {
   size_t        timeouts;   /* number of timeouts we saw for this request */
   ares_bool_t   no_retries; /* do not perform any additional retries, this is
                              * set when a query is to be canceled */
+  ares_bool_t   no_health;  /* the outcome is not counted for or against the
+                             * server, see ARES_SEND_FLAG_NOHEALTH */
 };
 
 struct apattern {
@@ -475,9 +478,12 @@ void ares_free_query(ares_query_t *query);
  *  system configuration must not have turned it off.
  *
  *  \param[in] query  Query object, its channel has to be set
+ *  \param[in] conn   Connection that an answer was received on, or NULL if the
+ *                    query is about to be sent
  *  \return ARES_TRUE if DNS 0x20 is used for the query, ARES_FALSE otherwise
  */
-ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query);
+ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query,
+                                    const ares_conn_t  *conn);
 
 unsigned short ares_generate_new_id(ares_rand_state *state);
 ares_status_t ares_expand_name_validated(const unsigned char *encoded,
@@ -801,7 +807,13 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
 /*! Flags controlling behavior for ares_send_nolock() */
 typedef enum {
   ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
-  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_NORETRY = 1 << 1, /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_NOSTORE = 1 << 2, /*!< Neither query the cache nor store the
+                                    *   answer in it */
+  ARES_SEND_FLAG_NOHEALTH = 1 << 3 /*!< Do not count the outcome for or against
+                                    *   the server, which affects its priority
+                                    *   and the server state callback.  The
+                                    *   response time is still recorded. */
 } ares_send_flags_t;
 
 /* Similar to ares_send_dnsrec() except does not take a channel lock, allows
@@ -1103,21 +1115,6 @@ void ares_server_state_dispatch(ares_channel_t *channel);
 #define ARES_CONFIG_CHECK(x)                                              \
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
-
-/*! Select a same-address DNS over TLS designation (RFC 9462 section 4).
- *  \param[in] rec Parsed response to an SVCB query
- *  \param[in] addr Original resolver IP address
- *  \param[out] usable Whether the resolver offers a compatible service
- *  \param[out] ttl Minimum TTL of the AliasMode record or the usable services
- *                  and of the CNAMEs leading there, or zero if there is neither
- *  \param[out] alias AliasMode target borrowed from rec, or NULL
- *  \return ARES_SUCCESS, ARES_EBADRESP for an invalid response, ARES_EFORMERR
- *          if addr is neither IPv4 nor IPv6 or ARES_ENOMEM on allocation
- *          failure.
- */
-ares_status_t ares_ddr_select(const ares_dns_record_t *rec,
-                              const struct ares_addr *addr, ares_bool_t *usable,
-                              unsigned int *ttl, const char **alias);
 
 /*! The raw bytes of an IPv4 or IPv6 address, in network byte order.
  *

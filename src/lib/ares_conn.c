@@ -798,7 +798,9 @@ ares_status_t ares_open_connection(ares_conn_t   **conn_out,
     ares_conn_sock_state_cb_update(conn, state_flags);
   }
 
-  if (is_tcp && designated_port == 0) {
+  if (designated_port != 0) {
+    ares_ddr_conn_opened(conn);
+  } else if (is_tcp) {
     server->tcp_conn = conn;
   }
 

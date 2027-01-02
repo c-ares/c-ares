@@ -116,6 +116,13 @@ static ares_conn_err_t ares_conn_tls_advance_handshake(ares_conn_t *conn)
   }
 }
 
+ares_bool_t ares_conn_tls_connecting(const ares_conn_t *conn)
+{
+  return ares_tlsimp_get_state(conn->tls) < ARES_TLS_STATE_ESTABLISHED
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
 ares_bool_t ares_conn_tls_read_pending(const ares_conn_t *conn)
 {
   /* A TLS connection always has its session: ares_open_connection() fails

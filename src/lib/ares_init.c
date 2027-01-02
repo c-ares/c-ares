@@ -480,6 +480,8 @@ ares_status_t ares_reinit(ares_channel_t *channel)
     return ARES_SUCCESS;
   }
 
+  ares_ddr_reset_all(channel);
+
   /* If a reinit is already in process, don't start another one, but have it
    * read the configuration again as it may have changed since it was read. */
   if (channel->reinit_pending) {
@@ -537,6 +539,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
 
   ares_rand_state_reinit(channel->rand_state);
   ares_crypto_reinit_after_restore(channel->crypto_ctx, channel->rand_state);
+  ares_ddr_reset_all(channel);
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
@@ -769,6 +772,9 @@ ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
   if (status != ARES_SUCCESS) {
     goto done;
   }
+
+  /* What these servers offer has to be verified again, too */
+  ares_ddr_reset_all(channel);
 
   /* The servers of open connections were verified with the previous
    * certificates.  Retire them: idle ones close below, busy ones once their

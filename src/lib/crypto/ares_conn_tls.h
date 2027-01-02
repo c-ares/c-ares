@@ -152,6 +152,13 @@ ares_conn_err_t ares_conn_tls_write(ares_conn_t *conn, ares_buf_t *buf,
  */
 ares_conn_state_flags_t ares_conn_tls_wait_flags(const ares_conn_t *conn);
 
+/*! Whether the handshake of a TLS connection has not completed or failed yet.
+ *
+ *  \param[in] conn TLS connection to check
+ *  \return ARES_TRUE if it is still going on
+ */
+ares_bool_t ares_conn_tls_connecting(const ares_conn_t *conn);
+
 /*! Whether the TLS backend holds buffered decrypted data or complete records
  *  that won't refire a socket read event, or a close or an error behind the
  *  data it returned, which the next read reports; the read loop must keep
