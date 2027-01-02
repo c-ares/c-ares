@@ -868,7 +868,8 @@ TEST_F(DDRUpgradeTCPMockTest, CancelBeforeConfirming)
       ares_cancel(static_cast<ares_channel_t *>(arg));
     },
     channel_, NULL);
-  for (int i = 0; i < 20 && !result.done_; i++) {
+  /* With TCP Fast Open the first answer can arrive before the others */
+  for (int i = 0; i < 20 && ares_queue_active_queries(channel_) != 0; i++) {
     ProcessTogether();
   }
   EXPECT_TRUE(result.done_);
