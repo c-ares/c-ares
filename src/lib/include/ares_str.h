@@ -300,6 +300,26 @@ CARES_EXTERN ares_bool_t ares_str_caseendswith(const char *str,
 CARES_EXTERN ares_bool_t ares_str_casestrip_suffix(char       *str,
                                                    const char *suffix);
 
+/*! Match a DNS name presented in a certificate, such as a subjectAltName
+ *  dNSName entry, against the name that is expected there (RFC 9525 section
+ *  6.3).  The names are compared label by label, case-insensitively (ASCII
+ *  only).  A "*" in the presented name is a wildcard only if it is the complete
+ *  leftmost label and other labels follow.  It then stands for exactly one
+ *  label.  Anywhere else it is an ordinary character, so a partial wildcard
+ *  such as "d*.example.com" does not match "dot.example.com".
+ *
+ *  Only the syntax is looked at: "*.com" matches "example.com".  Names with an
+ *  empty label never match, which includes a name with a trailing dot.
+ *
+ *  \param[in] presented Name from the certificate.  May be NULL.
+ *  \param[in] reference Name that is expected, never taken as a wildcard.  May
+ *                       be NULL.
+ *  \return ARES_TRUE on match.  ARES_FALSE if there is no match, if either name
+ *          is NULL, empty or not printable ASCII, or if out of memory.
+ */
+CARES_EXTERN ares_bool_t ares_str_dnsname_match(const char *presented,
+                                                const char *reference);
+
 /*! Append a string to the NULL-terminated string already in a fixed-size
  *  buffer, only if all of it fits.  Unlike a truncating copy, the
  *  destination is left unchanged when the result would not fit, so a

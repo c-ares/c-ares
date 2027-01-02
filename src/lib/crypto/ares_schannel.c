@@ -659,53 +659,80 @@ done:
   return ok;
 }
 
-/* Match the server's binary IP address against the certificate's
- * subjectAltName iPAddress entries (RFC 9525 sections 6.4 and 7.4): exact
- * 4-byte IPv4 or 16-byte IPv6 match only.  Fails closed on a missing extension
- * or decode error. */
-static ares_bool_t schan_cert_matches_ip(PCCERT_CONTEXT          cert,
-                                         const struct ares_addr *addr)
+/* Compares one subjectAltName entry of the requested type with arg */
+typedef ares_bool_t (*schan_san_match_t)(const CERT_ALT_NAME_ENTRY *entry,
+                                         const void                *arg);
+
+/* Whether match() accepts one of the certificate's subjectAltName entries of
+ * the given type (CERT_ALT_NAME_*).  Fails closed on a missing extension or
+ * decode error. */
+static ares_bool_t schan_cert_find_san(PCCERT_CONTEXT cert, DWORD type,
+                                       schan_san_match_t match, const void *arg)
 {
-  const unsigned char *ip;
-  size_t               iplen;
-  PCERT_EXTENSION      ext;
-  CERT_ALT_NAME_INFO  *alt     = NULL;
-  DWORD                alt_len = 0;
-  DWORD                i;
-  ares_bool_t          matched = ARES_FALSE;
+  CERT_ALT_NAME_INFO *alt     = NULL;
+  DWORD               alt_len = 0;
+  DWORD               i;
+  ares_bool_t         matched = ARES_FALSE;
+  PCERT_EXTENSION     ext =
+    CertFindExtension(szOID_SUBJECT_ALT_NAME2, cert->pCertInfo->cExtension,
+                      cert->pCertInfo->rgExtension);
 
-  ip = ares_addr_bytes(addr, &iplen);
-  if (ip == NULL) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  ext = CertFindExtension(szOID_SUBJECT_ALT_NAME2, cert->pCertInfo->cExtension,
-                          cert->pCertInfo->rgExtension);
-  if (ext == NULL) {
-    return ARES_FALSE;
-  }
-
-  if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME,
+  if (ext == NULL ||
+      !CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME,
                            ext->Value.pbData, ext->Value.cbData,
                            CRYPT_DECODE_ALLOC_FLAG, NULL, &alt, &alt_len) ||
       alt == NULL) {
     return ARES_FALSE;
   }
 
-  for (i = 0; i < alt->cAltEntry; i++) {
+  for (i = 0; i < alt->cAltEntry && !matched; i++) {
     /* rgAltEntry has cAltEntry entries */
     const CERT_ALT_NAME_ENTRY *e = ARES_UNSAFE_BUFFERS(&alt->rgAltEntry[i]);
 
-    if (e->dwAltNameChoice == CERT_ALT_NAME_IP_ADDRESS &&
-        e->IPAddress.pbData != NULL && (size_t)e->IPAddress.cbData == iplen &&
-        memcmp(e->IPAddress.pbData, ip, iplen) == 0) {
-      matched = ARES_TRUE;
-      break;
+    if (e->dwAltNameChoice == type) {
+      matched = match(e, arg);
     }
   }
 
   LocalFree(alt);
   return matched;
+}
+
+/* Match the server's binary IP address (a struct ares_addr) against a
+ * subjectAltName iPAddress entry (RFC 9525 sections 6.4 and 7.4): exact 4-byte
+ * IPv4 or 16-byte IPv6 match only. */
+static ares_bool_t schan_san_matches_ip(const CERT_ALT_NAME_ENTRY *entry,
+                                        const void                *arg)
+{
+  size_t               iplen;
+  const unsigned char *ip = ares_addr_bytes(arg, &iplen);
+
+  if (ip == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  return (entry->IPAddress.pbData != NULL &&
+          (size_t)entry->IPAddress.cbData == iplen &&
+          memcmp(entry->IPAddress.pbData, ip, iplen) == 0)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+/* Match the authentication name (a string) against a subjectAltName dNSName
+ * entry */
+static ares_bool_t schan_san_matches_dnsname(const CERT_ALT_NAME_ENTRY *entry,
+                                             const void                *arg)
+{
+  char name[256]; /* longer than any valid hostname */
+
+  /* Fails if the entry is too long, which can't match then */
+  if (entry->pwszDNSName == NULL ||
+      WideCharToMultiByte(CP_UTF8, 0, entry->pwszDNSName, -1, name,
+                          (int)sizeof(name), NULL, NULL) == 0) {
+    return ARES_FALSE;
+  }
+
+  return ares_str_dnsname_match(name, arg);
 }
 
 static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
@@ -737,7 +764,19 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
       rv = ARES_CONN_ERR_SECURITY;
       goto done;
     }
-  } else if (!schan_cert_matches_ip(cert, &tls->conn->server->addr)) {
+    /* CERT_CHAIN_POLICY_SSL also accepts the name in the subject CN if there is
+     * no dNSName entry, and partial wildcards such as "d*.example.com".
+     * Neither identifies a DoT server (RFC 8310 section 8.1, RFC 9525 section
+     * 6.3), and the OpenSSL backend refuses both, so require a matching dNSName
+     * entry as well. */
+    if (!schan_cert_find_san(cert, CERT_ALT_NAME_DNS_NAME,
+                             schan_san_matches_dnsname, auth_name)) {
+      rv = ARES_CONN_ERR_SECURITY;
+      goto done;
+    }
+  } else if (!schan_cert_find_san(cert, CERT_ALT_NAME_IP_ADDRESS,
+                                  schan_san_matches_ip,
+                                  &tls->conn->server->addr)) {
     /* Strict without hostname: require an exact SAN iPAddress match before
      * running chain validation with pwszServerName = NULL */
     rv = ARES_CONN_ERR_SECURITY;

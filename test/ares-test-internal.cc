@@ -446,6 +446,90 @@ TEST_F(LibraryTest, StrCaseStripSuffix)
   EXPECT_STREQ("com", name);
 }
 
+// RFC 9525 section 6.3
+TEST_F(LibraryTest, StrDnsnameMatch)
+{
+  static const struct {
+    const char *presented;
+    const char *reference;
+    ares_bool_t match;
+  } tests[] = {
+    { "dot.example.com",        "dot.example.com",        ARES_TRUE  },
+    { "DOT.Example.com",        "dot.eXAMPLE.COM",        ARES_TRUE  },
+    { "localhost",              "localhost",              ARES_TRUE  },
+    { "dot.example.com",        "dot.example.org",        ARES_FALSE },
+    { "dot.example.com",        "dox.example.com",        ARES_FALSE },
+    { "example.com",            "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "example.com",            ARES_FALSE },
+    { "dot.example.co",         "dot.example.com",        ARES_FALSE },
+    { "dot.example",            "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "dot.example",            ARES_FALSE },
+    // A wildcard stands for exactly one label
+    { "*.example.com",          "dot.example.com",        ARES_TRUE  },
+    { "*.EXAMPLE.com",          "dot.example.COM",        ARES_TRUE  },
+    { "*.com",                  "example.com",            ARES_TRUE  },
+    { "*.example.com",          "example.com",            ARES_FALSE },
+    { "*.example.com",          "a.dot.example.com",      ARES_FALSE },
+    { "*.example.com",          "dot.example.org",        ARES_FALSE },
+    { "*.com",                  "dot.example.com",        ARES_FALSE },
+    // Only as the complete leftmost label, with others after it
+    { "d*.example.com",         "dot.example.com",        ARES_FALSE },
+    { "*t.example.com",         "dot.example.com",        ARES_FALSE },
+    { "d*t.example.com",        "dot.example.com",        ARES_FALSE },
+    { "**.example.com",         "dot.example.com",        ARES_FALSE },
+    { "dot.*.com",              "dot.example.com",        ARES_FALSE },
+    { "*.*.com",                "dot.example.com",        ARES_FALSE },
+    { "*",                      "localhost",              ARES_FALSE },
+    // The reference is never a wildcard, but the same text is the same name
+    { "*.example.com",          "*.example.com",          ARES_TRUE  },
+    { "dot.example.com",        "*.example.com",          ARES_FALSE },
+    // Empty labels, including a trailing dot
+    { "dot.example.com.",       "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "dot.example.com.",       ARES_FALSE },
+    { "dot.example.com.",       "dot.example.com.",       ARES_FALSE },
+    { "dot..com",               "dot..com",               ARES_FALSE },
+    { "*.example.com",          ".example.com",           ARES_FALSE },
+    { ".",                      ".",                      ARES_FALSE },
+    { "",                       "",                       ARES_FALSE },
+    { "",                       "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "",                       ARES_FALSE },
+    { NULL,                     NULL,                     ARES_FALSE },
+    { NULL,                     "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        NULL,                     ARES_FALSE },
+    // Not printable ASCII
+    { "d\xC3\xB6t.example.com", "d\xC3\xB6t.example.com", ARES_FALSE },
+  };
+
+  for (const auto &t : tests) {
+    EXPECT_EQ(t.match, ares_str_dnsname_match(t.presented, t.reference))
+      << (t.presented ? t.presented : "NULL") << " against "
+      << (t.reference ? t.reference : "NULL");
+  }
+}
+
+TEST_F(LibraryTest, StrDnsnameMatchAllocFail)
+{
+  // Out of memory is never a match.  Once i is past the last allocation every
+  // run matches, so a match in spite of a failed allocation shows up as one
+  // that is followed by a mismatch.
+  bool matched = false;
+  for (int i = 1; i <= 60; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    bool now =
+      ares_str_dnsname_match("*.example.com", "dot.example.com") == ARES_TRUE;
+    EXPECT_TRUE(now || !matched) << i;
+    matched = now;
+
+    ClearFails();
+    SetAllocFail(i);
+    EXPECT_FALSE(ares_str_dnsname_match("*.example.com", "dot.example.org"))
+      << i;
+  }
+  ClearFails();
+  EXPECT_TRUE(matched);
+}
+
 TEST_F(LibraryTest, StrAppend)
 {
   char buf[8] = "fe80";

@@ -541,6 +541,16 @@ static const DoTVerifyCase kDoTVerifyCases[] = {
   { "StrictCNOnly",           kTlsCertCNOnly,          true,  "strict",        kMockDoTHostname,    false },
   { "StrictPartialWildcard",  kTlsCertPartialWildcard, true,  "strict",
    kMockDoTHostname,                                                                                false },
+  { "StrictPartialWildEnd",   kTlsCertPartialWildEnd,  true,  "strict",
+   kMockDoTHostname,                                                                                false },
+  { "StrictWildcardParent",   kTlsCertWildcardParent,  true,  "strict",
+   kMockDoTHostname,                                                                                false },
+  /* These name the server */
+  { "StrictWildcard",         kTlsCertWildcard,        true,  "strict",        kMockDoTHostname,
+   true                                                                                                   },
+  { "StrictMultiSANLast",     kTlsCertMultiSANLastDNS, true,  "strict",
+   kMockDoTHostname,                                                                                true  },
+  { "StrictNameCase",         kTlsCertValid,           true,  "strict",        "DOT.Example.COM",   true  },
 };
 
 INSTANTIATE_TEST_SUITE_P(Modes, MockDoTVerifyTest,

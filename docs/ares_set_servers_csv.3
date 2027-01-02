@@ -100,7 +100,10 @@ of \fIstrict\fP (verify the certificate chain and the authentication name
 given by \fIhostname\fP, per RFC 8310; or, when \fIhostname\fP is omitted,
 verify the chain and require the server's IP address in a certificate SAN
 iPAddress entry, per RFC 9525 section 6.4. No SNI is sent then, so the server
-must present that certificate without one. Fail the connection otherwise),
+must present that certificate without one. Fail the connection otherwise. The
+authentication name is matched against the certificate's subjectAltName dNSName
+entries only, never the subject Common Name, and \fI*\fP is accepted only as
+the whole leftmost label, per RFC 9525 section 6.3),
 \fIopportunistic\fP (encrypt but perform no certificate verification), or
 \fIdefault\fP (strict when a hostname is configured, opportunistic otherwise).
 Defaults to \fIdefault\fP.
