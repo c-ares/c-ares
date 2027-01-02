@@ -234,8 +234,24 @@ static void nameinfo_callback(void *arg, int status, int timeouts,
       ARES_UNSAFE_BUFFERS(buf[sizeof(buf) - 1]) = '\0';
       /* Our domain is everything from the first dot of our own name on */
       domain = ares_strchr(buf, '.');
-      if (domain != NULL) {
-        ares_str_casestrip_suffix(host->h_name, domain);
+      if (domain != NULL && ares_str_caseendswith(host->h_name, domain)) {
+        ares_bool_t   is_ipv4_form;
+        /* "10.1.1.1.example.com" must not become "10.1.1.1": that would pass
+         * for an address, see ares_parse_ptr_reply_dnsrec(). */
+        ares_status_t rv = ares_str_is_ipv4_form(
+          host->h_name, ares_strlen(host->h_name) - ares_strlen(domain),
+          &is_ipv4_form);
+        if (rv != ARES_SUCCESS) {
+          /* LCOV_EXCL_START: OutOfMemory */
+          niquery->callback(niquery->arg, (int)rv, (int)niquery->timeouts, NULL,
+                            NULL);
+          ares_free(niquery);
+          return;
+          /* LCOV_EXCL_STOP */
+        }
+        if (!is_ipv4_form) {
+          ares_str_casestrip_suffix(host->h_name, domain);
+        }
       }
     }
 #endif
@@ -368,6 +384,13 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
 #  endif
   char tmpbuf[IF_NAMESIZE + 2] = "%";
   char scope[IF_NAMESIZE + 1];
+
+  /* A scope id of 0 is the default zone (RFC 4007 section 6), and the zone
+   * index may then be left out of the text form (RFC 4007 section 11.6),
+   * as getnameinfo(3) in glibc and the BSDs does. */
+  if (addr6->sin6_scope_id == 0) {
+    return;
+  }
 
 #  ifdef HAVE_IF_INDEXTONAME
   is_ll   = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr));
