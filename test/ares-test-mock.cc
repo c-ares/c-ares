@@ -4122,6 +4122,24 @@ TEST_P(MockChannelTest, GetNameInfoNumericAndService)
     EXPECT_EQ("8080", result.service_);
   }
 
+  /* Numeric IPv6 with an unset scope id must not append a zone */
+  {
+    struct sockaddr_in6 sa6_no_scope = sa6;
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+    sa6_no_scope.sin6_scope_id = 0;
+#endif
+    NameInfoResult result;
+    ares_getnameinfo(
+      channel_, (const struct sockaddr *)&sa6_no_scope, sizeof(sa6_no_scope),
+      ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICHOST |
+        ARES_NI_NUMERICSERV | ARES_NI_NUMERICSCOPE,
+      NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("2001:db8::1", result.node_);
+    EXPECT_EQ("8080", result.service_);
+  }
+
   /* Service-only lookup (port 53 and port 0) */
   {
     NameInfoResult result;

@@ -385,6 +385,13 @@ static void append_scopeid(const struct sockaddr_in6 *addr6, unsigned int flags,
   char tmpbuf[IF_NAMESIZE + 2] = "%";
   char scope[IF_NAMESIZE + 1];
 
+  /* A scope id of 0 is the default zone (RFC 4007 section 6), and the zone
+   * index may then be left out of the text form (RFC 4007 section 11.6),
+   * as getnameinfo(3) in glibc and the BSDs does. */
+  if (addr6->sin6_scope_id == 0) {
+    return;
+  }
+
 #  ifdef HAVE_IF_INDEXTONAME
   is_ll   = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr));
   is_mcll = ARES_UNSAFE_BUFFERS(IN6_IS_ADDR_MC_LINKLOCAL(&addr6->sin6_addr));
