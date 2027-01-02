@@ -145,6 +145,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   unsigned short     id;
   ares_dns_record_t *dnsrec_resp = NULL;
   char              *qcache_key  = NULL;
+  ares_array_t      *requeue     = NULL;
 
   /* A channel being destroyed accepts no new queries.  ares_destroy(3)
    * documents that a callback must not add new requests to a channel being
@@ -305,10 +306,23 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   query->node_queries_by_timeout = NULL;
   query->node_queries_to_conn    = NULL;
 
-  /* Chain the query into the list of all queries. */
-  query->node_all_queries = ares_llist_insert_last(channel->all_queries, query);
-  if (query->node_all_queries == NULL) {
+  /* Reserve room for the one deferred entry this send may produce (a
+   * requeue or the terminal endquery) before the query goes any
+   * further: once it is registered by qid and sent, only that entry can
+   * still complete it if the send fails, so the room has to exist
+   * first, then chain the query into the list of all queries.  The
+   * reservation takes the channel's spare list, so in steady state it
+   * allocates nothing.  Either failure refuses admission through the same
+   * out-of-memory exit: the callback runs with ARES_ENOMEM and the
+   * query is freed, never having been sent. */
+  status = ares_requeue_reserve(channel, &requeue);
+  if (status == ARES_SUCCESS) {
+    query->node_all_queries =
+      ares_llist_insert_last(channel->all_queries, query);
+  }
+  if (status != ARES_SUCCESS || query->node_all_queries == NULL) {
     /* LCOV_EXCL_START: OutOfMemory */
+    ares_requeue_release(channel, &requeue);
     callback(arg, ARES_ENOMEM, 0, NULL);
     ares_free_query(query);
     return ARES_ENOMEM;
@@ -324,6 +338,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
      * ares_cancel() from the callback below would find it, run the
      * application callback a second time for one lookup, and free it.  End it
      * like any other query: unlink first, notify second. */
+    ares_requeue_release(channel, &requeue);
     ares_finish_query(query, ARES_ENOMEM, 0, NULL);
     return ARES_ENOMEM;
     /* LCOV_EXCL_STOP */
@@ -339,7 +354,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
    * holding its own lookup state, as ares_getaddrinfo() does -- has unwound
    * too. */
   ares_deferred_cb_enter(channel);
-  status = ares_send_query(server, query, &now);
+  status = ares_send_query(server, query, &now, &requeue);
   ares_deferred_cb_leave(channel);
 
   if (status == ARES_SUCCESS && qid) {
