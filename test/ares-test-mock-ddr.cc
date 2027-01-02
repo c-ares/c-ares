@@ -170,17 +170,14 @@ void DDRMockTest::Lookup()
   EXPECT_EQ(0, result.timeouts_);
 }
 
-void DDRMockTest::ProcessTogether()
+void DDRMockTest::ProcessServers()
 {
-  fd_set         readers;
-  fd_set         writers;
-  struct timeval tv;
-  int            nfds;
-
   for (;;) {
     std::set<ares_socket_t> server_fds = fds();
+    fd_set                  readers;
+    struct timeval          tv;
+    int                     nfds = 0;
     FD_ZERO(&readers);
-    nfds = 0;
     for (ares_socket_t fd : server_fds) {
       FD_SET(fd, &readers);
       nfds = std::max(nfds, static_cast<int>(fd) + 1);
@@ -196,7 +193,16 @@ void DDRMockTest::ProcessTogether()
       }
     }
   }
+}
 
+void DDRMockTest::ProcessTogether()
+{
+  fd_set         readers;
+  fd_set         writers;
+  struct timeval tv;
+  int            nfds;
+
+  ProcessServers();
   FD_ZERO(&readers);
   FD_ZERO(&writers);
   nfds = ares_fds(channel_, &readers, &writers);
@@ -887,6 +893,51 @@ TEST_F(DDRTCPMockTest, PendingWriteFailure)
   EXPECT_EQ(1, ares_queue_active_queries(channel_));
   Process();
   ares_set_pending_write_cb(channel_, NULL, NULL);
+}
+
+/* The same if the connection is lost and only its events are handled, as an
+ * application may leave the timeouts for later */
+TEST_F(DDRTCPMockTest, ReadFailure)
+{
+  bool        lost = false;
+  QueryResult result;
+  auto        process_events = [this]() {
+    ares_socket_t socks[ARES_GETSOCK_MAXNUM] = {};
+    int           bits = ares_getsock(channel_, socks, ARES_GETSOCK_MAXNUM);
+    for (int i = 0; i < ARES_GETSOCK_MAXNUM; i++) {
+      ares_fd_events_t event = { socks[i], ARES_FD_EVENT_NONE };
+      if (ARES_GETSOCK_READABLE(bits, i)) {
+        event.events |= ARES_FD_EVENT_READ;
+      }
+      if (ARES_GETSOCK_WRITABLE(bits, i)) {
+        event.events |= ARES_FD_EVENT_WRITE;
+      }
+      if (event.events != ARES_FD_EVENT_NONE) {
+        EXPECT_EQ(
+          ARES_SUCCESS,
+          ares_process_fds(channel_, &event, 1, ARES_PROCESS_FLAG_SKIP_NON_FD));
+      }
+    }
+  };
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(InvokeWithoutArgs([&]() {
+      server_.Disconnect();
+      lost = true;
+    }))
+    .WillOnce(SetReply(&server_, &nodata_));
+
+  Start(&result);
+  for (int i = 0; i < 20 && !lost; i++) {
+    ProcessServers();
+    process_events();
+  }
+  /* The answer and the end of the connection can be two events */
+  process_events();
+  EXPECT_TRUE(lost);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(1, ares_queue_active_queries(channel_));
+  Process();
 }
 
 class DDRNoCheckRespMockTest : public DDRTwoServersMockTest {

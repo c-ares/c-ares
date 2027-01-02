@@ -101,6 +101,8 @@ public:
 
   void Start(QueryResult *result);
   void Lookup();
+  /* The servers answer all that was sent */
+  void ProcessServers();
   /* One step of Process(), except that the servers answer all that was sent
    * before c-ares reads, so it handles the answers together */
   void ProcessTogether();
