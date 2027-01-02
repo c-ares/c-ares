@@ -251,10 +251,13 @@ ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
  *  \param[in] conn       Connection the session was negotiated on
  *  \param[in] sess       Backend session object; ownership is taken only on
  *                        success
+ *  \param[in] expire     When the session may no longer be resumed, in the time
+ *                        of ares_tvnow()
  *  \return ARES_SUCCESS or ARES_ENOMEM
  */
 ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
-                                      struct ares_conn *conn, void *sess);
+                                      struct ares_conn *conn, void *sess,
+                                      const ares_timeval_t *expire);
 
 /*! Remove a cached session, releasing the cache's reference on it.
  *
@@ -265,14 +268,16 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
 ares_status_t ares_tls_session_remove(ares_crypto_ctx_t *crypto_ctx,
                                       void              *sess);
 
-/*! Look up the cached resumable session for a connection's server identity.
+/*! Look up the cached resumable session for a connection's server identity.  An
+ *  expired session is removed instead of returned.
  *
- *  \param[in] crypto_ctx Channel crypto context
- *  \param[in] conn       Connection about to be established
+ *  \param[in]  crypto_ctx Channel crypto context
+ *  \param[in]  conn       Connection about to be established
+ *  \param[out] expire     When the returned session expires, may be NULL
  *  \return the session (still owned by the cache), or NULL if none
  */
 void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx,
-                           struct ares_conn  *conn);
+                           struct ares_conn *conn, ares_timeval_t *expire);
 #endif /* CARES_USE_CRYPTO */
 
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
