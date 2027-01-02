@@ -349,6 +349,44 @@ TEST_F(LibraryTest, PlainDNSRejectsUnsupportedParameters)
   ares_destroy(channel);
 }
 
+/* Everything after a '#' is a fragment, which a server URI has no use for, and
+ * it is dropped before the query parameters are checked, so it has to be an
+ * error rather than a silent downgrade of the verification mode */
+TEST_F(LibraryTest, ServerURIFragmentRejected)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://5.6.7.8?tcpport=5353"));
+
+  static const char * const bad[] = {
+    "dns://1.2.3.4#verify=strict",
+    "dns://1.2.3.4#?verify=strict",
+    "dns://1.2.3.4#hostname=one.example",
+    "dns://1.2.3.4?tcpport=5353#verify=strict",
+    "9.9.9.9,dns://1.2.3.4#verify=strict"
+#ifdef CARES_USE_CRYPTO
+    ,
+    "dns+tls://1.2.3.4#?verify=strict",
+    "dns+tls://1.2.3.4#verify=strict",
+    "dns+tls://1.2.3.4?hostname=one.example#?verify=strict",
+    "dns+tls://1.1.1.1#one.one.one.one"
+#endif
+  };
+  for (const char *csv : bad) {
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv)) << csv;
+    char *out = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, out);
+    EXPECT_STREQ("dns://5.6.7.8:53?tcpport=5353", out) << csv;
+    ares_free_string(out);
+  }
+
+  /* A bare trailing '#' drops nothing, so it is still accepted */
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, "dns://1.2.3.4#"));
+
+  ares_destroy(channel);
+}
+
 #ifdef CARES_USE_CRYPTO
 /* hostname= must be an LDH hostname of at least two labels.  OpenSSL 4 would
  * reject the other names when the session is created, so they are rejected
