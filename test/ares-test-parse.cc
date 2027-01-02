@@ -771,7 +771,7 @@ TEST_F(LibraryTest, ParseSvcbRejectsCompressedTarget) {
 }
 
 // RFC 9460 section 2.2: SvcParamKeys must be emitted in strictly increasing
-// numeric order.  c-ares parses tolerantly but keeps SVCB/HTTPS params sorted
+// numeric order.  c-ares keeps SVCB/HTTPS params sorted
 // by key, so ares_dns_write() always serializes a compliant record regardless
 // of the order the caller added them.
 TEST_F(LibraryTest, SvcbParamsKeptSorted)
@@ -808,56 +808,131 @@ TEST_F(LibraryTest, SvcbParamsKeptSorted)
   ares_dns_record_destroy(dnsrec);
 }
 
-// Out-of-order SvcParamKeys received from the wire are accepted, not rejected
-// (RFC 9460 section 4.3 lets recursive resolvers pass SvcParams through even
-// when invalid), and are stored and written back sorted by key.
-TEST_F(LibraryTest, HttpsParamsParsedUnsortedWrittenSorted)
+
+// RFC 9460 section 2.2: SvcParamKeys in an SVCB/HTTPS RR received from the
+// wire must be in strictly increasing numeric order; a duplicate or
+// out-of-order key makes the RR malformed and parsing fails.
+TEST_F(LibraryTest, HttpsParamsStrictlyIncreasingAccepted)
 {
   /* clang-format off */
-  const unsigned char unsorted[] = {
-    0x12, 0x34, 0x81, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-    /* Question: example.com HTTPS IN */
-    0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00,
-    0x00, 0x41, 0x00, 0x01,
-    /* Answer: example.com HTTPS IN, TTL 300, RDLENGTH 16 */
-    0xC0, 0x0C, 0x00, 0x41, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x10,
-    /* Priority 1, target "." */
-    0x00, 0x01, 0x00,
-    /* port (key 3) = 443, then alpn (key 1) = "h2": out of order */
-    0x00, 0x03, 0x00, 0x02, 0x01, 0xBB,
-    0x00, 0x01, 0x00, 0x03, 0x02, 'h', '2'
+  const unsigned char data[] = {
+    0x12,0x34,0x81,0x00,0x00,0x01,0x00,0x01,0x00,0x00,0x00,0x00,
+    0x07,'e','x','a','m','p','l','e',0x03,'c','o','m',0x00,0x00,0x41,0x00,0x01,
+    0xC0,0x0C,0x00,0x41,0x00,0x01,0x00,0x00,0x01,0x2C,0x00,0x18,
+    0x00,0x01,0x00, /* Priority 1, target root */
+    /* alpn (key 1), port (key 3), ipv4hint (key 4) */
+    0x00,0x01,0x00,0x03,0x02,'h','2',
+    0x00,0x03,0x00,0x02,0x01,0xBB,
+    0x00,0x04,0x00,0x04,0x01,0x02,0x03,0x04
   };
   /* clang-format on */
-  ares_dns_record_t   *dnsrec  = NULL;
-  ares_dns_record_t   *dnsrec2 = NULL;
-  const ares_dns_rr_t *rr;
-  unsigned char       *wire     = NULL;
-  size_t               wire_len = 0;
-
-  EXPECT_EQ(ARES_SUCCESS,
-            ares_dns_parse(unsorted, sizeof(unsorted), 0, &dnsrec));
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(data, sizeof(data), 0, &dnsrec));
   ASSERT_NE(nullptr, dnsrec);
-  rr = ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, 0);
-  ASSERT_NE(nullptr, rr);
-  EXPECT_EQ((size_t)2, ares_dns_rr_get_opt_cnt(rr, ARES_RR_HTTPS_PARAMS));
-  EXPECT_EQ(ARES_SVCB_PARAM_ALPN,
-            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 0, NULL, NULL));
-  EXPECT_EQ(ARES_SVCB_PARAM_PORT,
-            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 1, NULL, NULL));
-
-  /* Write it out and parse it back: still sorted */
-  EXPECT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &wire, &wire_len));
-  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(wire, wire_len, 0, &dnsrec2));
-  ares_free_string(wire);
   ares_dns_record_destroy(dnsrec);
-  ASSERT_NE(nullptr, dnsrec2);
-  rr = ares_dns_record_rr_get_const(dnsrec2, ARES_SECTION_ANSWER, 0);
-  ASSERT_NE(nullptr, rr);
-  EXPECT_EQ(ARES_SVCB_PARAM_ALPN,
-            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 0, NULL, NULL));
-  EXPECT_EQ(ARES_SVCB_PARAM_PORT,
-            ares_dns_rr_get_opt(rr, ARES_RR_HTTPS_PARAMS, 1, NULL, NULL));
-  ares_dns_record_destroy(dnsrec2);
+}
+
+TEST_F(LibraryTest, HttpsDuplicateAlpnParamRejected)
+{
+  /* clang-format off */
+  const unsigned char data[] = {
+    0x12,0x34,0x81,0x00,0x00,0x01,0x00,0x01,0x00,0x00,0x00,0x00,
+    0x07,'e','x','a','m','p','l','e',0x03,'c','o','m',0x00,0x00,0x41,0x00,0x01,
+    0xC0,0x0C,0x00,0x41,0x00,0x01,0x00,0x00,0x01,0x2C,0x00,0x11,
+    0x00,0x01,0x00, /* Priority 1, target root */
+    /* alpn (key 1) twice */
+    0x00,0x01,0x00,0x03,0x02,'h','2',
+    0x00,0x01,0x00,0x03,0x02,'h','3'
+  };
+  /* clang-format on */
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_EBADRESP, ares_dns_parse(data, sizeof(data), 0, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+}
+
+TEST_F(LibraryTest, HttpsDescendingParamsRejected)
+{
+  /* clang-format off */
+  const unsigned char data[] = {
+    0x12,0x34,0x81,0x00,0x00,0x01,0x00,0x01,0x00,0x00,0x00,0x00,
+    0x07,'e','x','a','m','p','l','e',0x03,'c','o','m',0x00,0x00,0x41,0x00,0x01,
+    0xC0,0x0C,0x00,0x41,0x00,0x01,0x00,0x00,0x01,0x2C,0x00,0x10,
+    0x00,0x01,0x00, /* Priority 1, target root */
+    /* port (key 3), then alpn (key 1): descending */
+    0x00,0x03,0x00,0x02,0x01,0xBB,
+    0x00,0x01,0x00,0x03,0x02,'h','2'
+  };
+  /* clang-format on */
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_EBADRESP, ares_dns_parse(data, sizeof(data), 0, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+}
+
+TEST_F(LibraryTest, SvcbDuplicatePrivateUseParamRejected)
+{
+  /* clang-format off */
+  const unsigned char data[] = {
+    0x12,0x34,0x81,0x00,0x00,0x01,0x00,0x01,0x00,0x00,0x00,0x00,
+    0x07,'e','x','a','m','p','l','e',0x03,'c','o','m',0x00,0x00,0x40,0x00,0x01,
+    0xC0,0x0C,0x00,0x40,0x00,0x01,0x00,0x00,0x01,0x2C,0x00,0x0D,
+    0x00,0x01,0x00, /* Priority 1, target root */
+    /* private-use key 65280 twice */
+    0xFF,0x00,0x00,0x01,0x01,
+    0xFF,0x00,0x00,0x01,0x02
+  };
+  /* clang-format on */
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_EBADRESP, ares_dns_parse(data, sizeof(data), 0, &dnsrec));
+  EXPECT_EQ(nullptr, dnsrec);
+}
+
+// Key order is tracked per RR: the second answer may restart from a lower
+// key than the first answer ended with.
+TEST_F(LibraryTest, HttpsParamOrderTrackedPerRR)
+{
+  /* clang-format off */
+  const unsigned char data[] = {
+    0x12,0x34,0x81,0x00,0x00,0x01,0x00,0x02,0x00,0x00,0x00,0x00,
+    0x07,'e','x','a','m','p','l','e',0x03,'c','o','m',0x00,0x00,0x41,0x00,0x01,
+    /* Answer 1: port (key 3), ipv4hint (key 4) */
+    0xC0,0x0C,0x00,0x41,0x00,0x01,0x00,0x00,0x01,0x2C,0x00,0x11,
+    0x00,0x01,0x00,
+    0x00,0x03,0x00,0x02,0x01,0xBB,
+    0x00,0x04,0x00,0x04,0x01,0x02,0x03,0x04,
+    /* Answer 2: alpn (key 1), port (key 3) */
+    0xC0,0x0C,0x00,0x41,0x00,0x01,0x00,0x00,0x01,0x2C,0x00,0x10,
+    0x00,0x01,0x00,
+    0x00,0x01,0x00,0x03,0x02,'h','2',
+    0x00,0x03,0x00,0x02,0x01,0xBB
+  };
+  /* clang-format on */
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(data, sizeof(data), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  ares_dns_record_destroy(dnsrec);
+}
+
+// The strict-order rule is specific to SVCB/HTTPS SvcParams: duplicate EDNS
+// options in the same message remain accepted.
+TEST_F(LibraryTest, EdnsDuplicateOptionsStillAccepted)
+{
+  /* clang-format off */
+  const unsigned char data[] = {
+    0x12,0x34,0x81,0x00,0x00,0x01,0x00,0x01,0x00,0x00,0x00,0x01,
+    0x07,'e','x','a','m','p','l','e',0x03,'c','o','m',0x00,0x00,0x41,0x00,0x01,
+    0xC0,0x0C,0x00,0x41,0x00,0x01,0x00,0x00,0x01,0x2C,0x00,0x0A,
+    0x00,0x01,0x00, /* Priority 1, target root */
+    0x00,0x01,0x00,0x03,0x02,'h','2', /* alpn (key 1) */
+    /* Additional: OPT, UDP size 1232, NSID option (code 3) twice */
+    0x00,0x00,0x29,0x04,0xD0,0x00,0x00,0x00,0x00,0x00,0x08,
+    0x00,0x03,0x00,0x00,
+    0x00,0x03,0x00,0x00
+  };
+  /* clang-format on */
+  ares_dns_record_t *dnsrec = NULL;
+  EXPECT_EQ(ARES_SUCCESS, ares_dns_parse(data, sizeof(data), 0, &dnsrec));
+  ASSERT_NE(nullptr, dnsrec);
+  ares_dns_record_destroy(dnsrec);
 }
 
 TEST_F(DefaultChannelTest, ParseNameserverUriLinkLocalUninitialized) {
