@@ -226,6 +226,39 @@ static void server_increment_failures(ares_server_t *server,
                                                : ARES_SERV_STATE_UDP);
 }
 
+/* A query failed on this server.  Counts against the server unless the query
+ * was sent without health accounting. */
+static void query_server_failed(const ares_query_t *query,
+                                ares_server_t *server, ares_bool_t used_tcp)
+{
+  if (!query->no_health) {
+    server_increment_failures(server, used_tcp);
+  }
+}
+
+/* Whether a failure of this connection counts against its server.  It does not
+ * if only queries without health accounting are affected: those waiting on the
+ * connection and the one being sent, which is NULL if there is none.  It does
+ * if there is no query at all. */
+static ares_bool_t conn_failure_counts(const ares_conn_t  *conn,
+                                       const ares_query_t *sending)
+{
+  ares_llist_node_t *node = ares_llist_node_first(conn->queries_to_conn);
+
+  if (sending != NULL ? !sending->no_health : node == NULL) {
+    return ARES_TRUE;
+  }
+
+  for (; node != NULL; node = ares_llist_node_next(node)) {
+    const ares_query_t *query = ares_llist_node_val(node);
+    if (!query->no_health) {
+      return ARES_TRUE;
+    }
+  }
+
+  return ARES_FALSE;
+}
+
 static void server_set_good(ares_server_t *server, ares_bool_t used_tcp)
 {
   ares_slist_node_t    *node;
@@ -321,6 +354,10 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
       goto done;
     }
   }
+
+  /* A discovery that ended above because of its connection may have another
+   * question to ask */
+  ares_ddr_send_pending(channel);
 
   if (!(flags & ARES_PROCESS_FLAG_SKIP_NON_FD)) {
     status = process_timeouts(channel, &now);
@@ -491,7 +528,7 @@ static ares_status_t process_write(ares_channel_t *channel,
 
   status = ares_conn_flush(conn);
   if (status != ARES_SUCCESS) {
-    handle_conn_error(conn, ARES_TRUE, status);
+    handle_conn_error(conn, conn_failure_counts(conn, NULL), status);
   }
   return status;
 }
@@ -542,7 +579,7 @@ void ares_process_pending_write(ares_channel_t *channel)
        * handle_conn_error() ignores. */
       status = ares_conn_flush(conn);
       if (status != ARES_SUCCESS) {
-        handle_conn_error(conn, ARES_TRUE, status);
+        handle_conn_error(conn, conn_failure_counts(conn, NULL), status);
       }
 
       if (status != ARES_SUCCESS || channel->servers_generation != generation) {
@@ -564,6 +601,9 @@ void ares_process_pending_write(ares_channel_t *channel)
     node = ares_slist_node_next(node);
   }
 
+  /* A discovery that ended above may have another question to ask */
+  ares_ddr_send_pending(channel);
+
 done:
   ares_channel_unlock_notify(channel);
 }
@@ -575,7 +615,7 @@ done:
  * a failure would send the next queries to another server. */
 static void handle_conn_read_error(ares_conn_t *conn)
 {
-  ares_bool_t is_failure = ARES_TRUE;
+  ares_bool_t is_failure = conn_failure_counts(conn, NULL);
 
   if (conn->flags & ARES_CONN_FLAG_TCP &&
       ares_llist_len(conn->queries_to_conn) == 0) {
@@ -871,6 +911,9 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
     }
   }
 
+  /* Before the notification, a discovery counts as an active query */
+  ares_ddr_send_pending(channel);
+
   /* Don't forget to send notification if queue emptied */
   if (*requeue != NULL) {
     ares_queue_notify_empty(channel);
@@ -1014,7 +1057,7 @@ static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
     /* We finished reading this answer; process it */
     status = process_answer(channel, data, data_len, conn, now, &requeue);
     if (status != ARES_SUCCESS) {
-      handle_conn_error(conn, ARES_TRUE, status);
+      handle_conn_error(conn, conn_failure_counts(conn, NULL), status);
       goto cleanup;
     }
 
@@ -1164,7 +1207,7 @@ static ares_status_t process_timeouts(ares_channel_t       *channel,
      * per-connection so a transient failure doesn't stop reuse of healthy
      * connections to the same server. */
     conn->flags |= ARES_CONN_FLAG_NONEW;
-    server_increment_failures(conn->server, query->using_tcp);
+    query_server_failed(query, conn->server, query->using_tcp);
     status =
       ares_requeue_query(query, now, ARES_ETIMEOUT, ARES_TRUE, NULL, &requeue);
     if (status == ARES_ENOMEM) {
@@ -1320,7 +1363,7 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
   }
 
   /* Count the failure first so the retry is unlikely to pick this server */
-  server_increment_failures(conn->server, ARES_FALSE);
+  query_server_failed(query, conn->server, ARES_FALSE);
   if (ares_requeue_query(query, now, ARES_EBADRESP, ARES_TRUE, NULL, requeue) ==
       ARES_ENOMEM) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1507,7 +1550,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
           break;
       }
 
-      server_increment_failures(server, query->using_tcp);
+      query_server_failed(query, server, query->using_tcp);
       status =
         ares_requeue_query(query, now, status, ARES_TRUE, rdnsrec, requeue);
       rdnsrec = NULL; /* Free'd by ares_requeue_query() */
@@ -1525,7 +1568,9 @@ static ares_status_t process_answer(ares_channel_t      *channel,
    * other cache insertion failures. */
   ares_qcache_insert(channel, now, query, rdnsrec);
 
-  server_set_good(server, query->using_tcp);
+  if (!query->no_health) {
+    server_set_good(server, query->using_tcp);
+  }
   end_query(channel, server, query, ARES_SUCCESS, rdnsrec, requeue);
   rdnsrec = NULL; /* Free'd by the requeue */
 
@@ -2061,7 +2106,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
        * error codes */
       case ARES_ECONNREFUSED:
       case ARES_EBADFAMILY:
-        server_increment_failures(server, query->using_tcp);
+        query_server_failed(query, server, query->using_tcp);
         return ares_requeue_query(query, now, status, ARES_TRUE, NULL, requeue);
 
       /* Anything else is not retryable, likely ENOMEM */
@@ -2100,7 +2145,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
      * error codes */
     case ARES_ECONNREFUSED:
     case ARES_EBADFAMILY:
-      handle_conn_error(conn, ARES_TRUE, status);
+      handle_conn_error(conn, conn_failure_counts(conn, query), status);
       /* handle_conn_error() -> ares_close_connection() ->
        * ares_requeue_queries() walks conn->queries_to_conn and may terminally
        * end other queries on this connection.  If one of their callbacks
@@ -2119,7 +2164,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
       return status;
 
     default:
-      server_increment_failures(server, query->using_tcp);
+      query_server_failed(query, server, query->using_tcp);
       status = ares_requeue_query(query, now, status, ARES_TRUE, NULL, requeue);
       return status;
   }
@@ -2156,6 +2201,8 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
 
   query->conn = conn;
   conn->total_queries++;
+
+  ares_ddr_query_start(server);
 
   /* We just successfully enqueud a query, see if we should probe downed
    * servers. */

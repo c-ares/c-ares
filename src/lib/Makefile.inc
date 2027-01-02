@@ -105,6 +105,7 @@ CSOURCES = ares_addrinfo2hostent.c	\
 HHEADERS = ares_android.h			\
   ares_conn.h				\
   ares_data.h				\
+  ares_ddr.h				\
   ares_getenv.h				\
   ares_inet_net_pton.h			\
   ares_ipv6.h				\
