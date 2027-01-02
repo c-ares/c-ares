@@ -711,7 +711,8 @@ ares_status_t ares_event_configchg_init(ares_event_configchg_t **configchg,
 
   c->e = e;
 
-  c->filestat = ares_htable_strvp_create(ares_free);
+  c->filestat =
+    ares_htable_strvp_create_keyed(ares_free, e->channel->htable_key);
   if (c->filestat == NULL) {
     status = ARES_ENOMEM;
     goto done;

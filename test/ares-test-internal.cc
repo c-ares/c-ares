@@ -1574,10 +1574,60 @@ TEST_F(LibraryTest, DNSParseQuestion)
 
 TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ(NULL, ares_htable_create(NULL, NULL, NULL, NULL));
+  EXPECT_EQ(NULL, ares_htable_create_str(NULL, NULL, NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_insert(NULL, NULL));
   EXPECT_EQ(NULL, ares_htable_get(NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_remove(NULL, NULL));
   EXPECT_EQ((size_t)0, ares_htable_num_keys(NULL));
+}
+
+/* The 64 test vectors for SipHash-2-4 with 64-bit output, from vectors.h of the
+ * reference implementation (https://github.com/veorq/SipHash): the key is the
+ * bytes 0 to 15, and message number i is the bytes 0 to i - 1.  None of the
+ * messages has an upper case letter in it, so they fit the case insensitive
+ * function as well. */
+TEST_F(LibraryTest, HtableSipHashVectors)
+{
+  static const unsigned long long vectors[64] = {
+    0x726fdb47dd0e0e31ULL, 0x74f839c593dc67fdULL, 0x0d6c8009d9a94f5aULL,
+    0x85676696d7fb7e2dULL, 0xcf2794e0277187b7ULL, 0x18765564cd99a68dULL,
+    0xcbc9466e58fee3ceULL, 0xab0200f58b01d137ULL, 0x93f5f5799a932462ULL,
+    0x9e0082df0ba9e4b0ULL, 0x7a5dbbc594ddb9f3ULL, 0xf4b32f46226bada7ULL,
+    0x751e8fbc860ee5fbULL, 0x14ea5627c0843d90ULL, 0xf723ca908e7af2eeULL,
+    0xa129ca6149be45e5ULL, 0x3f2acc7f57c29bdbULL, 0x699ae9f52cbe4794ULL,
+    0x4bc1b3f0968dd39cULL, 0xbb6dc91da77961bdULL, 0xbed65cf21aa2ee98ULL,
+    0xd0f2cbb02e3b67c7ULL, 0x93536795e3a33e88ULL, 0xa80c038ccd5ccec8ULL,
+    0xb8ad50c6f649af94ULL, 0xbce192de8a85b8eaULL, 0x17d835b85bbb15f3ULL,
+    0x2f2e6163076bcfadULL, 0xde4daaaca71dc9a5ULL, 0xa6a2506687956571ULL,
+    0xad87a3535c49ef28ULL, 0x32d892fad841c342ULL, 0x7127512f72f27cceULL,
+    0xa7f32346f95978e3ULL, 0x12e0b01abb051238ULL, 0x15e034d40fa197aeULL,
+    0x314dffbe0815a3b4ULL, 0x027990f029623981ULL, 0xcadcd4e59ef40c4dULL,
+    0x9abfd8766a33735cULL, 0x0e3ea96b5304a7d0ULL, 0xad0c42d6fc585992ULL,
+    0x187306c89bc215a9ULL, 0xd4a60abcf3792b95ULL, 0xf935451de4f21df2ULL,
+    0xa9538f0419755787ULL, 0xdb9acddff56ca510ULL, 0xd06c98cd5c0975ebULL,
+    0xe612a3cb9ecba951ULL, 0xc766e62cfcadaf96ULL, 0xee64435a9752fe72ULL,
+    0xa192d576b245165aULL, 0x0a8787bf8ecb74b2ULL, 0x81b3e73d20b49b6fULL,
+    0x7fa8220ba3b2eceaULL, 0x245731c13ca42499ULL, 0xb78dbfaf3a8d83bdULL,
+    0xea1ad565322a1a0bULL, 0x60e61c23a3795013ULL, 0x6606d7e446282b93ULL,
+    0x6ca4ecb15c5f91e1ULL, 0x9f626da15c9625f3ULL, 0xe51b38608ef25f57ULL,
+    0x958a324ceb064572ULL
+  };
+  unsigned char secret[ARES_HTABLE_SIPHASH_KEY_LEN];
+  unsigned char msg[64];
+
+  for (size_t i = 0; i < sizeof(secret); i++) {
+    secret[i] = (unsigned char)i;
+  }
+  for (size_t i = 0; i < 64; i++) {
+    msg[i] = (unsigned char)i;
+    EXPECT_EQ(vectors[i], ares_htable_hash_siphash_casecmp(msg, i, secret))
+      << i;
+  }
+
+  EXPECT_EQ(ares_htable_hash_siphash_casecmp(
+              (const unsigned char *)"wWw.ExAmPlE", 11, secret),
+            ares_htable_hash_siphash_casecmp(
+              (const unsigned char *)"www.example", 11, secret));
 }
 
 TEST_F(LibraryTest, URISetEmptyPath)
@@ -9687,6 +9737,236 @@ TEST_F(LibraryTest, HtableStrvp) {
 
   ares_llist_destroy(l);
   ares_htable_strvp_destroy(h);
+}
+
+static const unsigned char kHtableKey[ARES_HTABLE_SIPHASH_KEY_LEN] = {
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+};
+
+/* FNV-1a over lower case, the hash of tables without a secret key */
+static unsigned int Fnv1aCase(const std::string &str, unsigned int seed)
+{
+  unsigned int hv = seed ^ 2166136261U;
+  for (char c : str) {
+    hv ^= (unsigned int)ares_tolower((unsigned char)c);
+    hv *= 16777619U;
+  }
+  return hv;
+}
+
+/* The bucket is taken from the low bits of the hash, and the low bits of FNV-1a
+ * depend only on the low bits of the seed.  A new table has 16 buckets, so for
+ * each of the 16 values of the low 4 seed bits there is a fixed list of names
+ * that all land in one bucket, whatever the rest of the seed is.  One of the 16
+ * lists always matches.  With a keyed hash none of them does.
+ *
+ * The table allocates one list for each bucket that is in use, so the number of
+ * allocations tells how many buckets the names were spread over.  12 names are
+ * the most that fit in without the table growing. */
+static size_t MinBucketsForFnvLists(
+  const std::function<size_t(const std::vector<std::string> &)> &insert_all)
+{
+  const size_t num_names = 12;
+  size_t       min_used  = num_names;
+
+  /* The seed has the time in it, so it may change between two tables.  Go over
+   * the lists a few times. */
+  for (unsigned int i = 0; i < 16 * 4; i++) {
+    std::vector<std::string> names;
+    for (unsigned int n = 0; names.size() < num_names; n++) {
+      std::string name = "host" + std::to_string(n) + ".example.com";
+      if ((Fnv1aCase(name, i % 16) & 15) == 0) {
+        names.push_back(name);
+      }
+    }
+    min_used = (std::min)(min_used, insert_all(names));
+  }
+  return min_used;
+}
+
+/* Inserts the names and returns the number of buckets that are in use */
+static size_t
+  CountBuckets(const std::vector<std::string>                 &names,
+               const std::function<void(const std::string &)> &insert)
+{
+  size_t start = LibraryTest::AllocCount();
+  size_t per_name;
+
+  /* The first name always needs a new bucket */
+  insert(names[0]);
+  per_name = LibraryTest::AllocCount() - start - 1;
+  for (size_t i = 1; i < names.size(); i++) {
+    insert(names[i]);
+  }
+  return LibraryTest::AllocCount() - start - per_name * names.size();
+}
+
+TEST_F(LibraryTest, HtableStrvpFixedNamesDontCollide)
+{
+  /* With random buckets the chance of using only one is 16^-11 */
+  EXPECT_LT((size_t)1,
+            MinBucketsForFnvLists([](const std::vector<std::string> &names) {
+              ares_htable_strvp_t *h =
+                ares_htable_strvp_create_keyed(NULL, kHtableKey);
+              size_t used = CountBuckets(names, [h](const std::string &name) {
+                EXPECT_TRUE(ares_htable_strvp_insert(h, name.c_str(), h));
+              });
+              EXPECT_EQ(names.size(), ares_htable_strvp_num_keys(h));
+              ares_htable_strvp_destroy(h);
+              return used;
+            }));
+}
+
+#ifndef CARES_SYMBOL_HIDING
+static const void *StrBucketKey(const void *bucket)
+{
+  return bucket;
+}
+
+static void StrBucketFree(void *bucket)
+{
+  (void)bucket;
+}
+
+static ares_bool_t StrKeyEq(const void *key1, const void *key2)
+{
+  return ares_strcaseeq(static_cast<const char *>(key1),
+                        static_cast<const char *>(key2));
+}
+
+/* The secret of a table can't be read, but the order of its buckets shows
+ * whether two tables have the same one */
+static std::vector<const void *> BucketOrder(ares_htable_t            *h,
+                                             std::vector<std::string> &names)
+{
+  std::vector<const void *> order;
+  const void              **buckets;
+  size_t                    num = 0;
+
+  for (std::string &name : names) {
+    EXPECT_TRUE(ares_htable_insert(h, &name[0]));
+  }
+  buckets = ares_htable_all_buckets(h, &num);
+  EXPECT_EQ(names.size(), num);
+  if (buckets != NULL) {
+    order.assign(buckets, buckets + num);
+  }
+  ares_free(buckets);
+  return order;
+}
+
+TEST_F(LibraryTest, HtableStrTablesWithOneKeyDiffer)
+{
+  ares_htable_t           *h1;
+  ares_htable_t           *h2;
+  std::vector<std::string> names;
+
+  for (size_t i = 0; i < 100; i++) {
+    names.push_back("host" + std::to_string(i) + ".example.com");
+  }
+
+  /* Both exist at the same time, so that their addresses differ */
+  h1 = ares_htable_create_str(StrBucketKey, StrBucketFree, StrKeyEq,
+                              kHtableKey);
+  h2 = ares_htable_create_str(StrBucketKey, StrBucketFree, StrKeyEq,
+                              kHtableKey);
+  ASSERT_NE(nullptr, h1);
+  ASSERT_NE(nullptr, h2);
+  EXPECT_NE(BucketOrder(h1, names), BucketOrder(h2, names));
+  ares_htable_destroy(h1);
+  ares_htable_destroy(h2);
+}
+
+TEST_F(LibraryTest, HtableStrMisuse)
+{
+  EXPECT_EQ(nullptr, ares_htable_create_str(NULL, StrBucketFree, StrKeyEq,
+                                            kHtableKey));
+  EXPECT_EQ(nullptr, ares_htable_create_str(StrBucketKey, StrBucketFree,
+                                            StrKeyEq, NULL));
+}
+
+/* Each channel draws a key of its own when it is created, and keeps it */
+TEST_F(LibraryTest, ChannelHtableKey)
+{
+  ares_channel_t *channel = nullptr;
+  ares_channel_t *other   = nullptr;
+  unsigned char   key[sizeof(channel->htable_key)];
+  bool            pending = true;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&other));
+  EXPECT_NE(0, memcmp(channel->htable_key, other->htable_key, sizeof(key)));
+  memcpy(key, channel->htable_key, sizeof(key));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  for (size_t i = 0; i < 500 && pending; i++) {
+    ares_sleep_time(10);
+    ares_channel_lock(channel);
+    pending = channel->reinit_pending ? true : false;
+    ares_channel_unlock(channel);
+  }
+  EXPECT_FALSE(pending);
+  EXPECT_EQ(0, memcmp(key, channel->htable_key, sizeof(key)));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel));
+  EXPECT_EQ(0, memcmp(key, channel->htable_key, sizeof(key)));
+
+  ares_destroy(channel);
+  ares_destroy(other);
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
+TEST_F(LibraryTest, HtableStrvpKeyedNeedsKey)
+{
+  EXPECT_EQ(nullptr, ares_htable_strvp_create_keyed(NULL, NULL));
+}
+
+static void CheckStringKeysIgnoreCase(ares_htable_strvp_t *s)
+{
+  ares_htable_dict_t *d = ares_htable_dict_create();
+
+  /* Enough keys for the tables to grow several times, and of every length
+   * modulo 8, which is the block size of the hash */
+  for (size_t i = 0; i < 200; i++) {
+    std::string lower = std::string(i % 20, 'z') + "[@`{" + std::to_string(i);
+    std::string upper = std::string(i % 20, 'Z') + "[@`{" + std::to_string(i);
+
+    EXPECT_TRUE(ares_htable_strvp_insert(s, lower.c_str(), s));
+    EXPECT_EQ((void *)s, ares_htable_strvp_get_direct(s, upper.c_str()));
+    /* Replaces, doesn't add */
+    EXPECT_TRUE(ares_htable_strvp_insert(s, upper.c_str(), d));
+    EXPECT_EQ((void *)d, ares_htable_strvp_get_direct(s, lower.c_str()));
+    EXPECT_EQ(i + 1, ares_htable_strvp_num_keys(s));
+
+    EXPECT_TRUE(ares_htable_dict_insert(d, upper.c_str(), "1"));
+    EXPECT_STREQ("1", ares_htable_dict_get_direct(d, lower.c_str()));
+    EXPECT_TRUE(ares_htable_dict_insert(d, lower.c_str(), "2"));
+    EXPECT_STREQ("2", ares_htable_dict_get_direct(d, upper.c_str()));
+    EXPECT_EQ(i + 1, ares_htable_dict_num_keys(d));
+  }
+
+  /* '[' and '{' differ by the same bit as letters do, but aren't letters */
+  EXPECT_TRUE(ares_htable_strvp_insert(s, "[", s));
+  EXPECT_EQ(nullptr, ares_htable_strvp_get_direct(s, "{"));
+  EXPECT_TRUE(ares_htable_dict_insert(d, "[", "1"));
+  EXPECT_EQ(nullptr, ares_htable_dict_get_direct(d, "{"));
+
+  for (size_t i = 0; i < 200; i++) {
+    std::string upper = std::string(i % 20, 'Z') + "[@`{" + std::to_string(i);
+    EXPECT_TRUE(ares_htable_strvp_remove(s, upper.c_str()));
+    EXPECT_TRUE(ares_htable_dict_remove(d, upper.c_str()));
+  }
+  EXPECT_EQ((size_t)1, ares_htable_strvp_num_keys(s));
+  EXPECT_EQ((size_t)1, ares_htable_dict_num_keys(d));
+
+  ares_htable_strvp_destroy(s);
+  ares_htable_dict_destroy(d);
+}
+
+TEST_F(LibraryTest, HtableStringKeysIgnoreCase)
+{
+  CheckStringKeysIgnoreCase(ares_htable_strvp_create(NULL));
+  CheckStringKeysIgnoreCase(ares_htable_strvp_create_keyed(NULL, kHtableKey));
 }
 
 TEST_F(LibraryTest, HtableDict) {

@@ -81,10 +81,7 @@ static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
     return;
   }
 
-#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-  /* For fuzzing, random should be deterministic */
-  srand(0);
-#else
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
   /* Randomness is hard to come by.  Maybe the system randomizes heap and stack
    * addresses. Maybe the current timestamp give us some randomness. Use
    * rc4_state (heap), &i (stack), and ares_tvnow()
@@ -101,13 +98,14 @@ static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
   data = (unsigned int)((tv.sec ^ tv.usec) & 0xFFFFFFFF);
   memcpy(key + len, &data, sizeof(data));
   len += sizeof(data);
-
-  srand(ares_u32_from_ptr(rc4_state) ^ ares_u32_from_ptr(&i) ^
-        (unsigned int)((tv.sec ^ tv.usec) & 0xFFFFFFFF));
 #endif
 
+  /* Fill the rest with fixed bytes, and for fuzzing the whole key, as random
+   * should be deterministic there.  Do not use srand() and rand() for this: a
+   * seed made of the values above adds no randomness, and it would reset the
+   * application's own rand() sequence. */
   for (i = len; i < key_len; i++) {
-    key[i] = (unsigned char)(rand() % 256); /* LCOV_EXCL_LINE */
+    key[i] = (unsigned char)i;
   }
   /* LCOV_EXCL_STOP */
 }

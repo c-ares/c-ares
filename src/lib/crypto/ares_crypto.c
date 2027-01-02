@@ -227,8 +227,8 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
 
   /* Created on first insert; only the OpenSSL backend inserts */
   if (crypto_ctx->sess_fwd == NULL) {
-    crypto_ctx->sess_fwd =
-      ares_htable_strvp_create(ares_tls_session_entry_free);
+    crypto_ctx->sess_fwd = ares_htable_strvp_create_keyed(
+      ares_tls_session_entry_free, conn->server->channel->htable_key);
     if (crypto_ctx->sess_fwd == NULL) {
       ares_free(key);     /* LCOV_EXCL_LINE: OutOfMemory */
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */

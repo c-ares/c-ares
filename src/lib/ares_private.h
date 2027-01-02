@@ -47,6 +47,7 @@
 #include "util/ares_rand.h"
 #include "ares_array.h"
 #include "ares_llist.h"
+#include "dsa/ares_htable.h"
 #include "dsa/ares_slist.h"
 #include "ares_htable_strvp.h"
 #include "ares_htable_szvp.h"
@@ -247,6 +248,11 @@ struct ares_channeldata {
   /* random state to use when generating new ids and generating retry penalties
    */
   ares_rand_state     *rand_state;
+
+  /*! Secret key for ares_htable_strvp_create_keyed().  Drawn once from
+   *  rand_state by ares_init_options() and never changed after that, so reading
+   *  it needs no lock. */
+  unsigned char        htable_key[ARES_HTABLE_SIPHASH_KEY_LEN];
 
   /* All active queries in a single list */
   ares_llist_t        *all_queries;
@@ -1159,9 +1165,18 @@ ares_bool_t ares_subnet_match(const struct ares_addr *addr,
 ares_bool_t ares_addr_is_linklocal(const struct ares_addr *addr);
 
 void ares_qcache_destroy(ares_qcache_t *cache);
-ares_status_t ares_qcache_create(ares_rand_state *rand_state,
-                                 unsigned int     max_ttl,
-                                 ares_qcache_t  **cache_out);
+/*! Create the query cache.
+ *
+ *  \param[in]  rand_state  Random state of the channel
+ *  \param[in]  htable_key  Secret key of the channel for its hash tables
+ *  \param[in]  max_ttl     Maximum time to keep an entry, in seconds
+ *  \param[out] cache_out   The new cache, or NULL on failure
+ *  \return ARES_SUCCESS, or ARES_ENOMEM if out of memory
+ */
+ares_status_t ares_qcache_create(ares_rand_state     *rand_state,
+                                 const unsigned char *htable_key,
+                                 unsigned int         max_ttl,
+                                 ares_qcache_t      **cache_out);
 void ares_qcache_flush(ares_qcache_t *cache);
 /*! Derive the query cache key for a request.  Caller owns the result.
  *

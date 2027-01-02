@@ -37,20 +37,26 @@ ARES_UNSAFE_BUFFERS_BEGIN
 #define ARES__HTABLE_EXPAND_PERCENT 75
 
 struct ares_htable {
-  ares_htable_hashfunc_t    hash;
+  ares_htable_hashfunc_t    hash; /* NULL if secret is used instead */
   ares_htable_bucket_key_t  bucket_key;
   ares_htable_bucket_free_t bucket_free;
   ares_htable_key_eq_t      key_eq;
   unsigned int              seed;
+  /*! SipHash key, unused if there is a hash callback */
+  unsigned char             secret[ARES_HTABLE_SIPHASH_KEY_LEN];
   unsigned int              size;
   size_t                    num_keys;
   size_t                    num_collisions;
   /* NOTE: if we converted buckets into ares_slist_t we could guarantee on
    *       hash collisions we would have O(log n) worst case insert and search
    *       performance.  (We'd also need to make key_eq into a key_cmp to
-   *       support sort).  That said, risk with a random hash seed is near zero,
-   *       and ares_slist_t is heavier weight, so I think using ares_llist_t
-   *       is an overall win. */
+   *       support sort).  That said, tables whose string keys may be chosen by
+   *       someone else are hashed with SipHash and a secret key.  That makes it
+   *       infeasible to pick strings that collide, but only if the key comes
+   *       from a real random source.  If ares_rand had to fall back to RC4, the
+   *       key may be guessable.  All other tables only have a weak seed, but
+   *       their keys aren't chosen by someone else.  ares_slist_t is heavier
+   *       weight, so I think using ares_llist_t is an overall win. */
   ares_llist_t            **buckets;
 };
 
@@ -64,12 +70,43 @@ static unsigned int ares_htable_generate_seed(ares_htable_t *htable)
   time_t       t    = time(NULL);
 
   /* Mix stack address, heap address, and time to generate a random seed, it
-   * doesn't have to be super secure, just quick.  Likelihood of a hash
-   * collision attack is very low with a small amount of effort */
+   * doesn't have to be super secure, just quick.  Tables whose keys may be
+   * chosen by someone else need ares_htable_create_str() instead. */
   seed ^= (unsigned int)((size_t)htable & 0xFFFFFFFF);
   seed ^= (unsigned int)((size_t)&seed & 0xFFFFFFFF);
   seed ^= (unsigned int)(((ares_uint64_t)t) & 0xFFFFFFFF);
   return seed;
+#endif
+}
+
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+/* XOR the low len bytes of val into secret, which has room for them */
+static void ares_htable_secret_mix(unsigned char *secret, ares_uint64_t val,
+                                   size_t len)
+{
+  size_t i;
+
+  for (i = 0; i < len; i++) {
+    secret[i] ^= (unsigned char)((val >> (8 * i)) & 0xFF);
+  }
+}
+#endif
+
+/* Derive the secret of a table from the key of its channel, by XORing in the
+ * same values that ares_htable_generate_seed() uses.  Each goes to bytes of its
+ * own, so that they can't cancel each other out: the table address to the first
+ * 8 (the upper 4 are zero on 32-bit systems), then 4 of the stack address and 4
+ * of the time.  They aren't secret, they only make the tables differ. */
+static void ares_htable_generate_secret(ares_htable_t       *htable,
+                                        const unsigned char *key)
+{
+  memcpy(htable->secret, key, sizeof(htable->secret));
+
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+  /* Secret needs to be static for fuzzing */
+  ares_htable_secret_mix(htable->secret, (ares_uint64_t)((size_t)htable), 8);
+  ares_htable_secret_mix(htable->secret + 8, (ares_uint64_t)((size_t)&key), 4);
+  ares_htable_secret_mix(htable->secret + 12, (ares_uint64_t)time(NULL), 4);
 #endif
 }
 
@@ -107,15 +144,15 @@ void ares_htable_destroy(ares_htable_t *htable)
   ares_free(htable);
 }
 
-ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
-                                  ares_htable_bucket_key_t  bucket_key,
-                                  ares_htable_bucket_free_t bucket_free,
-                                  ares_htable_key_eq_t      key_eq)
+/* Everything the two create functions have in common.  The caller sets
+ * the hash callback and seed, or the secret. */
+static ares_htable_t *ares_htable_alloc(ares_htable_bucket_key_t  bucket_key,
+                                        ares_htable_bucket_free_t bucket_free,
+                                        ares_htable_key_eq_t      key_eq)
 {
   ares_htable_t *htable = NULL;
 
-  if (hash_func == NULL || bucket_key == NULL || bucket_free == NULL ||
-      key_eq == NULL) {
+  if (bucket_key == NULL || bucket_free == NULL || key_eq == NULL) {
     goto fail;
   }
 
@@ -124,11 +161,9 @@ ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
     goto fail;
   }
 
-  htable->hash        = hash_func;
   htable->bucket_key  = bucket_key;
   htable->bucket_free = bucket_free;
   htable->key_eq      = key_eq;
-  htable->seed        = ares_htable_generate_seed(htable);
   htable->size        = ARES__HTABLE_MIN_BUCKETS;
   htable->buckets =
     ares_malloc_zero_array(htable->size, sizeof(*htable->buckets));
@@ -142,6 +177,47 @@ ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
 fail:
   ares_htable_destroy(htable);
   return NULL;
+}
+
+ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
+                                  ares_htable_bucket_key_t  bucket_key,
+                                  ares_htable_bucket_free_t bucket_free,
+                                  ares_htable_key_eq_t      key_eq)
+{
+  ares_htable_t *htable;
+
+  if (hash_func == NULL) {
+    return NULL;
+  }
+
+  htable = ares_htable_alloc(bucket_key, bucket_free, key_eq);
+  if (htable == NULL) {
+    return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  htable->hash = hash_func;
+  htable->seed = ares_htable_generate_seed(htable);
+  return htable;
+}
+
+ares_htable_t *ares_htable_create_str(ares_htable_bucket_key_t  bucket_key,
+                                      ares_htable_bucket_free_t bucket_free,
+                                      ares_htable_key_eq_t      key_eq,
+                                      const unsigned char      *key)
+{
+  ares_htable_t *htable;
+
+  if (key == NULL) {
+    return NULL;
+  }
+
+  htable = ares_htable_alloc(bucket_key, bucket_free, key_eq);
+  if (htable == NULL) {
+    return NULL;
+  }
+
+  ares_htable_generate_secret(htable, key);
+  return htable;
 }
 
 const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num)
@@ -182,7 +258,21 @@ const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num)
  *  We are doing "hash & (size - 1)" since we are guaranteeing a power of
  *  2 for size. This is equivalent to "hash % size", but should be more
  * efficient */
-#define HASH_IDX(h, key) ((h)->hash((key), (h)->seed) & ((h)->size - 1))
+static unsigned int ares_htable_idx(const ares_htable_t *htable,
+                                    const void          *key)
+{
+  unsigned int hv;
+
+  if (htable->hash != NULL) {
+    hv = htable->hash(key, htable->seed);
+  } else {
+    hv = (unsigned int)(ares_htable_hash_siphash_casecmp(key, ares_strlen(key),
+                                                         htable->secret) &
+                        0xFFFFFFFF);
+  }
+
+  return hv & (htable->size - 1);
+}
 
 static ares_llist_node_t *ares_htable_find(const ares_htable_t *htable,
                                            unsigned int idx, const void *key)
@@ -255,7 +345,7 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
      * if so, just move the bucket over */
     if (ares_llist_len(htable->buckets[i]) == 1) {
       const void *val = ares_llist_first_val(htable->buckets[i]);
-      size_t      idx = HASH_IDX(htable, htable->bucket_key(val));
+      size_t      idx = ares_htable_idx(htable, htable->bucket_key(val));
 
       if (buckets[idx] == NULL) {
         /* Swap! */
@@ -268,7 +358,7 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
     /* Slow path, collisions */
     while ((node = ares_llist_node_first(htable->buckets[i])) != NULL) {
       const void *val = ares_llist_node_val(node);
-      size_t      idx = HASH_IDX(htable, htable->bucket_key(val));
+      size_t      idx = ares_htable_idx(htable, htable->bucket_key(val));
 
       /* Try fast path again as maybe we popped one collision off and the
        * next we can reuse the llist parent */
@@ -335,7 +425,7 @@ ares_bool_t ares_htable_insert(ares_htable_t *htable, void *bucket)
 
 
   key = htable->bucket_key(bucket);
-  idx = HASH_IDX(htable, key);
+  idx = ares_htable_idx(htable, key);
 
   /* See if we have a matching bucket already, if so, replace it */
   node = ares_htable_find(htable, idx, key);
@@ -352,7 +442,7 @@ ares_bool_t ares_htable_insert(ares_htable_t *htable, void *bucket)
       return ARES_FALSE; /* LCOV_EXCL_LINE */
     }
     /* If we expanded, need to calculate a new index */
-    idx = HASH_IDX(htable, key);
+    idx = ares_htable_idx(htable, key);
   }
 
   /* We lazily allocate the linked list */
@@ -386,7 +476,7 @@ void *ares_htable_get(const ares_htable_t *htable, const void *key)
     return NULL;
   }
 
-  idx = HASH_IDX(htable, key);
+  idx = ares_htable_idx(htable, key);
 
   return ares_llist_node_val(ares_htable_find(htable, idx, key));
 }
@@ -400,7 +490,7 @@ ares_bool_t ares_htable_remove(ares_htable_t *htable, const void *key)
     return ARES_FALSE;
   }
 
-  idx  = HASH_IDX(htable, key);
+  idx  = ares_htable_idx(htable, key);
   node = ares_htable_find(htable, idx, key);
   if (node == NULL) {
     return ARES_FALSE;
@@ -454,6 +544,87 @@ unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
   }
 
   return hv;
+}
+
+/* SipHash-2-4 by Jean-Philippe Aumasson and Daniel J. Bernstein, written from
+ * "SipHash: a fast short-input PRF"
+ * (https://www.aumasson.jp/siphash/siphash.pdf) and checked against the test
+ * vectors of the reference implementation (https://github.com/veorq/SipHash,
+ * available under MIT or CC0-1.0). */
+#define SIPHASH_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+
+#define SIPHASH_CONST(hi, lo) \
+  (((ares_uint64_t)(hi) << 32) | (ares_uint64_t)(lo))
+
+#define SIPHASH_ROUND(v0, v1, v2, v3) \
+  do {                                \
+    (v0) += (v1);                     \
+    (v1)  = SIPHASH_ROTL(v1, 13);     \
+    (v1) ^= (v0);                     \
+    (v0)  = SIPHASH_ROTL(v0, 32);     \
+    (v2) += (v3);                     \
+    (v3)  = SIPHASH_ROTL(v3, 16);     \
+    (v3) ^= (v2);                     \
+    (v0) += (v3);                     \
+    (v3)  = SIPHASH_ROTL(v3, 21);     \
+    (v3) ^= (v0);                     \
+    (v2) += (v1);                     \
+    (v1)  = SIPHASH_ROTL(v1, 17);     \
+    (v1) ^= (v2);                     \
+    (v2)  = SIPHASH_ROTL(v2, 32);     \
+  } while (0)
+
+/* Case insensitive version, meant for ASCII strings */
+ares_uint64_t ares_htable_hash_siphash_casecmp(const unsigned char *key,
+                                               size_t               key_len,
+                                               const unsigned char *secret)
+{
+  ares_uint64_t k0 = 0;
+  ares_uint64_t k1 = 0;
+  ares_uint64_t v0;
+  ares_uint64_t v1;
+  ares_uint64_t v2;
+  ares_uint64_t v3;
+  ares_uint64_t block = 0;
+  size_t        i;
+
+  /* SipHash reads all words as little endian.  Put them together from single
+   * bytes, so that the byte order and alignment of the system don't matter. */
+  for (i = 0; i < 8; i++) {
+    k0 |= (ares_uint64_t)secret[i] << (8 * i);
+    k1 |= (ares_uint64_t)secret[i + 8] << (8 * i);
+  }
+
+  v0 = k0 ^ SIPHASH_CONST(0x736f6d65U, 0x70736575U);
+  v1 = k1 ^ SIPHASH_CONST(0x646f7261U, 0x6e646f6dU);
+  v2 = k0 ^ SIPHASH_CONST(0x6c796765U, 0x6e657261U);
+  v3 = k1 ^ SIPHASH_CONST(0x74656462U, 0x79746573U);
+
+  for (i = 0; i < key_len; i++) {
+    block |= (ares_uint64_t)ares_tolower(key[i]) << (8 * (i % 8));
+    if (i % 8 == 7) {
+      v3 ^= block;
+      SIPHASH_ROUND(v0, v1, v2, v3);
+      SIPHASH_ROUND(v0, v1, v2, v3);
+      v0    ^= block;
+      block  = 0;
+    }
+  }
+
+  /* The last block holds the remaining bytes and the low byte of the length */
+  block |= (ares_uint64_t)(key_len & 0xFF) << 56;
+  v3    ^= block;
+  SIPHASH_ROUND(v0, v1, v2, v3);
+  SIPHASH_ROUND(v0, v1, v2, v3);
+  v0 ^= block;
+
+  v2 ^= 0xFF;
+  SIPHASH_ROUND(v0, v1, v2, v3);
+  SIPHASH_ROUND(v0, v1, v2, v3);
+  SIPHASH_ROUND(v0, v1, v2, v3);
+  SIPHASH_ROUND(v0, v1, v2, v3);
+
+  return v0 ^ v1 ^ v2 ^ v3;
 }
 
 ARES_UNSAFE_BUFFERS_END
