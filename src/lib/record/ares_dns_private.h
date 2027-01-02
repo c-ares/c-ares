@@ -184,7 +184,7 @@ typedef struct {
    *  so this is subtracted from buffer positions. */
   size_t        msg_start;
   /*! Pad the message, see ares_dns_write_buf_tcp_padded() */
-  ares_bool_t   pad;
+  ares_bool_t   pad; size_t compression_budget; /* bounds quadratic name-compression search */
 } ares_dns_write_ctx_t;
 
 /* Same as ares_dns_write() but appends to an existing buffer object.  The
