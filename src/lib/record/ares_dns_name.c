@@ -321,7 +321,7 @@ static ares_status_t ares_dns_name_skip_label(ares_buf_t *wire)
  * inadvertently mangle them: the byte comparison is case-sensitive.  This may
  * result in slightly larger DNS queries overall.
  */
-static ares_status_t ares_nameoffset_find(const ares_array_t       *list,
+static ares_status_t ares_nameoffset_find(ares_dns_write_ctx_t       *ctx,
                                           ares_buf_t               *wire,
                                           const ares_nameoffset_t **match)
 {
@@ -331,8 +331,8 @@ static ares_status_t ares_nameoffset_find(const ares_array_t       *list,
     size_t        i;
     ares_status_t status;
 
-    for (i = 0; i < ares_array_len(list); i++) {
-      const ares_nameoffset_t *val = ares_array_at_const(list, i);
+    for (i = 0; i < ares_array_len(ctx->namelist); i++) {
+      const ares_nameoffset_t *val = ares_array_at_const(ctx->namelist, i); if (ctx->compression_budget == 0) { while (ares_buf_len(wire) > 0) { status = ares_dns_name_skip_label(wire); if (status != ARES_SUCCESS) { return status; } } return ARES_SUCCESS; } ctx->compression_budget--;
 
       if (ares_buf_peek_equal(wire, val->wire)) {
         *match = val;
@@ -389,7 +389,7 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
    * if none) lie between the tag at the start of `wire` and its position. */
   ares_buf_tag(wire);
   if (ctx != NULL && ares_array_len(ctx->namelist) > 0) {
-    status = ares_nameoffset_find(ctx->namelist, wire, &off);
+    status = ares_nameoffset_find(ctx, wire, &off);
   } else {
     /* Nothing to match against: the whole name is written out */
     status = ares_buf_consume(wire, ares_buf_len(wire));
