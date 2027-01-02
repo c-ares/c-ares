@@ -35,6 +35,10 @@ typedef struct ares_conn ares_conn_t;
 struct ares_server;
 typedef struct ares_server ares_server_t;
 
+/*! Discovery state of a server, private to ares_ddr.c */
+struct ares_ddr_server;
+typedef struct ares_ddr_server ares_ddr_server_t;
+
 typedef enum {
   /*! No flags */
   ARES_CONN_FLAG_NONE = 0,
@@ -201,6 +205,9 @@ struct ares_server {
                                           * server due to prior failures */
   ares_llist_t         *connections;
   ares_conn_t          *tcp_conn;
+
+  /*! Discovery state, NULL until it is first needed */
+  ares_ddr_server_t    *ddr;
 
   /* The next time when we will retry this server if it has hit failures */
   ares_timeval_t        next_retry_time;

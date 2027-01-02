@@ -26,6 +26,53 @@
 
 #include "ares_private.h"
 
+/* Discovery runs in the background, no query waits for it.  Per server:
+ *
+ *   IDLE         Nothing is known.  The next query sent to the server asks for
+ *                discovery, which makes it QUEUED.
+ *   QUEUED       ares_ddr_send_pending() is about to send the question, which
+ *                makes it DISCOVERING.
+ *   DISCOVERING  The question, or that for the target of an alias, is
+ *                outstanding.  The answer makes it CANDIDATE or NONE.
+ *   CANDIDATE    The server designates DNS over TLS at its own address.  That
+ *                service has not been contacted.
+ *   NONE         There is no usable designation, or discovery failed.
+ *
+ * A reset makes it IDLE, and so does a question that is cancelled or that ends
+ * because of a lack of memory. */
+typedef enum {
+  DDR_STATE_IDLE = 0,
+  DDR_STATE_QUEUED,
+  DDR_STATE_DISCOVERING,
+  DDR_STATE_CANDIDATE,
+  DDR_STATE_NONE
+} ddr_state_t;
+
+/* One discovery, owned by the callback of its query */
+typedef struct {
+  ares_channel_t *channel;
+  /* Only valid while it is in the channel.  The query ends when it is removed,
+   * but that can be too late when out of memory. */
+  ares_server_t  *server;
+  /* Number of AliasMode redirects followed */
+  size_t          aliases;
+  /* Number of times the server did not answer */
+  size_t          failures;
+} ddr_discovery_t;
+
+struct ares_ddr_server {
+  ddr_state_t      state;
+  /* Discovery that decides the next state, set only while DISCOVERING.  One
+   * that was outstanding at a reset still ends, but its result is ignored. */
+  ddr_discovery_t *pending;
+};
+
+/* RFC 9462 section 4 */
+#define DDR_NAME "_dns.resolver.arpa"
+/* Bound the work of following AliasMode records. */
+#define DDR_MAX_ALIASES 4
+/* Bound the recursion if each try fails at once, channel->tries has no limit */
+#define DDR_MAX_TRIES 3
 /* RFC 9461 section 4.2: restrict DoT to its default port to avoid
  * cross-protocol connections. */
 #define DDR_DOT_PORT 853
@@ -305,4 +352,195 @@ done:
   *ttl    = lifetime;
   *alias  = target;
   return status;
+}
+
+static ares_bool_t ddr_enabled(const ares_channel_t *channel)
+{
+#ifdef CARES_USE_CRYPTO
+  return channel->sys_up && channel->flags & ARES_FLAG_DNS_DDR ? ARES_TRUE
+                                                               : ARES_FALSE;
+#else
+  (void)channel;
+  return ARES_FALSE;
+#endif
+}
+
+static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
+                       const ares_dns_record_t *rec);
+
+static void ddr_ask(ddr_discovery_t *discovery, const char *name)
+{
+  ares_channel_t    *channel  = discovery->channel;
+  ares_dns_record_t *question = NULL;
+  ares_status_t      status;
+
+  status = ares_dns_record_create_query(
+    &question, name, ARES_CLASS_IN, ARES_REC_TYPE_SVCB, 0, ARES_FLAG_RD,
+    channel->flags & ARES_FLAG_EDNS ? channel->ednspsz : 0);
+  if (status != ARES_SUCCESS) {
+    ddr_result(discovery, status, 0, NULL);
+    return;
+  }
+
+  /* The answer is about this server only, so it must not get into the cache.
+   * An ordinary retry could go to another server, so ddr_result() does that.
+   * Plenty of servers refuse or ignore the question, which does not make them
+   * any worse for other queries. */
+  ares_send_nolock(channel, discovery->server,
+                   ARES_SEND_FLAG_NOSTORE | ARES_SEND_FLAG_NORETRY |
+                     ARES_SEND_FLAG_NOHEALTH,
+                   question, ddr_result, discovery, NULL);
+  ares_dns_record_destroy(question);
+}
+
+static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
+                       const ares_dns_record_t *rec)
+{
+  ddr_discovery_t   *discovery = arg;
+  ares_server_t     *server    = discovery->server;
+  ares_ddr_server_t *ddr       = NULL;
+  const char        *alias     = NULL;
+  ares_bool_t        usable    = ARES_FALSE;
+  unsigned int       ttl;
+
+  (void)timeouts;
+
+  if (ares_server_in_channel(discovery->channel, server)) {
+    ddr = server->ddr;
+  }
+
+  /* The server was removed or reset in the meantime */
+  if (ddr == NULL || ddr->pending != discovery) {
+    ares_free(discovery);
+    return;
+  }
+
+  /* With ARES_FLAG_IGNTC or ARES_FLAG_NOCHECKRESP this may be a truncated or an
+   * error response */
+  if (status == ARES_SUCCESS &&
+      !(ares_dns_record_get_flags(rec) & ARES_FLAG_TC) &&
+      ares_dns_record_get_rcode(rec) == ARES_RCODE_NOERROR) {
+    status = ares_ddr_select(rec, &server->addr, &usable, &ttl, &alias);
+  }
+
+  if (alias != NULL && discovery->aliases < DDR_MAX_ALIASES) {
+    discovery->aliases++;
+    ddr_ask(discovery, alias);
+    return;
+  }
+
+  /* No answer, start over.  An error response is an answer. */
+  if (status == ARES_ETIMEOUT || status == ARES_ECONNREFUSED) {
+    discovery->failures++;
+    if (discovery->failures < DDR_MAX_TRIES &&
+        discovery->failures < discovery->channel->tries) {
+      discovery->aliases = 0;
+      ddr_ask(discovery, DDR_NAME);
+      return;
+    }
+  }
+
+  ddr->pending = NULL;
+  if (status == ARES_ECANCELLED || status == ARES_ENOMEM) {
+    ddr->state = DDR_STATE_IDLE;
+  } else {
+    ddr->state = usable ? DDR_STATE_CANDIDATE : DDR_STATE_NONE;
+  }
+  ares_free(discovery);
+}
+
+void ares_ddr_query_start(ares_server_t *server)
+{
+  if (!ddr_enabled(server->channel) || server->tls.use_tls) {
+    return;
+  }
+
+  if (server->ddr == NULL) {
+    server->ddr = ares_malloc_zero(sizeof(*server->ddr));
+    if (server->ddr == NULL) {
+      return; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  if (server->ddr->state == DDR_STATE_IDLE) {
+    server->ddr->state = DDR_STATE_QUEUED;
+  }
+}
+
+static ares_server_t *ddr_queued_server(const ares_channel_t *channel)
+{
+  ares_slist_node_t *node;
+
+  for (node = ares_slist_node_first(channel->servers); node != NULL;
+       node = ares_slist_node_next(node)) {
+    ares_server_t *server = ares_slist_node_val(node);
+    if (server->ddr != NULL && server->ddr->state == DDR_STATE_QUEUED) {
+      return server;
+    }
+  }
+
+  return NULL;
+}
+
+void ares_ddr_send_pending(ares_channel_t *channel)
+{
+  ares_server_t *server;
+
+  if (!ddr_enabled(channel)) {
+    return;
+  }
+
+  /* Sending runs application code, which may change the list of servers, so
+   * look from the start again each time.  Sending also gets back here, which is
+   * bounded as the server is no longer queued by then. */
+  while ((server = ddr_queued_server(channel)) != NULL) {
+    ddr_discovery_t *discovery = ares_malloc_zero(sizeof(*discovery));
+    if (discovery == NULL) {
+      /* LCOV_EXCL_START: OutOfMemory */
+      server->ddr->state = DDR_STATE_IDLE;
+      continue;
+      /* LCOV_EXCL_STOP */
+    }
+    discovery->channel   = channel;
+    discovery->server    = server;
+    server->ddr->state   = DDR_STATE_DISCOVERING;
+    server->ddr->pending = discovery;
+    ddr_ask(discovery, DDR_NAME);
+  }
+}
+
+void ares_ddr_cancel_pending(ares_channel_t *channel)
+{
+  ares_server_t *server;
+
+  while ((server = ddr_queued_server(channel)) != NULL) {
+    server->ddr->state = DDR_STATE_IDLE;
+  }
+}
+
+void ares_ddr_reset_all(ares_channel_t *channel)
+{
+  ares_slist_node_t *node;
+
+  for (node = ares_slist_node_first(channel->servers); node != NULL;
+       node = ares_slist_node_next(node)) {
+    ares_server_t *server = ares_slist_node_val(node);
+    if (server->ddr != NULL) {
+      server->ddr->state   = DDR_STATE_IDLE;
+      server->ddr->pending = NULL;
+    }
+  }
+}
+
+void ares_ddr_server_destroy(ares_server_t *server)
+{
+  ares_free(server->ddr);
+  server->ddr = NULL;
+}
+
+ares_bool_t ares_ddr_is_candidate(const ares_server_t *server)
+{
+  return server->ddr != NULL && server->ddr->state == DDR_STATE_CANDIDATE
+           ? ARES_TRUE
+           : ARES_FALSE;
 }

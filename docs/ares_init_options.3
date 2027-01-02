@@ -198,6 +198,30 @@ that are set with \fIARES_OPT_SERVERS\fP, \fIares_set_servers(3)\fP or
 the local host that is used if no server is configured.
 .IP
 This flag was added in c-ares 1.35.0.
+.TP 23
+.B ARES_FLAG_DNS_DDR
+Ask each plaintext server whether it also offers DNS over TLS (RFC 9462 section
+4).  This is off by default and has no effect without TLS support.
+.IP
+The question is sent in the background when a query is first sent to a server.
+No query waits for the answer, and a server that does not answer it is not
+considered to have failed.  It is asked again after \fIares_reinit(3)\fP or
+\fIares_reinit_after_restore(3)\fP.
+.IP
+c-ares does not use the answers yet: queries are still sent in plain text.  Use
+a DNS over TLS server in the configuration if encryption is required.
+.IP
+The discovery queries count towards
+.BR ares_queue_active_queries (3),
+can delay
+.BR ares_queue_wait_empty (3)
+and are cancelled by
+.BR ares_cancel (3).
+An application that processes events until
+.BR ares_fds (3)
+returns 0 waits for them, too.
+.IP
+This flag was added in c-ares 1.35.0.
 .RE
 .TP 18
 .B ARES_OPT_TIMEOUT
