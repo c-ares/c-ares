@@ -1604,8 +1604,9 @@ static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
   }
 
   /* Increment failures first before requeue so it is unlikely to requeue
-   * to the same server */
-  if (critical_failure && !ares_ddr_conn_failed(conn)) {
+   * to the same server.  The DNS over TLS service that was discovered for a
+   * server can fail without the server itself. */
+  if (critical_failure && !(conn->flags & ARES_CONN_FLAG_DESIGNATED)) {
     server_increment_failures(server, conn_uses_tcp(conn));
   }
 
@@ -2168,8 +2169,8 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
       if (!ares_query_is_live(channel, qid, serial)) {
         return ARES_ECONNREFUSED;
       }
-      status = ares_requeue_query(query, now, status,
-                                  ares_ddr_retry_counts(conn), NULL, requeue);
+      status = ares_requeue_query(
+        query, now, status, ares_ddr_retry_counts(conn, query), NULL, requeue);
       if (status == ARES_ETIMEOUT) {
         status = ARES_ECONNREFUSED;
       }

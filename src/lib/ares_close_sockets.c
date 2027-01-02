@@ -33,12 +33,12 @@ static void ares_requeue_queries(ares_conn_t  *conn,
 {
   ares_query_t  *query;
   ares_timeval_t now;
-  ares_bool_t    inc_try_count = ares_ddr_retry_counts(conn);
 
   ares_tvnow(&now);
 
   while ((query = ares_llist_first_val(conn->queries_to_conn)) != NULL) {
-    ares_requeue_query(query, &now, requeue_status, inc_try_count, NULL, NULL);
+    ares_requeue_query(query, &now, requeue_status,
+                       ares_ddr_retry_counts(conn, query), NULL, NULL);
   }
 }
 

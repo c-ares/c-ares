@@ -236,9 +236,11 @@ and uses that after it has been verified.  This is off by default.
 
 The certificate is verified as with `strict` and no `hostname`: it must include
 the IP address of the server.  No query waits for the discovery.  Queries are
-sent in plain text until the service has been verified, and also after it has
-failed.  Then discovery only starts over when the channel is reinitialized, with
-`ares_reinit()` for example, or gets other CA certificates.
+sent in plain text until the service has been verified.  A query that loses its
+connection to the service is sent again on another one, which also covers a
+server that closes idle connections.  If that fails too, queries are sent in
+plain text again.  Then discovery only starts over when the channel is
+reinitialized, with `ares_reinit()` for example, or gets other CA certificates.
 
 This protects against somebody who only listens.  Somebody who can change the
 plaintext answers can prevent the upgrade, so configure a `dns+tls://` server if

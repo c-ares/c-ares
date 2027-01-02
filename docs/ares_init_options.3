@@ -211,9 +211,10 @@ of the server and issued by a CA that is trusted, see
 \fIares_set_tls_cadata(3)\fP.  No query waits for any of this, and a server
 without a service that can be used is not considered to have failed.
 .IP
-When the service can't be reached any more or a connection to it breaks, queries
-are sent in plain text again, including those that were using it.  Discovery
-starts over after \fIares_reinit(3)\fP, \fIares_reinit_after_restore(3)\fP or
+A query that loses its connection to the service is sent again on another one.
+If that fails as well, or the service can't be reached any more, queries are sent
+in plain text again, including those that were using it.  Discovery starts over
+after \fIares_reinit(3)\fP, \fIares_reinit_after_restore(3)\fP or
 \fIares_set_tls_cadata(3)\fP.
 .IP
 Somebody who can tamper with the plaintext answers can also prevent the use of

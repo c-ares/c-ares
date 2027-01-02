@@ -191,6 +191,9 @@ struct ares_query {
                              * set when a query is to be canceled */
   ares_bool_t   no_health;  /* the outcome is not counted for or against the
                              * server, see ARES_SEND_FLAG_NOHEALTH */
+  ares_bool_t   ddr_reconnected; /* already sent again without counting the try
+                                  * because a connection to a DNS over TLS
+                                  * service was lost */
 };
 
 struct apattern {

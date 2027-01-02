@@ -66,6 +66,12 @@ public:
   std::function<void()> on_connect;
   std::function<void()> on_tls_send;
 
+  /* Number of connections to a mock server for TLS that are still open */
+  size_t Open() const
+  {
+    return tls_.size();
+  }
+
 private:
   static int Connect(ares_socket_t sock, const struct sockaddr *addr,
                      ares_socklen_t len, void *arg);

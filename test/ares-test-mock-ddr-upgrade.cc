@@ -50,11 +50,7 @@ public:
     SetDesignation(&designation_, kDiscovery, "dot.test", 853);
     ON_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
       .WillByDefault(SetReply(&server_, &designation_));
-    servers_.emplace_back(new NiceMockServer(family, 0));
-    ON_CALL(Dot(), OnRequest("name.test", T_A))
-      .WillByDefault(SetReply(&Dot(), &answer_));
-    ON_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
-      .WillByDefault(SetReply(&Dot(), &nodata_));
+    AddDot();
   }
 
   void SetUp() override
@@ -65,14 +61,21 @@ public:
       GTEST_SKIP() << "Mock TLS server with ALPN unavailable";
     }
     tls_ctx_->alpn = TlsServerCtx::Dot;
-    Dot().SetTLSCtx(tls_ctx_);
     Trust(*tls_ctx_);
-    socket_.port = Dot().tcpport();
+    UseDot();
   }
 
   MockServer &Dot()
   {
     return *servers_.back();
+  }
+
+  /* The next connection is made to a server of its own, which keeps it apart
+   * from the ones before */
+  void MoveDot()
+  {
+    AddDot();
+    UseDot();
   }
 
   /* The certificates of the system are left out, loading them can take longer
@@ -116,6 +119,18 @@ public:
     LookupPlain();
   }
 
+  /* The timeout depends on how long the answers took.  This makes it a second
+   * or more, enough for another handshake while a query is waiting. */
+  void UpgradeSlowly()
+  {
+    ON_CALL(server_, OnRequest("name.test", T_A))
+      .WillByDefault(DoAll(InvokeWithoutArgs([]() { ares_sleep_time(600); }),
+                           SetReply(&server_, &answer_)));
+    Upgrade();
+    ON_CALL(server_, OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(&server_, &answer_));
+  }
+
   /* The service is discovered, but it can't be used */
   void NoUpgrade()
   {
@@ -152,6 +167,15 @@ public:
     }
   }
 
+  /* Gives up at some point, as a step waits for up to a second */
+  void StepUntil(const std::function<bool()> &done)
+  {
+    for (int i = 0; i < 100 && !done(); i++) {
+      Step();
+    }
+    EXPECT_TRUE(done());
+  }
+
   /* The server closes the connection while no query is using it */
   void DisconnectIdle()
   {
@@ -168,6 +192,22 @@ public:
 protected:
   int       family_;
   DNSPacket designation_;
+
+private:
+  void AddDot()
+  {
+    servers_.emplace_back(new NiceMockServer(family_, 0));
+    ON_CALL(Dot(), OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(&Dot(), &answer_));
+    ON_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillByDefault(SetReply(&Dot(), &nodata_));
+  }
+
+  void UseDot()
+  {
+    Dot().SetTLSCtx(tls_ctx_);
+    socket_.port = Dot().tcpport();
+  }
 };
 
 class DDRUpgradeFamilyMockTest : public DDRUpgradeMockTest,
@@ -296,6 +336,46 @@ TEST_F(DDRUpgradeMockTest, IdleReconnect)
   EXPECT_EQ(0, states_.failed);
 }
 
+/* The same, but the next query is sent before that is noticed */
+TEST_F(DDRUpgradeMockTest, IdleReconnectUnnoticed)
+{
+  Upgrade();
+  LookupTLS();
+  Dot().Disconnect();
+  LookupTLS(2);
+  EXPECT_EQ(2, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+TEST_F(DDRUpgradeMockTest, WriteReconnect)
+{
+  Upgrade();
+  socket_.fail_send = 1;
+  LookupTLS(2);
+  EXPECT_EQ(2, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+/* All queries on the connection are sent again */
+TEST_F(DDRUpgradeMockTest, InFlightReconnect)
+{
+  QueryResult result;
+  Upgrade();
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A))
+    .Times(3)
+    .WillOnce(InvokeWithoutArgs([this]() { Dot().Disconnect(); }))
+    .WillRepeatedly(SetReply(&Dot(), &answer_));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
+  Start(&result);
+  Lookup();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  Verify();
+  LookupTLS();
+  EXPECT_EQ(2, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
 /* When the service is lost, the query that finds out goes on in plain text */
 TEST_F(DDRUpgradeMockTest, LostRefused)
 {
@@ -307,8 +387,19 @@ TEST_F(DDRUpgradeMockTest, LostRefused)
   EXPECT_EQ(0, states_.failed);
 }
 
-/* The same, but that is not known at once.  Some systems don't tell before the
- * handshake times out. */
+/* The query is on its second connection when it finds out */
+TEST_F(DDRUpgradeMockTest, LostReconnectRefused)
+{
+  Upgrade();
+  Dot().Disconnect();
+  socket_.port = 0;
+  LookupPlain(3);
+  EXPECT_EQ(2, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+/* That it is refused may not be known at once, and is tried again if the
+ * connection fails before the handshake times out */
 TEST_F(DDRUpgradeMockTest, LostNotListening)
 {
   ares_socket_t      sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -330,7 +421,8 @@ TEST_F(DDRUpgradeMockTest, LostNotListening)
   EXPECT_EQ(ARES_SUCCESS, result.status_);
   Verify();
   LookupPlain(2);
-  EXPECT_EQ(2, socket_.attempts);
+  EXPECT_LE(2, socket_.attempts);
+  EXPECT_GE(3, socket_.attempts);
   EXPECT_EQ(0, states_.failed);
   sclose(sock);
 }
@@ -340,23 +432,22 @@ TEST_F(DDRUpgradeMockTest, LostWrite)
   Upgrade();
   socket_.fail_tls_send = true;
   LookupPlain(3);
-  EXPECT_EQ(1, socket_.attempts);
+  EXPECT_EQ(2, socket_.attempts);
   EXPECT_EQ(0, states_.failed);
 }
 
+/* The server closes the connection each time it is asked */
 TEST_F(DDRUpgradeMockTest, LostInFlight)
 {
-  QueryResult result;
   Upgrade();
   EXPECT_CALL(Dot(), OnRequest("name.test", T_A))
-    .WillOnce(InvokeWithoutArgs([this]() { Dot().Disconnect(); }));
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
-  Start(&result);
+    .Times(2)
+    .WillRepeatedly(InvokeWithoutArgs([this]() { Dot().Disconnect(); }));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   Lookup();
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
   Verify();
-  LookupPlain();
+  LookupPlain(2);
+  EXPECT_EQ(2, socket_.attempts);
   EXPECT_EQ(0, states_.failed);
 }
 
@@ -376,6 +467,22 @@ TEST_F(DDRUpgradeMockTest, LostStall)
     EXPECT_TRUE(result.done_);
     EXPECT_EQ(ARES_SUCCESS, result.status_);
   }
+  Verify();
+  LookupPlain();
+  EXPECT_EQ(2, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+TEST_F(DDRUpgradeMockTest, LostReconnectStall)
+{
+  QueryResult result;
+  Upgrade();
+  Dot().Disconnect();
+  Dot().SetTLSHandshakeMode(MockServer::kTlsHsStall);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Start(&result);
+  Process();
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
   Verify();
   LookupPlain();
   EXPECT_EQ(2, socket_.attempts);
@@ -459,8 +566,7 @@ TEST_F(DDRUpgradeMockTest, LostRetiredConnection)
   EXPECT_EQ(0, states_.failed);
 }
 
-/* The same, while the service is being confirmed again.  That happens at a
- * server of its own here, which keeps the connections apart. */
+/* The same, while the service is being confirmed again */
 TEST_F(DDRUpgradeMockTest, LostRetiredConnectionWhileConfirming)
 {
   QueryResult result;
@@ -471,9 +577,7 @@ TEST_F(DDRUpgradeMockTest, LostRetiredConnectionWhileConfirming)
   Start(&result);
   Trust(*tls_ctx_);
 
-  servers_.emplace_back(new NiceMockServer(AF_INET, 0));
-  Dot().SetTLSCtx(tls_ctx_);
-  socket_.port = Dot().tcpport();
+  MoveDot();
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(DoAll(InvokeWithoutArgs([&before]() { before.Disconnect(); }),
@@ -483,6 +587,105 @@ TEST_F(DDRUpgradeMockTest, LostRetiredConnectionWhileConfirming)
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
   EXPECT_EQ(2, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+/* The parameter is whether the query has lost a connection before */
+class DDRUpgradeRetiredMockTest : public DDRUpgradeMockTest,
+                                  public ::testing::WithParamInterface<bool> {};
+
+/* The same, after the service was confirmed again.  It stays in use, and the
+ * query is only sent to it if it has not lost a connection before. */
+TEST_P(DDRUpgradeRetiredMockTest, LostWhileActive)
+{
+  const int   times = GetParam() ? 2 : 1;
+  int         asked = 0;
+  QueryResult result;
+  QueryResult next;
+  MockServer &before = Dot();
+  UpgradeSlowly();
+  EXPECT_CALL(before, OnRequest("name.test", T_A))
+    .Times(times)
+    .WillRepeatedly(InvokeWithoutArgs([&]() {
+      before.SetReplyData(std::vector<byte>());
+      if (++asked < times) {
+        before.Disconnect();
+      }
+    }));
+  Start(&result);
+  StepUntil([&]() { return asked == times; });
+
+  Trust(*tls_ctx_);
+  MoveDot();
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(2 - times);
+  Start(&next);
+  StepUntil([&]() { return ares_queue_active_queries(channel_) <= 1; });
+  EXPECT_EQ(ARES_SUCCESS, next.status_);
+  EXPECT_FALSE(result.done_);
+  before.Disconnect();
+  Process();
+  EXPECT_EQ(GetParam() ? ARES_ECONNREFUSED : ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+  Verify();
+  LookupTLS();
+  EXPECT_EQ(times + 1, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+INSTANTIATE_TEST_SUITE_P(LostBefore, DDRUpgradeRetiredMockTest,
+                         ::testing::Bool());
+
+/* A connection is lost that one query was sent on first and another one again.
+ * The first opens the next connection, then the other one gives up on the
+ * service.  The connection is closed as soon as it has carried the answer. */
+TEST_F(DDRUpgradeMockTest, LostAgainAfterReconnect)
+{
+  int         asked = 0;
+  QueryResult first;
+  QueryResult again;
+  QueryResult next;
+  MockServer &before = Dot();
+  UpgradeSlowly();
+  EXPECT_CALL(before, OnRequest("name.test", T_A))
+    .WillOnce(InvokeWithoutArgs([&]() {
+      before.SetReplyData(std::vector<byte>());
+      asked++;
+    }));
+  Start(&again);
+  StepUntil([&]() { return asked == 1; });
+
+  Trust(*tls_ctx_);
+  MoveDot();
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A))
+    .Times(3)
+    .WillRepeatedly(InvokeWithoutArgs([&]() {
+      Dot().SetReplyData(std::vector<byte>());
+      if (++asked == 4) {
+        Dot().SetReply(&answer_);
+      }
+    }));
+  Start(&next);
+  StepUntil([&]() { return ares_queue_active_queries(channel_) == 1; });
+  Start(&first);
+  StepUntil([&]() { return asked == 2; });
+  before.Disconnect();
+  StepUntil([&]() { return asked == 3; });
+  EXPECT_EQ(1U, socket_.Open());
+  Dot().Disconnect();
+  Process();
+  EXPECT_EQ(ARES_SUCCESS, next.status_);
+  EXPECT_EQ(ARES_SUCCESS, first.status_);
+  EXPECT_EQ(ARES_SUCCESS, again.status_);
+  Verify();
+  EXPECT_EQ(0U, socket_.Open());
+  LookupPlain();
+  EXPECT_EQ(3, socket_.attempts);
   EXPECT_EQ(0, states_.failed);
 }
 
@@ -505,6 +708,37 @@ TEST_F(DDRUpgradeTwoServersMockTest, ServfailCounts)
   EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   Lookup();
   EXPECT_EQ(1, states_.failed);
+}
+
+/* Each of the servers goes back to plain text once */
+TEST_F(DDRUpgradeTwoServersMockTest, LostOnBothServers)
+{
+  MockServer &second = *servers_[1];
+  DNSPacket   servfail;
+  servfail.set_response().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("name.test", T_A));
+  ON_CALL(second, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillByDefault(SetReply(&second, &designation_));
+  Upgrade();
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A))
+    .WillOnce(SetReply(&Dot(), &servfail));
+  EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(second, OnRequest("name.test", T_A));
+  EXPECT_CALL(second, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  Lookup();
+  Verify();
+
+  /* Now the second server is the first choice */
+  testing::Mock::VerifyAndClearExpectations(&second);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A))
+    .Times(3)
+    .WillRepeatedly(InvokeWithoutArgs([this]() { Dot().Disconnect(); }));
+  EXPECT_CALL(second, OnRequest("name.test", T_A))
+    .WillOnce(SetReply(&second, &servfail));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(4, socket_.attempts);
+  EXPECT_EQ(2, states_.failed);
 }
 
 /* The query is still there when its server is gone */
@@ -594,7 +828,7 @@ TEST_F(DDRUpgradeTCPMockTest, PlainTCPAfterLoss)
   socket_.fail_tls_send = true;
   LookupPlain(2);
   EXPECT_TRUE(server_.LastRequestTCP());
-  EXPECT_EQ(1, socket_.attempts);
+  EXPECT_EQ(2, socket_.attempts);
 }
 
 TEST_F(DDRUpgradeMockTest, ReplaceCA)
@@ -730,10 +964,7 @@ TEST_F(DDRUpgradeMockTest, DestroyWhileConfirming)
     .WillOnce(DoAll(InvokeWithoutArgs([&]() { asked = true; }),
                     SetReplyData(&Dot(), std::vector<byte>())));
   Start(&result);
-  for (int i = 0; i < 1000 && !asked; i++) {
-    Step();
-  }
-  EXPECT_TRUE(asked);
+  StepUntil([&]() { return asked; });
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(1, ares_queue_active_queries(channel_));
   ares_destroy(channel_);

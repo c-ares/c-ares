@@ -38,9 +38,10 @@
  *                that service was sent the question as well, which is the only
  *                query that uses it.  Any answer makes it ACTIVE (RFC 9462
  *                section 4.2), a failure makes it NONE.
- *   ACTIVE       Queries to the server are sent to the service.  A connection
- *                that fails while it is opened, set up or used makes it NONE,
- *                one that is closed while it is idle doesn't.
+ *   ACTIVE       Queries to the server are sent to the service.  A query that
+ *                loses its connection is sent again on another one, once.  If
+ *                that is lost too, can't be opened or doesn't complete the
+ *                handshake in time, the service makes it NONE.
  *   NONE         Queries are sent in plain text until the next reset: there is
  *                no usable designation, discovery failed or the service did.
  *
@@ -554,6 +555,15 @@ void ares_ddr_cancel_pending(ares_channel_t *channel)
   }
 }
 
+/* No other query uses the connection, which is closed when it is idle */
+static void ddr_retire_conn(ares_ddr_server_t *ddr)
+{
+  if (ddr->conn != NULL) {
+    ddr->conn->flags |= ARES_CONN_FLAG_NONEW;
+    ddr->conn         = NULL;
+  }
+}
+
 void ares_ddr_reset_all(ares_channel_t *channel)
 {
   ares_slist_node_t *node;
@@ -564,10 +574,7 @@ void ares_ddr_reset_all(ares_channel_t *channel)
     if (server->ddr != NULL) {
       server->ddr->state   = DDR_STATE_IDLE;
       server->ddr->pending = NULL;
-      if (server->ddr->conn != NULL) {
-        server->ddr->conn->flags |= ARES_CONN_FLAG_NONEW;
-        server->ddr->conn         = NULL;
-      }
+      ddr_retire_conn(server->ddr);
     }
   }
 }
@@ -649,11 +656,12 @@ ares_bool_t ares_ddr_open_failed(ares_server_t *server, unsigned short port,
   return ARES_TRUE;
 }
 
-ares_bool_t ares_ddr_conn_failed(const ares_conn_t *conn)
+ares_bool_t ares_ddr_handshake_timeout(const ares_conn_t *conn)
 {
   ares_ddr_server_t *ddr = conn->server->ddr;
 
-  if (!(conn->flags & ARES_CONN_FLAG_DESIGNATED)) {
+  if (!(conn->flags & ARES_CONN_FLAG_DESIGNATED) ||
+      conn->flags & ARES_CONN_FLAG_DEAD || !ares_conn_tls_connecting(conn)) {
     return ARES_FALSE;
   }
 
@@ -664,21 +672,31 @@ ares_bool_t ares_ddr_conn_failed(const ares_conn_t *conn)
   return ARES_TRUE;
 }
 
-ares_bool_t ares_ddr_handshake_timeout(const ares_conn_t *conn)
+ares_bool_t ares_ddr_retry_counts(const ares_conn_t *conn, ares_query_t *query)
 {
-  return conn->flags & ARES_CONN_FLAG_DESIGNATED &&
-             !(conn->flags & ARES_CONN_FLAG_DEAD) &&
-             ares_conn_tls_connecting(conn)
-           ? ARES_TRUE
-           : ARES_FALSE;
-}
+  ares_ddr_server_t *ddr = conn->server->ddr;
 
-ares_bool_t ares_ddr_retry_counts(const ares_conn_t *conn)
-{
-  const ares_ddr_server_t *ddr = conn->server->ddr;
+  if (!(conn->flags & ARES_CONN_FLAG_DESIGNATED)) {
+    return ARES_TRUE;
+  }
 
-  return !(conn->flags & ARES_CONN_FLAG_DESIGNATED) ||
-             (ddr != NULL && ddr->state == DDR_STATE_ACTIVE)
-           ? ARES_TRUE
-           : ARES_FALSE;
+  /* The next attempt is in plain text */
+  if (ddr == NULL || ddr->state != DDR_STATE_ACTIVE) {
+    return ARES_FALSE;
+  }
+
+  if (!query->ddr_reconnected) {
+    query->ddr_reconnected = ARES_TRUE;
+    return ARES_FALSE;
+  }
+
+  /* One that was retired says nothing about the current one */
+  if (conn->flags & ARES_CONN_FLAG_NONEW) {
+    return ARES_TRUE;
+  }
+
+  /* Another query from the same connection may have opened the next one */
+  ddr->state = DDR_STATE_NONE;
+  ddr_retire_conn(ddr);
+  return ARES_FALSE;
 }

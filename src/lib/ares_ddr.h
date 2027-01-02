@@ -115,17 +115,10 @@ void ares_ddr_conn_closed(const ares_conn_t *conn);
 ares_bool_t ares_ddr_open_failed(ares_server_t *server, unsigned short port,
                                  ares_status_t status);
 
-/*! A connection failed while it was needed.  If it is the current one to a DNS
- *  over TLS service, that is not used any more.
- *
- *  \param[in] conn  Any connection that is about to be closed
- *  \return ARES_TRUE if this does not count as a failure of the server
- */
-ares_bool_t ares_ddr_conn_failed(const ares_conn_t *conn);
-
 /*! Whether a query that timed out was waiting for a DNS over TLS service to
  *  complete the handshake, so that the connection failed rather than the query.
- *  One that is being closed already has queries only until they are sent again.
+ *  The service is not used any more in that case.  A connection that is being
+ *  closed already has queries only until they are sent again.
  *
  *  \param[in] conn  Connection the query was sent on
  *  \return ARES_TRUE if so
@@ -133,14 +126,18 @@ ares_bool_t ares_ddr_conn_failed(const ares_conn_t *conn);
 ares_bool_t ares_ddr_handshake_timeout(const ares_conn_t *conn);
 
 /*! Whether the attempt to send a query on a connection that was closed counts
- *  towards the number of tries.  It doesn't after a DNS over TLS service was
- *  lost, as long as the next attempt is certain to be in plain text.  There is
- *  no more than one of these for each time the service was confirmed.
+ *  towards the number of tries.  For a connection to a DNS over TLS service it
+ *  doesn't the first time, a server may close one that was idle just before the
+ *  query got there.  The second time the service is not used any more.  That
+ *  doesn't count either as the next attempt is in plain text, and happens no
+ *  more than once for each time the service was confirmed.
  *
- *  \param[in] conn  Any connection that was closed
+ *  \param[in]     conn   Any connection that was closed
+ *  \param[in,out] query  Query that is sent again because of that
  *  \return ARES_TRUE if it counts
  */
-ares_bool_t ares_ddr_retry_counts(const ares_conn_t *conn);
+ares_bool_t ares_ddr_retry_counts(const ares_conn_t *conn,
+                                  struct ares_query *query);
 
 /*! Select a same-address DNS over TLS designation (RFC 9462 section 4).
  *  \param[in] rec Parsed response to an SVCB query
