@@ -640,5 +640,186 @@ TEST_F(LibraryTest, ParseAReplyNoMatchingAnswer) {
   EXPECT_EQ(nullptr, host);
 }
 
+TEST_F(LibraryTest, ParseAReplyCnameOutOfOrder)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("C1.example.com", T_A))
+    .add_answer(new DNSCnameRR("c2.EXAMPLE.com", 200, "c3.example.com"))
+    .add_answer(new DNSCnameRR("c1.example.com", 300, "C2.example.com"))
+    .add_answer(new DNSARR("c3.example.com", 400, { 1, 2, 3, 4 }));
+  std::vector<byte>   data = pkt.data();
+  struct hostent     *host = nullptr;
+  struct ares_addrttl info[2];
+  int                 count = 2;
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                             &host, info, &count));
+  ASSERT_NE(nullptr, host);
+  EXPECT_EQ(1, count);
+  EXPECT_EQ(200, info[0].ttl);
+  std::stringstream ss;
+  ss << HostEnt(host);
+  EXPECT_EQ("{'c3.example.com' aliases=[c1.example.com, c2.EXAMPLE.com] "
+            "addrs=[1.2.3.4]}",
+            ss.str());
+  ares_free_hostent(host);
+}
+
+TEST_F(LibraryTest, ParseAReplyCnameCycleStopsCleanly)
+{
+  /* Direct 2-hop cycle: a -> b -> a stops without failing or duplicating */
+  {
+    DNSPacket pkt;
+    pkt.set_qid(0x1234)
+      .set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("a.example.com", T_A))
+      .add_answer(new DNSCnameRR("a.example.com", 100, "b.example.com"))
+      .add_answer(new DNSCnameRR("b.example.com", 100, "a.example.com"));
+    std::vector<byte> data = pkt.data();
+    struct hostent   *host = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                               &host, nullptr, nullptr));
+    ASSERT_NE(nullptr, host);
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'a.example.com' aliases=[a.example.com, b.example.com] "
+              "addrs=[]}",
+              ss.str());
+    ares_free_hostent(host);
+  }
+  /* Self-referential CNAME: a -> a stops cleanly */
+  {
+    DNSPacket pkt;
+    pkt.set_qid(0x1234)
+      .set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("a.example.com", T_A))
+      .add_answer(new DNSCnameRR("a.example.com", 100, "a.example.com"));
+    std::vector<byte> data = pkt.data();
+    struct hostent   *host = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                               &host, nullptr, nullptr));
+    ASSERT_NE(nullptr, host);
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'a.example.com' aliases=[a.example.com] addrs=[]}", ss.str());
+    ares_free_hostent(host);
+  }
+  /* Lasso cycle with A record: a -> b -> c -> b keeps the A address */
+  {
+    DNSPacket pkt;
+    pkt.set_qid(0x1234)
+      .set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("a.example.com", T_A))
+      .add_answer(new DNSCnameRR("a.example.com", 100, "b.example.com"))
+      .add_answer(new DNSCnameRR("b.example.com", 100, "c.example.com"))
+      .add_answer(new DNSCnameRR("c.example.com", 100, "b.example.com"))
+      .add_answer(new DNSARR("c.example.com", 100, { 1, 2, 3, 4 }));
+    std::vector<byte> data = pkt.data();
+    struct hostent   *host = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                               &host, nullptr, nullptr));
+    ASSERT_NE(nullptr, host);
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'b.example.com' aliases=[a.example.com, b.example.com, "
+              "c.example.com] addrs=[1.2.3.4]}",
+              ss.str());
+    ares_free_hostent(host);
+  }
+}
+
+TEST_F(LibraryTest, ParseAReplyDisconnectedCnameIgnored)
+{
+  /* Unrelated CNAME in answer section is not added to h_name or h_aliases */
+  {
+    DNSPacket pkt;
+    pkt.set_qid(0x1234)
+      .set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("example.com", T_A))
+      .add_answer(new DNSARR("example.com", 100, { 1, 2, 3, 4 }))
+      .add_answer(new DNSCnameRR("unrelated.example", 100, "other.example"));
+    std::vector<byte> data = pkt.data();
+    struct hostent   *host = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                               &host, nullptr, nullptr));
+    ASSERT_NE(nullptr, host);
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'example.com' aliases=[] addrs=[1.2.3.4]}", ss.str());
+    ares_free_hostent(host);
+  }
+  /* Only a disconnected CNAME and no A record -> ARES_ENODATA */
+  {
+    DNSPacket pkt;
+    pkt.set_qid(0x1234)
+      .set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("example.com", T_A))
+      .add_answer(new DNSCnameRR("unrelated.example", 100, "other.example"));
+    std::vector<byte> data = pkt.data();
+    struct hostent   *host = nullptr;
+    EXPECT_EQ(ARES_ENODATA, ares_parse_a_reply(data.data(), (int)data.size(),
+                                               &host, nullptr, nullptr));
+    EXPECT_EQ(nullptr, host);
+  }
+}
+
+TEST_F(LibraryTest, ParseAReplyDuplicateCnameOwnerFirstWins)
+{
+  DNSPacket pkt;
+  pkt.set_qid(0x1234)
+    .set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("example.com", T_A))
+    .add_answer(new DNSCnameRR("example.com", 100, "first.example.com"))
+    .add_answer(new DNSCnameRR("example.com", 100, "second.example.com"))
+    .add_answer(new DNSARR("first.example.com", 100, { 1, 2, 3, 4 }));
+  std::vector<byte> data = pkt.data();
+  struct hostent   *host = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                             &host, nullptr, nullptr));
+  ASSERT_NE(nullptr, host);
+  std::stringstream ss;
+  ss << HostEnt(host);
+  EXPECT_EQ("{'first.example.com' aliases=[example.com] addrs=[1.2.3.4]}",
+            ss.str());
+  ares_free_hostent(host);
+}
+
+TEST_F(LibraryTest, ParseAReplyLongCnameChainCapped)
+{
+  /* A 20-hop out-of-order chain stops at ARES_MAX_CNAME_CHAIN (16) hops and
+   * still returns the address reached so far. */
+  DNSPacket pkt;
+  pkt.set_qid(0x1234).set_response().set_aa().add_question(
+    new DNSQuestion("c0.example.com", T_A));
+  for (int i = 19; i >= 0; i--) {
+    pkt.add_answer(
+      new DNSCnameRR("c" + std::to_string(i) + ".example.com", 100,
+                     "c" + std::to_string(i + 1) + ".example.com"));
+  }
+  pkt.add_answer(new DNSARR("c20.example.com", 100, { 1, 2, 3, 4 }));
+
+  std::vector<byte> data = pkt.data();
+  struct hostent   *host = nullptr;
+  EXPECT_EQ(ARES_SUCCESS, ares_parse_a_reply(data.data(), (int)data.size(),
+                                             &host, nullptr, nullptr));
+  ASSERT_NE(nullptr, host);
+  HostEnt he(host);
+  EXPECT_EQ("c16.example.com", he.name_);
+  ASSERT_EQ((size_t)16, he.aliases_.size());
+  EXPECT_EQ("c0.example.com", he.aliases_[0]);
+  EXPECT_EQ("c15.example.com", he.aliases_[15]);
+  ASSERT_EQ((size_t)1, he.addrs_.size());
+  EXPECT_EQ("1.2.3.4", he.addrs_[0]);
+  ares_free_hostent(host);
+}
+
 }  // namespace test
 }  // namespace ares

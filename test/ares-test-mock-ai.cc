@@ -736,6 +736,81 @@ TEST_P(MockChannelTestAI, InvalidCnameOwner) {
   EXPECT_EQ(ARES_EBADRESP, result.status_);
 }
 
+// When a server's IPv4 and IPv6 answers disagree on AF_UNSPEC (one returns a
+// CNAME and the other does not), ai->name keeps the canonical CNAME target
+// regardless of which address family carries the CNAME.
+TEST_P(MockChannelTestAI, AFUnspecPreservesCnameCanonicalName)
+{
+  /* Case 1: CNAME in A response, plain AAAA response */
+  {
+    DNSPacket rspa;
+    rspa.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("alias4.example.com", T_A))
+      .add_answer(
+        new DNSCnameRR("alias4.example.com", 100, "target4.example.com"))
+      .add_answer(new DNSARR("target4.example.com", 100, { 1, 2, 3, 4 }));
+    DNSPacket rspaaaa;
+    rspaaaa.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("alias4.example.com", T_AAAA))
+      .add_answer(
+        new DNSAaaaRR("alias4.example.com", 100,
+                      { 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }));
+    ON_CALL(server_, OnRequest("alias4.example.com", T_A))
+      .WillByDefault(SetReply(&server_, &rspa));
+    ON_CALL(server_, OnRequest("alias4.example.com", T_AAAA))
+      .WillByDefault(SetReply(&server_, &rspaaaa));
+    AddrInfoResult             result;
+    struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+    hints.ai_family                  = AF_UNSPEC;
+    hints.ai_flags                   = ARES_AI_NOSORT;
+    ares_getaddrinfo(channel_, "alias4.example.com.", NULL, &hints,
+                     AddrInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    ASSERT_NE(nullptr, result.ai_);
+    ASSERT_NE(nullptr, result.ai_->name);
+    EXPECT_STREQ("target4.example.com", result.ai_->name);
+  }
+  /* Case 2: CNAME in AAAA response, plain A response */
+  {
+    DNSPacket rspa;
+    rspa.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("alias6.example.com", T_A))
+      .add_answer(new DNSARR("alias6.example.com", 100, { 1, 2, 3, 4 }));
+    DNSPacket rspaaaa;
+    rspaaaa.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("alias6.example.com", T_AAAA))
+      .add_answer(
+        new DNSCnameRR("alias6.example.com", 100, "target6.example.com"))
+      .add_answer(
+        new DNSAaaaRR("target6.example.com", 100,
+                      { 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }));
+    ON_CALL(server_, OnRequest("alias6.example.com", T_A))
+      .WillByDefault(SetReply(&server_, &rspa));
+    ON_CALL(server_, OnRequest("alias6.example.com", T_AAAA))
+      .WillByDefault(SetReply(&server_, &rspaaaa));
+    AddrInfoResult             result;
+    struct ares_addrinfo_hints hints = { 0, 0, 0, 0 };
+    hints.ai_family                  = AF_UNSPEC;
+    hints.ai_flags                   = ARES_AI_NOSORT;
+    ares_getaddrinfo(channel_, "alias6.example.com.", NULL, &hints,
+                     AddrInfoCallback, &result);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    ASSERT_NE(nullptr, result.ai_);
+    ASSERT_NE(nullptr, result.ai_->name);
+    EXPECT_STREQ("target6.example.com", result.ai_->name);
+  }
+}
+
 // An IPv4 address literal is not an answer to a request for AF_INET6.  It used
 // to be accepted, handing back a struct sockaddr_in with ai_family AF_INET to
 // a caller that had excluded that family.
