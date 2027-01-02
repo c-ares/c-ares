@@ -43,15 +43,16 @@
  */
 void ares_ddr_query_start(ares_server_t *server);
 
-/*! Send the discovery queries that were asked for.  Runs application code, so
- *  any server may be gone on return.
+/*! Send the discovery queries that were asked for, or that the answer to an
+ *  earlier one calls for.  Runs application code, so any server may be gone on
+ *  return.
  *
  *  \param[in] channel  Initialized ares channel
  */
 void ares_ddr_send_pending(ares_channel_t *channel);
 
-/*! Drop the discovery queries that were asked for and are not sent yet.  A
- *  discovery that was sent is cancelled like any other query.
+/*! Drop the discovery queries that are not sent yet.  One that was sent is
+ *  cancelled like any other query.
  *
  *  \param[in] channel  Initialized ares channel
  */

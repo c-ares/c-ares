@@ -89,6 +89,43 @@ public:
     EXPECT_EQ(0, result.timeouts_);
   }
 
+  /* One step of Process(), except that the servers answer all that was sent
+   * before c-ares reads, so it handles the answers together */
+  void ProcessTogether()
+  {
+    fd_set         readers;
+    fd_set         writers;
+    struct timeval tv;
+    int            nfds;
+
+    for (;;) {
+      std::set<ares_socket_t> server_fds = fds();
+      FD_ZERO(&readers);
+      nfds = 0;
+      for (ares_socket_t fd : server_fds) {
+        FD_SET(fd, &readers);
+        nfds = std::max(nfds, static_cast<int>(fd) + 1);
+      }
+      tv.tv_sec  = 0;
+      tv.tv_usec = 20000;
+      if (select(nfds, &readers, NULL, NULL, &tv) <= 0) {
+        break;
+      }
+      for (ares_socket_t fd : server_fds) {
+        if (FD_ISSET(fd, &readers)) {
+          ProcessFD(fd);
+        }
+      }
+    }
+
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    nfds = ares_fds(channel_, &readers, &writers);
+    memset(&tv, 0, sizeof(tv));
+    select(nfds, &readers, &writers, NULL, &tv);
+    ares_process(channel_, &readers, &writers);
+  }
+
   void ExpectCandidate(bool expected)
   {
 #ifndef CARES_SYMBOL_HIDING
@@ -779,6 +816,76 @@ TEST_F(DDRSendFailureMockTest, SendQueryWhileDiscovering)
   EXPECT_EQ(ARES_SUCCESS, second.result.status_);
   EXPECT_EQ(1, states_.failed);
   EXPECT_EQ(2, states_.good);
+}
+
+class DDRTCPMockTest : public DDRMockTest {
+public:
+  DDRTCPMockTest() : DDRMockTest(1, ARES_FLAG_DNS_DDR | ARES_FLAG_USEVC, 2)
+  {
+  }
+};
+
+/* The question about the target of an alias is sent after the callbacks for the
+ * answers that arrived together, and one of those may cancel it */
+TEST_F(DDRTCPMockTest, CancelBeforeAlias)
+{
+  DNSPacket   alias;
+  QueryResult result;
+  SetDesignation(&alias, kDiscovery, "alias.test", 0);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(3);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReply(&server_, &alias))
+    .WillOnce(SetReply(&server_, &nodata_));
+  EXPECT_CALL(server_, OnRequest("alias.test", testing::_)).Times(0);
+  Start(&result);
+  ares_query_dnsrec(
+    channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+    [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
+      EXPECT_EQ(ARES_SUCCESS, status);
+      ares_cancel(static_cast<ares_channel_t *>(arg));
+    },
+    channel_, NULL);
+  for (int i = 0; i < 20 && !result.done_; i++) {
+    ProcessTogether();
+  }
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
+  Lookup();
+}
+
+/* A question that could not be written is asked again right away, no other
+ * query has to be sent for that */
+TEST_F(DDRTCPMockTest, PendingWriteFailure)
+{
+  bool                         pending = false;
+  QueryResult                  result;
+  DNSPacket                    alias;
+  struct ares_socket_functions funcs;
+  SetDesignation(&alias, kDiscovery, "alias.test", 0);
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.asendv = ares_sendv_fail;
+  ares_set_socket_functions(channel_, &funcs, NULL);
+  ares_set_pending_write_cb(
+    channel_, [](void *arg) { *static_cast<bool *>(arg) = true; }, &pending);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReply(&server_, &alias))
+    .WillOnce(SetReply(&server_, &nodata_));
+  EXPECT_CALL(server_, OnRequest("alias.test", testing::_)).Times(0);
+
+  Start(&result);
+  for (int i = 0; i < 20 && !pending; i++) {
+    ProcessTogether();
+  }
+  EXPECT_TRUE(result.done_);
+  EXPECT_TRUE(pending);
+  EXPECT_EQ(1, ares_queue_active_queries(channel_));
+  SetFailSend();
+  ares_process_pending_write(channel_);
+  EXPECT_EQ(1, ares_queue_active_queries(channel_));
+  Process();
+  ares_set_pending_write_cb(channel_, NULL, NULL);
 }
 
 class DDRNoCheckRespMockTest : public DDRTwoServersMockTest {

@@ -597,6 +597,9 @@ void ares_process_pending_write(ares_channel_t *channel)
     node = ares_slist_node_next(node);
   }
 
+  /* A discovery that ended above may have another question to ask */
+  ares_ddr_send_pending(channel);
+
 done:
   ares_channel_unlock_notify(channel);
 }
