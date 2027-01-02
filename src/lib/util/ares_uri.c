@@ -276,6 +276,11 @@ void ares_uri_destroy(ares_uri_t *uri)
   ares_free(uri);
 }
 
+static ares_bool_t ares_uri_chis_printable(char x)
+{
+  return ares_isprint(x) ? ARES_TRUE : ARES_FALSE;
+}
+
 static ares_bool_t ares_uri_buf_isvalid(ares_buf_t *buf,
                                         ares_bool_t (*ischr)(char))
 {
@@ -475,10 +480,10 @@ ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host)
     /* Consume '%' */
     ares_buf_consume(hostbuf, 1);
 
-    /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
-     * made of unreserved characters (letters, digits, '-', '.', '_', '~'). */
+    /* The zone is held decoded, so any printable character is allowed.  It is
+     * percent-encoded when the URI is written. */
     if (ares_buf_len(hostbuf) == 0 ||
-        !ares_uri_buf_isvalid(hostbuf, ares_uri_chis_unreserved)) {
+        !ares_uri_buf_isvalid(hostbuf, ares_uri_chis_printable)) {
       status = ARES_EBADNAME;
       goto done;
     }
@@ -881,6 +886,54 @@ static ares_status_t ares_uri_write_scheme(const ares_uri_t *uri,
   return status;
 }
 
+/* Write the host, with the zone of a link-local address percent-encoded as RFC
+ * 6874 section 2 requires */
+static ares_status_t ares_uri_write_host(const ares_uri_t *uri, ares_buf_t *buf)
+{
+  char          str[sizeof(uri->host)];
+  ares_buf_t   *hostbuf;
+  ares_status_t status;
+
+  hostbuf = ares_buf_create_const((const unsigned char *)uri->host,
+                                  ares_strlen(uri->host));
+  if (hostbuf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  ares_buf_tag(hostbuf);
+  if (ares_buf_consume_until_charset(hostbuf, (const unsigned char *)"%", 1,
+                                     ARES_TRUE) == SIZE_MAX) {
+    status = ares_buf_append_str(buf, uri->host);
+    goto done;
+  }
+
+  status = ares_buf_tag_fetch_string(hostbuf, str, sizeof(str),
+                                     ARES_BUF_CHARSET_ASCII);
+  if (status == ARES_SUCCESS) {
+    status = ares_buf_append_str(buf, str);
+  }
+  if (status == ARES_SUCCESS) {
+    status = ares_buf_append_byte(buf, '%');
+  }
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  /* Consume '%', the rest is the zone */
+  ares_buf_consume(hostbuf, 1);
+  ares_buf_tag(hostbuf);
+  ares_buf_consume(hostbuf, ares_buf_len(hostbuf));
+  status = ares_buf_tag_fetch_string(hostbuf, str, sizeof(str),
+                                     ARES_BUF_CHARSET_ASCII);
+  if (status == ARES_SUCCESS) {
+    status = ares_uri_encode_buf(buf, str, ares_uri_chis_unreserved);
+  }
+
+done:
+  ares_buf_destroy(hostbuf);
+  return status;
+}
+
 static ares_status_t ares_uri_write_authority(const ares_uri_t *uri,
                                               ares_buf_t       *buf)
 {
@@ -936,7 +989,7 @@ static ares_status_t ares_uri_write_authority(const ares_uri_t *uri,
     }
   }
 
-  status = ares_buf_append_str(buf, uri->host);
+  status = ares_uri_write_host(uri, buf);
   if (status != ARES_SUCCESS) {
     return status;
   }
@@ -1353,6 +1406,82 @@ done:
   return status;
 }
 
+/* Parse the content of a bracketed host up to the closing ']', decoding the
+ * zone of a link-local address if there is one */
+static ares_status_t ares_uri_parse_ipv6(ares_buf_t *buf, char *host,
+                                         size_t host_size)
+{
+  ares_buf_t   *part = NULL;
+  ares_buf_t   *out  = NULL;
+  char         *zone = NULL;
+  size_t        len;
+  unsigned char b;
+  ares_status_t status;
+
+  ares_buf_tag(buf);
+  if (ares_buf_consume_until_charset(buf, (const unsigned char *)"%]", 2,
+                                     ARES_TRUE) == SIZE_MAX) {
+    return ARES_EBADSTR;
+  }
+
+  status =
+    ares_buf_tag_fetch_string(buf, host, host_size, ARES_BUF_CHARSET_ASCII);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  status = ares_buf_peek_byte(buf, &b);
+  if (status != ARES_SUCCESS || b != '%') {
+    return status;
+  }
+
+  /* Consume '%' */
+  ares_buf_consume(buf, 1);
+
+  ares_buf_tag(buf);
+  len = ares_buf_consume_until_charset(buf, (const unsigned char *)"]", 1,
+                                       ARES_TRUE);
+  if (len == SIZE_MAX || len == 0) {
+    return ARES_EBADSTR;
+  }
+
+  status = ares_buf_tag_fetch_constbuf(buf, &part);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  status = ares_uri_decode_buf(part, ARES_FALSE, ARES_TRUE, &zone);
+  if (status != ARES_SUCCESS) {
+    goto done;
+  }
+
+  out = ares_buf_create();
+  if (out == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_append_str(out, host);
+  if (status == ARES_SUCCESS) {
+    status = ares_buf_append_byte(out, '%');
+  }
+  if (status == ARES_SUCCESS) {
+    status = ares_buf_append_str(out, zone);
+  }
+  if (status == ARES_SUCCESS) {
+    ares_buf_tag(out);
+    ares_buf_consume(out, ares_buf_len(out));
+    status =
+      ares_buf_tag_fetch_string(out, host, host_size, ARES_BUF_CHARSET_ASCII);
+  }
+
+done:
+  ares_buf_destroy(part);
+  ares_buf_destroy(out);
+  ares_free(zone);
+  return status;
+}
+
 static ares_status_t ares_uri_parse_hostport(ares_uri_t *uri, ares_buf_t *buf)
 {
   unsigned char  b;
@@ -1370,15 +1499,7 @@ static ares_status_t ares_uri_parse_hostport(ares_uri_t *uri, ares_buf_t *buf)
   /* Bracketed syntax for ipv6 addresses */
   if (b == '[') {
     ares_buf_consume(buf, 1);
-    ares_buf_tag(buf);
-    len = ares_buf_consume_until_charset(buf, (const unsigned char *)"]", 1,
-                                         ARES_TRUE);
-    if (len == SIZE_MAX) {
-      return ARES_EBADSTR;
-    }
-
-    status = ares_buf_tag_fetch_string(buf, host, sizeof(host),
-                                       ARES_BUF_CHARSET_ASCII);
+    status = ares_uri_parse_ipv6(buf, host, sizeof(host));
     if (status != ARES_SUCCESS) {
       return status;
     }

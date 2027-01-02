@@ -1989,24 +1989,44 @@ TEST_F(LibraryTest, URI) {
 TEST_F(LibraryTest, URIScopeIdCharset)
 {
   /* RFC 6874 section 2: the zone identifier of an IPv6 literal in a URI is
-   * made of unreserved characters (letters, digits, '-', '.', '_', '~').
-   * Accepting unreserved characters instead of only letters and digits allows
-   * common interface names such as "br-test0" and "veth_1.2" to survive
+   * made of unreserved characters (letters, digits, '-', '.', '_', '~') and
+   * percent-encoded bytes.  The URI object holds it decoded, so any printable
+   * character is accepted and only the written form is encoded.  This allows
+   * interface names such as "br-test0", "veth_1.2" and "eth0:1" to survive
    * ares_get_servers_csv() and ares_dup() without emitting characters that are
    * invalid in a URI authority. */
   static const char unreserved[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_~";
+
+  static const struct {
+    const char *host;
+    const char *uri;
+  } encoded[] = {
+    { "fe80::1%br test0",  "dns://[fe80::1%br%20test0]:53" },
+    { "fe80::1%br/test0",  "dns://[fe80::1%br%2Ftest0]:53" },
+    { "fe80::1%br%test0",  "dns://[fe80::1%br%25test0]:53" },
+    { "fe80::1%br,test0",  "dns://[fe80::1%br%2Ctest0]:53" },
+    { "fe80::1%br]test0",  "dns://[fe80::1%br%5Dtest0]:53" },
+    { "fe80::1%br\\test0", "dns://[fe80::1%br%5Ctest0]:53" },
+    { "fe80::1%eth0:1",    "dns://[fe80::1%eth0%3A1]:53"   },
+    { "fe80::1%br{test0",  "dns://[fe80::1%br%7Btest0]:53" },
+    { "fe80::1%br}test0",  "dns://[fe80::1%br%7Dtest0]:53" },
+  };
+
   static const char *bad[] = {
-    "fe80::1%",          /* empty */
-    "fe80::1%br test0",  /* space */
-    "fe80::1%br/test0",  /* path delimiter */
-    "fe80::1%br%test0",  /* second % */
-    "fe80::1%br,test0",  /* server delimiter */
-    "fe80::1%br]test0",  /* closes the address */
-    "fe80::1%br\\test0", /* backslash */
-    "fe80::1%br:test0",  /* colon */
-    "fe80::1%br{test0",  /* left brace */
-    "fe80::1%br}test0",  /* right brace */
+    "fe80::1%",             /* empty */
+    "fe80::1%br\ttest0",    /* control character */
+    "fe80::1%br\x7ftest0",  /* delete */
+    "fe80::1%br\xc3\xa9t0", /* not ASCII */
+  };
+  static const char *bad_uri[] = {
+    "dns://[fe80::1%]:53",          /* empty */
+    "dns://[fe80::1%eth0%3A1:53",   /* no closing bracket */
+    "dns://[fe80::1%eth0%]:53",     /* escape without digits */
+    "dns://[fe80::1%eth0%3]:53",    /* escape with one digit */
+    "dns://[fe80::1%eth0%3G]:53",   /* escape with a bad digit */
+    "dns://[fe80::1%eth0%00]:53",   /* not printable */
+    "dns://[192.0.2.1%eth0%3A1]:53" /* not IPv6 */
   };
   ares_uri_t *uri = ares_uri_create();
   size_t      i;
@@ -2025,10 +2045,42 @@ TEST_F(LibraryTest, URIScopeIdCharset)
   EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%br-test0"));
   EXPECT_STREQ("fe80::1%br-test0", ares_uri_get_host(uri));
 
-  /* Nothing outside the class */
+  /* Other printable characters are held decoded and written encoded */
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_scheme(uri, "dns"));
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_port(uri, 53));
+  for (i = 0; i < sizeof(encoded) / sizeof(*encoded); i++) {
+    ares_uri_t *parsed = nullptr;
+    char       *out    = nullptr;
+
+    SCOPED_TRACE(encoded[i].uri);
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, encoded[i].host));
+    EXPECT_STREQ(encoded[i].host, ares_uri_get_host(uri));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, uri));
+    EXPECT_STREQ(encoded[i].uri, out);
+    ares_free(out);
+    out = nullptr;
+
+    /* Parse then write gives the same URI */
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&parsed, encoded[i].uri));
+    EXPECT_STREQ(encoded[i].host, ares_uri_get_host(parsed));
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_write(&out, parsed));
+    EXPECT_STREQ(encoded[i].uri, out);
+    ares_free(out);
+    ares_uri_destroy(parsed);
+  }
+
+  /* A refused zone leaves the host alone */
+  EXPECT_EQ(ARES_SUCCESS, ares_uri_set_host(uri, "fe80::1%br-test0"));
   for (i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
     SCOPED_TRACE(bad[i]);
     EXPECT_NE(ARES_SUCCESS, ares_uri_set_host(uri, bad[i]));
+    EXPECT_STREQ("fe80::1%br-test0", ares_uri_get_host(uri));
+  }
+  for (i = 0; i < sizeof(bad_uri) / sizeof(*bad_uri); i++) {
+    ares_uri_t *parsed = nullptr;
+    SCOPED_TRACE(bad_uri[i]);
+    EXPECT_NE(ARES_SUCCESS, ares_uri_parse(&parsed, bad_uri[i]));
+    EXPECT_EQ(nullptr, parsed);
   }
 
   /* A zone identifier is still only allowed on an IPv6 literal */

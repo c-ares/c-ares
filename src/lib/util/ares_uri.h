@@ -114,7 +114,8 @@ const char *ares_uri_get_password(const ares_uri_t *uri);
 ares_status_t ares_uri_set_host(ares_uri_t *uri, const char *host);
 
 /*! Retrieve the currently configured host (or ip address).  IPv6 addresses
- *  May include a link-local scope (e.g. fe80::b542:84df:1719:65e3%en0).
+ *  May include a link-local scope (e.g. fe80::b542:84df:1719:65e3%en0), which
+ *  is not percent-encoded.
  *
  *  \param[in] uri    Initialized URI object
  *  \return string containing host, maybe NULL if not set.

@@ -300,6 +300,31 @@ static ares_status_t ares_sconfig_tls_query_keys_known(const ares_uri_t *uri)
   return ares_uri_num_query_keys(uri) == known ? ARES_SUCCESS : ARES_EBADSTR;
 }
 
+/* Characters accepted in the interface name of a link-local server */
+static const unsigned char ares_iface_charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                                  "abcdefghijklmnopqrstuvwxyz"
+                                                  "0123456789.-_~\\:{}";
+
+/* Whether the name only has characters parse_nameserver() accepts, so that it
+ * can be written back in that format */
+static ares_bool_t ares_iface_isvalid(const char *iface)
+{
+  size_t      len = ares_strlen(iface);
+  ares_buf_t *buf = ares_buf_create_const((const unsigned char *)iface, len);
+  ares_bool_t valid;
+
+  if (buf == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  valid = ares_buf_consume_charset(buf, ares_iface_charset,
+                                   sizeof(ares_iface_charset) - 1) == len
+            ? ARES_TRUE
+            : ARES_FALSE;
+  ares_buf_destroy(buf);
+  return valid;
+}
+
 static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
                                           ares_sconfig_t *sconfig)
 {
@@ -348,7 +373,8 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
     ARES_UNSAFE_BUFFERS(ll_scope++);
     /* Refuse a name that does not fit, as parse_nameserver() does.  A shortened
      * copy could name some other interface. */
-    if (ares_strlen(ll_scope) >= sizeof(sconfig->ll_iface)) {
+    if (ares_strlen(ll_scope) >= sizeof(sconfig->ll_iface) ||
+        !ares_iface_isvalid(ll_scope)) {
       status = ARES_EBADSTR;
       goto done;
     }
@@ -596,16 +622,13 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 
   /* Pull off interface modifier */
   if (ares_buf_begins_with(buf, (const unsigned char *)"%", 1)) {
-    const unsigned char iface_charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                          "abcdefghijklmnopqrstuvwxyz"
-                                          "0123456789.-_~\\:{}";
     /* Consume % */
     ares_buf_consume(buf, 1);
 
     ares_buf_tag(buf);
 
-    if (ares_buf_consume_charset(buf, iface_charset,
-                                 sizeof(iface_charset) - 1) == 0) {
+    if (ares_buf_consume_charset(buf, ares_iface_charset,
+                                 sizeof(ares_iface_charset) - 1) == 0) {
       return ARES_EBADSTR;
     }
 
