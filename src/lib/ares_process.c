@@ -845,9 +845,13 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
        * that are absent from the new configuration, so it may already be
        * freed.  The query above is revalidated by qid for exactly this
        * reason; do the same for the server, falling back to ordinary
-       * selection when it has gone.  ares_send_query_int() ends the query
-       * instead if it is pinned to that server. */
+       * selection when it has gone.  A query that must not be retried, such as
+       * the probe of a failed server, ends instead. */
       if (!ares_server_in_channel(channel, entry.server)) {
+        if (entry.server != NULL && query->no_retries) {
+          end_query(channel, NULL, query, ARES_ECONNREFUSED, NULL, requeue);
+          continue;
+        }
         entry.server = NULL;
       }
 
@@ -1311,7 +1315,7 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
   if (ares_dns_record_get_flags(qrec) & ARES_FLAG_TC &&
       !(channel->flags & ARES_FLAG_IGNTC)) {
     query->using_tcp = ARES_TRUE;
-    status           = ares_append_requeue(requeue, query, NULL);
+    status           = ares_append_requeue(requeue, query, conn->server);
     goto done;
   }
 
@@ -1470,13 +1474,13 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* If we got a truncated UDP packet and are not ignoring truncation,
    * don't accept the packet, and switch the query to TCP if we hadn't
-   * done so already.
+   * done so already.  It is sent to the same server again.
    */
   if (ares_dns_record_get_flags(rdnsrec) & ARES_FLAG_TC &&
       !(conn->flags & ARES_CONN_FLAG_TCP) &&
       !(channel->flags & ARES_FLAG_IGNTC)) {
     query->using_tcp = ARES_TRUE;
-    status           = ares_append_requeue(requeue, query, NULL);
+    status           = ares_append_requeue(requeue, query, server);
     /* Status will reflect success except on memory error, which is good since
      * requeuing to TCP is ok */
     goto cleanup;
@@ -1698,7 +1702,7 @@ static ares_server_t *ares_random_server(ares_channel_t *channel)
 static void server_probe_cb(void *arg, ares_status_t status, size_t timeouts,
                             const ares_dns_record_t *dnsrec)
 {
-  /* The probe is pinned to this server and sent with no retries, so it ends
+  /* The probe is sent with no retries to this one server, so it always ends
    * before the server is freed: removing a server ends every query on its
    * connections first, and one removed while this callback is queued is kept
    * readable until the outer library call returns.  At worst this clears the
@@ -1986,16 +1990,6 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   /* Captured before any application callback below, which may free the query */
   unsigned short  qid    = query->qid;
   size_t          serial = query->serial;
-
-  /* A pinned query is never sent to another server, even if it was requeued
-   * without naming one */
-  if (query->pinned_server != NULL) {
-    if (!ares_server_in_channel(channel, query->pinned_server)) {
-      end_query(channel, NULL, query, ARES_ENOSERVER, NULL, requeue);
-      return ARES_ENOSERVER;
-    }
-    requested_server = query->pinned_server;
-  }
 
   /* Choose the server to send the query to */
   if (requested_server != NULL) {

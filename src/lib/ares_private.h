@@ -180,15 +180,6 @@ struct ares_query {
   ares_callback_dnsrec callback;
   void                *arg;
 
-  /*! Only server this query may be sent to, or NULL if any will do.  The query
-   *  ends if the server is removed.
-   *
-   *  The server normally outlasts the query: removing it ends the queries on
-   *  its connections or sends them again, and it is not freed before that is
-   *  done.  Even so, don't read through the pointer before
-   *  ares_server_in_channel() has confirmed it. */
-  ares_server_t       *pinned_server;
-
   /* Query status */
   size_t        try_count; /* Number of times we tried this query already. */
   size_t        cookie_try_count; /* Attempt count for cookie resends */
@@ -419,12 +410,12 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 
 /*! Detach a query from its connection and queue it to be sent again.  Unlike
  *  ares_requeue_query() this always resends, it is not limited by the number of
- *  tries or query->no_retries.
+ *  tries or query->no_retries.  If \p server is removed before that, a query
+ *  with no_retries ends with ARES_ECONNREFUSED, any other is sent elsewhere.
  *
  *  \param[in,out] requeue Requeue list, created if it doesn't exist
  *  \param[in]     query   Query to send again
- *  \param[in]     server  Server to send to, or NULL to select one.  A query
- *                         pinned to a server is only ever sent to that one.
+ *  \param[in]     server  Server to send to, or NULL to select one
  *  \return ARES_SUCCESS or ARES_ENOMEM
  */
 ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
@@ -815,9 +806,6 @@ typedef enum {
 
 /* Similar to ares_send_dnsrec() except does not take a channel lock, allows
  * specifying a particular server to use, and also flags controlling behavior.
- * A query for a particular server is pinned to it: it is never sent to another
- * one, and ends with ARES_ENOSERVER if it has to be sent again after the server
- * was removed.
  */
 ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
                                ares_send_flags_t        flags,
