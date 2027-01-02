@@ -1574,7 +1574,7 @@ TEST_F(LibraryTest, DNSParseQuestion)
 
 TEST_F(LibraryTest, HtableMisuse) {
   EXPECT_EQ(NULL, ares_htable_create(NULL, NULL, NULL, NULL));
-  EXPECT_EQ(NULL, ares_htable_create_str(NULL, NULL, NULL));
+  EXPECT_EQ(NULL, ares_htable_create_str(NULL, NULL, NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_insert(NULL, NULL));
   EXPECT_EQ(NULL, ares_htable_get(NULL, NULL));
   EXPECT_EQ(ARES_FALSE, ares_htable_remove(NULL, NULL));
@@ -1628,18 +1628,6 @@ TEST_F(LibraryTest, HtableSipHashVectors)
               (const unsigned char *)"wWw.ExAmPlE", 11, secret),
             ares_htable_hash_siphash_casecmp(
               (const unsigned char *)"www.example", 11, secret));
-}
-
-TEST_F(LibraryTest, RandBytesOnce)
-{
-  unsigned char a[ARES_HTABLE_SIPHASH_KEY_LEN] = { 0 };
-  unsigned char b[ARES_HTABLE_SIPHASH_KEY_LEN] = { 0 };
-  size_t        allocs                         = AllocCount();
-
-  ares_rand_bytes_once(a, sizeof(a));
-  ares_rand_bytes_once(b, sizeof(b));
-  EXPECT_NE(0, memcmp(a, b, sizeof(a)));
-  EXPECT_EQ(allocs, AllocCount());
 }
 
 TEST_F(LibraryTest, URISetEmptyPath)
@@ -9751,7 +9739,11 @@ TEST_F(LibraryTest, HtableStrvp) {
   ares_htable_strvp_destroy(h);
 }
 
-/* FNV-1a over lower case, which string keyed tables used before SipHash */
+static const unsigned char kHtableKey[ARES_HTABLE_SIPHASH_KEY_LEN] = {
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+};
+
+/* FNV-1a over lower case, the hash of tables without a secret key */
 static unsigned int Fnv1aCase(const std::string &str, unsigned int seed)
 {
   unsigned int hv = seed ^ 2166136261U;
@@ -9814,7 +9806,8 @@ TEST_F(LibraryTest, HtableStrvpFixedNamesDontCollide)
   /* With random buckets the chance of using only one is 16^-11 */
   EXPECT_LT((size_t)1,
             MinBucketsForFnvLists([](const std::vector<std::string> &names) {
-              ares_htable_strvp_t *h = ares_htable_strvp_create(NULL);
+              ares_htable_strvp_t *h =
+                ares_htable_strvp_create_keyed(NULL, kHtableKey);
               size_t used = CountBuckets(names, [h](const std::string &name) {
                 EXPECT_TRUE(ares_htable_strvp_insert(h, name.c_str(), h));
               });
@@ -9824,24 +9817,113 @@ TEST_F(LibraryTest, HtableStrvpFixedNamesDontCollide)
             }));
 }
 
-TEST_F(LibraryTest, HtableDictFixedNamesDontCollide)
+#ifndef CARES_SYMBOL_HIDING
+static const void *StrBucketKey(const void *bucket)
 {
-  EXPECT_LT((size_t)1,
-            MinBucketsForFnvLists([](const std::vector<std::string> &names) {
-              ares_htable_dict_t *h = ares_htable_dict_create();
-              size_t used = CountBuckets(names, [h](const std::string &name) {
-                EXPECT_TRUE(ares_htable_dict_insert(h, name.c_str(), "v"));
-              });
-              EXPECT_EQ(names.size(), ares_htable_dict_num_keys(h));
-              ares_htable_dict_destroy(h);
-              return used;
-            }));
+  return bucket;
 }
 
-TEST_F(LibraryTest, HtableStringKeysIgnoreCase)
+static void StrBucketFree(void *bucket)
 {
-  ares_htable_strvp_t *s = ares_htable_strvp_create(NULL);
-  ares_htable_dict_t  *d = ares_htable_dict_create();
+  (void)bucket;
+}
+
+static ares_bool_t StrKeyEq(const void *key1, const void *key2)
+{
+  return ares_strcaseeq(static_cast<const char *>(key1),
+                        static_cast<const char *>(key2));
+}
+
+/* The secret of a table can't be read, but the order of its buckets shows
+ * whether two tables have the same one */
+static std::vector<const void *> BucketOrder(ares_htable_t            *h,
+                                             std::vector<std::string> &names)
+{
+  std::vector<const void *> order;
+  const void              **buckets;
+  size_t                    num = 0;
+
+  for (std::string &name : names) {
+    EXPECT_TRUE(ares_htable_insert(h, &name[0]));
+  }
+  buckets = ares_htable_all_buckets(h, &num);
+  EXPECT_EQ(names.size(), num);
+  if (buckets != NULL) {
+    order.assign(buckets, buckets + num);
+  }
+  ares_free(buckets);
+  return order;
+}
+
+TEST_F(LibraryTest, HtableStrTablesWithOneKeyDiffer)
+{
+  ares_htable_t           *h1;
+  ares_htable_t           *h2;
+  std::vector<std::string> names;
+
+  for (size_t i = 0; i < 100; i++) {
+    names.push_back("host" + std::to_string(i) + ".example.com");
+  }
+
+  /* Both exist at the same time, so that their addresses differ */
+  h1 = ares_htable_create_str(StrBucketKey, StrBucketFree, StrKeyEq,
+                              kHtableKey);
+  h2 = ares_htable_create_str(StrBucketKey, StrBucketFree, StrKeyEq,
+                              kHtableKey);
+  ASSERT_NE(nullptr, h1);
+  ASSERT_NE(nullptr, h2);
+  EXPECT_NE(BucketOrder(h1, names), BucketOrder(h2, names));
+  ares_htable_destroy(h1);
+  ares_htable_destroy(h2);
+}
+
+TEST_F(LibraryTest, HtableStrMisuse)
+{
+  EXPECT_EQ(nullptr, ares_htable_create_str(NULL, StrBucketFree, StrKeyEq,
+                                            kHtableKey));
+  EXPECT_EQ(nullptr, ares_htable_create_str(StrBucketKey, StrBucketFree,
+                                            StrKeyEq, NULL));
+}
+
+/* Each channel draws a key of its own when it is created, and keeps it */
+TEST_F(LibraryTest, ChannelHtableKey)
+{
+  ares_channel_t *channel = nullptr;
+  ares_channel_t *other   = nullptr;
+  unsigned char   key[sizeof(channel->htable_key)];
+  bool            pending = true;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&other));
+  EXPECT_NE(0, memcmp(channel->htable_key, other->htable_key, sizeof(key)));
+  memcpy(key, channel->htable_key, sizeof(key));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel));
+  for (size_t i = 0; i < 500 && pending; i++) {
+    ares_sleep_time(10);
+    ares_channel_lock(channel);
+    pending = channel->reinit_pending ? true : false;
+    ares_channel_unlock(channel);
+  }
+  EXPECT_FALSE(pending);
+  EXPECT_EQ(0, memcmp(key, channel->htable_key, sizeof(key)));
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel));
+  EXPECT_EQ(0, memcmp(key, channel->htable_key, sizeof(key)));
+
+  ares_destroy(channel);
+  ares_destroy(other);
+}
+#endif /* !CARES_SYMBOL_HIDING */
+
+TEST_F(LibraryTest, HtableStrvpKeyedNeedsKey)
+{
+  EXPECT_EQ(nullptr, ares_htable_strvp_create_keyed(NULL, NULL));
+}
+
+static void CheckStringKeysIgnoreCase(ares_htable_strvp_t *s)
+{
+  ares_htable_dict_t *d = ares_htable_dict_create();
 
   /* Enough keys for the tables to grow several times, and of every length
    * modulo 8, which is the block size of the hash */
@@ -9879,6 +9961,12 @@ TEST_F(LibraryTest, HtableStringKeysIgnoreCase)
 
   ares_htable_strvp_destroy(s);
   ares_htable_dict_destroy(d);
+}
+
+TEST_F(LibraryTest, HtableStringKeysIgnoreCase)
+{
+  CheckStringKeysIgnoreCase(ares_htable_strvp_create(NULL));
+  CheckStringKeysIgnoreCase(ares_htable_strvp_create_keyed(NULL, kHtableKey));
 }
 
 TEST_F(LibraryTest, HtableDict) {

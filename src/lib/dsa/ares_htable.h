@@ -104,20 +104,24 @@ ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
                                   ares_htable_key_eq_t      key_eq);
 
 /*! Create a new hashtable whose keys are NUL-terminated strings that compare
- *  case-insensitively.  Such keys can come from someone else, like a DNS name,
- *  so they are hashed with ares_htable_hash_siphash_casecmp() and a random key
- *  that belongs to this table.  There is no hash callback to choose.
+ *  case-insensitively and may be chosen by someone else, like a DNS name.  They
+ *  are hashed with ares_htable_hash_siphash_casecmp(), so there is no hash
+ *  callback to choose.
  *
  *  \param[in] bucket_key  Required. Callback to extract key from bucket.  Must
  *                         return a NUL-terminated string.
  *  \param[in] bucket_free Required. Callback to free bucket.
  *  \param[in] key_eq      Required. Callback to check for key equality.  Must
  *                         ignore the case of ASCII letters.
+ *  \param[in] key         Required. Secret key, ARES_HTABLE_SIPHASH_KEY_LEN
+ *                         bytes, normally the htable_key of the channel.  It is
+ *                         copied, and varied for each table.
  *  \return initialized hashtable.  NULL if out of memory or misuse.
  */
 ares_htable_t *ares_htable_create_str(ares_htable_bucket_key_t  bucket_key,
                                       ares_htable_bucket_free_t bucket_free,
-                                      ares_htable_key_eq_t      key_eq);
+                                      ares_htable_key_eq_t      key_eq,
+                                      const unsigned char      *key);
 
 /*! Count of keys from initialized hashtable
  *
@@ -174,11 +178,23 @@ ares_bool_t ares_htable_remove(ares_htable_t *htable, const void *key);
 unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
                                     unsigned int seed);
 
+/*! FNV1a hash algorithm, but converts all characters to lowercase before
+ *  hashing to make the hash case-insensitive. Can be used as underlying
+ *  primitive for building a wrapper hashtable.  Used on string-based keys.
+ *
+ *  \param[in] key      pointer to key
+ *  \param[in] key_len  Length of key
+ *  \param[in] seed     Seed for generating hash
+ *  \return hash value
+ */
+unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
+                                            size_t key_len, unsigned int seed);
+
 /*! Length in bytes of the secret key for ares_htable_hash_siphash_casecmp() */
 #define ARES_HTABLE_SIPHASH_KEY_LEN 16
 
 /*! SipHash-2-4, but converts all characters to lowercase before hashing to
- *  make the hash case-insensitive.  Used on string-based keys.  Without
+ *  make the hash case-insensitive.  Used by ares_htable_create_str().  Without
  *  knowing the secret key it is not feasible to find strings that collide.
  *
  *  \param[in] key      pointer to key

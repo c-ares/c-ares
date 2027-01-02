@@ -313,6 +313,10 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  /* Before anything below can create a table with it */
+  ares_rand_bytes(channel->rand_state, channel->htable_key,
+                  sizeof(channel->htable_key));
+
   ares_set_socket_functions_def(channel);
 
   /* Initialize Server List */
@@ -375,8 +379,8 @@ int ares_init_options(ares_channel_t           **channelptr,
   /* Go ahead and let it initialize the query cache even if the ttl is 0 and
    * completely unused.  This reduces the number of different code paths that
    * might be followed even if there is a minor performance hit. */
-  status = ares_qcache_create(channel->rand_state, channel->qcache_max_ttl,
-                              &channel->qcache);
+  status = ares_qcache_create(channel->rand_state, channel->htable_key,
+                              channel->qcache_max_ttl, &channel->qcache);
   if (status != ARES_SUCCESS) {
     goto done; /* LCOV_EXCL_LINE: OutOfMemory */
   }

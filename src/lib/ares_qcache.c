@@ -395,9 +395,10 @@ static void ares_qcache_entry_destroy_cb(void *arg)
   ares_free(entry);
 }
 
-ares_status_t ares_qcache_create(ares_rand_state *rand_state,
-                                 unsigned int     max_ttl,
-                                 ares_qcache_t  **cache_out)
+ares_status_t ares_qcache_create(ares_rand_state     *rand_state,
+                                 const unsigned char *htable_key,
+                                 unsigned int         max_ttl,
+                                 ares_qcache_t      **cache_out)
 {
   ares_status_t  status = ARES_SUCCESS;
   ares_qcache_t *cache;
@@ -408,7 +409,7 @@ ares_status_t ares_qcache_create(ares_rand_state *rand_state,
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  cache->cache = ares_htable_strvp_create(NULL);
+  cache->cache = ares_htable_strvp_create_keyed(NULL, htable_key);
   if (cache->cache == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */

@@ -84,8 +84,7 @@ static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
   /* Randomness is hard to come by.  Maybe the system randomizes heap and stack
    * addresses. Maybe the current timestamp give us some randomness. Use
-   * rc4_state (heap, or stack for ares_rand_bytes_once()), &i (stack), and
-   * ares_tvnow()
+   * rc4_state (heap), &i (stack), and ares_tvnow()
    */
   data = ares_u32_from_ptr(rc4_state);
   memcpy(key + len, &data, sizeof(data));
@@ -387,16 +386,6 @@ void ares_rand_bytes(ares_rand_state *state, unsigned char *buf, size_t len)
 
   /* Serve direct due to excess size of request */
   ares_rand_bytes_fetch(state, buf, len);
-}
-
-void ares_rand_bytes_once(unsigned char *buf, size_t len)
-{
-  ares_rand_state state;
-
-  memset(&state, 0, sizeof(state));
-  ares_init_rand_engine(&state);
-  ares_rand_bytes_fetch(&state, buf, len);
-  ares_clear_rand_state(&state);
 }
 
 unsigned short ares_generate_new_id(ares_rand_state *state)

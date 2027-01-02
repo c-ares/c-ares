@@ -39,14 +39,4 @@ void ares_destroy_rand_state(ares_rand_state *state);
 void ares_rand_state_reinit(ares_rand_state *state);
 void ares_rand_bytes(ares_rand_state *state, unsigned char *buf, size_t len);
 
-/*! Fill a buffer with random bytes without an existing random state, for a
- *  key that is generated once.  Uses the same random sources, in the same
- *  order, as ares_rand_bytes(), but allocates no memory and reads only the
- *  bytes that were asked for.
- *
- *  \param[out] buf  Buffer to fill
- *  \param[in]  len  Number of bytes to write to buf
- */
-void ares_rand_bytes_once(unsigned char *buf, size_t len);
-
 #endif

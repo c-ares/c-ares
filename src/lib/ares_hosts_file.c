@@ -253,7 +253,8 @@ void ares_hosts_file_destroy(ares_hosts_file_t *hf)
   ares_free(hf);
 }
 
-static ares_hosts_file_t *ares_hosts_file_create(const char *filename)
+static ares_hosts_file_t *
+  ares_hosts_file_create(const char *filename, const unsigned char *htable_key)
 {
   ares_hosts_file_t *hf = ares_malloc_zero(sizeof(*hf));
   if (hf == NULL) {
@@ -267,12 +268,14 @@ static ares_hosts_file_t *ares_hosts_file_create(const char *filename)
     goto fail;
   }
 
-  hf->iphash = ares_htable_strvp_create(ares_hosts_entry_destroy_cb);
+  hf->iphash =
+    ares_htable_strvp_create_keyed(ares_hosts_entry_destroy_cb, htable_key);
   if (hf->iphash == NULL) {
     goto fail;
   }
 
-  hf->hosthash = ares_htable_strvp_create(ares_hosts_entry_destroy_cb);
+  hf->hosthash =
+    ares_htable_strvp_create_keyed(ares_hosts_entry_destroy_cb, htable_key);
   if (hf->hosthash == NULL) {
     goto fail;
   }
@@ -754,8 +757,9 @@ static void ares_hosts_file_ident(const char              *filename,
 #endif
 }
 
-static ares_status_t ares_parse_hosts(const char         *filename,
-                                      ares_hosts_file_t **out)
+static ares_status_t ares_parse_hosts(const char          *filename,
+                                      const unsigned char *htable_key,
+                                      ares_hosts_file_t  **out)
 {
   ares_buf_t             *buf    = NULL;
   ares_status_t           status = ARES_EBADRESP;
@@ -788,7 +792,7 @@ static ares_status_t ares_parse_hosts(const char         *filename,
     goto done;
   }
 
-  hf = ares_hosts_file_create(filename);
+  hf = ares_hosts_file_create(filename, htable_key);
   if (hf == NULL) {
     status = ARES_ENOMEM;
     goto done;
@@ -796,7 +800,8 @@ static ares_status_t ares_parse_hosts(const char         *filename,
 
   hf->ident = ident;
 
-  multi       = ares_htable_strvp_create(ares_hosts_list_destroy_cb);
+  multi =
+    ares_htable_strvp_create_keyed(ares_hosts_list_destroy_cb, htable_key);
   multi_names = ares_llist_create(NULL);
   if (multi == NULL || multi_names == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -1035,7 +1040,7 @@ static ares_status_t ares_hosts_update(ares_channel_t *channel,
   ares_hosts_file_destroy(channel->hf);
   channel->hf = NULL;
 
-  status = ares_parse_hosts(filename, &channel->hf);
+  status = ares_parse_hosts(filename, channel->htable_key, &channel->hf);
   ares_free(filename);
   return status;
 }
