@@ -103,12 +103,41 @@ ares_bool_t ares_crypto_ctx_in_use(const ares_crypto_ctx_t *ctx)
   return ctx->imp_ctx != NULL ? ARES_TRUE : ARES_FALSE;
 }
 
+#ifdef CARES_USE_CRYPTO
+static void ares_tls_session_cache_clear(ares_crypto_ctx_t *ctx)
+{
+  ares_htable_vpstr_destroy(ctx->sess_rev);
+  ctx->sess_rev = NULL;
+  ares_htable_strvp_destroy(ctx->sess_fwd);
+  ctx->sess_fwd = NULL;
+}
+#endif
+
 void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
 {
   if (ctx->imp_ctx == NULL) {
     return;
   }
   ares_cryptoimp_thread_cleanup(ctx->imp_ctx);
+}
+
+void ares_crypto_reinit_after_restore(ares_crypto_ctx_t *ctx,
+                                      ares_rand_state   *rand_state)
+{
+  unsigned char seed[32];
+
+#ifdef CARES_USE_CRYPTO
+  /* Cached sessions carry tickets that every copy restored from the same
+   * snapshot would otherwise reuse (RFC 8446 appendix C.4). */
+  ares_tls_session_cache_clear(ctx);
+#endif
+
+  if (ctx->imp_ctx == NULL) {
+    return;
+  }
+
+  ares_rand_bytes(rand_state, seed, sizeof(seed));
+  ares_cryptoimp_reinit_after_restore(ctx->imp_ctx, seed, sizeof(seed));
 }
 
 /* Without crypto support no dns+tls:// server can be configured, so only the
@@ -219,7 +248,7 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Verified with certificates that are no longer trusted */
+  /* Opened before a CA change or a snapshot restore */
   if (conn->flags & ARES_CONN_FLAG_NOSESSION) {
     ares_free(key);
     return ARES_EREFUSED;
@@ -371,10 +400,7 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
 
   /* With OpenSSL a resumed session does not verify the server again.  Schannel
    * has its own cache, and its backend verifies after each handshake. */
-  ares_htable_vpstr_destroy(crypto_ctx->sess_rev);
-  crypto_ctx->sess_rev = NULL;
-  ares_htable_strvp_destroy(crypto_ctx->sess_fwd);
-  crypto_ctx->sess_fwd = NULL;
+  ares_tls_session_cache_clear(crypto_ctx);
 
   return ARES_SUCCESS;
 }
@@ -412,6 +438,17 @@ ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
   }
   return ares_tls_set_cadata(dest, src->ca_pem, src->ca_pem_len, src->ca_flags);
 }
+
+#  if defined(CARES_CRYPTO_OPENSSL)
+ares_bool_t ares_tls_drbg_reseed_counter(const ares_crypto_ctx_t *crypto_ctx,
+                                         unsigned int            *counter)
+{
+  if (crypto_ctx->imp_ctx == NULL) {
+    return ARES_FALSE;
+  }
+  return ares_tlsimp_drbg_reseed_counter(crypto_ctx->imp_ctx, counter);
+}
+#  endif
 
 #  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,

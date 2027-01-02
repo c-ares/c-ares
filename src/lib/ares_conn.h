@@ -62,7 +62,8 @@ typedef enum {
   /*! Connection uses TLS */
   ARES_CONN_FLAG_TLS = 1 << 5,
   /*! The TLS sessions of the connection are not cached for resumption: the
-   *  trusted CA certificates have been changed since it was opened */
+   *  trusted CA certificates changed or the channel was restored from a
+   *  snapshot since it was opened */
   ARES_CONN_FLAG_NOSESSION = 1 << 6,
   /*! Verified discovery (RFC 9462 section 4.2), using the resolver's IP. */
   ARES_CONN_FLAG_DESIGNATED = 1 << 7
