@@ -198,6 +198,24 @@ that are set with \fIARES_OPT_SERVERS\fP, \fIares_set_servers(3)\fP or
 the local host that is used if no server is configured.
 .IP
 This flag was added in c-ares 1.35.0.
+.TP 23
+.B ARES_FLAG_TLS_HOST_CONFIG
+For DNS over TLS, follow the OpenSSL configuration of the application, which is
+usually the \fIopenssl.cnf\fP of the system.  By default c-ares is isolated from
+it.  Use this flag if the configuration has to apply to all TLS connections of
+the host, for example because it selects the FIPS provider or a system-wide
+cryptographic policy.
+.IP
+c-ares has requirements of its own: TLS 1.2 or later, cipher suites with forward
+secrecy and authenticated encryption, and keys with at least 112 bits of
+security.  The flag does not turn them off.  What the configuration forbids is
+forbidden in addition to that.
+.IP
+The application must not change or unload the OpenSSL providers while the channel
+exists.  The flag has no effect with the Schannel backend, which always follows
+the configuration of Windows.
+.IP
+This flag was added in c-ares 1.35.0.
 .RE
 .TP 18
 .B ARES_OPT_TIMEOUT

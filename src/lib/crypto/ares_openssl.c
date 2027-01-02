@@ -648,8 +648,11 @@ void ares_cryptoimp_ctx_destroy(ares_cryptoimp_ctx_t *ctx)
 void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx)
 {
   /* Per-thread state tied to a non-default OSSL_LIB_CTX is not released
-   * automatically on thread exit */
-  OPENSSL_thread_stop_ex(ctx->libctx);
+   * automatically on thread exit.  The default one (NULL) belongs to the
+   * application. */
+  if (ctx->libctx != NULL) {
+    OPENSSL_thread_stop_ex(ctx->libctx);
+  }
 }
 
 static int ares_ossl_bio_read_ex(BIO *b, char *buf, size_t len,
@@ -769,6 +772,110 @@ static void ares_ossl_sslsess_remove_cb(SSL_CTX *ctx, SSL_SESSION *sess)
   ares_tls_session_remove(crypto_ctx->crypto, sess);
 }
 
+/* TLS 1.2 only with ECDHE and authenticated encryption.  RFC 9325 section
+ * 4.1 says not to negotiate RSA key transport or finite-field DHE (no
+ * forward secrecy, fragile), and section 4.2 recommends the ECDHE AES-GCM
+ * suites.  ChaCha20-Poly1305 is added for hosts without AES hardware, and
+ * CBC is left out entirely even though section 4.2 allows it with
+ * encrypt-then-MAC.  TLS 1.3 suites are configured separately and all
+ * qualify. */
+#  define ARES_OSSL_TLS12_CIPHERS    \
+    "ECDHE-ECDSA-AES128-GCM-SHA256:" \
+    "ECDHE-RSA-AES128-GCM-SHA256:"   \
+    "ECDHE-ECDSA-AES256-GCM-SHA384:" \
+    "ECDHE-RSA-AES256-GCM-SHA384:"   \
+    "ECDHE-ECDSA-CHACHA20-POLY1305:" \
+    "ECDHE-RSA-CHACHA20-POLY1305"
+
+/* 112-bit.  Level 3 disables session tickets, and so 0-RTT, and rejects the
+ * RSA-2048 certificates common on public resolvers. */
+#  define ARES_OSSL_SECURITY_LEVEL 2
+
+/*! Apply the requirements of c-ares to an SSL_CTX that has the configuration of
+ *  the host.  They only add to it: whatever the host doesn't allow stays
+ *  forbidden. */
+static ares_status_t ares_ossl_tighten_host_config(SSL_CTX *sslctx)
+{
+  const STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(sslctx);
+  ares_array_t *wanted                = NULL;
+  ares_buf_t   *list                  = NULL;
+  char         *str                   = NULL;
+  ares_status_t status;
+  int           i;
+
+  /* 0 stands for the lowest version that OpenSSL supports */
+  if (SSL_CTX_get_min_proto_version(sslctx) < TLS1_2_VERSION) {
+    SSL_CTX_set_min_proto_version(sslctx, TLS1_2_VERSION);
+  }
+  if (SSL_CTX_get_security_level(sslctx) < ARES_OSSL_SECURITY_LEVEL) {
+    SSL_CTX_set_security_level(sslctx, ARES_OSSL_SECURITY_LEVEL);
+  }
+
+  status = ares_array_strsplit(ARES_OSSL_TLS12_CIPHERS, ":", &wanted);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  list = ares_buf_create();
+  if (list == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* The suites that are allowed by both, in the order of the host.  This skips
+   * the TLS 1.3 suites, which stay as the host has them. */
+  for (i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+    const char *name = SSL_CIPHER_get_name(sk_SSL_CIPHER_value(ciphers, i));
+    size_t      j;
+
+    for (j = 0; j < ares_array_len(wanted); j++) {
+      if (!ares_streq(name, ares_array_at_str(wanted, j))) {
+        continue;
+      }
+      if ((ares_buf_len(list) > 0 &&
+           ares_buf_append_byte(list, ':') != ARES_SUCCESS) ||
+          ares_buf_append_str(list, name) != ARES_SUCCESS) {
+        status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+        goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+    }
+  }
+
+  if (ares_buf_len(list) == 0) {
+    /* No suite is left for TLS 1.2 */
+    SSL_CTX_set_min_proto_version(sslctx, TLS1_3_VERSION);
+    goto done;
+  }
+
+  str  = ares_buf_finish_str(list, NULL);
+  list = NULL;
+  if (str == NULL || SSL_CTX_set_cipher_list(sslctx, str) != 1) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+done:
+  ares_free(str);
+  ares_buf_destroy(list);
+  ares_array_destroy(wanted);
+  return status;
+}
+
+/*! Create the library context that isolates c-ares from the OpenSSL
+ *  configuration of the host */
+static ares_status_t ares_ossl_create_libctx(ares_cryptoimp_ctx_t *ctx)
+{
+  ctx->libctx = OSSL_LIB_CTX_new();
+  if (ctx->libctx == NULL) {
+    /* Also fails when the process runs out of pthread keys: OpenSSL before
+     * 3.6 takes three per library context, and musl allows only 128 */
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: UntestablePath */
+  }
+  ctx->default_provider = OSSL_PROVIDER_load(ctx->libctx, "default");
+  if (ctx->default_provider == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
                                       ares_crypto_ctx_t     *crypto)
 {
@@ -786,18 +893,13 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
    * loaded, so openssl.cnf and system providers (notably FIPS) do not apply;
    * and each thread that used it must call OPENSSL_thread_stop_ex() before it
    * is freed (see ares_cryptoimp_thread_cleanup(), done on the event thread).
-   * Switch to the default (NULL) library context if FIPS is required. */
-  (*ctx)->libctx = OSSL_LIB_CTX_new();
-  if ((*ctx)->libctx == NULL) {
-    /* Also fails when the process runs out of pthread keys: OpenSSL before
-     * 3.6 takes three per library context, and musl allows only 128 */
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: UntestablePath */
-    goto done;            /* LCOV_EXCL_LINE: UntestablePath */
-  }
-  (*ctx)->default_provider = OSSL_PROVIDER_load((*ctx)->libctx, "default");
-  if ((*ctx)->default_provider == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+   * ARES_FLAG_TLS_HOST_CONFIG selects the default (NULL) library context for
+   * hosts that need their configuration to apply. */
+  if (!ares_crypto_ctx_get_host_config(crypto)) {
+    status = ares_ossl_create_libctx(*ctx);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
 
   (*ctx)->sslctx = SSL_CTX_new_ex((*ctx)->libctx, NULL, TLS_client_method());
@@ -813,31 +915,23 @@ ares_status_t ares_cryptoimp_ctx_init(ares_cryptoimp_ctx_t **ctx,
                                ares_crypto_ctx_get_ignore_env(crypto));
 
   SSL_CTX_set_app_data((*ctx)->sslctx, *ctx);
-  SSL_CTX_set_min_proto_version((*ctx)->sslctx, TLS1_2_VERSION);
   /* Resumption is managed by c-ares' own session cache; OpenSSL's internal
    * store would retain every session and evict c-ares entries on timeout.  The
    * new/remove callbacks still fire with the store off. */
   SSL_CTX_set_session_cache_mode(
     (*ctx)->sslctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
-  /* Level 2 (112-bit).  Level 3 disables session tickets, and so 0-RTT, and
-   * rejects the RSA-2048 certificates common on public resolvers. */
-  SSL_CTX_set_security_level((*ctx)->sslctx, 2);
-  /* TLS 1.2 only with ECDHE and authenticated encryption.  RFC 9325 section
-   * 4.1 says not to negotiate RSA key transport or finite-field DHE (no
-   * forward secrecy, fragile), and section 4.2 recommends the ECDHE AES-GCM
-   * suites.  ChaCha20-Poly1305 is added for hosts without AES hardware, and
-   * CBC is left out entirely even though section 4.2 allows it with
-   * encrypt-then-MAC.  TLS 1.3 suites are configured separately and all
-   * qualify. */
-  if (SSL_CTX_set_cipher_list((*ctx)->sslctx,
-                              "ECDHE-ECDSA-AES128-GCM-SHA256:"
-                              "ECDHE-RSA-AES128-GCM-SHA256:"
-                              "ECDHE-ECDSA-AES256-GCM-SHA384:"
-                              "ECDHE-RSA-AES256-GCM-SHA384:"
-                              "ECDHE-ECDSA-CHACHA20-POLY1305:"
-                              "ECDHE-RSA-CHACHA20-POLY1305") != 1) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  if (ares_crypto_ctx_get_host_config(crypto)) {
+    status = ares_ossl_tighten_host_config((*ctx)->sslctx);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  } else {
+    SSL_CTX_set_min_proto_version((*ctx)->sslctx, TLS1_2_VERSION);
+    SSL_CTX_set_security_level((*ctx)->sslctx, ARES_OSSL_SECURITY_LEVEL);
+    if (SSL_CTX_set_cipher_list((*ctx)->sslctx, ARES_OSSL_TLS12_CIPHERS) != 1) {
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+    }
   }
   SSL_CTX_set_mode((*ctx)->sslctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
                                      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
