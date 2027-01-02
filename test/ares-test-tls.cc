@@ -1144,6 +1144,128 @@ TEST_F(LibraryTest, CryptoTLS12Ciphers)
   }
 }
 
+/* While it exists, each SSL_CTX that is created gets these commands, as if they
+ * were in the system_default section of the system's openssl.cnf.  That also
+ * goes for the server side of TLSHarness. */
+class HostTLSConfig {
+public:
+  explicit HostTLSConfig(const std::string &commands)
+  {
+    Load(commands);
+  }
+
+  ~HostTLSConfig()
+  {
+    /* It needs a command, this one is the default */
+    Load("MaxProtocol = None\n");
+  }
+
+private:
+  static void Load(const std::string &commands)
+  {
+    TempFile conf("openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\n"
+                  "system_default = sys\n[sys]\n" +
+                  commands);
+    /* So that the real configuration isn't loaded later on */
+    ASSERT_EQ(1, OPENSSL_init_ssl(0, nullptr));
+    ASSERT_EQ(1, OSSL_LIB_CTX_load_config(nullptr, conf.filename()));
+  }
+};
+
+/* The cipher suites that the client offers, without those of TLS 1.3 */
+static std::vector<std::string> OfferedTLS12Ciphers(const SSL *server)
+{
+  const STACK_OF(SSL_CIPHER) *ciphers = SSL_get_client_ciphers(server);
+  std::vector<std::string> out;
+
+  for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+    const SSL_CIPHER *c = sk_SSL_CIPHER_value(ciphers, i);
+    if (SSL_CIPHER_get_kx_nid(c) != NID_kx_any) {
+      out.push_back(SSL_CIPHER_get_name(c));
+    }
+  }
+  return out;
+}
+
+/* c-ares is isolated from the OpenSSL configuration of the host, unless it is
+ * told to follow it */
+TEST_F(LibraryTest, CryptoTLSHostConfig)
+{
+  const int     kHost = ARES_FLAG_TLS_HOST_CONFIG;
+  HostTLSConfig config("CipherString = ECDHE-RSA-AES256-GCM-SHA384:"
+                       "ECDHE-ECDSA-AES256-GCM-SHA384:"
+                       "ECDHE-ECDSA-AES128-SHA\n");
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true));
+    ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    EXPECT_EQ((size_t)6, OfferedTLS12Ciphers(h.sssl_).size());
+  }
+  {
+    /* The suites that both allow.  The CBC one is not added. */
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true, 0, nullptr, kHost));
+    ASSERT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    EXPECT_EQ((std::vector<std::string>{ "ECDHE-RSA-AES256-GCM-SHA384",
+                                         "ECDHE-ECDSA-AES256-GCM-SHA384" }),
+              OfferedTLS12Ciphers(h.sssl_));
+  }
+}
+
+TEST_F(LibraryTest, CryptoTLSHostConfigMinProtocol)
+{
+  HostTLSConfig config("MinProtocol = TLSv1.3\n");
+  for (int flags : { 0, ARES_FLAG_TLS_HOST_CONFIG }) {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true, 0, nullptr, flags));
+    ASSERT_EQ(1, SSL_set_max_proto_version(h.sssl_, TLS1_2_VERSION));
+    if (flags == 0) {
+      EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    } else {
+      EXPECT_NE(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    }
+  }
+}
+
+/* No suite is left for TLS 1.2, which must not bring back the ones that the
+ * host doesn't allow */
+TEST_F(LibraryTest, CryptoTLSHostConfigOnlyTLS13)
+{
+  HostTLSConfig config("CipherString = ECDHE-ECDSA-AES128-SHA\n");
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true, 0, nullptr, ARES_FLAG_TLS_HOST_CONFIG));
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    EXPECT_EQ(TLS1_3_VERSION, SSL_version(h.sssl_));
+    EXPECT_TRUE(OfferedTLS12Ciphers(h.sssl_).empty());
+  }
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true, 0, nullptr, ARES_FLAG_TLS_HOST_CONFIG));
+    ASSERT_EQ(1, SSL_set_max_proto_version(h.sssl_, TLS1_2_VERSION));
+    EXPECT_NE(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  }
+}
+
+/* A weaker configuration of the host doesn't make c-ares weaker */
+TEST_F(LibraryTest, CryptoTLSHostConfigWeak)
+{
+  HostTLSConfig config("MinProtocol = TLSv1\nCipherString = ALL:@SECLEVEL=0\n");
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true, 0, nullptr, ARES_FLAG_TLS_HOST_CONFIG));
+    EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+    EXPECT_EQ((size_t)6, OfferedTLS12Ciphers(h.sssl_).size());
+  }
+  {
+    TLSHarness h;
+    ASSERT_TRUE(h.Init(true, 0, nullptr, ARES_FLAG_TLS_HOST_CONFIG));
+    ASSERT_EQ(1, SSL_set_min_proto_version(h.sssl_, TLS1_VERSION));
+    ASSERT_EQ(1, SSL_set_max_proto_version(h.sssl_, TLS1_1_VERSION));
+    EXPECT_NE(ARES_CONN_ERR_SUCCESS, h.PumpHandshake());
+  }
+}
+
 TEST_F(LibraryTest, CryptoTLSWantFlags)
 {
   TLSHarness h;

@@ -112,6 +112,23 @@ void ares_crypto_ctx_set_ignore_env(ares_crypto_ctx_t *ctx);
  */
 ares_bool_t ares_crypto_ctx_get_ignore_env(const ares_crypto_ctx_t *ctx);
 
+/*! Follow the configuration that the host has for the backend, instead of
+ *  isolating c-ares from it (ARES_FLAG_TLS_HOST_CONFIG).  Must be called before
+ *  the first TLS use, which initializes the backend.  Only OpenSSL is isolated,
+ *  Schannel always has the configuration of the system.
+ *
+ *  \param[in] ctx Channel crypto context
+ */
+void ares_crypto_ctx_set_host_config(ares_crypto_ctx_t *ctx);
+
+/*! Whether the backend follows the configuration of the host, see
+ *  ares_crypto_ctx_set_host_config().
+ *
+ *  \param[in] ctx Channel crypto context
+ *  \return ARES_TRUE if it does, ARES_FALSE otherwise
+ */
+ares_bool_t ares_crypto_ctx_get_host_config(const ares_crypto_ctx_t *ctx);
+
 /*! Destroy a crypto context created by ares_crypto_ctx_init(), along with its
  *  session cache and backend.  Every TLS session object created from it must
  *  already be destroyed.

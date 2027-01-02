@@ -47,6 +47,9 @@ struct ares_crypto_ctx {
   /*! The environment may not select trust anchors (ARES_FLAG_NOENV) */
   ares_bool_t           ignore_env;
 
+  /*! The host configures the backend (ARES_FLAG_TLS_HOST_CONFIG) */
+  ares_bool_t           host_config;
+
   /*! Copy of the certificates set by ares_tls_set_cadata(), or NULL */
   unsigned char        *ca_pem;
   size_t                ca_pem_len;
@@ -72,6 +75,16 @@ void ares_crypto_ctx_set_ignore_env(ares_crypto_ctx_t *ctx)
 ares_bool_t ares_crypto_ctx_get_ignore_env(const ares_crypto_ctx_t *ctx)
 {
   return ctx->ignore_env;
+}
+
+void ares_crypto_ctx_set_host_config(ares_crypto_ctx_t *ctx)
+{
+  ctx->host_config = ARES_TRUE;
+}
+
+ares_bool_t ares_crypto_ctx_get_host_config(const ares_crypto_ctx_t *ctx)
+{
+  return ctx->host_config;
 }
 
 static ares_status_t ares_crypto_ctx_ensure_backend(ares_crypto_ctx_t *ctx)
