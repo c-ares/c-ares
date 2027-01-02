@@ -480,6 +480,8 @@ ares_status_t ares_reinit(ares_channel_t *channel)
     return ARES_SUCCESS;
   }
 
+  ares_ddr_reset(channel, NULL, ARES_FALSE);
+
   /* If a reinit is already in process, don't start another one, but have it
    * read the configuration again as it may have changed since it was read. */
   if (channel->reinit_pending) {
@@ -543,6 +545,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
     ares_llist_node_t *cnode;
 
     ares_cookie_reset_client(server);
+    ares_ddr_reset(channel, server, ARES_FALSE);
 
     /* Every copy shares these source ports: retire them, idle ones close below
      * and busy ones once their queries finish. */
@@ -759,6 +762,9 @@ ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
   if (status != ARES_SUCCESS) {
     goto done;
   }
+
+  /* Discovered endpoints were verified with the previous certificates, too */
+  ares_ddr_reset(channel, NULL, ARES_FALSE);
 
   /* The servers of open connections were verified with the previous
    * certificates.  Retire them: idle ones close below, busy ones once their

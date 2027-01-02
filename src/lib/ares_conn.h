@@ -35,6 +35,17 @@ typedef struct ares_conn ares_conn_t;
 struct ares_server;
 typedef struct ares_server ares_server_t;
 
+typedef struct {
+  /*! Original resolver, cleared if the discovery is invalidated. */
+  ares_server_t *server;
+  /*! Number of AliasMode redirects already followed. */
+  unsigned int   aliases;
+  /*! Earliest expiry of the aliases followed during this discovery. */
+  ares_timeval_t alias_expires;
+  /*! Clamped lifetime, nonzero only while confirming a designation. */
+  unsigned int   ttl;
+} ares_ddr_t;
+
 typedef enum {
   /*! No flags */
   ARES_CONN_FLAG_NONE = 0,
@@ -65,7 +76,9 @@ typedef enum {
    *  trusted CA certificates have been changed since it was opened */
   ARES_CONN_FLAG_NOSESSION = 1 << 6,
   /*! Verified discovery (RFC 9462 section 4.2), using the resolver's IP. */
-  ARES_CONN_FLAG_DESIGNATED = 1 << 7
+  ARES_CONN_FLAG_DESIGNATED = 1 << 7,
+  /*! The TLS handshake succeeded, even if subsequent I/O failed. */
+  ARES_CONN_FLAG_TLS_READY = 1 << 8
 } ares_conn_flags_t;
 
 typedef enum {
@@ -201,6 +214,17 @@ struct ares_server {
                                           * server due to prior failures */
   ares_llist_t         *connections;
   ares_conn_t          *tcp_conn;
+
+  /*! Outstanding discovery, owned by its query callback. */
+  ares_ddr_t           *ddr_pending;
+  /*! First lookup deadline during discovery, next refresh time thereafter. */
+  ares_timeval_t        ddr_expires;
+  /*! Previous transient failure delay, zero after a definite answer. */
+  unsigned int          ddr_backoff_sec;
+  /*! Connection to the designated endpoint, including during confirmation. */
+  ares_conn_t          *ddr_conn;
+  /*! Verified designation, retained across idle connection closures. */
+  ares_bool_t           ddr_active;
 
   /* The next time when we will retry this server if it has hit failures */
   ares_timeval_t        next_retry_time;

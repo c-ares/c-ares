@@ -180,6 +180,15 @@ struct ares_query {
   ares_callback_dnsrec callback;
   void                *arg;
 
+  /*! Discovery owned by the callback of an internal query. */
+  ares_ddr_t          *ddr;
+  /*! Resolver whose initial discovery this lookup is waiting for. */
+  ares_server_t       *waiting;
+  /*! Only DDR required TCP for this attempt. */
+  ares_bool_t          ddr_forced_tcp;
+  /*! This lookup has already used its free reconnect. */
+  ares_bool_t          ddr_reconnected;
+
   /* Query status */
   size_t        try_count; /* Number of times we tried this query already. */
   size_t        cookie_try_count; /* Attempt count for cookie resends */
@@ -801,7 +810,8 @@ ares_status_t ares_query_nolock(ares_channel_t *channel, const char *name,
 /*! Flags controlling behavior for ares_send_nolock() */
 typedef enum {
   ARES_SEND_FLAG_NOCACHE = 1 << 0, /*!< Do not query the cache */
-  ARES_SEND_FLAG_NORETRY = 1 << 1  /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_NORETRY = 1 << 1, /*!< Do not retry this query on error */
+  ARES_SEND_FLAG_DDR = 1 << 2 /*!< Resolver-specific discovery, never cached */
 } ares_send_flags_t;
 
 /* Similar to ares_send_dnsrec() except does not take a channel lock, allows
@@ -1103,6 +1113,41 @@ void ares_server_state_dispatch(ares_channel_t *channel);
 #define ARES_CONFIG_CHECK(x)                                              \
   (x && x->lookups && ares_slist_len(x->servers) > 0 && x->timeout > 0 && \
    x->tries > 0)
+
+/*! Select the transport for one attempt, preserving prior TCP requirements.
+ *  \param[in] server Selected resolver
+ *  \param[in,out] query Query being dispatched
+ *  \return Designated port, or zero for the configured transport.
+ */
+unsigned short ares_ddr_port(const ares_server_t *server, ares_query_t *query);
+
+/*! Withdraw an active designation after failure to open its connection.
+ *  \param[in] server Selected resolver
+ */
+void ares_ddr_failed(ares_server_t *server);
+
+/*! Decide whether to reconnect before requeuing the entire connection.
+ *  \param[in] conn Failed designated connection
+ *  \param[in] writer Query not yet attached, or NULL
+ */
+void ares_ddr_conn_failed(ares_conn_t *conn, ares_query_t *writer);
+
+/*! Start or join discovery for a plaintext resolver.
+ *  \param[in] server Selected resolver
+ *  \param[in] query Lookup to park, or NULL before creating a health probe
+ *  \param[in] now Current monotonic time
+ *  \return True if the lookup was parked or the probe should be skipped.
+ */
+ares_bool_t ares_ddr_wait(ares_server_t *server, ares_query_t *query,
+                          const ares_timeval_t *now);
+
+/*! Invalidate discovery before queries can be requeued or cancelled.
+ *  \param[in] channel Channel holding the server list
+ *  \param[in] server  One server to reset, or NULL for all servers
+ *  \param[in] cancel  Only abandon pending work during cancellation
+ */
+void ares_ddr_reset(ares_channel_t *channel, ares_server_t *server,
+                    ares_bool_t cancel);
 
 /*! Select a same-address DNS over TLS designation (RFC 9462 section 4).
  *  \param[in] rec Parsed response to an SVCB query

@@ -56,6 +56,9 @@ closed.  Connections with queries in flight are closed once those queries
 finish.  Later queries use new connections, and the server is verified again
 with the new certificates.
 
+With \fBARES_FLAG_DNS_DDR\fP, discovery starts over, because the connections it
+found were verified with the previous certificates.
+
 \fBares_dup(3)\fP copies the certificates to the new channel.
 .SH RETURN VALUES
 .TP 15

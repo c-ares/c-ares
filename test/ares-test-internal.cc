@@ -11133,6 +11133,554 @@ TEST_F(NoCryptoEndpointTest, NeverPlaintext)
 }
 #  endif
 
+class DDRStateTest : public MockChannelOptsTest {
+public:
+  DDRStateTest() : MockChannelOptsTest(1, AF_INET, false, false, nullptr, 0)
+  {
+    channel_->flags |= ARES_FLAG_DNS_DDR;
+  }
+
+  ares_server_t *Resolver()
+  {
+    return static_cast<ares_server_t *>(
+      ares_slist_first_val(channel_->servers));
+  }
+};
+
+#  ifdef CARES_USE_CRYPTO
+class DDRTrustedTest : public DDRStateTest {
+public:
+  void SetUp() override
+  {
+    tls_ctx_ = TlsServerCtx::Create(kTlsCertIPv4);
+    if (!tls_ctx_ || tls_ctx_->alpn == TlsServerCtx::Unavailable) {
+      GTEST_SKIP() << "Mock TLS with ALPN unavailable";
+    }
+    channel_->flags = ARES_FLAG_DNS_DDR | ARES_FLAG_STAYOPEN;
+    // Leave a slow CI leg all of the library's two-second first wait.
+    channel_->timeout = 3000;
+    channel_->tries   = 1;
+    tls_ctx_->alpn    = TlsServerCtx::Dot;
+    auto ca           = tls_ctx_->CaPEM();
+    ASSERT_EQ(
+      ARES_SUCCESS,
+      ares_tls_set_cadata(channel_->crypto_ctx,
+                          reinterpret_cast<const unsigned char *>(ca.data()),
+                          ca.size(), 0));
+    servers_.emplace_back(new NiceMockServer(AF_INET, 0));
+    Dot().SetTLSCtx(tls_ctx_);
+    sockets.Install(channel_, Dot().tcpport());
+    answer.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("name.test", T_A))
+      .add_answer(new DNSARR("name.test", 120, { 1, 2, 3, 4 }));
+    ON_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+      .WillByDefault([this] {
+        ReplySvcb(server_, ARES_RCODE_NOERROR, "dot.test", 853, ttl);
+      });
+    ON_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+      .WillByDefault([this] { ReplySvcb(Dot(), ARES_RCODE_REFUSED); });
+    ON_CALL(Dot(), OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(&Dot(), &answer));
+    ON_CALL(server_, OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(&server_, &answer));
+  }
+
+  ~DDRTrustedTest() override
+  {
+    ares_destroy(channel_);
+    channel_ = nullptr;
+  }
+
+  ares_status_t SetCA(const std::string &pem)
+  {
+    return ares_set_tls_cadata(
+      channel_, reinterpret_cast<const unsigned char *>(pem.data()), pem.size(),
+      0);
+  }
+
+  MockServer &Dot()
+  {
+    return *servers_.back();
+  }
+
+  // A few quick plain answers cut the server's timeout to its 250 ms minimum.
+  // Drop them, as a slow CI leg needs longer than that for a TLS handshake.
+  void ForgetLatency()
+  {
+    for (auto &metrics : Resolver()->metrics) {
+      metrics = {};
+    }
+  }
+
+  void Lookup()
+  {
+    QueryResult q;
+    ares_query_dnsrec(channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                      QueryCallback, &q, nullptr);
+    Process(8000);
+    ASSERT_TRUE(q.done_) << "Missing lookup callback";
+    EXPECT_EQ(ARES_SUCCESS, q.status_);
+  }
+
+  unsigned int ttl = 120;
+  DDRSocket    sockets;
+  DNSPacket    answer;
+};
+
+TEST_F(DDRTrustedTest, WindowsTrustedUpgrade)
+{
+  testing::InSequence seq;
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_TRUE(tls_ctx_->negotiated_dot);
+  EXPECT_EQ(nullptr, Resolver()->tcp_conn);
+}
+
+TEST_F(DDRTrustedTest, RefusalCertWrongIP)
+{
+  auto wrong = TlsServerCtx::Create(kTlsCertIPv4Wrong);
+  ASSERT_NE(nullptr, wrong);
+  auto ca = wrong->CaPEM();
+  ASSERT_EQ(ARES_SUCCESS, ares_tls_set_cadata(
+                            channel_->crypto_ctx,
+                            reinterpret_cast<const unsigned char *>(ca.data()),
+                            ca.size(), 0));
+  Dot().SetTLSCtx(std::move(wrong));
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(Dot(), OnRequest(testing::_, testing::_)).Times(0);
+  Lookup();
+  EXPECT_EQ(1u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(60u, Resolver()->ddr_backoff_sec);
+}
+
+TEST_F(DDRTrustedTest, EndpointLostPortClosed)
+{
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  Dot().Disconnect();
+  sockets.refuse = true;
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(2u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(0u, Resolver()->consec_failures);
+}
+
+/* The idle connection turns out to be lost when the next query is sent on it:
+ * the query reconnects, and goes out as early data. */
+TEST_F(DDRTrustedTest, ReconnectWithEarlyData)
+{
+  if (!tls_ctx_->SetEarlyData(16384)) {
+    GTEST_SKIP() << "no server-side early data";
+  }
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ((size_t)0, Dot().TLSEarlyDataQueries());
+  sockets.fail_write = true;
+  sockets.opening    = [this] { sockets.fail_write = false; };
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(2u, sockets.attempts);
+  EXPECT_EQ(1, Dot().TLSResumedHandshakes());
+  EXPECT_EQ((size_t)1, Dot().TLSEarlyDataQueries());
+  EXPECT_TRUE(Resolver()->ddr_active);
+}
+
+TEST_F(DDRTrustedTest, EndpointWriteFailsSingleTry)
+{
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  sockets.fail_write = true;
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(0u, Resolver()->consec_failures);
+}
+
+TEST_F(DDRTrustedTest, SlowNameKeepsEndpoint)
+{
+  Lookup();
+  ASSERT_TRUE(Resolver()->ddr_active);
+  QueryResult q;
+  EXPECT_CALL(Dot(), OnRequest("silent.test", T_A)).WillOnce([this] {
+    Dot().SetReplyData({});
+  });
+  ares_query_dnsrec(channel_, "silent.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &q, nullptr);
+  Process(6000);
+  EXPECT_TRUE(q.done_);
+  EXPECT_EQ(ARES_ETIMEOUT, q.status_);
+  EXPECT_EQ(1u, q.timeouts_);
+  EXPECT_EQ(1u, Resolver()->consec_failures);
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+}
+
+TEST_F(DDRTrustedTest, ClampTTL)
+{
+  for (unsigned int value : { 0u, 7200u }) {
+    ttl                         = value;
+    Resolver()->ddr_expires.sec = 1;
+    ares_timeval_t before, after;
+    ares_tvnow(&before);
+    Lookup();
+    ares_tvnow(&after);
+    ASSERT_TRUE(Resolver()->ddr_active);
+    auto delay = value ? 3600 : 60;
+    EXPECT_GE(Resolver()->ddr_expires.sec, before.sec + delay);
+    EXPECT_LE(Resolver()->ddr_expires.sec, after.sec + delay);
+  }
+}
+
+TEST_F(DDRTrustedTest, AliasLifetime)
+{
+  // The shortest TTL is neither the first nor the last in the chain.
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "a.test", 0, 90); });
+  EXPECT_CALL(server_, OnRequest("a.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "b.test", 0, 70); });
+  EXPECT_CALL(server_, OnRequest("b.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "c.test", 0, 80); });
+  EXPECT_CALL(server_, OnRequest("c.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "dot.test", 853, 120); });
+  ares_timeval_t before, after;
+  ares_tvnow(&before);
+  Lookup();
+  ares_tvnow(&after);
+  ASSERT_TRUE(Resolver()->ddr_active);
+  EXPECT_GE(Resolver()->ddr_expires.sec, before.sec + 70);
+  EXPECT_LE(Resolver()->ddr_expires.sec, after.sec + 70);
+}
+
+TEST_F(DDRTrustedTest, AliasZeroTTL)
+{
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "a.test", 0, 0); });
+  EXPECT_CALL(server_, OnRequest("a.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(
+      [this] { ReplySvcb(server_, ARES_RCODE_NOERROR, "dot.test", 853, 120); });
+  ares_timeval_t before, after;
+  ares_tvnow(&before);
+  Lookup();
+  ares_tvnow(&after);
+  ASSERT_TRUE(Resolver()->ddr_active);
+  EXPECT_GE(Resolver()->ddr_expires.sec, before.sec + 60);
+  EXPECT_LE(Resolver()->ddr_expires.sec, after.sec + 60);
+  // The designation is still fresh, so this starts no new discovery.
+  Lookup();
+}
+
+TEST_F(DDRTrustedTest, NegativeHour)
+{
+  Lookup();
+  for (auto code : { ARES_RCODE_NXDOMAIN, ARES_RCODE_NOERROR }) {
+    Resolver()->ddr_expires.sec = 1;
+    EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+      .WillOnce([this, code] { ReplySvcb(server_, code); });
+    EXPECT_CALL(server_, OnRequest("name.test", T_A))
+      .Times(testing::AnyNumber());
+    ares_timeval_t before, after;
+    ares_tvnow(&before);
+    Lookup();
+    ares_tvnow(&after);
+    EXPECT_FALSE(Resolver()->ddr_active);
+    EXPECT_EQ(nullptr, Resolver()->ddr_conn);
+    EXPECT_GE(Resolver()->ddr_expires.sec, before.sec + 3600);
+    EXPECT_LE(Resolver()->ddr_expires.sec, after.sec + 3600);
+    Lookup();
+  }
+}
+
+TEST_F(DDRTrustedTest, Backoff)
+{
+  sockets.refuse = true;
+  for (auto delay : { 60u, 120u, 240u, 480u, 960u, 1920u, 3600u, 3600u }) {
+    Resolver()->ddr_expires.sec = 1;
+    Lookup();
+    EXPECT_EQ(delay, Resolver()->ddr_backoff_sec);
+  }
+  ForgetLatency();
+  sockets.refuse              = false;
+  Resolver()->ddr_expires.sec = 1;
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(0u, Resolver()->ddr_backoff_sec);
+}
+
+TEST_F(DDRTrustedTest, ConfirmThenClose)
+{
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([this] {
+      ReplySvcb(Dot(), ARES_RCODE_REFUSED);
+      Dot().DisconnectAfterReply();
+    });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(2u, sockets.attempts);
+}
+
+TEST_F(DDRTrustedTest, ConfirmThenBadData)
+{
+  // Schannel reads both messages at once, so the connection is torn down before
+  // the answer is delivered.  OpenSSL may first send the lookup on it.
+  DNSPacket reply;
+  reply.set_response().set_rcode(REFUSED).add_question(
+    new DNSQuestion("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([this, &reply] {
+      const auto &wire = Dot().LastRequest();
+      Dot().SendUnsolicited(
+        &reply, static_cast<unsigned short>((wire[0] << 8) | wire[1]));
+      Dot().SetReplyData({ 0, 0, 0 });
+    });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(testing::AtLeast(1));
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(2u, sockets.attempts);
+}
+
+TEST_F(DDRTrustedTest, RenewDesignation)
+{
+  Lookup();
+  auto conn = Resolver()->ddr_conn;
+  ASSERT_NE(nullptr, conn);
+  Resolver()->ddr_expires.sec = 1;
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .Times(0);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(conn, Resolver()->ddr_conn);
+  EXPECT_GT(Resolver()->ddr_expires.sec, 1);
+}
+
+TEST_F(DDRTrustedTest, RefreshTransient)
+{
+  Lookup();
+  Resolver()->ddr_expires.sec = 1;
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([this] { server_.SetReplyData({}); });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).WillOnce([this] {
+    EXPECT_NE(nullptr, Resolver()->ddr_pending);
+    Dot().SetReply(&answer);
+  });
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(60u, Resolver()->ddr_backoff_sec);
+}
+
+TEST_F(DDRTrustedTest, QueueRefresh)
+{
+  Lookup();
+  Resolver()->ddr_expires.sec = 1;
+  ares_timeval_t now;
+  ares_tvnow(&now);
+  ares_channel_lock_notify(channel_);
+  ares_ddr_wait(Resolver(), nullptr, &now);
+  ares_channel_unlock_notify(channel_);
+  EXPECT_EQ(1u, ares_queue_active_queries(channel_));
+  if (ares_threadsafety()) {
+    EXPECT_EQ(ARES_ETIMEOUT, ares_queue_wait_empty(channel_, 1));
+  }
+  ares_cancel(channel_);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+  EXPECT_EQ(nullptr, Resolver()->ddr_pending);
+  EXPECT_TRUE(Resolver()->ddr_active);
+}
+
+TEST_F(DDRTrustedTest, RemoveDuringRefresh)
+{
+  Lookup();
+  // A stale discovery would have another try on the replacement server.
+  channel_->tries             = 2;
+  Resolver()->ddr_expires.sec = 1;
+  ares_timeval_t now;
+  ares_tvnow(&now);
+  ares_channel_lock_notify(channel_);
+  ares_ddr_wait(Resolver(), nullptr, &now);
+  ares_channel_unlock_notify(channel_);
+  ASSERT_NE(nullptr, Resolver()->ddr_pending);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel_, ARES_TEST_DEAD_SERVER));
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(nullptr, Resolver()->ddr_pending);
+  EXPECT_EQ(0u, ares_queue_active_queries(channel_));
+}
+
+TEST_F(DDRTrustedTest, SetSameServersKeepsState)
+{
+  Lookup();
+  char *csv = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, csv);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel_, csv));
+  ares_free_string(csv);
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_NE(nullptr, Resolver()->ddr_conn);
+}
+
+TEST_F(DDRTrustedTest, StaleSlot)
+{
+  Lookup();
+  auto retired = Resolver()->ddr_conn;
+  ASSERT_NE(nullptr, retired);
+  retired->flags =
+    static_cast<ares_conn_flags_t>(retired->flags | ARES_CONN_FLAG_NONEW);
+  Lookup();
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_NE(nullptr, Resolver()->ddr_conn);
+  EXPECT_NE(retired, Resolver()->ddr_conn);
+  EXPECT_EQ(2u, sockets.attempts);
+}
+
+/* An endpoint was verified with the CA certificates of that time, so it can't
+ * be used once they are replaced. */
+TEST_F(DDRTrustedTest, ReplaceCA)
+{
+  auto other = TlsServerCtx::Create(kTlsCertIPv4);
+  ASSERT_NE(nullptr, other);
+  Lookup();
+  auto conn = Resolver()->ddr_conn;
+  ASSERT_NE(nullptr, conn);
+
+  /* Nothing has changed if the new certificates are refused */
+  EXPECT_EQ(ARES_EBADSTR, SetCA("none"));
+  EXPECT_TRUE(Resolver()->ddr_active);
+  EXPECT_EQ(conn, Resolver()->ddr_conn);
+
+  EXPECT_EQ(ARES_SUCCESS, SetCA(other->CaPEM()));
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(nullptr, Resolver()->ddr_conn);
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(Dot(), OnRequest(testing::_, testing::_)).Times(0);
+  Lookup();
+  EXPECT_EQ(2u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  testing::Mock::VerifyAndClearExpectations(&server_);
+  testing::Mock::VerifyAndClearExpectations(&Dot());
+
+  /* This also ends the backoff after the failed verification */
+  EXPECT_EQ(ARES_SUCCESS, SetCA(tls_ctx_->CaPEM()));
+  ForgetLatency();
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(3u, sockets.attempts);
+  EXPECT_TRUE(Resolver()->ddr_active);
+}
+
+/* The answer that confirms the endpoint arrives on a connection that was
+ * verified with the previous CA certificates. */
+TEST_F(DDRTrustedTest, ReplaceCADuringConfirm)
+{
+  auto other = TlsServerCtx::Create(kTlsCertIPv4);
+  ASSERT_NE(nullptr, other);
+  EXPECT_CALL(Dot(), OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB))
+    .WillOnce([&] {
+      EXPECT_EQ(ARES_SUCCESS, SetCA(other->CaPEM()));
+      ReplySvcb(Dot(), ARES_RCODE_REFUSED);
+    });
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(0);
+  EXPECT_CALL(server_, OnRequest("_dns.resolver.arpa", ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(1u, sockets.attempts);
+  EXPECT_FALSE(Resolver()->ddr_active);
+  EXPECT_EQ(nullptr, Resolver()->ddr_conn);
+}
+
+TEST_F(DDRStateTest, ShortDeadline)
+{
+  // ares_timeout() alone could report the discovery query's own timer.
+  channel_->timeout = 500;
+  ares_timeval_t now;
+  ares_tvnow(&now);
+  ares_channel_lock_notify(channel_);
+  ares_ddr_wait(Resolver(), nullptr, &now);
+  ares_channel_unlock_notify(channel_);
+  ares_timeval_add(&now, 500);
+  EXPECT_EQ(now.sec, Resolver()->ddr_expires.sec);
+  EXPECT_EQ(now.usec, Resolver()->ddr_expires.usec);
+  ares_cancel(channel_);
+}
+
+TEST_F(DDRStateTest, AllocationFailure)
+{
+  auto server = Resolver();
+  for (int fail : { 1, 2, 3, 4 }) {
+    ares_query_t   q = {};
+    ares_timeval_t now;
+    ares_tvnow(&now);
+    ares_channel_lock_notify(channel_);
+    ares_ddr_reset(channel_, server, ARES_FALSE);
+    SetAllocFail(fail);
+    auto wait = ares_ddr_wait(server, &q, &now);
+    ClearFails();
+    ares_channel_unlock_notify(channel_);
+    EXPECT_FALSE(wait);
+    EXPECT_EQ(nullptr, q.waiting);
+    EXPECT_EQ(nullptr, q.node_queries_by_timeout);
+    if (fail == 1) {
+      EXPECT_EQ(60u, server->ddr_backoff_sec);
+      EXPECT_EQ(nullptr, server->ddr_pending);
+    } else {
+      EXPECT_NE(nullptr, server->ddr_pending);
+    }
+    ares_cancel(channel_);
+  }
+}
+#  endif
+
+TEST_F(DDRStateTest, ResetState)
+{
+  ares_ddr_t pending = {};
+  for (bool restore : { false, true }) {
+    auto server             = Resolver();
+    pending.server          = server;
+    server->ddr_pending     = &pending;
+    server->ddr_expires.sec = 42;
+    server->ddr_backoff_sec = 120;
+    server->ddr_active      = ARES_TRUE;
+    auto status =
+      restore ? ares_reinit_after_restore(channel_) : ares_reinit(channel_);
+    EXPECT_EQ(ARES_SUCCESS, status);
+    EXPECT_EQ(nullptr, pending.server);
+    EXPECT_EQ(nullptr, server->ddr_pending);
+    EXPECT_EQ(0, server->ddr_expires.sec);
+    EXPECT_EQ(0u, server->ddr_backoff_sec);
+    EXPECT_FALSE(server->ddr_active);
+    server->ddr_pending = nullptr;
+  }
+}
+
+TEST_F(DDRStateTest, DupCopiesFlagNotDDRState)
+{
+  Resolver()->ddr_expires.sec = 42;
+  ares_channel_t *copy        = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_dup(&copy, channel_));
+  EXPECT_TRUE(copy->flags & ARES_FLAG_DNS_DDR);
+  auto server =
+    static_cast<ares_server_t *>(ares_slist_first_val(copy->servers));
+  EXPECT_EQ(0, server->ddr_expires.sec);
+  ares_destroy(copy);
+}
+
 /* Return base with one bit inverted, bit 0 being the most significant */
 static struct ares_addr TestAddrFlipBit(struct ares_addr base, size_t bit)
 {

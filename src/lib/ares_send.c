@@ -185,7 +185,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
    * Only QUERY responses are cached.  The other opcodes are not identified by
    * the question alone: an UPDATE (RFC 2136) also carries its prerequisites
    * and changes in the update section. */
-  if (channel->qcache_max_ttl > 0 &&
+  if (!(flags & ARES_SEND_FLAG_DDR) && channel->qcache_max_ttl > 0 &&
       ares_dns_record_get_opcode(dnsrec) == ARES_OPCODE_QUERY) {
     qcache_key = ares_qcache_calc_key(dnsrec);
     if (qcache_key == NULL) {
@@ -248,10 +248,15 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   query->channel      = channel;
   query->qid          = id;
   query->serial       = ++channel->query_serial;
+  if (flags & ARES_SEND_FLAG_DDR) {
+    query->ddr = arg;
+  }
   query->timeout.sec  = 0;
   query->timeout.usec = 0;
   query->using_tcp =
-    (channel->flags & ARES_FLAG_USEVC) ? ARES_TRUE : ARES_FALSE;
+    (channel->flags & ARES_FLAG_USEVC) || (query->ddr && query->ddr->ttl)
+      ? ARES_TRUE
+      : ARES_FALSE;
 
   /* Duplicate Query */
   /* The query adopts the key derived above; ares_free_query() releases it. */

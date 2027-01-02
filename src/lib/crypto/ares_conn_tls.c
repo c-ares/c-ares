@@ -100,11 +100,18 @@ void ares_conn_tls_destroy(ares_conn_t *conn)
  *  session is established and application I/O may proceed */
 static ares_conn_err_t ares_conn_tls_advance_handshake(ares_conn_t *conn)
 {
+  ares_conn_err_t err;
+
   switch (ares_tlsimp_get_state(conn->tls)) {
     case ARES_TLS_STATE_INIT:
     case ARES_TLS_STATE_EARLYDATA:
     case ARES_TLS_STATE_CONNECT:
-      return ares_tlsimp_connect(conn->tls);
+      err = ares_tlsimp_connect(conn->tls);
+      if (err == ARES_CONN_ERR_SUCCESS &&
+          (conn->flags & ARES_CONN_FLAG_DESIGNATED)) {
+        conn->flags |= ARES_CONN_FLAG_TLS_READY;
+      }
+      return err;
     case ARES_TLS_STATE_ESTABLISHED:
       return ARES_CONN_ERR_SUCCESS;
     case ARES_TLS_STATE_SHUTDOWN:

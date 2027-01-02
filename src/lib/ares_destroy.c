@@ -198,6 +198,7 @@ void ares_destroy_server(ares_server_t *server)
   }
 
   channel = server->channel;
+  ares_ddr_reset(channel, server, ARES_FALSE);
 
   /* Closes and unlinks every connection; each is deferred or reaped by
    * ares_close_connection() on the same rule applied below. */

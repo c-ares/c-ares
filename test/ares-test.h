@@ -530,6 +530,44 @@ private:
 #endif
 };
 
+#ifdef CARES_USE_CRYPTO
+/*! Loopback transport shared by public DDR tests and internal CA tests. */
+struct DDRSocket {
+  /*! Redirect loopback TCP ports 853 and 8443 for the lifetime of the channel.
+   *  \param ch   Borrowed test channel, destroyed before this object.
+   *  \param port Listening port of the mock TLS server.
+   */
+  void Install(ares_channel_t *ch, unsigned short port);
+  /*! Destination port on loopback. */
+  unsigned short        target = 0;
+  /*! Number of attempts to open an advertised endpoint, usable or not. */
+  unsigned int          attempts = 0;
+  /*! Borrowed socket used to identify writes to the endpoint. */
+  ares_socket_t         endpoint = ARES_SOCKET_BAD;
+  /*! Simulate connection refusal. */
+  bool                  refuse = false;
+  /*! Fail writes to the designated socket. */
+  bool                  fail_write = false;
+  /*! Hook called during connection setup. */
+  std::function<void()> opening;
+  /*! Hook called during a write. */
+  std::function<void()> writing;
+};
+
+/*! Reply to the last SVCB question with an optional designation.
+ *  \param server Borrowed mock receiving the question.
+ *  \param code   Response code.
+ *  \param target Borrowed target name, or null for no answer record.
+ *  \param port   Service port, or zero for an alias.
+ *  \param ttl    Record lifetime in seconds.
+ *  \param tc     Set the truncated bit.
+ *  \param family Address family for the loopback hint.
+ */
+void ReplySvcb(MockServer &server, ares_dns_rcode_t code = ARES_RCODE_NOERROR,
+               const char *target = nullptr, unsigned short port = 0,
+               unsigned int ttl = 120, bool tc = false, int family = AF_INET);
+#endif
+
 // Optional DNS-over-TLS setup for MockChannelOptsTest.  With a server
 // context, the mock servers terminate TLS with it (a mock DoT server) and the
 // channel is configured with dns+tls:// servers instead of plain ones.

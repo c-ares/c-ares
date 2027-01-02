@@ -198,6 +198,32 @@ that are set with \fIARES_OPT_SERVERS\fP, \fIares_set_servers(3)\fP or
 the local host that is used if no server is configured.
 .IP
 This flag was added in c-ares 1.35.0.
+.TP 23
+.B ARES_FLAG_DNS_DDR
+Discover DNS over TLS for plaintext servers (RFC 9462 section 4).  This is
+off by default and has no effect without TLS support.  The first lookups
+using a server may wait up to two seconds for discovery.  Concurrent lookups
+share that deadline.  Subsequent refreshes run in the background.
+.IP
+c-ares accepts only the original server's IP address on TCP port 853.
+It verifies the certificate chain and requires the certificate to cover
+that IP address.  The server must answer a query on the TLS connection
+before c-ares sends application queries over it.  Discovery does not
+change the configured server list or the rules for choosing among servers.
+.IP
+If discovery fails or the designated service becomes unavailable, c-ares
+falls back to the configured plaintext service.  Use an explicitly
+configured DNS over TLS server if encryption is required.  A temporary
+refresh failure does not revoke a working designation.
+.IP
+Discovery, confirmation and refresh queries count towards
+.BR ares_queue_active_queries (3),
+can delay
+.BR ares_queue_wait_empty (3)
+and are cancelled by
+.BR ares_cancel (3).
+.IP
+This flag was added in c-ares 1.35.0.
 .RE
 .TP 18
 .B ARES_OPT_TIMEOUT
