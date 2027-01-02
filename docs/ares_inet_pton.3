@@ -13,8 +13,7 @@ int ares_inet_pton(int \fIaf\fP, const char *\fIsrc\fP, void *\fIdst\fP);
 .fi
 .SH DESCRIPTION
 This is a portable version of the commonly available \fIinet_pton\fP.  It
-behaves the same for AF_INET6, and for AF_INET it additionally accepts the
-legacy forms described below.
+additionally accepts the legacy forms described below.
 
 The ares_inet_pton() function converts the address in its standard text
 presentation form into its numeric binary form. The \fBaf\fP argument shall
@@ -32,12 +31,17 @@ accepted a prefix length here.
 
 Unlike POSIX \fIinet_pton\fP, AF_INET also accepts shortened forms such as
 "10.1" and hexadecimal forms such as "0x0a000001".  Octets that are not given
-are set to zero, so "10.1" is 10.1.0.0.
+are set to zero, so "10.1" is 10.1.0.0.  Octets may have leading zeros and are
+always read as decimal, so "010.1.1.1" is 10.1.1.1.  For AF_INET6, an IPv4
+address at the end may also have fewer than four octets, so "::1.2" is
+::102:0.
 
 It returns 1 if the address was valid for the specified address family, or 0
 if the address was not parseable in the specified address family, or -1 if
 the address family is not supported (in which case errno will have been set
-to EAFNOSUPPORT).
+to EAFNOSUPPORT) or memory could not be allocated (in which case errno will
+have been set to ENOMEM).  On Windows the error is reported by
+WSAGetLastError(), as WSAEAFNOSUPPORT or WSA_NOT_ENOUGH_MEMORY.
 
 .SH SEE ALSO
 .BR ares_init (3),

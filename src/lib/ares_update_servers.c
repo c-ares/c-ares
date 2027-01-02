@@ -309,7 +309,6 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
   const char   *trust_ad;
   char         *ll_scope;
   char          hoststr[256];
-  size_t        addrlen;
 
   memset(sconfig, 0, sizeof(*sconfig));
 
@@ -347,8 +346,8 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
 
   /* Convert ip address from string to network byte order */
   sconfig->addr.family = AF_UNSPEC;
-  if (ares_dns_pton(hoststr, &sconfig->addr, &addrlen) == NULL) {
-    status = ARES_EBADSTR;
+  status               = ares_addr_pton(hoststr, &sconfig->addr);
+  if (status != ARES_SUCCESS) {
     goto done;
   }
 
@@ -421,10 +420,15 @@ static ares_status_t parse_nameserver_uri(ares_buf_t     *buf,
       /* Not an IP literal: RFC 6066 section 3 forbids one as SNI, and
        * hostname= only matches dNSName SANs (omit hostname= to authenticate
        * the server by its IP address instead) */
-      if (ares_dns_pton(sconfig->tls.hostname, &ip, &addrlen) != NULL) {
+      status = ares_addr_pton(sconfig->tls.hostname, &ip);
+      if (status == ARES_ENOMEM) {
+        goto done;
+      }
+      if (status == ARES_SUCCESS) {
         status = ARES_EBADSTR;
         goto done;
       }
+      status = ARES_SUCCESS;
     }
 
     if (verify != NULL) {
@@ -488,7 +492,6 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 {
   ares_status_t status;
   char          ipaddr[INET6_ADDRSTRLEN] = "";
-  size_t        addrlen;
 
   memset(sconfig, 0, sizeof(*sconfig));
 
@@ -553,8 +556,9 @@ static ares_status_t parse_nameserver(ares_buf_t *buf, ares_sconfig_t *sconfig)
 
   /* Convert ip address from string to network byte order */
   sconfig->addr.family = AF_UNSPEC;
-  if (ares_dns_pton(ipaddr, &sconfig->addr, &addrlen) == NULL) {
-    return ARES_EBADSTR;
+  status               = ares_addr_pton(ipaddr, &sconfig->addr);
+  if (status != ARES_SUCCESS) {
+    return status;
   }
 
   /* Pull off port */

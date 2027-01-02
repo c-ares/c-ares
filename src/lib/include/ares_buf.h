@@ -436,6 +436,36 @@ CARES_EXTERN ares_status_t ares_buf_fetch_be16(ares_buf_t     *buf,
 CARES_EXTERN ares_status_t ares_buf_fetch_be32(ares_buf_t   *buf,
                                                unsigned int *u32);
 
+/*! Fetch an unsigned decimal number: a run of one or more ASCII digits,
+ *  leading zeros allowed, with a value no greater than max.  On success
+ *  consumes exactly the digits, so the next byte (if any) is not a digit; on
+ *  error nothing is consumed.  The tag is not used.
+ *
+ *  \param[in]  buf  Initialized buffer object
+ *  \param[in]  max  Largest value accepted
+ *  \param[out] num  Value fetched
+ *  \return ARES_SUCCESS on success, ARES_EBADSTR if the buffer does not start
+ *          with a digit or the value exceeds max, ARES_EFORMERR on invalid
+ *          arguments
+ */
+CARES_EXTERN ares_status_t ares_buf_fetch_num_dec(ares_buf_t *buf, size_t max,
+                                                  size_t *num);
+
+/*! Fetch an unsigned hexadecimal number: a run of one to max_len ASCII
+ *  hexadecimal digits (either case), with no prefix.  On success consumes
+ *  exactly the digits, so the next byte (if any) is not a hexadecimal digit;
+ *  on error nothing is consumed.  The tag is not used.
+ *
+ *  \param[in]  buf      Initialized buffer object
+ *  \param[in]  max_len  Most digits accepted, 1 to sizeof(size_t) * 2
+ *  \param[out] num      Value fetched
+ *  \return ARES_SUCCESS on success, ARES_EBADSTR if the buffer does not start
+ *          with a hexadecimal digit or the run is longer than max_len,
+ *          ARES_EFORMERR on invalid arguments
+ */
+CARES_EXTERN ares_status_t ares_buf_fetch_num_hex(ares_buf_t *buf,
+                                                  size_t max_len, size_t *num);
+
 
 /*! Fetch a UTF 32bit codepoint from a UTF-8 encoded string.  On success
  *  consumes exactly the length of the UTF-8 sequence; on error nothing is
