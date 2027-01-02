@@ -161,7 +161,9 @@ CC_CMD_DBG = cl.exe /nologo $(RTLIBD) /D_DEBUG /Od /Zi /D_CRT_NONSTDC_NO_DEPRECA
 # /utf-8: test sources contain UTF-8 string literals (punycode/IDNA vectors);
 # without it MSVC interprets them in the system ANSI codepage, mangling them
 # on DBCS locales (e.g. cp932/cp936/cp949).
-CC_CFLAGS  = $(CFLAGS) /I. /I../src/lib /I../src/lib/include /I../include /I $(GTEST_ROOT)/include /W3 /EHsc /FD /utf-8
+# /bigobj: ares-test-mock.cc instantiates enough templates to exceed the default
+# limit on sections of an object file (fatal error C1128).
+CC_CFLAGS  = $(CFLAGS) /I. /I../src/lib /I../src/lib/include /I../include /I $(GTEST_ROOT)/include /W3 /EHsc /FD /utf-8 /bigobj
 
 RC_CMD_REL = rc.exe /l 0x409 /d "NDEBUG"
 RC_CMD_DBG = rc.exe /l 0x409 /d "_DEBUG"

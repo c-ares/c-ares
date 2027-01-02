@@ -7,8 +7,10 @@ enable_language(CXX)
 # /utf-8: test sources contain UTF-8 string literals (punycode/IDNA vectors);
 # without it MSVC interprets them in the system ANSI codepage, mangling them
 # on DBCS locales (e.g. cp932/cp936/cp949).
+# /bigobj: ares-test-mock.cc instantiates enough templates to exceed the default
+# limit on sections of an object file (fatal error C1128).
 IF (MSVC)
-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /utf-8")
+  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /utf-8 /bigobj")
 ENDIF ()
 
 find_package(Threads)
