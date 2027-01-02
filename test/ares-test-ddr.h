@@ -47,6 +47,12 @@ class DDRSocket {
 public:
   DDRSocket();
 
+  /* Whether there is a connection to a DNS over TLS service */
+  bool TLSOpen() const
+  {
+    return !tls_.empty();
+  }
+
   void Install(ares_channel_t *channel)
   {
     ares_set_socket_functions(channel, &funcs_, this);
@@ -89,6 +95,9 @@ public:
 
   void Start(QueryResult *result);
   void Lookup();
+  /* One step of Process(), except that the servers answer all that was sent
+   * before c-ares reads, so it handles the answers together */
+  void ProcessTogether();
 
 protected:
   struct ServerStates {
