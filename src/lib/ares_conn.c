@@ -43,8 +43,13 @@ typedef struct {
   ares_bool_t   owns_fd;
 } ares_sock_state_msg_t;
 
+/*! Queue a notification and keep room behind it for the \p reserved closes
+ *  still owed after it, so that queueing those never allocates.  A change of
+ *  state between the first notification of a descriptor and its close has to
+ *  keep that room too, or it could use it up. */
 static ares_bool_t ares_sock_state_queue(ares_channel_t              *channel,
-                                         const ares_sock_state_msg_t *msg)
+                                         const ares_sock_state_msg_t *msg,
+                                         size_t                       reserved)
 {
   if (channel->sock_state_queue == NULL) {
     channel->sock_state_queue = ares_array_create(sizeof(*msg), NULL);
@@ -53,11 +58,15 @@ static ares_bool_t ares_sock_state_queue(ares_channel_t              *channel,
     }
   }
 
-  if (ares_array_insertdata_last(channel->sock_state_queue, msg) !=
-      ARES_SUCCESS) {
+  if (ares_array_set_size(channel->sock_state_queue,
+                          ares_array_len(channel->sock_state_queue) + 1 +
+                            reserved) != ARES_SUCCESS ||
+      ares_array_insertdata_last(channel->sock_state_queue, msg) !=
+        ARES_SUCCESS) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
+  channel->sock_state_reserved = reserved;
   return ARES_TRUE;
 }
 
@@ -87,8 +96,11 @@ static void ares_sock_state_dispatch(ares_channel_t *channel)
     }
   }
 
-  ares_array_destroy(channel->sock_state_queue);
-  channel->sock_state_queue = NULL;
+  /* Otherwise it holds the room reserved for the closes still owed */
+  if (channel->sock_state_reserved == 0) {
+    ares_array_destroy(channel->sock_state_queue);
+    channel->sock_state_queue = NULL;
+  }
 }
 
 static void ares_deferred_cb_flush(ares_channel_t *channel)
@@ -195,9 +207,10 @@ ares_bool_t ares_conn_sock_state_cb_close(ares_conn_t *conn)
   msg.writable = ARES_FALSE;
   msg.owns_fd  = ARES_TRUE;
 
-  if (!ares_sock_state_queue(channel, &msg)) {
-    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
+  /* Can't fail: this takes the room reserved when the application was told to
+   * watch the descriptor. */
+  assert(channel->sock_state_reserved > 0);
+  (void)ares_sock_state_queue(channel, &msg, channel->sock_state_reserved - 1);
 
   conn->state_flags &= ~((unsigned int)ARES_CONN_STATE_CBFLAGS);
 
@@ -209,7 +222,8 @@ void ares_conn_sock_state_cb_update(ares_conn_t            *conn,
 {
   ares_channel_t       *channel = conn->server->channel;
   ares_sock_state_msg_t msg;
-  ares_bool_t           changed = ARES_FALSE;
+  ares_bool_t           changed  = ARES_FALSE;
+  size_t                reserved = channel->sock_state_reserved;
 
   /* Only reached inside a deferred-callback scope: the notification queued
    * below is delivered by its outermost ares_deferred_cb_leave(), and without
@@ -231,6 +245,13 @@ void ares_conn_sock_state_cb_update(ares_conn_t            *conn,
     return;
   }
 
+  /* A close is owed for as long as the application watches the descriptor. */
+  if ((conn->state_flags & ARES_CONN_STATE_CBFLAGS) == ARES_CONN_STATE_NONE) {
+    reserved++;
+  } else if (flags == ARES_CONN_STATE_NONE) {
+    reserved--; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
   /* Queue rather than dispatch.  This runs in the middle of opening, writing
    * to or closing a connection, and every caller keeps using that connection
    * afterwards.  The callback is application code that may reentrantly call
@@ -242,7 +263,7 @@ void ares_conn_sock_state_cb_update(ares_conn_t            *conn,
    * Only the descriptor and the state are captured, never the connection, and
    * insertion order is preserved so the application observes the same
    * sequence it would have seen inline. */
-  if (!ares_sock_state_queue(channel, &msg)) {
+  if (!ares_sock_state_queue(channel, &msg, reserved)) {
     return; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
