@@ -680,7 +680,6 @@ void ares_addrinfo_cat_cnames(struct ares_addrinfo_cname **head,
 
 ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
                                        ares_bool_t    cname_only_is_enodata,
-                                       ares_bool_t    validate_qname,
                                        unsigned short port,
                                        struct ares_addrinfo *ai);
 ares_status_t ares_parse_ptr_reply_dnsrec(const ares_dns_record_t *dnsrec,

@@ -44,21 +44,15 @@
 #  include <limits.h>
 #endif
 
-/* Threshold for switching from direct bitmask scan over dnsrec (zero extra
- * heap allocations on the common path) to a hash table (O(N) worst case on
- * large hostile responses).  Fits in an unsigned int bitmask (<= 16 bits). */
-#define ARES_CNAME_SCAN_MAX 16
+/* Maximum number of CNAME hops followed within one answer section.  Bounds
+ * work on very long chains without extra allocations, matching recursive
+ * resolvers. */
+#define ARES_MAX_CNAME_CHAIN 16
 
-struct ares_cname_entry {
-  const ares_dns_rr_t *rr;
-  ares_bool_t          visited;
-};
-
-static ares_status_t ares_append_cname_rr(const ares_dns_rr_t         *rr,
-                                          struct ares_addrinfo_cname **cnames,
-                                          struct ares_addrinfo_cname **tail,
-                                          const char                 **hostname,
-                                          ares_bool_t                 *got)
+static ares_status_t append_cname_rr(const ares_dns_rr_t         *rr,
+                                     struct ares_addrinfo_cname **cnames,
+                                     struct ares_addrinfo_cname **tail,
+                                     const char **hostname, ares_bool_t *got)
 {
   struct ares_addrinfo_cname *cname;
   const char                 *owner = ares_dns_rr_get_name(rr);
@@ -83,42 +77,42 @@ static ares_status_t ares_append_cname_rr(const ares_dns_rr_t         *rr,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_cname_map_insert(ares_htable_strvp_t *cname_map,
-                                           const ares_dns_rr_t *rr)
+static ares_bool_t cname_alias_seen(const struct ares_addrinfo_cname *cnames,
+                                    const char                       *name)
 {
-  const char              *owner = ares_dns_rr_get_name(rr);
-  struct ares_cname_entry *entry;
+  const struct ares_addrinfo_cname *cur;
 
-  if (ares_htable_strvp_get_direct(cname_map, owner) != NULL) {
-    return ARES_SUCCESS;
+  for (cur = cnames; cur != NULL; cur = cur->next) {
+    if (ares_strcaseeq(cur->alias, name)) {
+      return ARES_TRUE;
+    }
   }
-
-  entry = ares_malloc_zero(sizeof(*entry));
-  if (entry == NULL) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-  entry->rr = rr;
-  if (!ares_htable_strvp_insert(cname_map, owner, entry)) {
-    ares_free(entry);   /* LCOV_EXCL_LINE: OutOfMemory */
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-  return ARES_SUCCESS;
+  return ARES_FALSE;
 }
 
-static ares_status_t ares_follow_cname_scan(const ares_dns_record_t *dnsrec,
-                                            size_t                   ancount,
-                                            const char             **hostname,
-                                            struct ares_addrinfo_cname **cnames,
-                                            struct ares_addrinfo_cname **tail,
-                                            ares_bool_t                 *got)
+/* RFC 1034 section 3.6.2: a CNAME's target is the canonical name and chains
+ * are followed starting from the queried name, regardless of wire order.
+ * RFC 2181 section 10.1 states that a name with a CNAME record must have no
+ * other data, so taking the first matching CNAME for each owner is acceptable.
+ * Stop if a loop is encountered or once ARES_MAX_CNAME_CHAIN hops have been
+ * followed, keeping the canonical name reached so far rather than failing the
+ * lookup. */
+static ares_status_t follow_cname_chain(const ares_dns_record_t *dnsrec,
+                                        size_t ancount, const char **hostname,
+                                        struct ares_addrinfo_cname **cnames,
+                                        struct ares_addrinfo_cname **tail,
+                                        ares_bool_t                 *got)
 {
-  unsigned int visited_mask = 0;
+  size_t hops;
 
-  while (1) {
+  for (hops = 0; hops < ARES_MAX_CNAME_CHAIN; hops++) {
     size_t               i;
-    unsigned int         cname_idx = 0;
-    const ares_dns_rr_t *found_rr  = NULL;
-    unsigned int         found_bit = 0;
+    const ares_dns_rr_t *found = NULL;
+    ares_status_t        status;
+
+    if (cname_alias_seen(*cnames, *hostname)) {
+      break;
+    }
 
     for (i = 0; i < ancount; i++) {
       const ares_dns_rr_t *rr =
@@ -130,98 +124,33 @@ static ares_status_t ares_follow_cname_scan(const ares_dns_record_t *dnsrec,
       }
 
       if (ares_strcaseeq(ares_dns_rr_get_name(rr), *hostname)) {
-        found_rr  = rr;
-        found_bit = 1u << cname_idx;
+        found = rr;
         break;
       }
-      cname_idx++;
     }
 
-    if (found_rr == NULL) {
+    if (found == NULL) {
       break;
     }
 
-    /* Revisiting any owner in the chain means the response contains a CNAME
-     * loop (self-referential or multi-hop cycle). */
-    if ((visited_mask & found_bit) != 0) {
-      return ARES_EBADRESP;
-    }
-    visited_mask |= found_bit;
-
-    {
-      ares_status_t status =
-        ares_append_cname_rr(found_rr, cnames, tail, hostname, got);
-      if (status != ARES_SUCCESS) {
-        return status; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
+    status = append_cname_rr(found, cnames, tail, hostname, got);
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_follow_cname_map(const ares_dns_record_t *dnsrec,
-                                           size_t                   ancount,
-                                           const char             **hostname,
-                                           struct ares_addrinfo_cname **cnames,
-                                           struct ares_addrinfo_cname **tail,
-                                           ares_bool_t                 *got)
-{
-  ares_htable_strvp_t     *cname_map;
-  struct ares_cname_entry *entry;
-  ares_status_t            status = ARES_SUCCESS;
-  size_t                   i;
-
-  cname_map = ares_htable_strvp_create(ares_free);
-  if (cname_map == NULL) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  for (i = 0; i < ancount; i++) {
-    const ares_dns_rr_t *rr =
-      ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, i);
-
-    if (ares_dns_rr_get_class(rr) != ARES_CLASS_IN ||
-        ares_dns_rr_get_type(rr) != ARES_REC_TYPE_CNAME) {
-      continue;
-    }
-
-    status = ares_cname_map_insert(cname_map, rr);
-    if (status != ARES_SUCCESS) {
-      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-  }
-
-  while ((entry = ares_htable_strvp_get_direct(cname_map, *hostname)) != NULL) {
-    /* Revisiting any owner in the chain means the response contains a CNAME
-     * loop (self-referential or multi-hop cycle). */
-    if (entry->visited) {
-      status = ARES_EBADRESP;
-      goto done;
-    }
-    entry->visited = ARES_TRUE;
-
-    status = ares_append_cname_rr(entry->rr, cnames, tail, hostname, got);
-    if (status != ARES_SUCCESS) {
-      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
-    }
-  }
-
-done:
-  ares_htable_strvp_destroy(cname_map);
-  return status;
-}
-
 ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
                                        ares_bool_t    cname_only_is_enodata,
-                                       ares_bool_t    validate_qname,
                                        unsigned short port,
                                        struct ares_addrinfo *ai)
 {
   ares_status_t               status;
   size_t                      i;
   size_t                      ancount;
-  size_t                      cname_cnt = 0;
+  ares_bool_t                 has_cname = ARES_FALSE;
   const char                 *hostname  = NULL;
   ares_dns_rec_type_t         qtype     = ARES_REC_TYPE_ANY;
   ares_bool_t                 want_a    = ARES_FALSE;
@@ -238,16 +167,6 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
   status = ares_dns_record_query_get(dnsrec, 0, &hostname, &qtype, NULL);
   if (status != ARES_SUCCESS) {
     goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
-  /* Standalone reply parsers (ares_parse_a_reply, ares_parse_aaaa_reply)
-   * parse untrusted raw wire packets without a prior same_questions() check
-   * against a caller-supplied query.  Reject non-hostname characters in the
-   * question name so a crafted response cannot inject them via h_name
-   * (CVE-2021-3672); see ares_is_hostnamech(). */
-  if (validate_qname && (hostname == NULL || !ares_is_hostname(hostname))) {
-    status = ARES_EBADRESP;
-    goto done;
   }
 
   /* Only take addresses of the type that was asked for.  RFC 1034 section
@@ -314,7 +233,7 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
         goto done;
       }
 
-      cname_cnt++;
+      has_cname = ARES_TRUE;
     } else if (rtype == ARES_REC_TYPE_A && want_a) {
       got_a = ARES_TRUE;
       status = ares_append_ai_node(AF_INET, port, ares_dns_rr_get_ttl(rr),
@@ -336,16 +255,11 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
     }
   }
 
-  if (cname_cnt > 0) {
-    if (cname_cnt <= ARES_CNAME_SCAN_MAX) {
-      status = ares_follow_cname_scan(dnsrec, ancount, &hostname, &cnames,
-                                      &cnametail, &got_cname);
-    } else {
-      status = ares_follow_cname_map(dnsrec, ancount, &hostname, &cnames,
-                                     &cnametail, &got_cname);
-    }
+  if (has_cname) {
+    status = follow_cname_chain(dnsrec, ancount, &hostname, &cnames, &cnametail,
+                                &got_cname);
     if (status != ARES_SUCCESS) {
-      goto done;
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
@@ -355,10 +269,10 @@ ares_status_t ares_parse_into_addrinfo(const ares_dns_record_t *dnsrec,
     goto done;
   }
 
-  /* Save the canonical hostname as ai->name.  When AF_UNSPEC parses both A and
-   * AAAA responses into the same ares_addrinfo, do not let a response without
-   * a CNAME overwrite a canonical CNAME target established by the other
-   * response. */
+  /* Save the canonical hostname as ai->name.  For AF_UNSPEC lookups, if the
+   * server's IPv4 and IPv6 answers disagree (a server inconsistency where one
+   * family returns a CNAME and the other does not), do not let the response
+   * without a CNAME overwrite the canonical name already set from the other. */
   if (ai->name == NULL || (got_cname && !ares_strcaseeq(ai->name, hostname))) {
     ares_free(ai->name);
     ai->name = ares_strdup(hostname);

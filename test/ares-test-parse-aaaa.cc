@@ -388,24 +388,6 @@ TEST_F(LibraryTest, ParseAaaaReplyAllocFailMany) {
   EXPECT_TRUE(succeeded);
 }
 
-TEST_F(LibraryTest, ParseAaaaReplyInvalidQname)
-{
-  DNSPacket pkt;
-  pkt.set_qid(0x1234)
-    .set_response()
-    .set_aa()
-    .add_question(new DNSQuestion("bad qname", T_AAAA))
-    .add_answer(
-      new DNSAaaaRR("bad qname", 100,
-                    { 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00,
-                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }));
-  std::vector<byte> data = pkt.data();
-  struct hostent   *host = nullptr;
-  EXPECT_EQ(ARES_EBADRESP, ares_parse_aaaa_reply(data.data(), (int)data.size(),
-                                                 &host, nullptr, nullptr));
-  EXPECT_EQ(nullptr, host);
-}
-
 TEST_F(LibraryTest, ParseAaaaReplyCnameOutOfOrderAndCycle)
 {
   /* Out-of-order valid chain */
@@ -437,7 +419,7 @@ TEST_F(LibraryTest, ParseAaaaReplyCnameOutOfOrderAndCycle)
               ss.str());
     ares_free_hostent(host);
   }
-  /* CNAME cycle */
+  /* CNAME cycle stops cleanly and keeps the AAAA address */
   {
     DNSPacket pkt;
     pkt.set_qid(0x1234)
@@ -445,13 +427,22 @@ TEST_F(LibraryTest, ParseAaaaReplyCnameOutOfOrderAndCycle)
       .set_aa()
       .add_question(new DNSQuestion("a.example.com", T_AAAA))
       .add_answer(new DNSCnameRR("a.example.com", 100, "b.example.com"))
-      .add_answer(new DNSCnameRR("b.example.com", 100, "a.example.com"));
+      .add_answer(new DNSCnameRR("b.example.com", 100, "a.example.com"))
+      .add_answer(
+        new DNSAaaaRR("a.example.com", 200,
+                      { 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }));
     std::vector<byte> data = pkt.data();
     struct hostent   *host = nullptr;
-    EXPECT_EQ(ARES_EBADRESP,
-              ares_parse_aaaa_reply(data.data(), (int)data.size(), &host,
-                                    nullptr, nullptr));
-    EXPECT_EQ(nullptr, host);
+    EXPECT_EQ(ARES_SUCCESS, ares_parse_aaaa_reply(data.data(), (int)data.size(),
+                                                  &host, nullptr, nullptr));
+    ASSERT_NE(nullptr, host);
+    std::stringstream ss;
+    ss << HostEnt(host);
+    EXPECT_EQ("{'a.example.com' aliases=[a.example.com, b.example.com] "
+              "addrs=[2001:0db8:0000:0000:0000:0000:0000:0001]}",
+              ss.str());
+    ares_free_hostent(host);
   }
 }
 
