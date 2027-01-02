@@ -44,9 +44,10 @@
 #  include <limits.h>
 #endif
 
-/* Maximum number of CNAME hops followed within one answer section.  Bounds
- * work on very long chains without extra allocations, matching recursive
- * resolvers. */
+/* Maximum number of CNAME hops followed within one answer section, matching
+ * recursive resolvers.  This also bounds the parsing cost: each hop rescans
+ * the answer section, so without the cap a long chain chosen by the server
+ * would make parsing quadratic. */
 #define ARES_MAX_CNAME_CHAIN 16
 
 static ares_status_t append_cname_rr(const ares_dns_rr_t         *rr,
