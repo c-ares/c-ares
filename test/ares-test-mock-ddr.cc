@@ -713,7 +713,8 @@ TEST_F(DDRTwoServersMockTest, RemoveServerOutOfMemory)
   ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, second.c_str()));
   Lookup();
   int fail = 0;
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(40);
+  // An answer that can't be read for lack of memory is asked for again.
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AtLeast(40));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillRepeatedly(
       DoAll(SetReply(&server_, &truncated_), InvokeWithoutArgs([&] {
