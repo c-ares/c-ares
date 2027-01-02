@@ -288,8 +288,9 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   }
 
   /* Fill in query arguments. */
-  query->callback = callback;
-  query->arg      = arg;
+  query->callback      = callback;
+  query->arg           = arg;
+  query->pinned_server = server;
 
   /* Initialize query status. */
   query->try_count = 0;
