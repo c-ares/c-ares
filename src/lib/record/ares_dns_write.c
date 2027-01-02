@@ -1454,7 +1454,7 @@ static ares_status_t ares_dns_write_buf_int(const ares_dns_record_t *dnsrec,
   /* Name compression offsets are relative to the start of the DNS message
    * (RFC 1035 4.1.4), not the start of the buffer, which may already hold
    * data such as a TCP length prefix or previously queued messages. */
-  ctx.namelist  = NULL;
+  ctx.namehash  = NULL;
   ctx.msg_start = orig_len;
   ctx.pad       = pad;
 
@@ -1491,7 +1491,7 @@ static ares_status_t ares_dns_write_buf_int(const ares_dns_record_t *dnsrec,
   }
 
 done:
-  ares_array_destroy(ctx.namelist);
+  ares_htable_destroy(ctx.namehash);
   if (status != ARES_SUCCESS) {
     ares_buf_truncate(buf, orig_len);
   }

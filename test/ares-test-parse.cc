@@ -860,6 +860,66 @@ TEST_F(LibraryTest, HttpsParamsParsedUnsortedWrittenSorted)
   ares_dns_record_destroy(dnsrec2);
 }
 
+// A large valid answer close to the 64 KB message limit where every owner
+// name compresses against the question name must still be written fully
+// compressed (RFC 1035 4.1.4) and parse back unchanged.  This protects
+// name compression against any bound added to the writer: writing the
+// names uncompressed would push this message past 65535 bytes and make
+// ares_dns_write() fail.
+TEST_F(LibraryTest, DnsWriteLargeAnswerFullyCompressed)
+{
+  const int          count    = 2400;
+  ares_dns_record_t *dnsrec   = nullptr;
+  ares_dns_record_t *parsed   = nullptr;
+  unsigned char     *wire     = nullptr;
+  size_t             wire_len = 0;
+  /* Header + question ("example.com" + QTYPE/QCLASS), then per answer:
+   * "hostNNNN" label (9) + compression pointer (2) + TYPE/CLASS/TTL/
+   * RDLENGTH (10) + A rdata (4). */
+  const size_t       expected_len = 12 + 17 + (size_t)count * 25;
+
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_create(&dnsrec, 0x1234, ARES_FLAG_QR | ARES_FLAG_AA,
+                                   ARES_OPCODE_QUERY, ARES_RCODE_NOERROR));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_dns_record_query_add(dnsrec, "example.com", ARES_REC_TYPE_A,
+                                      ARES_CLASS_IN));
+
+  for (int i = 0; i < count; i++) {
+    char           name[64];
+    struct in_addr addr;
+    ares_dns_rr_t *rr = nullptr;
+
+    snprintf(name, sizeof(name), "host%04d.example.com", i);
+    ASSERT_EQ(ARES_SUCCESS,
+              ares_dns_record_rr_add(&rr, dnsrec, ARES_SECTION_ANSWER, name,
+                                     ARES_REC_TYPE_A, ARES_CLASS_IN, 300));
+    addr.s_addr = htonl(0x0a000000 + (unsigned int)i);
+    ASSERT_EQ(ARES_SUCCESS, ares_dns_rr_set_addr(rr, ARES_RR_A_ADDR, &addr));
+  }
+
+  EXPECT_GT(expected_len, (size_t)60000);
+  EXPECT_LE(expected_len, (size_t)65535);
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_write(dnsrec, &wire, &wire_len));
+  EXPECT_EQ(expected_len, wire_len);
+
+  ASSERT_EQ(ARES_SUCCESS, ares_dns_parse(wire, wire_len, 0, &parsed));
+  ASSERT_NE(nullptr, parsed);
+  EXPECT_EQ((size_t)count, ares_dns_record_rr_cnt(parsed, ARES_SECTION_ANSWER));
+  for (int i = 0; i < count; i++) {
+    char                 name[64];
+    const ares_dns_rr_t *rr =
+      ares_dns_record_rr_get_const(parsed, ARES_SECTION_ANSWER, (size_t)i);
+    ASSERT_NE(nullptr, rr);
+    snprintf(name, sizeof(name), "host%04d.example.com", i);
+    EXPECT_STREQ(name, ares_dns_rr_get_name(rr));
+  }
+
+  ares_free_string(wire);
+  ares_dns_record_destroy(parsed);
+  ares_dns_record_destroy(dnsrec);
+}
+
 TEST_F(DefaultChannelTest, ParseNameserverUriLinkLocalUninitialized) {
   // Issue #1299: parse_nameserver_uri did not zero-initialize sconfig.
   // When parsing multiple servers in a loop, if a URI server entry has a link-local
