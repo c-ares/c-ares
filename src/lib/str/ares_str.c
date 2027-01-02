@@ -408,6 +408,57 @@ ares_bool_t ares_is_hostname(const char *str)
   return ARES_TRUE;
 }
 
+ares_status_t ares_str_is_ipv4_form(const char *str, size_t len,
+                                    ares_bool_t *is_ipv4_form)
+{
+  static const unsigned char dec_digits[] = "0123456789";
+  static const unsigned char hex_digits[] = "0123456789abcdefABCDEF";
+  ares_buf_t                *buf;
+  size_t                     numbers;
+
+  if (is_ipv4_form == NULL || (str == NULL && len != 0)) {
+    return ARES_EFORMERR;
+  }
+
+  *is_ipv4_form = ARES_FALSE;
+
+  /* ares_buf_create_const() can't represent zero-length data */
+  if (len == 0) {
+    return ARES_SUCCESS;
+  }
+
+  buf = ares_buf_create_const((const unsigned char *)str, len);
+  if (buf == NULL) {
+    return ARES_ENOMEM;
+  }
+
+  for (numbers = 1; numbers <= 4; numbers++) {
+    unsigned char sep;
+
+    if (ares_buf_begins_with_ci(buf, (const unsigned char *)"0x", 2)) {
+      /* Some implementations read a prefix without digits as 0 */
+      ares_buf_consume(buf, 2);
+      ares_buf_consume_charset(buf, hex_digits, sizeof(hex_digits) - 1);
+    } else if (ares_buf_consume_charset(buf, dec_digits,
+                                        sizeof(dec_digits) - 1) == 0) {
+      break;
+    }
+
+    if (ares_buf_len(buf) == 0) {
+      *is_ipv4_form = ARES_TRUE;
+      break;
+    }
+
+    if (ares_buf_peek_byte(buf, &sep) != ARES_SUCCESS || sep != '.') {
+      break;
+    }
+    ares_buf_consume(buf, 1);
+  }
+
+  ares_buf_destroy(buf);
+  return ARES_SUCCESS;
+}
+
 ares_bool_t ares_str_isprint(const char *str, size_t len)
 {
   size_t i;
@@ -592,6 +643,61 @@ ares_bool_t ares_str_casestrip_suffix(char *str, const char *suffix)
   str_len                   = ares_strlen(str);
   str[str_len - suffix_len] = '\0';
   return ARES_TRUE;
+}
+
+/* Split a name into an array of labels (char *).  Returns NULL if the name is
+ * NULL, empty, not printable or has an empty label, or if out of memory. */
+static ares_array_t *ares_str_split_labels(const char *name)
+{
+  ares_array_t *labels = NULL;
+  ares_buf_t   *buf =
+    ares_buf_create_const((const unsigned char *)name, ares_strlen(name));
+
+  if (buf == NULL) {
+    return NULL;
+  }
+
+  /* Leaves labels NULL on failure.  Blank sections are allowed so that an empty
+   * label makes this fail instead of being skipped. */
+  (void)ares_buf_split_str_array(buf, (const unsigned char *)".", 1,
+                                 ARES_BUF_SPLIT_ALLOW_BLANK, 0, &labels);
+  ares_buf_destroy(buf);
+  return labels;
+}
+
+ares_bool_t ares_str_dnsname_match(const char *presented, const char *reference)
+{
+  ares_array_t *plabels = ares_str_split_labels(presented);
+  ares_array_t *rlabels = ares_str_split_labels(reference);
+  size_t        cnt     = ares_array_len(plabels);
+  size_t        i;
+  ares_bool_t   matched = ARES_FALSE;
+
+  /* A wildcard stands for exactly one label, so the counts are always equal */
+  if (plabels == NULL || rlabels == NULL || cnt != ares_array_len(rlabels)) {
+    goto done;
+  }
+
+  for (i = 0; i < cnt; i++) {
+    char * const *plabel = ares_array_at_const(plabels, i);
+    char * const *rlabel = ares_array_at_const(rlabels, i);
+
+    /* RFC 9525 section 6.3: only as the complete leftmost label */
+    if (i == 0 && cnt > 1 && ares_streq(*plabel, "*")) {
+      continue;
+    }
+
+    if (!ares_strcaseeq(*plabel, *rlabel)) {
+      goto done;
+    }
+  }
+
+  matched = ARES_TRUE;
+
+done:
+  ares_array_destroy(plabels);
+  ares_array_destroy(rlabels);
+  return matched;
 }
 
 ares_bool_t ares_str_append(char *dest, const char *src, size_t dest_size)

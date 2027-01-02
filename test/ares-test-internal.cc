@@ -277,6 +277,48 @@ TEST_F(LibraryTest, StrTrim)
   }
 }
 
+TEST_F(LibraryTest, StrIsIPv4Form)
+{
+  const char *yes[] = { "10.1.1.1",      "999.1.1.1", "10.1",    "167837953",
+                        "0x0a.01.0X1.1", "0xA010101", "0x.1.1.1" };
+  const char *no[]  = { "",
+                        ".",
+                        "10.1.1.1.",
+                        "10..1.1",
+                        "0a.1.1.1",
+                        "10.1.1.1.1",
+                        "10.1.1.1a",
+                        "a.1.1.1",
+                        "10.1.1.example",
+                        "0x1g.1.1.1",
+                        "10-1-1-1.example.com",
+                        "1.1.1.10.in-addr.arpa" };
+  ares_bool_t result;
+
+  for (const char *str : yes) {
+    result = ARES_FALSE;
+    EXPECT_EQ(ARES_SUCCESS, ares_str_is_ipv4_form(str, strlen(str), &result));
+    EXPECT_TRUE(result) << str;
+  }
+  for (const char *str : no) {
+    result = ARES_TRUE;
+    EXPECT_EQ(ARES_SUCCESS, ares_str_is_ipv4_form(str, strlen(str), &result));
+    EXPECT_FALSE(result) << str;
+  }
+
+  // Only the given length counts
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_str_is_ipv4_form("10.1.1.1.example.com", 8, &result));
+  EXPECT_TRUE(result);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_str_is_ipv4_form(nullptr, 0, &result));
+  EXPECT_FALSE(result);
+  EXPECT_EQ(ARES_EFORMERR, ares_str_is_ipv4_form(nullptr, 1, &result));
+  EXPECT_EQ(ARES_EFORMERR, ares_str_is_ipv4_form("10.1.1.1", 8, nullptr));
+  SetAllocFail(1);
+  EXPECT_EQ(ARES_ENOMEM, ares_str_is_ipv4_form("10.1.1.1", 8, &result));
+}
+
 TEST_F(LibraryTest, StrCharacterChecks)
 {
   EXPECT_FALSE(ares_str_isnum(NULL));
@@ -444,6 +486,90 @@ TEST_F(LibraryTest, StrCaseStripSuffix)
   EXPECT_FALSE(ares_str_casestrip_suffix(name, NULL));
   EXPECT_FALSE(ares_str_casestrip_suffix(NULL, ".com"));
   EXPECT_STREQ("com", name);
+}
+
+// RFC 9525 section 6.3
+TEST_F(LibraryTest, StrDnsnameMatch)
+{
+  static const struct {
+    const char *presented;
+    const char *reference;
+    ares_bool_t match;
+  } tests[] = {
+    { "dot.example.com",        "dot.example.com",        ARES_TRUE  },
+    { "DOT.Example.com",        "dot.eXAMPLE.COM",        ARES_TRUE  },
+    { "localhost",              "localhost",              ARES_TRUE  },
+    { "dot.example.com",        "dot.example.org",        ARES_FALSE },
+    { "dot.example.com",        "dox.example.com",        ARES_FALSE },
+    { "example.com",            "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "example.com",            ARES_FALSE },
+    { "dot.example.co",         "dot.example.com",        ARES_FALSE },
+    { "dot.example",            "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "dot.example",            ARES_FALSE },
+    // A wildcard stands for exactly one label
+    { "*.example.com",          "dot.example.com",        ARES_TRUE  },
+    { "*.EXAMPLE.com",          "dot.example.COM",        ARES_TRUE  },
+    { "*.com",                  "example.com",            ARES_TRUE  },
+    { "*.example.com",          "example.com",            ARES_FALSE },
+    { "*.example.com",          "a.dot.example.com",      ARES_FALSE },
+    { "*.example.com",          "dot.example.org",        ARES_FALSE },
+    { "*.com",                  "dot.example.com",        ARES_FALSE },
+    // Only as the complete leftmost label, with others after it
+    { "d*.example.com",         "dot.example.com",        ARES_FALSE },
+    { "*t.example.com",         "dot.example.com",        ARES_FALSE },
+    { "d*t.example.com",        "dot.example.com",        ARES_FALSE },
+    { "**.example.com",         "dot.example.com",        ARES_FALSE },
+    { "dot.*.com",              "dot.example.com",        ARES_FALSE },
+    { "*.*.com",                "dot.example.com",        ARES_FALSE },
+    { "*",                      "localhost",              ARES_FALSE },
+    // The reference is never a wildcard, but the same text is the same name
+    { "*.example.com",          "*.example.com",          ARES_TRUE  },
+    { "dot.example.com",        "*.example.com",          ARES_FALSE },
+    // Empty labels, including a trailing dot
+    { "dot.example.com.",       "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "dot.example.com.",       ARES_FALSE },
+    { "dot.example.com.",       "dot.example.com.",       ARES_FALSE },
+    { "dot..com",               "dot..com",               ARES_FALSE },
+    { "*.example.com",          ".example.com",           ARES_FALSE },
+    { ".",                      ".",                      ARES_FALSE },
+    { "",                       "",                       ARES_FALSE },
+    { "",                       "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        "",                       ARES_FALSE },
+    { NULL,                     NULL,                     ARES_FALSE },
+    { NULL,                     "dot.example.com",        ARES_FALSE },
+    { "dot.example.com",        NULL,                     ARES_FALSE },
+    // Not printable ASCII
+    { "d\xC3\xB6t.example.com", "d\xC3\xB6t.example.com", ARES_FALSE },
+  };
+
+  for (const auto &t : tests) {
+    EXPECT_EQ(t.match, ares_str_dnsname_match(t.presented, t.reference))
+      << (t.presented ? t.presented : "NULL") << " against "
+      << (t.reference ? t.reference : "NULL");
+  }
+}
+
+TEST_F(LibraryTest, StrDnsnameMatchAllocFail)
+{
+  // Out of memory is never a match.  Once i is past the last allocation every
+  // run matches, so a match in spite of a failed allocation shows up as one
+  // that is followed by a mismatch.
+  bool matched = false;
+  for (int i = 1; i <= 60; i++) {
+    ClearFails();
+    SetAllocFail(i);
+    bool now =
+      ares_str_dnsname_match("*.example.com", "dot.example.com") == ARES_TRUE;
+    EXPECT_TRUE(now || !matched) << i;
+    matched = now;
+
+    ClearFails();
+    SetAllocFail(i);
+    EXPECT_FALSE(ares_str_dnsname_match("*.example.com", "dot.example.org"))
+      << i;
+  }
+  ClearFails();
+  EXPECT_TRUE(matched);
 }
 
 TEST_F(LibraryTest, StrAppend)
@@ -10983,16 +11109,20 @@ TEST_F(DesignatedTest, ResumeWithEarlyData)
     static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
   lookup.port  = server_.tcpport();
   lookup.flags = ARES_CONN_FLAG_DESIGNATED;
-  EXPECT_NE(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_NE(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.port ^= 1;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.port               = server_.tcpport();
   lookup.flags              = ARES_CONN_FLAG_TLS;
   lookup.server->tls.verify = ARES_TLS_VERIFY_STRICT;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   lookup.server->tls.hostname[0] = 0;
   lookup.server->tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
-  EXPECT_EQ(nullptr, ares_tls_session_get(channel_->crypto_ctx, &lookup));
+  EXPECT_EQ(nullptr,
+            ares_tls_session_get(channel_->crypto_ctx, &lookup, nullptr));
   EXPECT_EQ((size_t)0, server_.TLSEarlyDataQueries());
   ASSERT_NO_FATAL_FAILURE(Open());
   Query(true);

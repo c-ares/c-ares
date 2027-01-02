@@ -193,7 +193,10 @@ parameter selects the verification mode:
   address in a certificate SAN `iPAddress` entry (per
   [RFC9525 section 6.4](https://datatracker.ietf.org/doc/html/rfc9525#section-6.4)).
   No SNI is sent then, so the server must present that certificate without one.
-  Fail the connection otherwise.
+  Fail the connection otherwise.  The authentication name is matched against the
+  certificate's subjectAltName `dNSName` entries only, never the subject Common
+  Name, and `*` is accepted only as the whole leftmost label
+  ([RFC9525 section 6.3](https://datatracker.ietf.org/doc/html/rfc9525#section-6.3)).
 - `opportunistic` — encrypt but perform no certificate verification.
 - `default` (the default) — `strict` when an authentication name is
   configured, `opportunistic` otherwise.

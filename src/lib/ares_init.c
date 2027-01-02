@@ -538,6 +538,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
   ares_channel_lock_notify(channel);
 
   ares_rand_state_reinit(channel->rand_state);
+  ares_crypto_reinit_after_restore(channel->crypto_ctx, channel->rand_state);
   ares_ddr_reset_all(channel);
 
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
@@ -548,14 +549,23 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
     ares_cookie_reset_client(server);
 
     /* Every copy shares these source ports: retire them, idle ones close below
-     * and busy ones once their queries finish. */
+     * and busy ones once their queries finish.  Also keep retired TLS
+     * connections from caching any pre-restore session tickets that arrive
+     * while their in-flight queries finish. */
     for (cnode = ares_llist_node_first(server->connections); cnode != NULL;
          cnode = ares_llist_node_next(cnode)) {
       ares_conn_t *conn  = ares_llist_node_val(cnode);
       conn->flags       |= ARES_CONN_FLAG_NONEW;
+      if (conn->flags & ARES_CONN_FLAG_TLS) {
+        conn->flags |= ARES_CONN_FLAG_NOSESSION;
+      }
     }
     server->tcp_conn = NULL;
   }
+
+  /* Monotonic timestamps used for cache expiration pause across a snapshot, so
+   * drop any cached answers that may already be stale. */
+  ares_qcache_flush(channel->qcache);
 
   ares_check_cleanup_conns(channel);
 

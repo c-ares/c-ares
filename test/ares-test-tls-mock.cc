@@ -541,6 +541,16 @@ static const DoTVerifyCase kDoTVerifyCases[] = {
   { "StrictCNOnly",           kTlsCertCNOnly,          true,  "strict",        kMockDoTHostname,    false },
   { "StrictPartialWildcard",  kTlsCertPartialWildcard, true,  "strict",
    kMockDoTHostname,                                                                                false },
+  { "StrictPartialWildEnd",   kTlsCertPartialWildEnd,  true,  "strict",
+   kMockDoTHostname,                                                                                false },
+  { "StrictWildcardParent",   kTlsCertWildcardParent,  true,  "strict",
+   kMockDoTHostname,                                                                                false },
+  /* These name the server */
+  { "StrictWildcard",         kTlsCertWildcard,        true,  "strict",        kMockDoTHostname,
+   true                                                                                                   },
+  { "StrictMultiSANLast",     kTlsCertMultiSANLastDNS, true,  "strict",
+   kMockDoTHostname,                                                                                true  },
+  { "StrictNameCase",         kTlsCertValid,           true,  "strict",        "DOT.Example.COM",   true  },
 };
 
 INSTANTIATE_TEST_SUITE_P(Modes, MockDoTVerifyTest,
@@ -2380,6 +2390,69 @@ INSTANTIATE_TEST_SUITE_P(
   [](const testing::TestParamInfo<DoTIPSessionCase> &info) {
     return std::string(info.param.name);
   });
+
+/* After ares_reinit_after_restore() cached TLS sessions are discarded so a
+ * restored snapshot does not resume a pre-restore ticket (RFC 8446 C.4), and
+ * the OpenSSL backend's private DRBG is reseeded. */
+TEST_F(MockDoTServerTest, ReInitAfterRestoreDropsSession)
+{
+  ReplyA(kMockDoTHostname);
+
+  server_.DisconnectAfterReply();
+  QueryA(kMockDoTHostname);
+  EXPECT_EQ(1, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+
+#  ifdef CARES_CRYPTO_OPENSSL
+  unsigned int reseed_before = 0;
+  unsigned int reseed_after  = 0;
+  ASSERT_TRUE(
+    ares_tls_drbg_reseed_counter(channel_->crypto_ctx, &reseed_before));
+  EXPECT_GT(reseed_before, 0u);
+#  endif
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+
+#  ifdef CARES_CRYPTO_OPENSSL
+  ASSERT_TRUE(
+    ares_tls_drbg_reseed_counter(channel_->crypto_ctx, &reseed_after));
+  EXPECT_GT(reseed_after, reseed_before);
+#  endif
+
+  QueryA(kMockDoTHostname);
+#  ifdef CARES_CRYPTO_OPENSSL
+  EXPECT_EQ(2, server_.TLSFullHandshakes());
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  else
+  EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+#  endif
+}
+
+/* A TLS query in flight across ares_reinit_after_restore() finishes on its
+ * retired connection without caching a pre-restore session for later queries.
+ */
+TEST_F(MockDoTServerTest, ReInitAfterRestoreQueryInFlightNoSession)
+{
+  HostResult result;
+
+  ReplyA(kMockDoTHostname);
+  ReplyA("again.test");
+
+  ares_gethostbyname(channel_, kMockDoTHostname, AF_INET, HostCallback,
+                     &result);
+  EXPECT_FALSE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+
+  QueryA("again.test");
+  EXPECT_EQ(2, server_.TLSFullHandshakes() + server_.TLSResumedHandshakes());
+#  ifdef CARES_CRYPTO_OPENSSL
+  EXPECT_EQ(0, server_.TLSResumedHandshakes());
+#  endif
+}
 
 }  // namespace test
 }  // namespace ares
