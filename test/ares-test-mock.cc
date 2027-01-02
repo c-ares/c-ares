@@ -3188,6 +3188,33 @@ TEST_P(CacheQueriesTest, SearchDomainsCache) {
   EXPECT_EQ("{'www.third.gov' aliases=[] addrs=[2.3.4.5]}", sscache.str());
 }
 
+TEST_P(CacheQueriesTest, ReInitAfterRestoreFlushesCache)
+{
+  DNSPacket rsp;
+  rsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.google.com", T_A))
+    .add_answer(new DNSARR("www.google.com", 600, { 2, 3, 4, 5 }));
+  EXPECT_CALL(server_, OnRequest("www.google.com", T_A))
+    .Times(2)
+    .WillRepeatedly(SetReply(&server_, &rsp));
+
+  HostResult r1;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &r1);
+  Process();
+  EXPECT_TRUE(r1.done_);
+  EXPECT_EQ(ARES_SUCCESS, r1.status_);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+
+  /* Must query the server again rather than serving the pre-restore entry */
+  HostResult r2;
+  ares_gethostbyname(channel_, "www.google.com.", AF_INET, HostCallback, &r2);
+  Process();
+  EXPECT_TRUE(r2.done_);
+  EXPECT_EQ(ARES_SUCCESS, r2.status_);
+}
+
 // Relies on retries so is UDP-only
 TEST_P(MockUDPChannelTest, SearchDomainsWithResentReply) {
   DNSPacket nofirst;
@@ -4122,6 +4149,24 @@ TEST_P(MockChannelTest, GetNameInfoNumericAndService)
     EXPECT_EQ("8080", result.service_);
   }
 
+  /* Numeric IPv6 with an unset scope id must not append a zone */
+  {
+    struct sockaddr_in6 sa6_no_scope = sa6;
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+    sa6_no_scope.sin6_scope_id = 0;
+#endif
+    NameInfoResult result;
+    ares_getnameinfo(
+      channel_, (const struct sockaddr *)&sa6_no_scope, sizeof(sa6_no_scope),
+      ARES_NI_LOOKUPHOST | ARES_NI_LOOKUPSERVICE | ARES_NI_NUMERICHOST |
+        ARES_NI_NUMERICSERV | ARES_NI_NUMERICSCOPE,
+      NameInfoCallback, &result);
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ("2001:db8::1", result.node_);
+    EXPECT_EQ("8080", result.service_);
+  }
+
   /* Service-only lookup (port 53 and port 0) */
   {
     NameInfoResult result;
@@ -4333,6 +4378,42 @@ TEST_P(MockChannelTest, GetNameInfoMockPTRAndFallback)
     EXPECT_EQ(ARES_ENOTFOUND, result.status_);
     EXPECT_EQ("", result.node_);
   }
+}
+
+/* A PTR record can't make one address look like another: a name with the form
+ * of an IPv4 address is not used. */
+TEST_P(MockChannelTest, GetNameInfoPTRWithIPv4Name)
+{
+  const char *ptr_name = "1.2.0.192.in-addr.arpa";
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion(ptr_name, T_PTR))
+    .add_answer(new DNSPtrRR(ptr_name, 60, "10.1.1.1"));
+  ON_CALL(server_, OnRequest(ptr_name, T_PTR))
+    .WillByDefault(SetReply(&server_, &reply));
+
+  struct sockaddr_in sa4;
+  memset(&sa4, 0, sizeof(sa4));
+  sa4.sin_family = AF_INET;
+  ASSERT_EQ(1, ares_inet_pton(AF_INET, "192.0.2.1", &sa4.sin_addr));
+
+  NameInfoResult numeric;
+  ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                   ARES_NI_LOOKUPHOST, NameInfoCallback, &numeric);
+  Process();
+  EXPECT_TRUE(numeric.done_);
+  EXPECT_EQ(ARES_SUCCESS, numeric.status_);
+  EXPECT_EQ("192.0.2.1", numeric.node_);
+
+  NameInfoResult required;
+  ares_getnameinfo(channel_, (const struct sockaddr *)&sa4, sizeof(sa4),
+                   ARES_NI_LOOKUPHOST | ARES_NI_NAMEREQD, NameInfoCallback,
+                   &required);
+  Process();
+  EXPECT_TRUE(required.done_);
+  EXPECT_EQ(ARES_ENOTFOUND, required.status_);
+  EXPECT_EQ("", required.node_);
 }
 
 TEST_P(MockChannelTest, CancelImmediateGetHostByAddr) {

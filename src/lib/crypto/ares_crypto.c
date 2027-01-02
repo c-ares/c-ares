@@ -26,11 +26,19 @@
 
 #include "ares_private.h"
 
+#ifdef CARES_USE_CRYPTO
+/*! Session cache entry */
+typedef struct {
+  void          *sess;   /*!< Backend session object */
+  ares_timeval_t expire; /*!< When the session may no longer be resumed */
+} ares_tls_session_entry_t;
+#endif
+
 struct ares_crypto_ctx {
   /*! Implementation-specific ctx for system initialization */
   ares_cryptoimp_ctx_t *imp_ctx;
 
-  /*! Forward lookups for sessions */
+  /*! Forward lookups for sessions (ares_tls_session_entry_t) */
   ares_htable_strvp_t  *sess_fwd;
 
   /*! Reverse lookups for sessions (for removal) */
@@ -95,12 +103,41 @@ ares_bool_t ares_crypto_ctx_in_use(const ares_crypto_ctx_t *ctx)
   return ctx->imp_ctx != NULL ? ARES_TRUE : ARES_FALSE;
 }
 
+#ifdef CARES_USE_CRYPTO
+static void ares_tls_session_cache_clear(ares_crypto_ctx_t *ctx)
+{
+  ares_htable_vpstr_destroy(ctx->sess_rev);
+  ctx->sess_rev = NULL;
+  ares_htable_strvp_destroy(ctx->sess_fwd);
+  ctx->sess_fwd = NULL;
+}
+#endif
+
 void ares_crypto_thread_cleanup(ares_crypto_ctx_t *ctx)
 {
   if (ctx->imp_ctx == NULL) {
     return;
   }
   ares_cryptoimp_thread_cleanup(ctx->imp_ctx);
+}
+
+void ares_crypto_reinit_after_restore(ares_crypto_ctx_t *ctx,
+                                      ares_rand_state   *rand_state)
+{
+  unsigned char seed[32];
+
+#ifdef CARES_USE_CRYPTO
+  /* Cached sessions carry tickets that every copy restored from the same
+   * snapshot would otherwise reuse (RFC 8446 appendix C.4). */
+  ares_tls_session_cache_clear(ctx);
+#endif
+
+  if (ctx->imp_ctx == NULL) {
+    return;
+  }
+
+  ares_rand_bytes(rand_state, seed, sizeof(seed));
+  ares_cryptoimp_reinit_after_restore(ctx->imp_ctx, seed, sizeof(seed));
 }
 
 /* Without crypto support no dns+tls:// server can be configured, so only the
@@ -189,19 +226,29 @@ char *ares_tls_session_key(const ares_conn_t *conn)
   return ares_buf_finish_str(buf, NULL);
 }
 
-ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
-                                      ares_conn_t *conn, void *sess)
+static void ares_tls_session_entry_free(void *arg)
 {
-  char         *key          = ares_tls_session_key(conn);
-  ares_status_t status       = ARES_SUCCESS;
-  ares_bool_t   fwd_inserted = ARES_FALSE;
-  void         *old_sess;
+  ares_tls_session_entry_t *entry = arg;
+
+  ares_tlsimp_session_free(entry->sess);
+  ares_free(entry);
+}
+
+ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
+                                      ares_conn_t *conn, void *sess,
+                                      const ares_timeval_t *expire)
+{
+  char                     *key          = ares_tls_session_key(conn);
+  ares_status_t             status       = ARES_SUCCESS;
+  ares_bool_t               fwd_inserted = ARES_FALSE;
+  ares_tls_session_entry_t *entry        = NULL;
+  ares_tls_session_entry_t *old_entry;
 
   if (key == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  /* Verified with certificates that are no longer trusted */
+  /* Opened before a CA change or a snapshot restore */
   if (conn->flags & ARES_CONN_FLAG_NOSESSION) {
     ares_free(key);
     return ARES_EREFUSED;
@@ -209,7 +256,8 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
 
   /* Created on first insert; only the OpenSSL backend inserts */
   if (crypto_ctx->sess_fwd == NULL) {
-    crypto_ctx->sess_fwd = ares_htable_strvp_create(ares_tlsimp_session_free);
+    crypto_ctx->sess_fwd =
+      ares_htable_strvp_create(ares_tls_session_entry_free);
     if (crypto_ctx->sess_fwd == NULL) {
       ares_free(key);     /* LCOV_EXCL_LINE: OutOfMemory */
       return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -223,14 +271,22 @@ ares_status_t ares_tls_session_insert(ares_crypto_ctx_t *crypto_ctx,
     }
   }
 
+  entry = ares_malloc_zero(sizeof(*entry));
+  if (entry == NULL) {
+    ares_free(key);     /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  entry->sess   = sess;
+  entry->expire = *expire;
+
   /* The forward insert below releases a session it replaces, so drop that
    * session's reverse entry too */
-  old_sess = ares_htable_strvp_get_direct(crypto_ctx->sess_fwd, key);
-  if (old_sess != NULL) {
-    ares_htable_vpstr_remove(crypto_ctx->sess_rev, old_sess);
+  old_entry = ares_htable_strvp_get_direct(crypto_ctx->sess_fwd, key);
+  if (old_entry != NULL) {
+    ares_htable_vpstr_remove(crypto_ctx->sess_rev, old_entry->sess);
   }
 
-  if (!ares_htable_strvp_insert(crypto_ctx->sess_fwd, key, sess)) {
+  if (!ares_htable_strvp_insert(crypto_ctx->sess_fwd, key, entry)) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -250,6 +306,8 @@ done:
       ares_htable_strvp_claim(crypto_ctx->sess_fwd, key);
     }
     ares_htable_vpstr_remove(crypto_ctx->sess_rev, sess);
+    /* Not its destructor: the caller keeps the session */
+    ares_free(entry);
   }
   /* LCOV_EXCL_STOP */
   ares_free(key);
@@ -342,10 +400,7 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
 
   /* With OpenSSL a resumed session does not verify the server again.  Schannel
    * has its own cache, and its backend verifies after each handshake. */
-  ares_htable_vpstr_destroy(crypto_ctx->sess_rev);
-  crypto_ctx->sess_rev = NULL;
-  ares_htable_strvp_destroy(crypto_ctx->sess_fwd);
-  crypto_ctx->sess_fwd = NULL;
+  ares_tls_session_cache_clear(crypto_ctx);
 
   return ARES_SUCCESS;
 }
@@ -384,6 +439,17 @@ ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
   return ares_tls_set_cadata(dest, src->ca_pem, src->ca_pem_len, src->ca_flags);
 }
 
+#  if defined(CARES_CRYPTO_OPENSSL)
+ares_bool_t ares_tls_drbg_reseed_counter(const ares_crypto_ctx_t *crypto_ctx,
+                                         unsigned int            *counter)
+{
+  if (crypto_ctx->imp_ctx == NULL) {
+    return ARES_FALSE;
+  }
+  return ares_tlsimp_drbg_reseed_counter(crypto_ctx->imp_ctx, counter);
+}
+#  endif
+
 #  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 ares_status_t ares_tls_load_ca_paths(ares_crypto_ctx_t *crypto_ctx,
                                      const char *files, const char *dirs)
@@ -412,10 +478,12 @@ ares_status_t ares_tls_load_ca_store(ares_crypto_ctx_t *crypto_ctx,
 }
 #  endif
 
-void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn)
+void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn,
+                           ares_timeval_t *expire)
 {
-  char *key;
-  void *sess;
+  char                     *key;
+  ares_tls_session_entry_t *entry;
+  ares_timeval_t            now;
 
   if (crypto_ctx->sess_fwd == NULL) {
     return NULL;
@@ -426,10 +494,22 @@ void *ares_tls_session_get(ares_crypto_ctx_t *crypto_ctx, ares_conn_t *conn)
     return NULL; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  sess = ares_htable_strvp_get_direct(crypto_ctx->sess_fwd, key);
+  entry = ares_htable_strvp_get_direct(crypto_ctx->sess_fwd, key);
   ares_free(key);
+  if (entry == NULL) {
+    return NULL;
+  }
 
-  return sess;
+  ares_tvnow(&now);
+  if (ares_timedout(&now, &entry->expire)) {
+    ares_tls_session_remove(crypto_ctx, entry->sess);
+    return NULL;
+  }
+
+  if (expire != NULL) {
+    *expire = entry->expire;
+  }
+  return entry->sess;
 }
 
 #endif /* CARES_USE_CRYPTO */
