@@ -274,6 +274,148 @@ static ares_bool_t ares_ossl_store_add_der(X509_STORE          *store,
 #  endif
 
 #  if defined(ARES_OSSL_APPLE_ANCHORS)
+/*! Whether an entry of a root's trust settings applies to every TLS server.
+ *  Entries for another policy don't.  Nor do those that are limited to a host
+ *  name, an application or a key usage: a trust anchor in OpenSSL is either
+ *  there for all of them or for none. */
+static ares_bool_t ares_ossl_is_tls_server_entry(CFDictionaryRef entry)
+{
+  const void     *policy;
+  const void     *oid;
+  CFDictionaryRef props;
+  ares_bool_t     is_ssl;
+
+  if (CFDictionaryContainsKey(entry, kSecTrustSettingsPolicyString) ||
+      CFDictionaryContainsKey(entry, kSecTrustSettingsApplication) ||
+      CFDictionaryContainsKey(entry, kSecTrustSettingsKeyUsage)) {
+    return ARES_FALSE;
+  }
+
+  policy = CFDictionaryGetValue(entry, kSecTrustSettingsPolicy);
+  if (policy == NULL) {
+    return ARES_TRUE;
+  }
+
+  /* SecPolicyRef is a non-const pointer type, see ares_ossl_load_caroots() */
+  props = SecPolicyCopyProperties((SecPolicyRef)((void *)((size_t)policy)));
+  if (props == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  oid = CFDictionaryGetValue(props, kSecPolicyOid);
+  is_ssl =
+    (oid != NULL && CFEqual(oid, kSecPolicyAppleSSL)) ? ARES_TRUE : ARES_FALSE;
+  CFRelease(props);
+  return is_ssl;
+}
+
+/*! What the trust settings of a root in one domain say about TLS servers.  Like
+ *  in macOS, the first entry that applies and isn't "unspecified" counts.
+ *  \return a SecTrustSettingsResult, kSecTrustSettingsResultUnspecified if the
+ *          settings have no answer */
+static SInt32 ares_ossl_tls_server_trust(CFArrayRef settings)
+{
+  CFIndex i;
+  CFIndex num;
+
+  if (settings == NULL) {
+    return kSecTrustSettingsResultUnspecified;
+  }
+
+  num = CFArrayGetCount(settings);
+  if (num == 0) {
+    /* Documented to mean that the root is always trusted */
+    return kSecTrustSettingsResultTrustRoot;
+  }
+
+  for (i = 0; i < num; i++) {
+    CFDictionaryRef entry = CFArrayGetValueAtIndex(settings, i);
+    CFNumberRef value = CFDictionaryGetValue(entry, kSecTrustSettingsResult);
+    /* The documented default */
+    SInt32      result = kSecTrustSettingsResultTrustRoot;
+
+    if (!ares_ossl_is_tls_server_entry(entry)) {
+      continue;
+    }
+    if (value != NULL) {
+      (void)CFNumberGetValue(value, kCFNumberSInt32Type, &result);
+    }
+    if (result != kSecTrustSettingsResultUnspecified) {
+      return result;
+    }
+  }
+  return kSecTrustSettingsResultUnspecified;
+}
+
+ares_bool_t ares_tlsimp_is_tls_server_root(const void *user, const void *admin)
+{
+  /* SecTrustSettings.h: per-user settings override those of an administrator */
+  SInt32 result = ares_ossl_tls_server_trust(user);
+
+  if (result == kSecTrustSettingsResultUnspecified) {
+    result = ares_ossl_tls_server_trust(admin);
+  }
+  return result == kSecTrustSettingsResultDeny ? ARES_FALSE : ARES_TRUE;
+}
+
+/*! Whether any certificate has trust settings in a domain.  The user and the
+ *  administrator of most machines never set any, and then the roots need not be
+ *  looked up one by one. */
+static ares_bool_t ares_ossl_have_trust_settings(SecTrustSettingsDomain domain)
+{
+  CFArrayRef certs = NULL;
+  OSStatus   ret   = SecTrustSettingsCopyCertificates(domain, &certs);
+
+  if (certs != NULL) {
+    CFRelease(certs);
+  }
+  /* After any other error, the lookup of each root decides */
+  return ret == errSecNoTrustSettings ? ARES_FALSE : ARES_TRUE;
+}
+
+/*! Read the trust settings of a root in one domain.
+ *  \param[in]  cert     Root certificate
+ *  \param[in]  domain   Domain to read
+ *  \param[out] settings The settings, or NULL if there are none.  Free them
+ *                       with CFRelease().
+ *  \return ARES_FALSE if there are settings that can't be read */
+static ares_bool_t ares_ossl_read_trust_settings(SecCertificateRef      cert,
+                                                 SecTrustSettingsDomain domain,
+                                                 CFArrayRef *settings)
+{
+  OSStatus ret;
+
+  *settings = NULL;
+  ret       = SecTrustSettingsCopyTrustSettings(cert, domain, settings);
+  return (ret == errSecSuccess || ret == errSecItemNotFound ||
+          ret == errSecNoTrustSettings)
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+/*! Whether neither the user nor an administrator distrusts a root for TLS
+ *  servers.  SecTrustCopyAnchorCertificates() doesn't check that: it evaluates
+ *  the roots for the basic X.509 policy only. */
+static ares_bool_t ares_ossl_is_tls_server_root(SecCertificateRef cert)
+{
+  CFArrayRef  user    = NULL;
+  CFArrayRef  admin   = NULL;
+  ares_bool_t trusted = ARES_FALSE;
+
+  if (ares_ossl_read_trust_settings(cert, kSecTrustSettingsDomainUser, &user) &&
+      ares_ossl_read_trust_settings(cert, kSecTrustSettingsDomainAdmin,
+                                    &admin)) {
+    trusted = ares_tlsimp_is_tls_server_root(user, admin);
+  }
+
+  if (user != NULL) {
+    CFRelease(user);
+  }
+  if (admin != NULL) {
+    CFRelease(admin);
+  }
+  return trusted;
+}
+
 static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
                                             OSSL_LIB_CTX *libctx,
                                             ares_bool_t   ignore_env)
@@ -283,6 +425,7 @@ static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
   CFIndex     i;
   CFIndex     num;
   size_t      count = 0;
+  ares_bool_t have_settings;
 
   (void)ignore_env; /* The system store does not depend on it */
 
@@ -291,6 +434,10 @@ static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
     return ARES_ESERVFAIL; /* LCOV_EXCL_LINE: UntestablePath */
   }
 
+  have_settings = (ares_ossl_have_trust_settings(kSecTrustSettingsDomainUser) ||
+                   ares_ossl_have_trust_settings(kSecTrustSettingsDomainAdmin))
+                    ? ARES_TRUE
+                    : ARES_FALSE;
   num = CFArrayGetCount(anchors);
   for (i = 0; i < num; i++) {
     const void       *ptr = CFArrayGetValueAtIndex(anchors, i);
@@ -301,6 +448,10 @@ static ares_status_t ares_ossl_load_caroots(X509_STORE   *store,
      * ares_set_socket_functions.c does. */
     SecCertificateRef cr = (SecCertificateRef)((void *)((size_t)ptr));
     CFDataRef         dref;
+
+    if (have_settings && !ares_ossl_is_tls_server_root(cr)) {
+      continue; /* LCOV_EXCL_LINE: UntestablePath */
+    }
 
     dref = SecCertificateCopyData(cr);
     if (dref == NULL) {

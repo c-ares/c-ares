@@ -403,6 +403,22 @@ ares_status_t ares_tlsimp_load_ca_paths(ares_cryptoimp_ctx_t *ctx,
 ares_status_t ares_tlsimp_load_ca_store(ares_cryptoimp_ctx_t *ctx,
                                         void                 *hstore);
 #endif
+#if defined(CARES_CRYPTO_OPENSSL) && defined(__APPLE__)
+/*! Whether the trust settings that macOS keeps next to a system root leave it
+ *  usable for TLS servers.  Only a root that they distrust is not: this never
+ *  makes a certificate a trust anchor.  macOS only, not available on the other
+ *  Apple platforms.  Exposed so the test suite can use settings of its own.
+ *
+ *  \param[in] user  Settings of the user for the root, a CFArrayRef as returned
+ *                   by SecTrustSettingsCopyTrustSettings(), or NULL if there
+ *                   are none.  Its type is spelled out as void * to not need
+ *                   the Security framework's headers here.
+ *  \param[in] admin Same, set by an administrator.  Those of the user override
+ *                   them.
+ *  \return ARES_FALSE if the root is distrusted, otherwise ARES_TRUE
+ */
+ares_bool_t ares_tlsimp_is_tls_server_root(const void *user, const void *admin);
+#endif
 
 /*! Create a backend TLS session object for a connection, configured for the
  *  connection's server (SNI, verification mode, cached session).
