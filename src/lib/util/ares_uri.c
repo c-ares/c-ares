@@ -1619,6 +1619,14 @@ static ares_status_t ares_uri_parse_query_buf(ares_uri_t *uri, ares_buf_t *buf)
       ares_buf_consume(buf, 1);
     }
 
+    /* A repeated key would overwrite the first one, so for a server the last
+     * verify= or hostname= would quietly win.  Reject it rather than ignore
+     * it, as the other malformed query forms are rejected. */
+    if (ares_uri_get_query_key(uri, key) != NULL) {
+      status = ARES_EBADSTR;
+      goto done;
+    }
+
     status = ares_uri_set_query_key(uri, key, val);
     if (status != ARES_SUCCESS) {
       goto done;

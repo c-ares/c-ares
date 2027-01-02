@@ -349,6 +349,35 @@ TEST_F(LibraryTest, PlainDNSRejectsUnsupportedParameters)
   ares_destroy(channel);
 }
 
+/* The last of a repeated verify= or hostname= would otherwise quietly win, so a
+ * duplicate key is an error and the servers set before are kept */
+TEST_F(LibraryTest, ServerURIDuplicateQueryKeyRejected)
+{
+  ares_channel_t *channel = nullptr;
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(channel, "dns://5.6.7.8?tcpport=5353"));
+
+  static const char * const bad[] = {
+    "dns://1.2.3.4?tcpport=5353&tcpport=5454"
+#ifdef CARES_USE_CRYPTO
+    ,
+    "dns+tls://1.2.3.4?verify=strict&verify=opportunistic",
+    "dns+tls://1.2.3.4?verify=opportunistic&verify=strict",
+    "dns+tls://1.2.3.4?hostname=one.example&hostname=two.example&verify=strict"
+#endif
+  };
+  for (const char *csv : bad) {
+    EXPECT_EQ(ARES_EBADSTR, ares_set_servers_csv(channel, csv)) << csv;
+    char *out = ares_get_servers_csv(channel);
+    ASSERT_NE(nullptr, out);
+    EXPECT_STREQ("dns://5.6.7.8:53?tcpport=5353", out) << csv;
+    ares_free_string(out);
+  }
+
+  ares_destroy(channel);
+}
+
 #ifdef CARES_USE_CRYPTO
 /* hostname= must be an LDH hostname of at least two labels.  OpenSSL 4 would
  * reject the other names when the session is created, so they are rejected

@@ -1726,6 +1726,31 @@ TEST_F(LibraryTest, URINumQueryKeys)
   ares_uri_destroy(uri);
 }
 
+/* A repeated key would overwrite the first one, so it is rejected at parse
+ * time rather than letting the last one win */
+TEST_F(LibraryTest, URIDuplicateQueryKeyRejected)
+{
+  static const char * const bad[] = {
+    "dns://1.2.3.4?a=b&a=c", "dns://1.2.3.4?a=b&a=b",
+    "dns://1.2.3.4?a=b&c=d&a=e", "dns://1.2.3.4?a&a",
+    "dns://1.2.3.4?a=b&A=c" /* keys are matched case insensitively */
+  };
+  static const char * const good[] = { "dns://1.2.3.4?a=b&c=d",
+                                       "dns://1.2.3.4?a=b",
+                                       "dns://1.2.3.4?ab=1&abc=2" };
+
+  for (const char *str : bad) {
+    ares_uri_t *uri = nullptr;
+    EXPECT_EQ(ARES_EBADSTR, ares_uri_parse(&uri, str)) << str;
+    ares_uri_destroy(uri);
+  }
+  for (const char *str : good) {
+    ares_uri_t *uri = nullptr;
+    EXPECT_EQ(ARES_SUCCESS, ares_uri_parse(&uri, str)) << str;
+    ares_uri_destroy(uri);
+  }
+}
+
 TEST_F(LibraryTest, URIGetQueryKeyWithoutValue)
 {
   static const struct {
