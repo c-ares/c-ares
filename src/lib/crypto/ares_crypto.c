@@ -321,6 +321,14 @@ ares_status_t ares_tls_create(ares_tls_t **tls, ares_crypto_ctx_t *crypto_ctx,
 }
 
 #ifdef CARES_USE_CRYPTO
+static void ares_tls_sessions_clear(ares_crypto_ctx_t *crypto_ctx)
+{
+  ares_htable_vpstr_destroy(crypto_ctx->sess_rev);
+  crypto_ctx->sess_rev = NULL;
+  ares_htable_strvp_destroy(crypto_ctx->sess_fwd);
+  crypto_ctx->sess_fwd = NULL;
+}
+
 ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
                                   const unsigned char *pem, size_t len,
                                   unsigned int flags)
@@ -371,10 +379,7 @@ ares_status_t ares_tls_set_cadata(ares_crypto_ctx_t   *crypto_ctx,
 
   /* With OpenSSL a resumed session does not verify the server again.  Schannel
    * has its own cache, and its backend verifies after each handshake. */
-  ares_htable_vpstr_destroy(crypto_ctx->sess_rev);
-  crypto_ctx->sess_rev = NULL;
-  ares_htable_strvp_destroy(crypto_ctx->sess_fwd);
-  crypto_ctx->sess_fwd = NULL;
+  ares_tls_sessions_clear(crypto_ctx);
 
   return ARES_SUCCESS;
 }
@@ -411,6 +416,56 @@ ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
     return ARES_SUCCESS;
   }
   return ares_tls_set_cadata(dest, src->ca_pem, src->ca_pem_len, src->ca_flags);
+}
+
+ares_status_t ares_tls_set_client_cert(ares_crypto_ctx_t   *crypto_ctx,
+                                       const unsigned char *cert,
+                                       size_t               cert_len,
+                                       const unsigned char *key, size_t key_len,
+                                       const char *password)
+{
+  ares_status_t status;
+
+  if ((cert == NULL) != (cert_len == 0) || (key == NULL) != (key_len == 0) ||
+      (cert == NULL) != (key == NULL) || (key == NULL && password != NULL)) {
+    return ARES_EFORMERR;
+  }
+
+  if (cert == NULL && crypto_ctx->imp_ctx == NULL) {
+    return ARES_SUCCESS; /* There is no client certificate yet */
+  }
+
+  status = ares_crypto_ctx_ensure_backend(crypto_ctx);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_tlsimp_set_client_cert(crypto_ctx->imp_ctx, cert, cert_len, key,
+                                       key_len, password);
+  if (status != ARES_SUCCESS) {
+    return status;
+  }
+
+  /* A server doesn't ask for the certificate again when a session is resumed */
+  ares_tls_sessions_clear(crypto_ctx);
+
+  return ARES_SUCCESS;
+}
+
+ares_status_t ares_tls_dup_client_cert(ares_crypto_ctx_t       *dest,
+                                       const ares_crypto_ctx_t *src)
+{
+  ares_status_t status;
+
+  if (src->imp_ctx == NULL || !ares_tlsimp_has_client_cert(src->imp_ctx)) {
+    return ARES_SUCCESS;
+  }
+
+  status = ares_crypto_ctx_ensure_backend(dest);
+  if (status != ARES_SUCCESS) {
+    return status; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+  return ares_tlsimp_dup_client_cert(dest->imp_ctx, src->imp_ctx);
 }
 
 #  if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)

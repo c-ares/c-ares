@@ -612,6 +612,46 @@ CARES_EXTERN ares_status_t ares_set_tls_cafile(ares_channel_t *channel,
                                                const char     *path,
                                                unsigned int    flags);
 
+/*! Set the certificate that the channel authenticates itself with to DNS over
+ *  TLS servers that ask for one.  It is only sent to servers that were verified
+ *  (strict).  It replaces the certificate of an earlier call.  Open DNS over
+ *  TLS connections finish their queries, later queries use new connections.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \param[in] cert     Certificate in PEM form, followed by the intermediate
+ *                      certificates if there are any, or NULL to go back to not
+ *                      sending a certificate
+ *  \param[in] cert_len Length of cert in bytes
+ *  \param[in] key      Private key of the certificate in PEM form, or NULL if
+ *                      cert is NULL
+ *  \param[in] key_len  Length of key in bytes
+ *  \param[in] password Password of an encrypted private key, or NULL
+ *  \return ARES_SUCCESS, ARES_EFORMERR on misuse, ARES_EBADSTR if the
+ *          certificate or the key can't be used, ARES_ENOMEM if out of memory,
+ *          or ARES_ENOTIMP if c-ares was built without DNS over TLS or its
+ *          crypto backend has no support for client certificates
+ */
+CARES_EXTERN ares_status_t ares_set_tls_client_cert(
+  ares_channel_t *channel, const unsigned char *cert, size_t cert_len,
+  const unsigned char *key, size_t key_len, const char *password);
+
+/*! Same as ares_set_tls_client_cert(), with the certificate and the private key
+ *  in files.  They are read once, before the function returns.
+ *
+ *  \param[in] channel  Initialized resolver channel
+ *  \param[in] certpath File with the certificate, or NULL to go back to not
+ *                      sending a certificate
+ *  \param[in] keypath  File with the private key, which may be the same one, or
+ *                      NULL if certpath is NULL
+ *  \param[in] password Password of an encrypted private key, or NULL
+ *  \return ARES_EFILE if a file is missing or can't be read, otherwise the same
+ *          as ares_set_tls_client_cert()
+ */
+CARES_EXTERN ares_status_t ares_set_tls_client_certfile(ares_channel_t *channel,
+                                                        const char *certpath,
+                                                        const char *keypath,
+                                                        const char *password);
+
 CARES_EXTERN void ares_getaddrinfo(ares_channel_t *channel, const char *node,
                                    const char                       *service,
                                    const struct ares_addrinfo_hints *hints,

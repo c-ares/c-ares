@@ -1178,6 +1178,20 @@ TEST_F(DefaultChannelTest, SetTLSCertificatesNotImplemented)
   EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_cafile(channel_, "ca.pem", 0));
   EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_cafile(channel_, nullptr, 0));
 }
+
+TEST_F(DefaultChannelTest, SetTLSClientCertWithoutCrypto)
+{
+  static const unsigned char pem[] = "-----BEGIN CERTIFICATE-----";
+  EXPECT_EQ(ARES_ENOTIMP,
+            ares_set_tls_client_cert(channel_, pem, sizeof(pem) - 1, pem,
+                                     sizeof(pem) - 1, nullptr));
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_client_cert(channel_, nullptr, 0,
+                                                   nullptr, 0, nullptr));
+  EXPECT_EQ(ARES_ENOTIMP, ares_set_tls_client_certfile(channel_, "cert.pem",
+                                                       "key.pem", nullptr));
+  EXPECT_EQ(ARES_ENOTIMP,
+            ares_set_tls_client_certfile(channel_, nullptr, nullptr, nullptr));
+}
 #endif
 
 TEST_F(DefaultChannelTest, SetAddresses) {

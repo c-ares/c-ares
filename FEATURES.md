@@ -273,6 +273,12 @@ organization that runs its own DoT servers.  They are trusted in addition to the
 system trust anchors or, with `ARES_TLS_CADATA_EXCLUSIVE`, instead of them.  Then
 no other CA can issue a certificate that the channel accepts.
 
+`ares_set_tls_client_cert()` and `ares_set_tls_client_certfile()` set a client
+certificate and its private key, for DoT servers that only answer clients they
+know (mutual TLS).  The certificate is only sent to servers that ask for it and
+were verified, never with `opportunistic`.  This is available **only with the
+OpenSSL backend**.
+
 Verification never performs network I/O, with either backend.  In particular
 the Windows Schannel backend does not fetch missing intermediate certificates
 (AIA) or roots (automatic root update): the server must send its full

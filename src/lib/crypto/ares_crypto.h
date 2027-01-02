@@ -243,6 +243,46 @@ ares_bool_t ares_tls_pem_next_cert(ares_buf_t *buf, const unsigned char **cert,
 ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
                                   const ares_crypto_ctx_t *src);
 
+/*! Set the certificate that the channel authenticates itself with, replacing
+ *  the one of an earlier call.  It is only sent to servers that ask for one and
+ *  were verified (#ARES_TLS_VERIFY_STRICT): anyone can answer in the place of a
+ *  server that isn't, and would learn who the client is.  It is also not sent
+ *  to servers that were discovered (#ARES_CONN_FLAG_DESIGNATED), as their
+ *  address may come from the local network.
+ *
+ *  Cached sessions are dropped, since a server takes a resumed session for the
+ *  client it was established with.  The caller retires open connections, see
+ *  ares_set_tls_client_cert().
+ *
+ *  \param[in] crypto_ctx Channel crypto context
+ *  \param[in] cert       PEM data containing the certificate, followed by the
+ *                        intermediate certificates if there are any, or NULL to
+ *                        not send a certificate
+ *  \param[in] cert_len   Length of cert in bytes
+ *  \param[in] key        PEM data containing the private key, NULL if cert is
+ *  \param[in] key_len    Length of key in bytes
+ *  \param[in] password   Password of an encrypted private key, or NULL
+ *  \return ARES_SUCCESS, ARES_EFORMERR on misuse, ARES_EBADSTR if the
+ *          certificate or the key can't be used, ARES_ENOTIMP if the backend
+ *          has no support for client certificates, otherwise an ares_status_t
+ *          error.  Nothing is changed on failure.
+ */
+ares_status_t ares_tls_set_client_cert(ares_crypto_ctx_t   *crypto_ctx,
+                                       const unsigned char *cert,
+                                       size_t               cert_len,
+                                       const unsigned char *key, size_t key_len,
+                                       const char *password);
+
+/*! Copy the certificate set with ares_tls_set_client_cert() to another channel.
+ *
+ *  \param[in] dest Crypto context of the new channel
+ *  \param[in] src  Crypto context to copy from
+ *  \return ARES_SUCCESS, also if there is nothing to copy, otherwise an
+ *          ares_status_t error
+ */
+ares_status_t ares_tls_dup_client_cert(ares_crypto_ctx_t       *dest,
+                                       const ares_crypto_ctx_t *src);
+
 /*! Cache a resumable TLS session for a connection, keyed by the connection's
  *  server identity (address/port + auth name + verify mode), replacing any
  *  session already cached for it.
@@ -379,6 +419,52 @@ void ares_cryptoimp_thread_cleanup(ares_cryptoimp_ctx_t *ctx);
 ares_status_t ares_tlsimp_set_cadata(ares_cryptoimp_ctx_t *ctx,
                                      const unsigned char *pem, size_t len,
                                      ares_bool_t exclusive, size_t *count);
+
+/*! Set the client certificate and its private key in PEM form, replacing those
+ *  of an earlier call.  Connections created from now on use it, see
+ *  ares_tls_set_client_cert() for which, and for the validation of the
+ *  arguments.  Nothing is changed on failure.
+ *
+ *  \param[in] ctx      Backend crypto context
+ *  \param[in] cert     PEM data containing the certificate and any intermediate
+ *                      certificates, or NULL to not send a certificate
+ *  \param[in] cert_len Length of cert in bytes
+ *  \param[in] key      PEM data containing the private key, NULL if cert is
+ *  \param[in] key_len  Length of key in bytes
+ *  \param[in] password Password of an encrypted private key, or NULL
+ *  \return ARES_SUCCESS, ARES_EBADSTR if the certificate or the key can't be
+ *          used, ARES_ENOTIMP if the backend has no support for client
+ *          certificates, otherwise an ares_status_t error
+ */
+ares_status_t ares_tlsimp_set_client_cert(ares_cryptoimp_ctx_t *ctx,
+                                          const unsigned char  *cert,
+                                          size_t                cert_len,
+                                          const unsigned char  *key,
+                                          size_t key_len, const char *password);
+
+/*! Whether a client certificate is set.
+ *
+ *  \param[in] ctx Backend crypto context
+ *  \return ARES_TRUE if there is one, otherwise ARES_FALSE
+ */
+ares_bool_t ares_tlsimp_has_client_cert(const ares_cryptoimp_ctx_t *ctx);
+
+/*! Copy the client certificate and its private key.  Only called if there is
+ *  one to copy, see ares_tlsimp_has_client_cert().
+ *
+ *  \param[in] dest Backend crypto context to copy to, which has none
+ *  \param[in] src  Backend crypto context to copy from
+ *  \return ARES_SUCCESS, or an ares_status_t error
+ */
+ares_status_t ares_tlsimp_dup_client_cert(ares_cryptoimp_ctx_t       *dest,
+                                          const ares_cryptoimp_ctx_t *src);
+
+/*! Overwrite memory that held a secret, in a way that is not optimized out.
+ *
+ *  \param[in] ptr Memory to overwrite
+ *  \param[in] len Length in bytes
+ */
+void ares_cryptoimp_cleanse(void *ptr, size_t len);
 #endif
 #if defined(CARES_CRYPTO_OPENSSL) && !defined(_WIN32)
 /*! OpenSSL backend implementation of ares_tls_load_ca_paths().

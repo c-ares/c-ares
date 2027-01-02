@@ -630,6 +630,9 @@ int ares_dup(ares_channel_t **dest, const ares_channel_t *src)
   memcpy((*dest)->local_ip6, src->local_ip6, sizeof(src->local_ip6));
 #ifdef CARES_USE_CRYPTO
   rc = ares_tls_dup_cadata((*dest)->crypto_ctx, src->crypto_ctx);
+  if (rc == ARES_SUCCESS) {
+    rc = ares_tls_dup_client_cert((*dest)->crypto_ctx, src->crypto_ctx);
+  }
 #endif
   ares_channel_unlock(src);
 
@@ -741,28 +744,14 @@ int ares_set_sortlist(ares_channel_t *channel, const char *sortstr)
   return (int)status;
 }
 
-ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
-                                  const unsigned char *pem, size_t pem_len,
-                                  unsigned int flags)
-{
 #ifdef CARES_USE_CRYPTO
-  ares_status_t      status;
+/* The TLS connections were opened with settings that have been changed since.
+ * Retire them: idle ones are closed here, busy ones once their queries
+ * finish. */
+static void ares_retire_tls_conns(ares_channel_t *channel)
+{
   ares_slist_node_t *snode;
 
-  if (channel == NULL) {
-    return ARES_EFORMERR;
-  }
-
-  ares_channel_lock_notify(channel);
-
-  status = ares_tls_set_cadata(channel->crypto_ctx, pem, pem_len, flags);
-  if (status != ARES_SUCCESS) {
-    goto done;
-  }
-
-  /* The servers of open connections were verified with the previous
-   * certificates.  Retire them: idle ones close below, busy ones once their
-   * queries finish. */
   for (snode = ares_slist_node_first(channel->servers); snode != NULL;
        snode = ares_slist_node_next(snode)) {
     ares_server_t     *server = ares_slist_node_val(snode);
@@ -783,8 +772,57 @@ ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
   }
 
   ares_check_cleanup_conns(channel);
+}
 
-done:
+/* Read a file with PEM data.  An empty one is an error, as no data has a
+ * meaning of its own to the functions that take the data.  The caller frees
+ * pem. */
+static ares_status_t ares_load_pem_file(const char *path, unsigned char **pem,
+                                        size_t *pem_len)
+{
+  ares_status_t status;
+  ares_buf_t   *buf = ares_buf_create();
+
+  if (buf == NULL) {
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  status = ares_buf_load_file(path, buf);
+  if (status != ARES_SUCCESS) {
+    ares_buf_destroy(buf);
+    /* ARES_ENOTFOUND is about domain names in the public API */
+    return status == ARES_ENOTFOUND ? ARES_EFILE : status;
+  }
+
+  if (ares_buf_len(buf) == 0) {
+    ares_buf_destroy(buf);
+    return ARES_EBADSTR;
+  }
+
+  *pem = ares_buf_finish_bin(buf, pem_len);
+  return ARES_SUCCESS;
+}
+#endif
+
+ares_status_t ares_set_tls_cadata(ares_channel_t      *channel,
+                                  const unsigned char *pem, size_t pem_len,
+                                  unsigned int flags)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t status;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock_notify(channel);
+
+  status = ares_tls_set_cadata(channel->crypto_ctx, pem, pem_len, flags);
+  if (status == ARES_SUCCESS) {
+    /* Their servers were verified with the previous certificates */
+    ares_retire_tls_conns(channel);
+  }
+
   ares_channel_unlock_notify(channel);
   return status;
 #else
@@ -800,49 +838,105 @@ ares_status_t ares_set_tls_cafile(ares_channel_t *channel, const char *path,
                                   unsigned int flags)
 {
 #ifdef CARES_USE_CRYPTO
-  ares_status_t        status;
-  ares_buf_t          *buf;
-  const unsigned char *pem;
-  size_t               pem_len = 0;
+  ares_status_t  status;
+  unsigned char *pem     = NULL;
+  size_t         pem_len = 0;
 
   if (channel == NULL) {
     return ARES_EFORMERR;
   }
 
-  if (path == NULL) {
-    return ares_set_tls_cadata(channel, NULL, 0, flags);
-  }
-
-  buf = ares_buf_create();
-  if (buf == NULL) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  status = ares_buf_load_file(path, buf);
-  if (status != ARES_SUCCESS) {
-    /* ARES_ENOTFOUND is about domain names in the public API */
-    if (status == ARES_ENOTFOUND) {
-      status = ARES_EFILE;
+  if (path != NULL) {
+    status = ares_load_pem_file(path, &pem, &pem_len);
+    if (status != ARES_SUCCESS) {
+      return status;
     }
-    goto done;
-  }
-
-  pem = ares_buf_peek(buf, &pem_len);
-  if (pem_len == 0) {
-    /* No data would mean to go back to the system certificates */
-    status = ARES_EBADSTR;
-    goto done;
   }
 
   status = ares_set_tls_cadata(channel, pem, pem_len, flags);
-
-done:
-  ares_buf_destroy(buf);
+  ares_free(pem);
   return status;
 #else
   (void)channel;
   (void)path;
   (void)flags;
+  return ARES_ENOTIMP;
+#endif
+}
+
+ares_status_t ares_set_tls_client_cert(ares_channel_t      *channel,
+                                       const unsigned char *cert,
+                                       size_t               cert_len,
+                                       const unsigned char *key, size_t key_len,
+                                       const char *password)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t status;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  ares_channel_lock_notify(channel);
+
+  status = ares_tls_set_client_cert(channel->crypto_ctx, cert, cert_len, key,
+                                    key_len, password);
+  if (status == ARES_SUCCESS) {
+    /* Their servers know the channel by the previous certificate, or by none */
+    ares_retire_tls_conns(channel);
+  }
+
+  ares_channel_unlock_notify(channel);
+  return status;
+#else
+  (void)channel;
+  (void)cert;
+  (void)cert_len;
+  (void)key;
+  (void)key_len;
+  (void)password;
+  return ARES_ENOTIMP;
+#endif
+}
+
+ares_status_t ares_set_tls_client_certfile(ares_channel_t *channel,
+                                           const char     *certpath,
+                                           const char     *keypath,
+                                           const char     *password)
+{
+#ifdef CARES_USE_CRYPTO
+  ares_status_t  status   = ARES_SUCCESS;
+  unsigned char *cert     = NULL;
+  size_t         cert_len = 0;
+  unsigned char *key      = NULL;
+  size_t         key_len  = 0;
+
+  if (channel == NULL) {
+    return ARES_EFORMERR;
+  }
+
+  if (certpath != NULL) {
+    status = ares_load_pem_file(certpath, &cert, &cert_len);
+  }
+  if (status == ARES_SUCCESS && keypath != NULL) {
+    status = ares_load_pem_file(keypath, &key, &key_len);
+  }
+  if (status == ARES_SUCCESS) {
+    status =
+      ares_set_tls_client_cert(channel, cert, cert_len, key, key_len, password);
+  }
+
+  ares_free(cert);
+  if (key != NULL) {
+    ares_cryptoimp_cleanse(key, key_len);
+    ares_free(key);
+  }
+  return status;
+#else
+  (void)channel;
+  (void)certpath;
+  (void)keypath;
+  (void)password;
   return ARES_ENOTIMP;
 #endif
 }
