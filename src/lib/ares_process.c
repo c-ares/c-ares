@@ -56,7 +56,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
                                     const unsigned char *abuf, size_t alen,
                                     ares_conn_t          *conn,
                                     const ares_timeval_t *now,
-                                    ares_array_t        **requeue);
+                                    ares_requeue_ctx_t   *requeue);
 static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
                               ares_status_t failure_status);
 static ares_bool_t same_questions(const ares_query_t      *query,
@@ -64,11 +64,11 @@ static ares_bool_t same_questions(const ares_query_t      *query,
                                   ares_bool_t              match_case);
 static void end_query(ares_channel_t *channel, ares_server_t *server,
                       ares_query_t *query, ares_status_t status,
-                      ares_dns_record_t *dnsrec, ares_array_t **requeue);
+                      ares_dns_record_t *dnsrec, ares_requeue_ctx_t *requeue);
 static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
                                          ares_query_t         *query,
                                          const ares_timeval_t *now,
-                                         ares_array_t        **requeue);
+                                         ares_requeue_ctx_t   *requeue);
 
 static void ares_query_remove_from_conn(ares_query_t *query)
 {
@@ -680,62 +680,52 @@ static ares_status_t read_conn_packets(ares_conn_t *conn,
   return ARES_SUCCESS;
 }
 
-typedef enum {
-  REQUEUE_REQUEUE  = 1,
-  REQUEUE_ENDQUERY = 2
-} requeue_type_t;
-
-/* Simple data structure to store a query that needs to be requeued with
- * optional server */
-typedef struct {
-  requeue_type_t     type;   /* type of entry, requeue or endquery */
-  unsigned short     qid;    /* query id */
-  size_t             serial; /* identifies the query the qid meant when
-                              * this entry was appended */
-  ares_server_t     *server; /* requeue only: optional */
-  ares_status_t      status; /* endquery only */
-  ares_dns_record_t *dnsrec; /* endquery only: optional */
-} ares_requeue_t;
-
-static ares_status_t
-  ares_append_requeue_int(ares_array_t **requeue, requeue_type_t type,
-                          ares_query_t *query, ares_server_t *server,
-                          ares_status_t status, ares_dns_record_t *dnsrec)
+static void ares_requeue_init(ares_requeue_ctx_t *requeue,
+                              ares_channel_t     *channel)
 {
-  ares_requeue_t entry;
+  requeue->channel     = channel;
+  requeue->prev        = channel->requeue_top;
+  requeue->head        = NULL;
+  requeue->depth       = ++channel->requeue_depth;
+  channel->requeue_top = requeue;
+}
 
-  if (*requeue == NULL) {
-    *requeue = ares_array_create(sizeof(ares_requeue_t), NULL);
-    if (*requeue == NULL) {
-      return ARES_ENOMEM;
-    }
-  }
+static void ares_append_requeue_int(ares_requeue_ctx_t *requeue,
+                                    ares_requeue_type_t type,
+                                    ares_query_t *query, ares_server_t *server,
+                                    ares_status_t      status,
+                                    ares_dns_record_t *dnsrec)
+{
+  assert(requeue != NULL);
+  assert(query->requeue_type == ARES_REQUEUE_NONE);
+  assert(query->requeue_dnsrec == NULL);
 
   ares_query_remove_from_conn(query);
 
-  entry.type   = type;
-  entry.qid    = query->qid;
-  entry.serial = query->serial;
-  entry.server = server;
-  entry.status = status;
-  entry.dnsrec = dnsrec;
-  return ares_array_insertdata_last(*requeue, &entry);
+  query->requeue_type   = type;
+  query->requeue_depth  = requeue->depth;
+  query->requeue_server = server;
+  query->requeue_status = status;
+  query->requeue_dnsrec = dnsrec;
+  ares_llist_node_mvparent_last(query->node_requeue, requeue->channel->requeue);
+  if (requeue->head == NULL) {
+    requeue->head = query->node_requeue;
+  }
 }
 
-ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
-                                  ares_server_t *server)
+void ares_append_requeue(ares_requeue_ctx_t *requeue, ares_query_t *query,
+                         ares_server_t *server)
 {
-  return ares_append_requeue_int(requeue, REQUEUE_REQUEUE, query, server, 0,
-                                 NULL);
+  ares_append_requeue_int(requeue, ARES_REQUEUE_REQUEUE, query, server,
+                          ARES_SUCCESS, NULL);
 }
 
-static ares_status_t ares_append_endqueue(ares_array_t     **requeue,
-                                          ares_query_t      *query,
-                                          ares_status_t      status,
-                                          ares_dns_record_t *dnsrec)
+static void ares_append_endqueue(ares_requeue_ctx_t *requeue,
+                                 ares_query_t *query, ares_status_t status,
+                                 ares_dns_record_t *dnsrec)
 {
-  return ares_append_requeue_int(requeue, REQUEUE_ENDQUERY, query, NULL, status,
-                                 dnsrec);
+  ares_append_requeue_int(requeue, ARES_REQUEUE_ENDQUERY, query, NULL, status,
+                          dnsrec);
 }
 
 /*! Is the query the caller captured still the one holding \a qid?
@@ -797,81 +787,91 @@ ares_bool_t ares_server_in_channel(const ares_channel_t *channel,
  *      query, which would otherwise double-free it
  *      (CVE-2026-33630 / GHSA-6wfj-rwm7-3542).
  *
- * On return the list has been fully processed, an empty-queue notification has
- * been sent if appropriate, and *requeue has been destroyed and set to NULL. */
+ * On return every entry pushed for this frame has been processed in FIFO order
+ * in O(1) per entry, the frame has been popped from channel->requeue_top, and
+ * an empty-queue notification has been sent if appropriate. */
 static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
                                         const ares_timeval_t *now,
-                                        ares_array_t        **requeue)
+                                        ares_requeue_ctx_t   *requeue)
 {
-  ares_status_t status = ARES_SUCCESS;
+  ares_status_t status        = ARES_SUCCESS;
+  ares_bool_t   any_processed = ARES_FALSE;
 
   if (requeue == NULL) {
-    return status;
+    return status; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  while (*requeue != NULL && ares_array_len(*requeue) > 0) {
-    ares_query_t  *query;
-    ares_requeue_t entry;
-    ares_status_t  internal_status;
+  assert(channel == requeue->channel);
+  assert(channel->requeue_top == requeue);
+  assert(channel->requeue_depth == requeue->depth);
+  assert(channel->requeue_depth > 0);
 
-    internal_status = ares_array_claim_at(&entry, sizeof(entry), *requeue, 0);
-    if (internal_status != ARES_SUCCESS) {
-      break; /* LCOV_EXCL_LINE: DefensiveCoding */
+  while (requeue->head != NULL) {
+    ares_llist_node_t  *node = requeue->head;
+    ares_llist_node_t  *next = ares_llist_node_next(node);
+    ares_query_t       *query;
+    ares_requeue_type_t type;
+    ares_server_t      *server;
+    ares_status_t       qstatus;
+    ares_dns_record_t  *dnsrec;
+    ares_status_t       internal_status;
+
+    if (next != NULL &&
+        ((const ares_query_t *)ares_llist_node_val(next))->requeue_depth ==
+          requeue->depth) {
+      requeue->head = next;
+    } else {
+      requeue->head = NULL;
     }
 
-    query = ares_htable_szvp_get_direct(channel->queries_by_qid, entry.qid);
+    query   = ares_llist_node_val(node);
+    type    = query->requeue_type;
+    server  = query->requeue_server;
+    qstatus = query->requeue_status;
+    dnsrec  = query->requeue_dnsrec;
 
-    /* A query id is a 16-bit wire value and generate_unique_qid() only avoids
-     * ids that are live when it runs.  Within a single drain, a callback can
-     * cancel a query whose entry is still in this array -- releasing its id --
-     * and start a new lookup that is handed the same id.  The lookup above
-     * would then resolve this entry to a completely different query: an
-     * endquery entry would deliver one lookup's answer to another and free it,
-     * a requeue entry would put an in-flight query on the wire twice.  The
-     * serial is a channel-wide counter that is never reused, so it tells the
-     * two apart. */
-    if (query != NULL && query->serial != entry.serial) {
-      query = NULL;
-    }
+    query->requeue_type   = ARES_REQUEUE_NONE;
+    query->requeue_depth  = 0;
+    query->requeue_server = NULL;
+    query->requeue_status = ARES_SUCCESS;
+    query->requeue_dnsrec = NULL;
+    ares_llist_node_mvparent_last(query->node_requeue, channel->requeue_idle);
+    any_processed = ARES_TRUE;
 
-    if (entry.type == REQUEUE_REQUEUE) {
-      /* Query disappeared (e.g. a prior callback in this drain cancelled it) */
-      if (query == NULL) {
-        continue;
-      }
-      /* entry.server is a raw pointer captured before any callback in this
-       * drain ran.  A callback may legally re-enter the public API -- the
-       * channel lock is recursive -- and ares_set_servers*() destroys servers
-       * that are absent from the new configuration, so it may already be
-       * freed.  The query above is revalidated by qid for exactly this
-       * reason; do the same for the server, falling back to ordinary
-       * selection when it has gone. */
-      if (!ares_server_in_channel(channel, entry.server)) {
-        entry.server = NULL;
+    if (type == ARES_REQUEUE_REQUEUE) {
+      /* server is a raw pointer captured before any callback in this drain
+       * ran.  A callback may legally re-enter the public API -- the channel
+       * lock is recursive -- and ares_set_servers*() destroys servers that are
+       * absent from the new configuration, so revalidate it and fall back to
+       * ordinary selection when it has gone. */
+      if (!ares_server_in_channel(channel, server)) {
+        server = NULL;
       }
 
       /* Re-dispatch via the internal entrypoint so any further requeues are
-       * appended back onto this same list and drained by the loop above,
+       * appended back onto this same frame and drained by the loop above,
        * rather than recursing. */
-      internal_status = ares_send_query_int(entry.server, query, now, requeue);
+      internal_status = ares_send_query_int(server, query, now, requeue);
       /* We only care about ARES_ENOMEM */
       if (internal_status == ARES_ENOMEM) {
         status = ARES_ENOMEM;
       }
-    } else { /* REQUEUE_ENDQUERY */
-      if (query != NULL) {
-        ares_finish_query(query, entry.status, query->timeouts, entry.dnsrec);
-      }
-      ares_dns_record_destroy(entry.dnsrec);
+    } else {
+      assert(type == ARES_REQUEUE_ENDQUERY);
+      ares_finish_query(query, qstatus, query->timeouts, dnsrec);
+      ares_dns_record_destroy(dnsrec);
     }
   }
 
+  assert(channel->requeue_top == requeue);
+  assert(channel->requeue_depth == requeue->depth);
+  channel->requeue_top = requeue->prev;
+  channel->requeue_depth--;
+
   /* Don't forget to send notification if queue emptied */
-  if (*requeue != NULL) {
+  if (any_processed) {
     ares_queue_notify_empty(channel);
   }
-  ares_array_destroy(*requeue);
-  *requeue = NULL;
 
   return status;
 }
@@ -945,9 +945,11 @@ static ares_bool_t udp_query_id_matches(ares_conn_t *conn, size_t msg_len)
 
 static ares_status_t read_answers(ares_conn_t *conn, const ares_timeval_t *now)
 {
-  ares_status_t   status;
-  ares_channel_t *channel = conn->server->channel;
-  ares_array_t   *requeue = NULL;
+  ares_status_t      status;
+  ares_channel_t    *channel = conn->server->channel;
+  ares_requeue_ctx_t requeue;
+
+  ares_requeue_init(&requeue, channel);
 
   /* Process all queued answers */
   while (1) {
@@ -1134,8 +1136,10 @@ static ares_status_t process_timeouts(ares_channel_t       *channel,
                                       const ares_timeval_t *now)
 {
   ares_slist_node_t *node;
-  ares_status_t      status  = ARES_SUCCESS;
-  ares_array_t      *requeue = NULL;
+  ares_status_t      status = ARES_SUCCESS;
+  ares_requeue_ctx_t requeue;
+
+  ares_requeue_init(&requeue, channel);
 
   /* Just keep popping off the first as this list will re-sort as things come
    * and go.  We don't want to try to rely on 'next' as some operation might
@@ -1276,7 +1280,7 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
                                             const unsigned char *abuf,
                                             size_t alen, ares_conn_t *conn,
                                             const ares_timeval_t *now,
-                                            ares_array_t        **requeue)
+                                            ares_requeue_ctx_t   *requeue)
 {
   ares_dns_record_t *qrec = NULL;
   ares_query_t      *query;
@@ -1310,7 +1314,8 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
   if (ares_dns_record_get_flags(qrec) & ARES_FLAG_TC &&
       !(channel->flags & ARES_FLAG_IGNTC)) {
     query->using_tcp = ARES_TRUE;
-    status           = ares_append_requeue(requeue, query, NULL);
+    ares_append_requeue(requeue, query, NULL);
+    status = ARES_SUCCESS;
     goto done;
   }
 
@@ -1335,7 +1340,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
                                     const unsigned char *abuf, size_t alen,
                                     ares_conn_t          *conn,
                                     const ares_timeval_t *now,
-                                    ares_array_t        **requeue)
+                                    ares_requeue_ctx_t   *requeue)
 {
   ares_query_t      *query;
   /* Cache these as once ares_send_query() gets called, it may end up
@@ -1397,7 +1402,8 @@ static ares_status_t process_answer(ares_channel_t      *channel,
      * every UDP retry, so ask it over TCP, which doesn't need DNS 0x20. */
     if (query->conn == conn && same_questions(query, rdnsrec, ARES_FALSE)) {
       query->using_tcp = ARES_TRUE;
-      status           = ares_append_requeue(requeue, query, server);
+      ares_append_requeue(requeue, query, server);
+      status = ARES_SUCCESS;
     }
     goto cleanup;
   }
@@ -1463,7 +1469,8 @@ static ares_status_t process_answer(ares_channel_t      *channel,
     }
 
     /* Requeue to same server */
-    status = ares_append_requeue(requeue, query, server);
+    ares_append_requeue(requeue, query, server);
+    status = ARES_SUCCESS;
     goto cleanup;
   }
 
@@ -1475,9 +1482,8 @@ static ares_status_t process_answer(ares_channel_t      *channel,
       !(conn->flags & ARES_CONN_FLAG_TCP) &&
       !(channel->flags & ARES_FLAG_IGNTC)) {
     query->using_tcp = ARES_TRUE;
-    status           = ares_append_requeue(requeue, query, NULL);
-    /* Status will reflect success except on memory error, which is good since
-     * requeuing to TCP is ok */
+    ares_append_requeue(requeue, query, NULL);
+    status = ARES_SUCCESS;
     goto cleanup;
   }
 
@@ -1595,10 +1601,10 @@ static size_t ares_usable_servers(const ares_channel_t *channel)
  * this needs to be delayed, so if requeue is not NULL, it will add the query
  * to the queue instead */
 ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
-                                 ares_status_t      status,
-                                 ares_bool_t        inc_try_count,
-                                 ares_dns_record_t *dnsrec,
-                                 ares_array_t     **requeue)
+                                 ares_status_t       status,
+                                 ares_bool_t         inc_try_count,
+                                 ares_dns_record_t  *dnsrec,
+                                 ares_requeue_ctx_t *requeue)
 {
   ares_channel_t *channel   = query->channel;
   size_t          max_tries = ares_usable_servers(channel) * channel->tries;
@@ -1621,7 +1627,8 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
   if (query->try_count < max_tries && !query->no_retries) {
     ares_dns_record_destroy(dnsrec);
     if (requeue != NULL) {
-      return ares_append_requeue(requeue, query, NULL);
+      ares_append_requeue(requeue, query, NULL);
+      return ARES_SUCCESS;
     }
     return ares_send_query(NULL, query, now);
   }
@@ -1944,12 +1951,13 @@ static ares_status_t ares_conn_query_write(ares_conn_t          *conn,
 ares_status_t ares_send_query(ares_server_t *requested_server,
                               ares_query_t *query, const ares_timeval_t *now)
 {
-  ares_channel_t *channel = query->channel;
-  ares_array_t   *requeue = NULL;
-  unsigned short  qid     = query->qid;
-  size_t          serial  = query->serial;
-  ares_status_t   status;
+  ares_channel_t    *channel = query->channel;
+  ares_requeue_ctx_t requeue;
+  unsigned short     qid    = query->qid;
+  size_t             serial = query->serial;
+  ares_status_t      status;
 
+  ares_requeue_init(&requeue, channel);
   status = ares_send_query_int(requested_server, query, now, &requeue);
 
   /* Drain any retries/deferred callbacks this send produced.
@@ -1974,7 +1982,7 @@ ares_status_t ares_send_query(ares_server_t *requested_server,
 static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
                                          ares_query_t         *query,
                                          const ares_timeval_t *now,
-                                         ares_array_t        **requeue)
+                                         ares_requeue_ctx_t   *requeue)
 {
   ares_channel_t *channel = query->channel;
   ares_server_t  *server;
@@ -2250,11 +2258,35 @@ static void ares_detach_query(ares_query_t *query)
   }
   ares_llist_node_destroy(query->node_all_queries);
   query->node_all_queries = NULL;
+  if (query->node_requeue != NULL) {
+    if (query->requeue_type != ARES_REQUEUE_NONE) {
+      ares_requeue_ctx_t *ctx;
+      for (ctx = query->channel->requeue_top; ctx != NULL; ctx = ctx->prev) {
+        if (ctx->head == query->node_requeue) {
+          ares_llist_node_t *next = ares_llist_node_next(query->node_requeue);
+          if (next != NULL && ((const ares_query_t *)ares_llist_node_val(next))
+                                  ->requeue_depth == ctx->depth) {
+            ctx->head = next;
+          } else {
+            ctx->head = NULL;
+          }
+          break;
+        }
+      }
+    }
+    ares_llist_node_destroy(query->node_requeue);
+    query->node_requeue = NULL;
+  }
+  ares_dns_record_destroy(query->requeue_dnsrec);
+  query->requeue_dnsrec = NULL;
+  query->requeue_server = NULL;
+  query->requeue_type   = ARES_REQUEUE_NONE;
+  query->requeue_depth  = 0;
 }
 
 static void end_query(ares_channel_t *channel, ares_server_t *server,
                       ares_query_t *query, ares_status_t status,
-                      ares_dns_record_t *dnsrec, ares_array_t **requeue)
+                      ares_dns_record_t *dnsrec, ares_requeue_ctx_t *requeue)
 {
   ares_metrics_record(query, server, status, dnsrec);
 

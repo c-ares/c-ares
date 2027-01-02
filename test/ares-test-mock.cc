@@ -5084,6 +5084,177 @@ INSTANTIATE_TEST_SUITE_P(
     return std::string(DestroyRetryKindName(info.param));
   });
 
+// Issue #1389: an allocation failure while deferring a retry or completion must
+// never leave a query stranded in all_queries/queries_by_qid without a
+// connection or timeout node.
+TEST_P(MockUDPSingleTryTest, DeferredEndqueryAllocFailDoesNotStrandQuery)
+{
+  for (int fail = 1; fail <= 24; fail++) {
+    std::string name = "www.timeout-oom-" + std::to_string(fail) + ".com";
+    QueryResult result;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+    EXPECT_EQ((size_t)1, ares_queue_active_queries(channel_));
+
+    SetAllocFail(fail);
+    Process();
+    ClearFails();
+
+    EXPECT_TRUE(result.done_)
+      << "query stranded at SetAllocFail(" << fail << ")";
+    EXPECT_EQ(ARES_ETIMEOUT, result.status_);
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+      << "active queries non-zero at SetAllocFail(" << fail << ")";
+    if (!result.done_) {
+      ares_cancel(channel_);
+      break;
+    }
+  }
+}
+
+TEST_P(MockUDPSingleTryTest, DeferredAnswerEndqueryAllocFailDoesNotStrandQuery)
+{
+  for (int fail = 1; fail <= 24; fail++) {
+    std::string name = "www.answer-oom-" + std::to_string(fail) + ".com";
+    DNSPacket   rsp;
+    rsp.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion(name, T_A))
+      .add_answer(new DNSARR(name, 100, { 1, 2, 3, 4 }));
+    ON_CALL(server_, OnRequest(name, T_A))
+      .WillByDefault(SetReply(&server_, &rsp));
+
+    QueryResult result;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+    EXPECT_EQ((size_t)1, ares_queue_active_queries(channel_));
+
+    SetAllocFail(fail);
+    Process();
+    ClearFails();
+
+    EXPECT_TRUE(result.done_)
+      << "query stranded at SetAllocFail(" << fail << ")";
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+      << "active queries non-zero at SetAllocFail(" << fail << ")";
+    if (!result.done_) {
+      ares_cancel(channel_);
+      break;
+    }
+  }
+}
+
+TEST_P(MockUDPSingleTryTest, DeferredTCRequeueAllocFailDoesNotStrandQuery)
+{
+  for (int fail = 1; fail <= 24; fail++) {
+    std::string name = "www.tc-oom-" + std::to_string(fail) + ".com";
+    DNSPacket   rsp_tc;
+    rsp_tc.set_response().set_aa().set_tc().add_question(
+      new DNSQuestion(name, T_A));
+    ON_CALL(server_, OnRequest(name, T_A))
+      .WillByDefault(SetReply(&server_, &rsp_tc));
+
+    QueryResult result;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &result, NULL));
+    EXPECT_EQ((size_t)1, ares_queue_active_queries(channel_));
+
+    SetAllocFail(fail);
+    Process();
+    ClearFails();
+
+    EXPECT_TRUE(result.done_)
+      << "query stranded at SetAllocFail(" << fail << ")";
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_))
+      << "active queries non-zero at SetAllocFail(" << fail << ")";
+    if (!result.done_) {
+      ares_cancel(channel_);
+      break;
+    }
+  }
+}
+
+TEST_P(MockUDPSingleTryTest, DeferredBatchTimeoutAndCancelNoStrandOrLeak)
+{
+  /* Batch of 8 queries timing out together under OOM: verifies O(1) FIFO
+   * draining and zero stranded queries even when multiple queries defer in
+   * the same process_timeouts() pass. */
+  const size_t kBatch = 8;
+  for (int fail = 1; fail <= 12; fail++) {
+    QueryResult results[kBatch];
+    for (size_t i = 0; i < kBatch; i++) {
+      std::string name = "www.batch-oom-" + std::to_string(fail) + "-" +
+                         std::to_string(i) + ".com";
+      EXPECT_EQ(ARES_SUCCESS,
+                ares_query_dnsrec(channel_, name.c_str(), ARES_CLASS_IN,
+                                  ARES_REC_TYPE_A, QueryCallback, &results[i],
+                                  NULL));
+    }
+    EXPECT_EQ(kBatch, ares_queue_active_queries(channel_));
+
+    SetAllocFail(fail);
+    Process();
+    ClearFails();
+
+    for (size_t i = 0; i < kBatch; i++) {
+      EXPECT_TRUE(results[i].done_)
+        << "query " << i << " stranded at SetAllocFail(" << fail << ")";
+      EXPECT_EQ(ARES_ETIMEOUT, results[i].status_);
+    }
+    EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_));
+  }
+
+  /* Two answered queries in the same channel: first callback calls
+   * ares_cancel() while the sibling may already be queued with an owned
+   * requeue_dnsrec.  Both must complete cleanly with zero leaks. */
+  DNSPacket rsp1;
+  rsp1.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.cancel-drain-1.com", T_A))
+    .add_answer(new DNSARR("www.cancel-drain-1.com", 100, { 1, 2, 3, 4 }));
+  DNSPacket rsp2;
+  rsp2.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.cancel-drain-2.com", T_A))
+    .add_answer(new DNSARR("www.cancel-drain-2.com", 100, { 5, 6, 7, 8 }));
+  ON_CALL(server_, OnRequest("www.cancel-drain-1.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp1));
+  ON_CALL(server_, OnRequest("www.cancel-drain-2.com", T_A))
+    .WillByDefault(SetReply(&server_, &rsp2));
+
+  struct CancelOther {
+    ares_channel_t *channel;
+    size_t          cbs;
+  } first = { channel_, 0 };
+
+  QueryResult second;
+
+  auto        cancel_cb = [](void *arg, ares_status_t status, size_t timeouts,
+                      const ares_dns_record_t *dnsrec) {
+    CancelOther *c = static_cast<CancelOther *>(arg);
+    (void)status;
+    (void)timeouts;
+    (void)dnsrec;
+    c->cbs++;
+    ares_cancel(c->channel);
+  };
+
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.cancel-drain-1.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, cancel_cb, &first, NULL));
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, "www.cancel-drain-2.com", ARES_CLASS_IN,
+                              ARES_REC_TYPE_A, QueryCallback, &second, NULL));
+  Process();
+
+  EXPECT_EQ((size_t)1, first.cbs);
+  EXPECT_TRUE(second.done_);
+  EXPECT_EQ((size_t)0, ares_queue_active_queries(channel_));
+}
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPSingleTryTest,
                          ::testing::ValuesIn(ares::test::families),
                          PrintFamily);

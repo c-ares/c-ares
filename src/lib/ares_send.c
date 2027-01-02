@@ -305,6 +305,17 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
   query->node_queries_by_timeout = NULL;
   query->node_queries_to_conn    = NULL;
 
+  /* Pre-allocate a requeue list node on the idle pool so deferring a retry or
+   * completion later in the query's lifetime cannot fail with ARES_ENOMEM. */
+  query->node_requeue = ares_llist_insert_last(channel->requeue_idle, query);
+  if (query->node_requeue == NULL) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    callback(arg, ARES_ENOMEM, 0, NULL);
+    ares_free_query(query);
+    return ARES_ENOMEM;
+    /* LCOV_EXCL_STOP */
+  }
+
   /* Chain the query into the list of all queries. */
   query->node_all_queries = ares_llist_insert_last(channel->all_queries, query);
   if (query->node_all_queries == NULL) {

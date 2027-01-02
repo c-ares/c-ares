@@ -336,6 +336,18 @@ int ares_init_options(ares_channel_t           **channelptr,
     goto done;
   }
 
+  channel->requeue_idle = ares_llist_create(NULL);
+  if (channel->requeue_idle == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  channel->requeue = ares_llist_create(NULL);
+  if (channel->requeue == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
   channel->queries_by_qid = ares_htable_szvp_create(NULL);
   if (channel->queries_by_qid == NULL) {
     status = ARES_ENOMEM;

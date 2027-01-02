@@ -147,6 +147,21 @@ struct ares_query;
 typedef struct ares_query ares_query_t;
 
 /* State to represent a DNS query */
+typedef enum {
+  ARES_REQUEUE_NONE     = 0,
+  ARES_REQUEUE_REQUEUE  = 1,
+  ARES_REQUEUE_ENDQUERY = 2
+} ares_requeue_type_t;
+
+typedef struct ares_requeue_ctx ares_requeue_ctx_t;
+
+struct ares_requeue_ctx {
+  ares_channel_t     *channel;
+  ares_requeue_ctx_t *prev;
+  ares_llist_node_t  *head;
+  size_t              depth;
+};
+
 struct ares_query {
   /* Query ID from qbuf, for faster lookup, and current timeout */
   unsigned short       qid; /* host byte order */
@@ -170,6 +185,14 @@ struct ares_query {
   ares_slist_node_t   *node_queries_by_timeout;
   ares_llist_node_t   *node_queries_to_conn;
   ares_llist_node_t   *node_all_queries;
+  /* Pre-allocated node moved between channel->requeue_idle and
+   * channel->requeue so deferring a retry or completion never allocates. */
+  ares_llist_node_t   *node_requeue;
+  size_t               requeue_depth;
+  ares_requeue_type_t  requeue_type;
+  ares_server_t       *requeue_server;
+  ares_status_t        requeue_status;
+  ares_dns_record_t   *requeue_dnsrec;
 
   /* connection handle query is associated with */
   ares_conn_t         *conn;
@@ -252,6 +275,13 @@ struct ares_channeldata {
   ares_llist_t        *all_queries;
   /* Queries currently being cancelled */
   ares_llist_t        *queries_being_cancelled;
+  /* Pre-allocated requeue nodes for live queries not currently queued */
+  ares_llist_t        *requeue_idle;
+  /* Queries queued for deferred retry or completion */
+  ares_llist_t        *requeue;
+  /* Active stack of deferred requeue frames on this channel */
+  ares_requeue_ctx_t  *requeue_top;
+  size_t               requeue_depth;
   /* Queries bucketed by qid, for quickly dispatching DNS responses: */
   ares_htable_szvp_t  *queries_by_qid;
 
@@ -403,22 +433,22 @@ ares_status_t ares_is_onion_domain(const char *name, ares_bool_t *is_onion);
 ares_status_t ares_send_query(ares_server_t *requested_server /* Optional */,
                               ares_query_t *query, const ares_timeval_t *now);
 ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
-                                 ares_status_t      status,
-                                 ares_bool_t        inc_try_count,
-                                 ares_dns_record_t *dnsrec,
-                                 ares_array_t     **requeue);
+                                 ares_status_t       status,
+                                 ares_bool_t         inc_try_count,
+                                 ares_dns_record_t  *dnsrec,
+                                 ares_requeue_ctx_t *requeue);
 
 /*! Detach a query from its connection and queue it to be sent again.  Unlike
  *  ares_requeue_query() this always resends, it is not limited by the number of
- *  tries or query->no_retries.
+ *  tries or query->no_retries.  Moves the query's pre-allocated requeue node
+ *  without allocating memory, so it cannot fail.
  *
- *  \param[in,out] requeue Requeue list, created if it doesn't exist
+ *  \param[in,out] requeue Active deferred requeue frame
  *  \param[in]     query   Query to send again
  *  \param[in]     server  Server to send to, or NULL to select one
- *  \return ARES_SUCCESS or ARES_ENOMEM
  */
-ares_status_t ares_append_requeue(ares_array_t **requeue, ares_query_t *query,
-                                  ares_server_t *server);
+void ares_append_requeue(ares_requeue_ctx_t *requeue, ares_query_t *query,
+                         ares_server_t *server);
 
 /*! Count unescaped label-separator dots in a presentation-format domain name
  *  (RFC 1035 section 5.1) and optionally report whether it ends in an unescaped
@@ -1231,7 +1261,7 @@ ares_bool_t ares_cookie_expected(const ares_query_t *query,
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
                                    ares_conn_t *conn, const ares_timeval_t *now,
-                                   ares_array_t **requeue);
+                                   ares_requeue_ctx_t *requeue);
 
 ares_status_t ares_channel_threading_init(ares_channel_t *channel);
 void ares_channel_threading_destroy(ares_channel_t *channel);

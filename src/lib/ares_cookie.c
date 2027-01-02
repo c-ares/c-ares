@@ -382,21 +382,19 @@ ares_bool_t ares_cookie_expected(const ares_query_t *query,
  * Don't use ares_requeue_query(), this isn't a retry due to failure so must not
  * be subject to query->no_retries.  Returns ARES_EBADRESP on success, as the
  * response at hand needs to be dropped. */
-static ares_status_t ares_cookie_retry_tcp(ares_query_t  *query,
-                                           ares_server_t *server,
-                                           ares_array_t **requeue)
+static ares_status_t ares_cookie_retry_tcp(ares_query_t       *query,
+                                           ares_server_t      *server,
+                                           ares_requeue_ctx_t *requeue)
 {
   query->using_tcp = ARES_TRUE;
-  if (ares_append_requeue(requeue, query, server) != ARES_SUCCESS) {
-    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-  }
+  ares_append_requeue(requeue, query, server);
   return ARES_EBADRESP;
 }
 
 ares_status_t ares_cookie_validate(ares_query_t            *query,
                                    const ares_dns_record_t *dnsresp,
                                    ares_conn_t *conn, const ares_timeval_t *now,
-                                   ares_array_t **requeue)
+                                   ares_requeue_ctx_t *requeue)
 {
   ares_server_t           *server = conn->server;
   ares_cookie_t           *cookie = &server->cookie;
