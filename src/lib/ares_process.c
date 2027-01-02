@@ -355,6 +355,10 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
     }
   }
 
+  /* A discovery that ended above because of its connection may have another
+   * question to ask */
+  ares_ddr_send_pending(channel);
+
   if (!(flags & ARES_PROCESS_FLAG_SKIP_NON_FD)) {
     status = process_timeouts(channel, &now);
     if (status == ARES_ENOMEM) {
