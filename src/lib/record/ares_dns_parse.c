@@ -534,7 +534,7 @@ static ares_status_t ares_dns_parse_rr_opt(ares_buf_t *buf, ares_dns_rr_t *rr,
 
     /* Append rather than set: an option code may repeat, e.g. several
      * Extended DNS Errors (RFC 8914 section 3), and each must be kept */
-    status = ares_dns_rr_add_opt_own(rr, opt, val, len);
+    status = ares_dns_rr_add_opt_own(rr, ARES_RR_OPT_OPTIONS, opt, val, len);
     if (status != ARES_SUCCESS) {
       ares_free(val);
       return status;
@@ -894,14 +894,17 @@ static ares_status_t ares_dns_parse_rr_svcb(ares_buf_t *buf, ares_dns_rr_t *rr,
       }
     }
 
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_SVCB_PARAMS, opt, val, len);
+    /* Append, then sort and deduplicate once below: inserting each param
+     * at its sorted position is O(n^2) in the number of params, which a
+     * malicious server controls */
+    status = ares_dns_rr_add_opt_own(rr, ARES_RR_SVCB_PARAMS, opt, val, len);
     if (status != ARES_SUCCESS) {
       ares_free(val);
       return status;
     }
   }
 
-  return ARES_SUCCESS;
+  return ares_dns_rr_opts_sort_dedupe(rr, ARES_RR_SVCB_PARAMS);
 }
 
 static ares_status_t ares_dns_parse_rr_https(ares_buf_t *buf, ares_dns_rr_t *rr,
@@ -946,14 +949,17 @@ static ares_status_t ares_dns_parse_rr_https(ares_buf_t *buf, ares_dns_rr_t *rr,
       }
     }
 
-    status = ares_dns_rr_set_opt_own(rr, ARES_RR_HTTPS_PARAMS, opt, val, len);
+    /* Append, then sort and deduplicate once below: inserting each param
+     * at its sorted position is O(n^2) in the number of params, which a
+     * malicious server controls */
+    status = ares_dns_rr_add_opt_own(rr, ARES_RR_HTTPS_PARAMS, opt, val, len);
     if (status != ARES_SUCCESS) {
       ares_free(val);
       return status;
     }
   }
 
-  return ARES_SUCCESS;
+  return ares_dns_rr_opts_sort_dedupe(rr, ARES_RR_HTTPS_PARAMS);
 }
 
 static ares_status_t ares_dns_parse_rr_uri(ares_buf_t *buf, ares_dns_rr_t *rr,
