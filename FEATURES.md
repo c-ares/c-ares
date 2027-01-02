@@ -267,6 +267,11 @@ example roots that are only distrusted for certificates issued after a certain
 date, and the *Untrusted Certificates* store.  With Schannel, Windows applies
 all of these itself.
 
+On macOS, a root in the system store is skipped if the user or an administrator
+has set it to be never trusted, for everything or for SSL.  Settings of the user
+take precedence.  Not checked are settings that are limited to a host name, an
+application or a key usage, and distrust of intermediate certificates.
+
 `ares_set_tls_cadata()` and `ares_set_tls_cafile()` set further CA certificates
 for a channel from memory or from a PEM file, for example the private CA of an
 organization that runs its own DoT servers.  They are trusted in addition to the

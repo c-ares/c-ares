@@ -66,6 +66,17 @@ extern "C" {
 #  include <wincrypt.h>
 #endif
 
+/* On macOS, it skips the system roots that the user or an administrator
+ * distrusts */
+#if defined(CARES_CRYPTO_OPENSSL) && !defined(CARES_SYMBOL_HIDING) && \
+  defined(__APPLE__)
+#  include <TargetConditionals.h>
+#  if !TARGET_OS_IPHONE
+#    define CARES_TEST_MACOS_ROOTS 1
+#    include <Security/Security.h>
+#  endif
+#endif
+
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -2302,6 +2313,148 @@ TEST_F(WindowsRootsTest, TwoRoots)
   EXPECT_EQ(ARES_SUCCESS, Load());
 }
 #endif /* CARES_TEST_WINDOWS_ROOTS */
+
+#ifdef CARES_TEST_MACOS_ROOTS
+/* Trust settings of a root, built by hand in the form that macOS returns them.
+ * The settings of the system are neither read nor changed. */
+class MacRootsTest : public LibraryTest {
+public:
+  /* Settings with any number of entries */
+  class Settings {
+  public:
+    Settings()
+      : array_(CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks))
+    {
+    }
+
+    ~Settings()
+    {
+      CFRelease(array_);
+    }
+
+    Settings(const Settings &)            = delete;
+    Settings &operator=(const Settings &) = delete;
+
+    /* Add an entry.  A result of 0 and a null policy, key or value leave the
+     * respective part out. */
+    Settings &Add(SInt32 result, CFStringRef policy = nullptr,
+                  CFStringRef key = nullptr, CFTypeRef value = nullptr)
+    {
+      CFMutableDictionaryRef entry =
+        CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
+                                  &kCFTypeDictionaryValueCallBacks);
+
+      if (result != 0) {
+        CFNumberRef num = CFNumberCreate(nullptr, kCFNumberSInt32Type, &result);
+        CFDictionarySetValue(entry, kSecTrustSettingsResult, num);
+        CFRelease(num);
+      }
+      if (policy != nullptr) {
+        SecPolicyRef ref = SecPolicyCreateWithProperties(policy, nullptr);
+        EXPECT_NE(nullptr, ref);
+        CFDictionarySetValue(entry, kSecTrustSettingsPolicy, ref);
+        CFRelease(ref);
+      }
+      if (key != nullptr) {
+        CFDictionarySetValue(entry, key, value);
+      }
+      CFArrayAppendValue(array_, entry);
+      CFRelease(entry);
+      return *this;
+    }
+
+    const void *get() const
+    {
+      return array_;
+    }
+
+  private:
+    CFMutableArrayRef array_;
+  };
+
+  static const SInt32 kTrust       = kSecTrustSettingsResultTrustRoot;
+  static const SInt32 kDeny        = kSecTrustSettingsResultDeny;
+  static const SInt32 kUnspecified = kSecTrustSettingsResultUnspecified;
+
+  /* Whether a root with these settings is used.  It doesn't matter who made
+   * them if there are no others. */
+  static bool Trusted(const Settings &settings)
+  {
+    ares_bool_t user  = ares_tlsimp_is_tls_server_root(settings.get(), nullptr);
+    ares_bool_t admin = ares_tlsimp_is_tls_server_root(nullptr, settings.get());
+
+    EXPECT_EQ(user, admin);
+    return user == ARES_TRUE;
+  }
+};
+
+/* A root is only skipped if it is distrusted for TLS servers */
+TEST_F(MacRootsTest, Policies)
+{
+  EXPECT_TRUE(ares_tlsimp_is_tls_server_root(nullptr, nullptr));
+  EXPECT_TRUE(Trusted(Settings()));
+
+  EXPECT_FALSE(Trusted(Settings().Add(kDeny)));
+  EXPECT_FALSE(Trusted(Settings().Add(kDeny, kSecPolicyAppleSSL)));
+  EXPECT_TRUE(Trusted(Settings().Add(kDeny, kSecPolicyAppleSMIME)));
+  EXPECT_FALSE(Trusted(Settings()
+                         .Add(kDeny, kSecPolicyAppleSMIME)
+                         .Add(kDeny, kSecPolicyAppleSSL)));
+}
+
+/* Entries that only concern some TLS servers or some programs are ignored */
+TEST_F(MacRootsTest, LimitedEntries)
+{
+  SInt32      usage = kSecTrustSettingsKeyUseSignature;
+  CFNumberRef num   = CFNumberCreate(nullptr, kCFNumberSInt32Type, &usage);
+
+  EXPECT_TRUE(Trusted(Settings().Add(kDeny, kSecPolicyAppleSSL,
+                                     kSecTrustSettingsPolicyString,
+                                     CFSTR("dns.example.com"))));
+  EXPECT_TRUE(Trusted(
+    Settings().Add(kDeny, kSecPolicyAppleSSL, kSecTrustSettingsKeyUsage, num)));
+  /* macOS has an object for the application here, but it is not looked at */
+  EXPECT_TRUE(Trusted(Settings().Add(kDeny, kSecPolicyAppleSSL,
+                                     kSecTrustSettingsApplication,
+                                     CFSTR("/usr/bin/true"))));
+  CFRelease(num);
+}
+
+/* The first entry that applies and has an answer counts */
+TEST_F(MacRootsTest, EntryOrder)
+{
+  EXPECT_TRUE(Trusted(Settings().Add(kUnspecified, kSecPolicyAppleSSL)));
+  EXPECT_FALSE(
+    Trusted(Settings().Add(kUnspecified, kSecPolicyAppleSSL).Add(kDeny)));
+  EXPECT_TRUE(Trusted(Settings().Add(kTrust, kSecPolicyAppleSSL).Add(kDeny)));
+  EXPECT_FALSE(Trusted(Settings().Add(kDeny, kSecPolicyAppleSSL).Add(kTrust)));
+  /* An entry without a result means trust */
+  EXPECT_TRUE(Trusted(Settings().Add(0, kSecPolicyAppleSSL).Add(kDeny)));
+}
+
+/* The user's settings override those of an administrator, if they have an
+ * answer for TLS servers */
+TEST_F(MacRootsTest, UserOverridesAdmin)
+{
+  Settings none;
+  Settings trust;
+  Settings deny;
+  Settings unspecified;
+  Settings mail;
+
+  trust.Add(kTrust, kSecPolicyAppleSSL);
+  deny.Add(kDeny, kSecPolicyAppleSSL);
+  unspecified.Add(kUnspecified, kSecPolicyAppleSSL);
+  mail.Add(kTrust, kSecPolicyAppleSMIME);
+
+  EXPECT_TRUE(ares_tlsimp_is_tls_server_root(trust.get(), deny.get()));
+  EXPECT_TRUE(ares_tlsimp_is_tls_server_root(none.get(), deny.get()));
+  EXPECT_FALSE(ares_tlsimp_is_tls_server_root(deny.get(), trust.get()));
+  EXPECT_FALSE(ares_tlsimp_is_tls_server_root(deny.get(), none.get()));
+  EXPECT_FALSE(ares_tlsimp_is_tls_server_root(unspecified.get(), deny.get()));
+  EXPECT_FALSE(ares_tlsimp_is_tls_server_root(mail.get(), deny.get()));
+}
+#endif /* CARES_TEST_MACOS_ROOTS */
 
 
 }  // namespace test
