@@ -115,11 +115,6 @@ static ares_status_t ares_apply_dns0x20(ares_channel_t *channel,
     remaining_bits--;
   }
 
-  /* Nothing to undo in the answer */
-  if (ares_streq(dns0x20name, name)) {
-    goto done;
-  }
-
   query->orig_name = ares_strdup(name);
   if (query->orig_name == NULL) {
     status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
@@ -281,7 +276,7 @@ ares_status_t ares_send_nolock(ares_channel_t *channel, ares_server_t *server,
 
   ares_dns_record_set_id(query->query, id);
 
-  if (channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp) {
+  if (ares_query_uses_dns0x20(query)) {
     status = ares_apply_dns0x20(channel, query);
     if (status != ARES_SUCCESS) {
       /* LCOV_EXCL_START: OutOfMemory */

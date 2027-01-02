@@ -59,7 +59,6 @@ static ares_status_t process_answer(ares_channel_t      *channel,
                                     ares_array_t        **requeue);
 static void handle_conn_error(ares_conn_t *conn, ares_bool_t critical_failure,
                               ares_status_t failure_status);
-static ares_bool_t uses_dns0x20(const ares_query_t *query);
 static ares_bool_t same_questions(const ares_query_t      *query,
                                   const ares_dns_record_t *arec,
                                   ares_bool_t              match_case);
@@ -1263,22 +1262,6 @@ static ares_bool_t issue_might_be_edns(const ares_dns_record_t *req,
   return ARES_FALSE;
 }
 
-/* The question of the answer has the random case of the query name (DNS 0x20),
- * and so has every name that the server compressed with a pointer into it.
- * Give them the case that the caller asked for. */
-static ares_status_t undo_dns0x20(const ares_query_t *query,
-                                  ares_dns_record_t  *dnsrec)
-{
-  const char *sent_name = NULL;
-
-  if (query->orig_name == NULL) {
-    return ARES_SUCCESS;
-  }
-
-  ares_dns_record_query_get(query->query, 0, &sent_name, NULL, NULL);
-  return ares_dns_record_restore_case(dnsrec, sent_name, query->orig_name);
-}
-
 /* A UDP datagram that ares_dns_parse() rejected.  RFC 5452 section 9.1: a
  * response has to match the query id and question before it is acted on.  If
  * it is a response (RFC 1035 section 4.1.1: QR set) whose header and question
@@ -1316,7 +1299,7 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
   query = ares_htable_szvp_get_direct(channel->queries_by_qid,
                                       ares_dns_record_get_id(qrec));
   if (query == NULL || query->conn != conn ||
-      !same_questions(query, qrec, uses_dns0x20(query)) ||
+      !same_questions(query, qrec, ares_query_uses_dns0x20(query)) ||
       ares_cookie_expected(query, conn)) {
     status = ARES_SUCCESS;
     goto done;
@@ -1405,7 +1388,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* Both the query id and the questions must be the same. We will drop any
    * replies that aren't for the same query as this is considered invalid. */
-  if (!same_questions(query, rdnsrec, uses_dns0x20(query))) {
+  if (!same_questions(query, rdnsrec, ares_query_uses_dns0x20(query))) {
     /* Possible qid conflict due to delayed response, that's ok */
     status = ARES_SUCCESS;
 
@@ -1451,7 +1434,7 @@ static ares_status_t process_answer(ares_channel_t      *channel,
   /* Restore the case of the query name (DNS 0x20) while the query is still on
    * the connection's queue: if this fails, closing the connection requeues the
    * query, as for the cookie check above. */
-  status = undo_dns0x20(query, rdnsrec);
+  status = ares_dns_record_restore_case(rdnsrec, query->orig_name);
   if (status != ARES_SUCCESS) {
     goto cleanup; /* LCOV_EXCL_LINE: OutOfMemory */
   }
@@ -2182,11 +2165,12 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   return ARES_SUCCESS;
 }
 
-/* Whether the case of the query name was randomized (DNS 0x20) and has to be
- * the same in the answer */
-static ares_bool_t uses_dns0x20(const ares_query_t *query)
+ares_bool_t ares_query_uses_dns0x20(const ares_query_t *query)
 {
-  return (query->channel->flags & ARES_FLAG_DNS0x20 && !query->using_tcp)
+  const ares_channel_t *channel = query->channel;
+
+  return (channel->flags & ARES_FLAG_DNS0x20 && !channel->no_dns0x20 &&
+          !query->using_tcp)
            ? ARES_TRUE
            : ARES_FALSE;
 }

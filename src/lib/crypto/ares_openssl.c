@@ -58,6 +58,13 @@
 #    include <dirent.h>
 #  endif
 
+/* The server is not verified again when a session is resumed, and every resumed
+ * TLS 1.3 connection gets new tickets.  RFC 8446 section 4.6.1 doesn't allow
+ * caching a ticket for longer than 7 days, and recommends limiting the total
+ * lifetime across such a chain of tickets.  So this counts from the full
+ * handshake, not from the last ticket. */
+#  define ARES_OSSL_SESSION_LIFETIME_MS ((size_t)7 * 24 * 60 * 60 * 1000)
+
 struct ares_cryptoimp_ctx {
   OSSL_LIB_CTX      *libctx;
   OSSL_PROVIDER     *default_provider;
@@ -76,6 +83,10 @@ struct ares_tls {
   /* Bytes received before the session was established, see
    * ARES_TLS_MAX_HANDSHAKE_BYTES */
   size_t                handshake_bytes;
+  /* When sessions from a full handshake on this connection expire, and when
+   * the cached session it offered does */
+  ares_timeval_t        full_expire;
+  ares_timeval_t        resume_expire;
   ares_tls_state_t      state;
   ares_tls_stateflag_t  flags;
 };
@@ -740,8 +751,11 @@ static int ares_ossl_sslsess_new_cb(SSL *ssl, SSL_SESSION *sess)
   /* Set by ares_tlsimp_create() before any handshake can run */
   ares_tls_t *tls = SSL_get_app_data(ssl);
 
-  if (ares_tls_session_insert(tls->ctx->crypto, tls->conn, sess) !=
-      ARES_SUCCESS) {
+  /* A ticket issued on a resumed connection doesn't extend the lifetime */
+  if (ares_tls_session_insert(tls->ctx->crypto, tls->conn, sess,
+                              SSL_session_reused(ssl)
+                                ? &tls->resume_expire
+                                : &tls->full_expire) != ARES_SUCCESS) {
     return 0; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
@@ -896,6 +910,25 @@ done:
   return status;
 }
 
+/*! Whether the server certificate a session was established with is still
+ *  valid.  The session keeps it, also across resumptions.  Compared with the
+ *  current time here because notAfter is in wall-clock time, unlike the expiry
+ *  in the session cache. */
+static ares_bool_t ares_ossl_session_cert_valid(SSL_SESSION *sess)
+{
+  const X509 *cert = SSL_SESSION_get0_peer(sess);
+  int         days = 0;
+  int         secs = 0;
+
+  if (cert == NULL ||
+      ASN1_TIME_diff(&days, &secs, NULL, X509_get0_notAfter(cert)) != 1) {
+    ERR_clear_error(); /* LCOV_EXCL_LINE: DefensiveCoding */
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  return days > 0 || secs > 0 ? ARES_TRUE : ARES_FALSE;
+}
+
 ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
                                  ares_cryptoimp_ctx_t *crypto_ctx,
                                  ares_conn_t          *conn)
@@ -914,6 +947,8 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
   state->state = ARES_TLS_STATE_INIT;
   state->conn  = conn;
   state->ctx   = crypto_ctx;
+  ares_tvnow(&state->full_expire);
+  ares_timeval_add(&state->full_expire, ARES_OSSL_SESSION_LIFETIME_MS);
 
   state->ssl = SSL_new(crypto_ctx->sslctx);
   if (state->ssl == NULL) {
@@ -977,10 +1012,26 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
     SSL_set_verify(state->ssl, SSL_VERIFY_NONE, NULL);
   }
 
-  sess = ares_tls_session_get(crypto_ctx->crypto, conn);
+  sess = ares_tls_session_get(crypto_ctx->crypto, conn, &state->resume_expire);
+  if (sess != NULL &&
+      ares_tls_effective_verify(conn) == ARES_TLS_VERIFY_STRICT &&
+      !ares_ossl_session_cert_valid(sess)) {
+    /* The full handshake verifies the certificate the server has now */
+    ares_tls_session_remove(crypto_ctx->crypto, sess);
+    sess = NULL;
+  }
   if (sess != NULL) {
-    /* An unusable session just means a full handshake */
-    (void)SSL_set_session(state->ssl, sess);
+    /* Use a copy: the connection the session came from may not have been freed
+     * yet, and if it was lost rather than shut down, freeing it marks its
+     * session non-resumable.  That must not happen during this handshake.  No
+     * copy or an unusable session just means a full handshake. */
+    SSL_SESSION *copy = SSL_SESSION_dup(sess);
+    if (copy != NULL) {
+      (void)SSL_set_session(state->ssl, copy);
+      SSL_SESSION_free(copy);
+    } else {
+      ERR_clear_error(); /* LCOV_EXCL_LINE: OutOfMemory */
+    }
     /* Single use (RFC 8446 appendix C.4).  Not SSL_CTX_remove_session(),
      * which would also mark the session non-resumable. */
     ares_tls_session_remove(crypto_ctx->crypto, sess);

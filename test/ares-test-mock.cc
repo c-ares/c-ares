@@ -512,7 +512,8 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
 {
   /* The question has the case of the request.  Like the usual servers do,
    * compress the names in the answer with pointers to it, except in the last
-   * two records. */
+   * three records.  The very last one has the case of an earlier query, from
+   * the cache of the server. */
   std::string sent;
   DNSPacket   reply;
   reply.set_response()
@@ -532,7 +533,9 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
                                     0x04,  // TTL, rdata length
                                     0x01, 0x02, 0x03, 0x04 }))
     .add_answer(new DNSCopyRR("", "a.", &sent))
-    .add_answer(new DNSCopyRR("b.", "c\\.", &sent));
+    .add_answer(new DNSCopyRR("b.", "c\\.", &sent))
+    .add_answer(new DNSCnameRR("wWW.SOMElongDomainNAMEbecausePRNG.cOM", 100,
+                               "d.SOMElongDomainNAMEbecausePRNG.cOM"));
   EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
     .WillOnce(SetReply(&server_, &reply));
 
@@ -551,7 +554,7 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
   EXPECT_EQ(ARES_SUCCESS,
             ares_dns_record_query_get(rec, 0, &qname, NULL, NULL));
   EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com", qname);
-  ASSERT_EQ(4U, ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER));
+  ASSERT_EQ(5U, ares_dns_record_rr_cnt(rec, ARES_SECTION_ANSWER));
   const ares_dns_rr_t *cname =
     ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 0);
   EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com",
@@ -573,6 +576,59 @@ TEST_P(MockUDPChannelTest, DNS0x20RestoresCase)
   EXPECT_NE("www.SomeLongDomainnameBecausePRNG.com", sent);
   EXPECT_EQ("c\\." + sent.substr(0, 4) + "SomeLongDomainnameBecausePRNG.com",
             ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
+  cname = ares_dns_record_rr_get_const(rec, ARES_SECTION_ANSWER, 4);
+  EXPECT_STREQ("www.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_name(cname));
+  EXPECT_STREQ("d.SomeLongDomainnameBecausePRNG.com",
+               ares_dns_rr_get_str(cname, ARES_RR_CNAME_CNAME));
+}
+
+/* RES_OPTIONS has to be set before the channel is created */
+class SysconfigNoDNS0x20MockTest : private EnvValue,
+                                   public MockChannelOptsTest,
+                                   public ::testing::WithParamInterface<int> {
+public:
+  SysconfigNoDNS0x20MockTest()
+    : EnvValue("RES_OPTIONS", "options no-dns0x20"),
+      MockChannelOptsTest(1, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS)
+  {
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->flags = ARES_FLAG_EDNS | ARES_FLAG_DNS0x20;
+    return opts;
+  }
+
+private:
+  struct ares_options opts_;
+};
+
+// The system configuration can turn DNS 0x20 off, also if the application set
+// the flag
+TEST_P(SysconfigNoDNS0x20MockTest, SendsNameAsIs)
+{
+  const char *name = "www.SomeLongDomainnameBecausePRNG.com";
+  std::string sent;
+  DNSPacket   reply;
+  reply.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("www.somelongdomainnamebecauseprng.com", T_A))
+    .add_answer(new DNSCopyRR("", "a.", &sent));
+  EXPECT_CALL(server_, OnRequest("www.somelongdomainnamebecauseprng.com", T_A))
+    .WillOnce(SetReply(&server_, &reply));
+
+  QueryResult result;
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_query_dnsrec(channel_, name, ARES_CLASS_IN, ARES_REC_TYPE_A,
+                              QueryCallback, &result, NULL));
+  Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(0, result.timeouts_);
+  EXPECT_EQ(name, sent);
 }
 
 // If the case can't be restored because memory runs out, the query must not be
@@ -1305,19 +1361,39 @@ TEST_P(MockUDPTransientFailureTest, NoSocketExplosionOnTimeout) {
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPTransientFailureTest,
                          ::testing::ValuesIn(ares::test::families), PrintFamily);
 
+// The tests here count the requests that reach the server, so a retry after a
+// runner stall longer than the usual 250ms per-try timeout (seen on macOS CI:
+// the same query ID sent again from a new port) fails them.  Nothing here
+// waits for a timeout, so use the 5000ms cap on the initial timeout.  That
+// covers the first three queries to the server; after that the timeout comes
+// from the measured round trip time, with a floor of 250ms.
 class CacheQueriesTest
     : public MockChannelOptsTest,
       public ::testing::WithParamInterface<int> {
  public:
-  CacheQueriesTest()
-    : MockChannelOptsTest(1, GetParam(), false, false,
-                          FillOptions(&opts_),
-                          ARES_OPT_QUERY_CACHE) {}
-  static struct ares_options* FillOptions(struct ares_options * opts) {
-    memset(opts, 0, sizeof(struct ares_options));
-    opts->qcache_max_ttl = 3600;
-    return opts;
-  }
+   CacheQueriesTest()
+     : MockChannelOptsTest(1, GetParam(), false, false,
+                           FillOptions(&opts_, 5000),
+                           ARES_OPT_QUERY_CACHE | ARES_OPT_TIMEOUTMS)
+   {
+   }
+
+   static struct ares_options *FillOptions(struct ares_options *opts,
+                                           int                  timeout_ms)
+   {
+     memset(opts, 0, sizeof(struct ares_options));
+     opts->qcache_max_ttl = 3600;
+     opts->timeout        = timeout_ms;
+     return opts;
+   }
+
+ protected:
+   explicit CacheQueriesTest(int timeout_ms)
+     : MockChannelOptsTest(1, GetParam(), false, false,
+                           FillOptions(&opts_, timeout_ms),
+                           ARES_OPT_QUERY_CACHE | ARES_OPT_TIMEOUTMS)
+   {
+   }
 
   void CheckNegativeCacheRecovery(DNSPacket *negative, int status,
                                   unsigned int delay_ms)
@@ -1354,6 +1430,14 @@ class CacheQueriesTest
 
  private:
   struct ares_options opts_;
+};
+
+// The tests that wait out a timeout on purpose keep the usual 250ms one.
+class CacheQueriesShortTimeoutTest : public CacheQueriesTest {
+public:
+  CacheQueriesShortTimeoutTest() : CacheQueriesTest(250)
+  {
+  }
 };
 
 // A cache hit used to hand the callback a pointer to the cache's own record.
@@ -1707,7 +1791,7 @@ TEST_P(CacheQueriesTest, CacheHitReportsRemainingTtl) {
 }
 
 // A cached A answer must stop the AAAA query's retries, as a network one does
-TEST_P(CacheQueriesTest, CachedAStopsAAAARetries)
+TEST_P(CacheQueriesShortTimeoutTest, CachedAStopsAAAARetries)
 {
   DNSPacket rsp;
   rsp.set_response()
@@ -2269,7 +2353,7 @@ TEST_P(CacheQueriesTest, EmptyRawAnswerCached)
 // Our own query reflected back (QR clear, same id and question, no answers)
 // used to be taken as a NODATA answer: the lookup failed with ARES_ENODATA and
 // the empty "answer" was cached, hiding the server's real answer.
-TEST_P(CacheQueriesTest, ReflectedQueryIgnored)
+TEST_P(CacheQueriesShortTimeoutTest, ReflectedQueryIgnored)
 {
   DNSPacket reflected;
   reflected.set_rd().add_question(new DNSQuestion("www.google.com", T_A));
@@ -9594,6 +9678,10 @@ std::string PrintFamily(const testing::TestParamInfo<int> &info)
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, NoDNS0x20MockTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, SysconfigNoDNS0x20MockTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
+
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockChannelTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
 #ifdef HAVE_CONTAINER
@@ -9610,6 +9698,10 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockRetryDepthChannelTest, ::testing::
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockUDPMaxQueriesTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, CacheQueriesTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, CacheQueriesShortTimeoutTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 INSTANTIATE_TEST_SUITE_P(AddressFamilies, MockTCPChannelTest, ::testing::ValuesIn(ares::test::families), PrintFamily);
 

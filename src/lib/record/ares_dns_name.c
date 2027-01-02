@@ -550,14 +550,13 @@ done:
 }
 
 ares_status_t ares_dns_name_restore_case(const char *name,
-                                         ares_buf_t *sent_wire,
                                          ares_buf_t *orig_wire, char **restored)
 {
   ares_buf_t   *wire = NULL;
   ares_buf_t   *out  = NULL;
   ares_status_t status;
 
-  if (sent_wire == NULL || orig_wire == NULL || restored == NULL) {
+  if (orig_wire == NULL || restored == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
@@ -567,7 +566,6 @@ ares_status_t ares_dns_name_restore_case(const char *name,
     return ARES_SUCCESS;
   }
 
-  ares_buf_tag(sent_wire);
   ares_buf_tag(orig_wire);
 
   wire = ares_buf_create();
@@ -588,21 +586,19 @@ ares_status_t ares_dns_name_restore_case(const char *name,
   }
 
   /* Skip labels from the front until the rest of the name and the rest of the
-   * name that was sent are the same.  Equal rests have the same length, so skip
-   * one in the longer name, or in both. */
+   * query name only differ in their case.  Such rests have the same length, so
+   * skip one in the longer name, or in both.  The lengths of the labels are
+   * below the ASCII letters, so ignoring the case doesn't change them. */
   ares_buf_tag(wire);
-  while (!ares_buf_peek_equal(wire, sent_wire)) {
+  while (!ares_buf_peek_equal_ci(wire, orig_wire)) {
     size_t len      = ares_buf_len(wire);
-    size_t sent_len = ares_buf_len(sent_wire);
+    size_t orig_len = ares_buf_len(orig_wire);
 
-    if (len >= sent_len) {
+    if (len >= orig_len) {
       status = ares_dns_name_skip_label(wire);
     }
-    if (status == ARES_SUCCESS && sent_len >= len) {
-      status = ares_dns_name_skip_label(sent_wire);
-      if (status == ARES_SUCCESS) {
-        status = ares_dns_name_skip_label(orig_wire);
-      }
+    if (status == ARES_SUCCESS && orig_len >= len) {
+      status = ares_dns_name_skip_label(orig_wire);
     }
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -614,7 +610,7 @@ ares_status_t ares_dns_name_restore_case(const char *name,
     goto done;
   }
 
-  /* The labels that were skipped, and the rest from the original name */
+  /* The labels that were skipped, and the rest from the query name */
   status = ares_buf_tag_fetch_into_buf(wire, out);
   if (status == ARES_SUCCESS) {
     status =
@@ -629,7 +625,6 @@ ares_status_t ares_dns_name_restore_case(const char *name,
 
 done:
   /* Back to the start for the next name */
-  ares_buf_tag_rollback(sent_wire);
   ares_buf_tag_rollback(orig_wire);
   ares_buf_destroy(wire);
   ares_buf_destroy(out);
