@@ -41,7 +41,7 @@
  * tables. */
 ARES_UNSAFE_BUFFERS_BEGIN
 
-size_t ares_strnlen(const char *str, size_t maxlen)
+size_t ares_strnlen(const char * ARES_COUNTED_BY(maxlen) str, size_t maxlen)
 {
   const char *p = NULL;
   if (str == NULL) {
@@ -68,7 +68,7 @@ size_t ares_strlen(const char *str)
   return strlen(str);
 }
 
-char *ares_strdup(const char *s1)
+char * ARES_NUL_TERMINATED ares_strdup(const char *s1)
 {
   size_t len;
   char  *out;
@@ -90,14 +90,15 @@ char *ares_strdup(const char *s1)
   }
 
   if (len) {
-    memcpy(out, s1, len);
+    memcpy(out, ARES_STR_BOUNDS(s1), len);
   }
 
   out[len] = 0;
-  return out;
+  return ARES_STR_FROM_BUF(out, out + len);
 }
 
-size_t ares_strcpy(char *dest, const char *src, size_t dest_size)
+size_t ares_strcpy(char * ARES_COUNTED_BY(dest_size) dest, const char *src,
+                   size_t dest_size)
 {
   size_t len = 0;
 
@@ -112,7 +113,7 @@ size_t ares_strcpy(char *dest, const char *src, size_t dest_size)
   }
 
   if (len) {
-    memcpy(dest, src, len);
+    memcpy(dest, ARES_STR_BOUNDS(src), len);
   }
 
   dest[len] = 0;
@@ -121,14 +122,12 @@ size_t ares_strcpy(char *dest, const char *src, size_t dest_size)
 
 ares_bool_t ares_str_isnum(const char *str)
 {
-  size_t i;
-
   if (str == NULL || *str == 0) {
     return ARES_FALSE;
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    if (!ares_isdigit(str[i])) {
+  for (; *str != 0; str++) {
+    if (!ares_isdigit(*str)) {
       return ARES_FALSE;
     }
   }
@@ -138,29 +137,33 @@ ares_bool_t ares_str_isnum(const char *str)
 ares_bool_t ares_str_parse_uint(const char *str, unsigned long max,
                                 unsigned int *out)
 {
-  char         *end = NULL;
-  unsigned long val;
+  unsigned long val = 0;
 
-  /* Require a leading digit so strtoul()'s tolerance of a sign or leading
-   * whitespace (e.g. "-1" wrapping to UINT_MAX) can't slip through here. This
-   * also rejects NULL and empty strings. */
-  if (str == NULL || out == NULL || !ares_isdigit(*str)) {
+  if (str == NULL || out == NULL || *str == 0) {
     return ARES_FALSE;
   }
 
-  /* out is unsigned int, so a max above UINT_MAX would let strtoul's result
-   * truncate silently on assignment.  Cap it.  Only needed where unsigned long
-   * is wider than unsigned int; elsewhere the comparison is always false. */
+  /* out is unsigned int, so a max above UINT_MAX would let the result truncate
+   * silently on assignment.  Cap it.  Only needed where unsigned long is wider
+   * than unsigned int; elsewhere the comparison is always false. */
 #if ULONG_MAX > UINT_MAX
   if (max > UINT_MAX) {
     max = UINT_MAX;
   }
 #endif
 
-  errno = 0;
-  val   = strtoul(str, &end, 10);
-  if (errno == ERANGE || *end != '\0' || val > max) {
-    return ARES_FALSE;
+  for (; *str != 0; str++) {
+    unsigned long digit;
+
+    if (!ares_isdigit(*str)) {
+      return ARES_FALSE;
+    }
+
+    digit = (unsigned long)(*str - '0');
+    if (digit > max || val > (max - digit) / 10) {
+      return ARES_FALSE;
+    }
+    val = (val * 10) + digit;
   }
 
   *out = (unsigned int)val;
@@ -191,62 +194,63 @@ ares_bool_t ares_parse_port(const char *str, unsigned short *port,
 
 ares_bool_t ares_str_isalnum(const char *str)
 {
-  size_t i;
-
   if (str == NULL || *str == 0) {
     return ARES_FALSE;
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    if (!ares_isdigit(str[i]) && !ares_isalpha(str[i])) {
+  for (; *str != 0; str++) {
+    if (!ares_isdigit(*str) && !ares_isalpha(*str)) {
       return ARES_FALSE;
     }
   }
   return ARES_TRUE;
 }
 
-void ares_str_rtrim(char *str)
+void ares_str_rtrim(char * ARES_NUL_TERMINATED str)
 {
-  size_t len;
+  char  *ptr;
   size_t i;
 
   if (str == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  len = ares_strlen(str);
-  for (i = len; i > 0; i--) {
-    if (!ares_isspace(str[i - 1])) {
+  ptr = ARES_STR_BOUNDS(str);
+  for (i = ares_strlen(str); i > 0; i--) {
+    if (!ares_isspace(ptr[i - 1])) {
       break;
     }
   }
-  str[i] = 0;
+  ptr[i] = 0;
 }
 
-void ares_str_ltrim(char *str)
+void ares_str_ltrim(char * ARES_NUL_TERMINATED str)
 {
-  const char *start = str;
-  size_t      len;
+  char  *ptr;
+  size_t len;
+  size_t start = 0;
 
   if (str == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
+  ptr = ARES_STR_BOUNDS(str);
+  len = ares_strlen(str);
+
   /* ares_isspace() is false for the terminator */
-  while (ares_isspace(*start)) {
+  while (ares_isspace(ptr[start])) {
     start++;
   }
 
-  if (start == str) {
+  if (start == 0) {
     return;
   }
 
   /* Move the terminator too */
-  len = ares_strlen(start);
-  memmove(str, start, len + 1);
+  memmove(ptr, ptr + start, len - start + 1);
 }
 
-void ares_str_trim(char *str)
+void ares_str_trim(char * ARES_NUL_TERMINATED str)
 {
   ares_str_ltrim(str);
   ares_str_rtrim(str);
@@ -284,26 +288,46 @@ unsigned char ares_tolower(unsigned char c)
 
 const char *ares_strchr(const char *str, char c)
 {
-  unsigned char ch = (unsigned char)c;
+  unsigned char        ch = (unsigned char)c;
+  const unsigned char *ptr;
+  const unsigned char *found;
+  size_t               len;
 
   if (str == NULL || c == '\0') {
     return NULL;
   }
 
-  return (const char *)ares_memmem((const unsigned char *)str, ares_strlen(str),
-                                   &ch, 1);
+  ptr   = (const unsigned char *)ARES_STR_BOUNDS(str);
+  len   = ares_strlen(str);
+  found = ares_memmem(ptr, len, &ch, 1);
+  if (found == NULL) {
+    return NULL;
+  }
+
+  return ARES_STR_FROM_BUF((const char *)ptr + (found - ptr),
+                           (const char *)ptr + len);
 }
 
-char *ares_strchr_mut(char *str, char c)
+char * ARES_NUL_TERMINATED ares_strchr_mut(char * ARES_NUL_TERMINATED str,
+                                           char                       c)
 {
-  unsigned char ch = (unsigned char)c;
+  unsigned char  ch = (unsigned char)c;
+  unsigned char *ptr;
+  unsigned char *found;
+  size_t         len;
 
   if (str == NULL || c == '\0') {
     return NULL;
   }
 
-  return (char *)ares_memmem((const unsigned char *)str, ares_strlen(str), &ch,
-                             1);
+  ptr   = (unsigned char *)ARES_STR_BOUNDS(str);
+  len   = ares_strlen(str);
+  found = ares_memmem(ptr, len, &ch, 1);
+  if (found == NULL) {
+    return NULL;
+  }
+
+  return ARES_STR_FROM_BUF((char *)ptr + (found - ptr), (char *)ptr + len);
 }
 
 ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val)
@@ -324,21 +348,20 @@ ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val)
   return ARES_TRUE;
 }
 
-void ares_str_lower(char *str)
+void ares_str_lower(char * ARES_NUL_TERMINATED str)
 {
-  size_t i;
-
   if (str == NULL) {
     return;
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    str[i] = (char)ares_tolower((unsigned char)str[i]);
+  for (; *str != 0; str++) {
+    *str = (char)ares_tolower((unsigned char)*str);
   }
 }
 
-unsigned char *ares_memmem(const unsigned char *big, size_t big_len,
-                           const unsigned char *little, size_t little_len)
+unsigned char *ares_memmem(
+  const unsigned char * ARES_COUNTED_BY(big_len) big, size_t big_len,
+  const unsigned char * ARES_COUNTED_BY(little_len) little, size_t little_len)
 {
   unsigned char *ptr;
 
@@ -347,7 +370,8 @@ unsigned char *ares_memmem(const unsigned char *big, size_t big_len,
   }
 
 #ifdef HAVE_MEMMEM
-  ptr = memmem(big, big_len, little, little_len);
+  ptr = ARES_SET_BOUNDS(unsigned char *,
+                        memmem(big, big_len, little, little_len), little_len);
   return ptr;
 #else
   while (1) {
@@ -374,14 +398,16 @@ unsigned char *ares_memmem(const unsigned char *big, size_t big_len,
 #endif
 }
 
-ares_bool_t ares_memeq(const unsigned char *ptr, const unsigned char *val,
-                       size_t len)
+ares_bool_t ares_memeq(const unsigned char * ARES_COUNTED_BY(len) ptr,
+                       const unsigned char * ARES_COUNTED_BY(len) val,
+                       size_t                                     len)
 {
   return memcmp(ptr, val, len) == 0 ? ARES_TRUE : ARES_FALSE;
 }
 
-ares_bool_t ares_memeq_ci(const unsigned char *ptr, const unsigned char *val,
-                          size_t len)
+ares_bool_t ares_memeq_ci(const unsigned char * ARES_COUNTED_BY(len) ptr,
+                          const unsigned char * ARES_COUNTED_BY(len) val,
+                          size_t                                     len)
 {
   size_t i;
   for (i = 0; i < len; i++) {
@@ -394,21 +420,19 @@ ares_bool_t ares_memeq_ci(const unsigned char *ptr, const unsigned char *val,
 
 ares_bool_t ares_is_hostname(const char *str)
 {
-  size_t i;
-
   if (str == NULL) {
     return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  for (i = 0; str[i] != 0; i++) {
-    if (!ares_is_hostnamech(str[i])) {
+  for (; *str != 0; str++) {
+    if (!ares_is_hostnamech(*str)) {
       return ARES_FALSE;
     }
   }
   return ARES_TRUE;
 }
 
-ares_bool_t ares_str_isprint(const char *str, size_t len)
+ares_bool_t ares_str_isprint(const char * ARES_COUNTED_BY(len) str, size_t len)
 {
   size_t i;
 
@@ -476,8 +500,6 @@ int ares_strncmp(const char *a, const char *b, size_t n)
 
 int ares_strcasecmp(const char *a, const char *b)
 {
-  size_t i;
-
   if (a == NULL && b == NULL) {
     return 0;
   }
@@ -500,9 +522,9 @@ int ares_strcasecmp(const char *a, const char *b)
    * LC_CTYPE.  glibc does not fold 'I' to 'i' in the Turkish and Azeri
    * locales, and macOS folds the Latin-1 letters 0xC0-0xDE in UTF-8 locales.
    * DNS names are case-insensitive over ASCII only (RFC 4343, section 3). */
-  for (i = 0; i < (size_t)-1; i++) {
-    int c1 = ares_tolower((unsigned char)a[i]);
-    int c2 = ares_tolower((unsigned char)b[i]);
+  for (;; a++, b++) {
+    int c1 = ares_tolower((unsigned char)*a);
+    int c2 = ares_tolower((unsigned char)*b);
     if (c1 != c2) {
       return c1 - c2;
     }
@@ -515,8 +537,6 @@ int ares_strcasecmp(const char *a, const char *b)
 
 int ares_strncasecmp(const char *a, const char *b, size_t n)
 {
-  size_t i;
-
   if (n == 0) {
     return 0;
   }
@@ -540,9 +560,9 @@ int ares_strncasecmp(const char *a, const char *b, size_t n)
   }
 
   /* ASCII-only fold, see ares_strcasecmp() */
-  for (i = 0; i < n; i++) {
-    int c1 = ares_tolower((unsigned char)a[i]);
-    int c2 = ares_tolower((unsigned char)b[i]);
+  for (; n > 0; n--, a++, b++) {
+    int c1 = ares_tolower((unsigned char)*a);
+    int c2 = ares_tolower((unsigned char)*b);
     if (c1 != c2) {
       return c1 - c2;
     }
@@ -565,8 +585,9 @@ ares_bool_t ares_strcaseeq_max(const char *a, const char *b, size_t n)
 
 ares_bool_t ares_str_caseendswith(const char *str, const char *suffix)
 {
-  size_t str_len    = ares_strlen(str);
-  size_t suffix_len = ares_strlen(suffix);
+  size_t      str_len    = ares_strlen(str);
+  size_t      suffix_len = ares_strlen(suffix);
+  const char *ptr;
 
   if (suffix_len == 0) {
     return ARES_TRUE;
@@ -576,11 +597,15 @@ ares_bool_t ares_str_caseendswith(const char *str, const char *suffix)
     return ARES_FALSE;
   }
 
-  return ares_strcaseeq(str + str_len - suffix_len, suffix);
+  ptr = ARES_STR_BOUNDS(str);
+  return ares_strcaseeq(
+    ARES_STR_FROM_BUF(ptr + (str_len - suffix_len), ptr + str_len), suffix);
 }
 
-ares_bool_t ares_str_casestrip_suffix(char *str, const char *suffix)
+ares_bool_t ares_str_casestrip_suffix(char * ARES_NUL_TERMINATED str,
+                                      const char                *suffix)
 {
+  char  *ptr;
   size_t str_len;
   size_t suffix_len;
 
@@ -590,11 +615,13 @@ ares_bool_t ares_str_casestrip_suffix(char *str, const char *suffix)
   }
 
   str_len                   = ares_strlen(str);
-  str[str_len - suffix_len] = '\0';
+  ptr                       = ARES_STR_BOUNDS(str);
+  ptr[str_len - suffix_len] = '\0';
   return ARES_TRUE;
 }
 
-ares_bool_t ares_str_append(char *dest, const char *src, size_t dest_size)
+ares_bool_t ares_str_append(char * ARES_COUNTED_BY(dest_size) dest,
+                            const char *src, size_t dest_size)
 {
   size_t dest_len;
   size_t src_len;
@@ -613,7 +640,7 @@ ares_bool_t ares_str_append(char *dest, const char *src, size_t dest_size)
     return ARES_FALSE;
   }
 
-  memcpy(dest + dest_len, src, src_len + 1);
+  memcpy(dest + dest_len, ARES_STR_BOUNDS(src), src_len + 1);
   return ARES_TRUE;
 }
 
@@ -629,31 +656,31 @@ ares_bool_t ares_streq_max(const char *a, const char *b, size_t n)
 
 void ares_free_array(void *arrp, size_t nmembers, void (*freefunc)(void *))
 {
-  size_t i;
-  void **arr = arrp;
-
-  if (arr == NULL) {
+  if (arrp == NULL) {
     return;
   }
 
   if (freefunc != NULL) {
     if (nmembers == SIZE_MAX) {
-      for (i = 0; arr[i] != NULL; i++) {
-        freefunc(arr[i]);
+      void ** ARES_NUL_TERMINATED ptr = ARES_SET_NUL_TERMINATED(void **, arrp);
+      for (; *ptr != NULL; ptr++) {
+        freefunc(*ptr);
       }
     } else {
+      void **arr = ARES_SET_BOUNDS(void **, arrp, nmembers * sizeof(*arr));
+      size_t i;
       for (i = 0; i < nmembers; i++) {
         freefunc(arr[i]);
       }
     }
   }
 
-  ares_free(arr);
+  ares_free(arrp);
 }
 
 void ares_free_str_member(void *member)
 {
-  char **str = member;
+  char ** ARES_SINGLE str = member;
   ares_free(*str);
 }
 

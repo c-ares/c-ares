@@ -119,7 +119,8 @@ size_t ares_htable_num_keys(const ares_htable_t *htable);
  *          will be a dangling pointer.  It is expected wrappers will make
  *          such values safe by duplicating them.
  */
-const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num);
+const void ** ARES_COUNTED_BY(*num)
+ares_htable_all_buckets(const ares_htable_t *htable, size_t *num);
 
 /*! Insert bucket into hashtable
  *
@@ -154,8 +155,9 @@ ares_bool_t ares_htable_remove(ares_htable_t *htable, const void *key);
  *  \param[in] seed     Seed for generating hash
  *  \return hash value
  */
-unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
-                                    unsigned int seed);
+unsigned int
+  ares_htable_hash_FNV1a(const unsigned char * ARES_COUNTED_BY(key_len) key,
+                         size_t key_len, unsigned int seed);
 
 /*! FNV1a hash algorithm, but converts all characters to lowercase before
  *  hashing to make the hash case-insensitive. Can be used as underlying
@@ -166,8 +168,9 @@ unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
  *  \param[in] seed     Seed for generating hash
  *  \return hash value
  */
-unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
-                                            size_t key_len, unsigned int seed);
+unsigned int ares_htable_hash_FNV1a_casecmp(
+  const unsigned char * ARES_COUNTED_BY(key_len) key, size_t key_len,
+  unsigned int seed);
 
 /*! @} */
 

@@ -40,6 +40,7 @@
 #  include <netinet/in.h>
 #endif
 
+#include "ares_bounds_safety.h"
 #include "ares_mem.h"
 #include "ares_ipv6.h"
 #include "util/ares_math.h"

@@ -27,6 +27,7 @@
 #define __ARES__ARRAY_H
 
 #include "ares.h"
+#include "ares_bounds_safety.h"
 
 /*! \addtogroup ares_array Array Data Structure
  *
@@ -120,9 +121,9 @@ typedef int (*ares_bsearch_cmp_t)(const void *key, const void *member);
  *  \return matching member, or NULL if there is none or on misuse.  When more
  *          than one member matches, which of them is returned is unspecified.
  */
-CARES_EXTERN const void *ares_bsearch(const void *key, const void *base,
-                                      size_t nmemb, size_t size,
-                                      ares_bsearch_cmp_t cmp);
+CARES_EXTERN const void *
+  ares_bsearch(const void *key, const void * ARES_SIZED_BY(nmemb *size) base,
+               size_t nmemb, size_t size, ares_bsearch_cmp_t cmp);
 
 /*! Destroy an array object.  If a destructor is set, will be called on each
  *  member of the array.
@@ -271,8 +272,9 @@ CARES_EXTERN const void *ares_array_last_const(const ares_array_t *arr);
  *  \param[in]     idx       Index to claim
  *  \return ARES_SUCCESS on success, ARES_EFORMERR on usage failure.
  */
-CARES_EXTERN ares_status_t ares_array_claim_at(void *dest, size_t dest_size,
-                                               ares_array_t *arr, size_t idx);
+CARES_EXTERN ares_status_t
+  ares_array_claim_at(void * ARES_SIZED_BY(dest_size) dest, size_t dest_size,
+                      ares_array_t *arr, size_t idx);
 
 /*! Remove the member at the specified array index.  The destructor will be
  *  called.

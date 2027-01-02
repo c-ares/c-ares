@@ -37,21 +37,21 @@ ARES_UNSAFE_BUFFERS_BEGIN
 #define ARES__HTABLE_EXPAND_PERCENT 75
 
 struct ares_htable {
-  ares_htable_hashfunc_t    hash;
-  ares_htable_bucket_key_t  bucket_key;
-  ares_htable_bucket_free_t bucket_free;
-  ares_htable_key_eq_t      key_eq;
-  unsigned int              seed;
-  unsigned int              size;
-  size_t                    num_keys;
-  size_t                    num_collisions;
+  ares_htable_hashfunc_t                hash;
+  ares_htable_bucket_key_t              bucket_key;
+  ares_htable_bucket_free_t             bucket_free;
+  ares_htable_key_eq_t                  key_eq;
+  unsigned int                          seed;
+  unsigned int                          size;
+  size_t                                num_keys;
+  size_t                                num_collisions;
   /* NOTE: if we converted buckets into ares_slist_t we could guarantee on
    *       hash collisions we would have O(log n) worst case insert and search
    *       performance.  (We'd also need to make key_eq into a key_cmp to
    *       support sort).  That said, risk with a random hash seed is near zero,
    *       and ares_slist_t is heavier weight, so I think using ares_llist_t
    *       is an overall win. */
-  ares_llist_t            **buckets;
+  ares_llist_t ** ARES_COUNTED_BY(size) buckets;
 };
 
 static unsigned int ares_htable_generate_seed(ares_htable_t *htable)
@@ -73,9 +73,9 @@ static unsigned int ares_htable_generate_seed(ares_htable_t *htable)
 #endif
 }
 
-static void ares_htable_buckets_destroy(ares_llist_t **buckets,
-                                        unsigned int   size,
-                                        ares_bool_t    destroy_vals)
+static void
+  ares_htable_buckets_destroy(ares_llist_t ** ARES_COUNTED_BY(size) buckets,
+                              unsigned int size, ares_bool_t destroy_vals)
 {
   unsigned int i;
 
@@ -94,8 +94,6 @@ static void ares_htable_buckets_destroy(ares_llist_t **buckets,
 
     ares_llist_destroy(buckets[i]);
   }
-
-  ares_free(buckets);
 }
 
 void ares_htable_destroy(ares_htable_t *htable)
@@ -104,6 +102,7 @@ void ares_htable_destroy(ares_htable_t *htable)
     return;
   }
   ares_htable_buckets_destroy(htable->buckets, htable->size, ARES_TRUE);
+  ares_free(htable->buckets);
   ares_free(htable);
 }
 
@@ -113,6 +112,7 @@ ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
                                   ares_htable_key_eq_t      key_eq)
 {
   ares_htable_t *htable = NULL;
+  ares_llist_t **buckets;
 
   if (hash_func == NULL || bucket_key == NULL || bucket_free == NULL ||
       key_eq == NULL) {
@@ -129,13 +129,13 @@ ares_htable_t *ares_htable_create(ares_htable_hashfunc_t    hash_func,
   htable->bucket_free = bucket_free;
   htable->key_eq      = key_eq;
   htable->seed        = ares_htable_generate_seed(htable);
-  htable->size        = ARES__HTABLE_MIN_BUCKETS;
-  htable->buckets =
-    ares_malloc_zero_array(htable->size, sizeof(*htable->buckets));
 
-  if (htable->buckets == NULL) {
+  buckets = ares_malloc_zero_array(ARES__HTABLE_MIN_BUCKETS, sizeof(*buckets));
+  if (buckets == NULL) {
     goto fail;
   }
+  htable->buckets = buckets;
+  htable->size    = ARES__HTABLE_MIN_BUCKETS;
 
   return htable;
 
@@ -144,7 +144,8 @@ fail:
   return NULL;
 }
 
-const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num)
+const void ** ARES_COUNTED_BY(*num)
+ares_htable_all_buckets(const ares_htable_t *htable, size_t *num)
 {
   const void **out = NULL;
   size_t       cnt = 0;
@@ -166,7 +167,7 @@ const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num)
   }
 
   for (i = 0; i < htable->size; i++) {
-    ares_llist_node_t *node;
+    ares_llist_node_t * ARES_SINGLE node;
     for (node = ares_llist_node_first(htable->buckets[i]); node != NULL;
          node = ares_llist_node_next(node)) {
       out[cnt++] = ares_llist_node_val(node);
@@ -182,12 +183,12 @@ const void **ares_htable_all_buckets(const ares_htable_t *htable, size_t *num)
  *  We are doing "hash & (size - 1)" since we are guaranteeing a power of
  *  2 for size. This is equivalent to "hash % size", but should be more
  * efficient */
-#define HASH_IDX(h, key) ((h)->hash((key), (h)->seed) & ((h)->size - 1))
+#define HASH_IDX(h, size, key) ((h)->hash((key), (h)->seed) & ((size) - 1))
 
 static ares_llist_node_t *ares_htable_find(const ares_htable_t *htable,
                                            unsigned int idx, const void *key)
 {
-  ares_llist_node_t *node = NULL;
+  ares_llist_node_t * ARES_SINGLE node = NULL;
 
   for (node = ares_llist_node_first(htable->buckets[idx]); node != NULL;
        node = ares_llist_node_next(node)) {
@@ -203,6 +204,7 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
 {
   ares_llist_t **buckets  = NULL;
   unsigned int   old_size = htable->size;
+  unsigned int   new_size;
   size_t         i;
   ares_llist_t **prealloc_llist     = NULL;
   size_t         prealloc_llist_len = 0;
@@ -213,12 +215,12 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
     return ARES_TRUE; /* LCOV_EXCL_LINE */
   }
 
-  htable->size <<= 1;
+  new_size = old_size << 1;
 
   /* We must pre-allocate all memory we'll need before moving entries to the
    * new hash array.  Otherwise if there's a memory allocation failure in the
    * middle, we wouldn't be able to recover. */
-  buckets = ares_malloc_zero_array(htable->size, sizeof(*buckets));
+  buckets = ares_malloc_zero_array(new_size, sizeof(*buckets));
   if (buckets == NULL) {
     goto done; /* LCOV_EXCL_LINE */
   }
@@ -243,7 +245,7 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
   /* Iterate across all buckets and move the entries to the new buckets */
   htable->num_collisions = 0;
   for (i = 0; i < old_size; i++) {
-    ares_llist_node_t *node;
+    ares_llist_node_t * ARES_SINGLE node;
 
     /* Nothing in this bucket */
     if (htable->buckets[i] == NULL) {
@@ -254,8 +256,8 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
      * entry in both the source and destination, check for this to confirm and
      * if so, just move the bucket over */
     if (ares_llist_len(htable->buckets[i]) == 1) {
-      const void *val = ares_llist_first_val(htable->buckets[i]);
-      size_t      idx = HASH_IDX(htable, htable->bucket_key(val));
+      const void * ARES_SINGLE val = ares_llist_first_val(htable->buckets[i]);
+      size_t idx = HASH_IDX(htable, new_size, htable->bucket_key(val));
 
       if (buckets[idx] == NULL) {
         /* Swap! */
@@ -267,8 +269,8 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
 
     /* Slow path, collisions */
     while ((node = ares_llist_node_first(htable->buckets[i])) != NULL) {
-      const void *val = ares_llist_node_val(node);
-      size_t      idx = HASH_IDX(htable, htable->bucket_key(val));
+      const void * ARES_SINGLE val = ares_llist_node_val(node);
+      size_t idx = HASH_IDX(htable, new_size, htable->bucket_key(val));
 
       /* Try fast path again as maybe we popped one collision off and the
        * next we can reuse the llist parent */
@@ -306,6 +308,7 @@ static ares_bool_t ares_htable_expand(ares_htable_t *htable)
    * so we just call ares_free() on the array and swap out the pointer */
   ares_free(htable->buckets);
   htable->buckets = buckets;
+  htable->size    = new_size;
   buckets         = NULL;
   rv              = ARES_TRUE;
 
@@ -314,20 +317,16 @@ done:
   /* destroy any unused preallocated buckets */
   ares_htable_buckets_destroy(prealloc_llist, (unsigned int)prealloc_llist_len,
                               ARES_FALSE);
-
-  /* On failure, we need to restore the htable size */
-  if (rv != ARES_TRUE) {
-    htable->size = old_size; /* LCOV_EXCL_LINE */
-  }
+  ares_free(prealloc_llist);
 
   return rv;
 }
 
 ares_bool_t ares_htable_insert(ares_htable_t *htable, void *bucket)
 {
-  unsigned int       idx  = 0;
-  ares_llist_node_t *node = NULL;
-  const void        *key  = NULL;
+  unsigned int                    idx  = 0;
+  ares_llist_node_t * ARES_SINGLE node = NULL;
+  const void * ARES_SINGLE        key  = NULL;
 
   if (htable == NULL || bucket == NULL) {
     return ARES_FALSE;
@@ -335,7 +334,7 @@ ares_bool_t ares_htable_insert(ares_htable_t *htable, void *bucket)
 
 
   key = htable->bucket_key(bucket);
-  idx = HASH_IDX(htable, key);
+  idx = HASH_IDX(htable, htable->size, key);
 
   /* See if we have a matching bucket already, if so, replace it */
   node = ares_htable_find(htable, idx, key);
@@ -352,7 +351,7 @@ ares_bool_t ares_htable_insert(ares_htable_t *htable, void *bucket)
       return ARES_FALSE; /* LCOV_EXCL_LINE */
     }
     /* If we expanded, need to calculate a new index */
-    idx = HASH_IDX(htable, key);
+    idx = HASH_IDX(htable, htable->size, key);
   }
 
   /* We lazily allocate the linked list */
@@ -386,21 +385,21 @@ void *ares_htable_get(const ares_htable_t *htable, const void *key)
     return NULL;
   }
 
-  idx = HASH_IDX(htable, key);
+  idx = HASH_IDX(htable, htable->size, key);
 
   return ares_llist_node_val(ares_htable_find(htable, idx, key));
 }
 
 ares_bool_t ares_htable_remove(ares_htable_t *htable, const void *key)
 {
-  ares_llist_node_t *node;
-  unsigned int       idx;
+  ares_llist_node_t * ARES_SINGLE node;
+  unsigned int                    idx;
 
   if (htable == NULL || key == NULL) {
     return ARES_FALSE;
   }
 
-  idx  = HASH_IDX(htable, key);
+  idx  = HASH_IDX(htable, htable->size, key);
   node = ares_htable_find(htable, idx, key);
   if (node == NULL) {
     return ARES_FALSE;
@@ -425,8 +424,9 @@ size_t ares_htable_num_keys(const ares_htable_t *htable)
   return htable->num_keys;
 }
 
-unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
-                                    unsigned int seed)
+unsigned int
+  ares_htable_hash_FNV1a(const unsigned char * ARES_COUNTED_BY(key_len) key,
+                         size_t key_len, unsigned int seed)
 {
   unsigned int hv = seed ^ 2166136261U;
   size_t       i;
@@ -441,8 +441,9 @@ unsigned int ares_htable_hash_FNV1a(const unsigned char *key, size_t key_len,
 }
 
 /* Case insensitive version, meant for ASCII strings */
-unsigned int ares_htable_hash_FNV1a_casecmp(const unsigned char *key,
-                                            size_t key_len, unsigned int seed)
+unsigned int ares_htable_hash_FNV1a_casecmp(
+  const unsigned char * ARES_COUNTED_BY(key_len) key, size_t key_len,
+  unsigned int seed)
 {
   unsigned int hv = seed ^ 2166136261U;
   size_t       i;

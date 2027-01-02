@@ -28,6 +28,7 @@
 
 #include "ares.h"
 #include "ares_array.h"
+#include "ares_bounds_safety.h"
 
 /*! \addtogroup ares_buf Safe Data Builder and buffer
  *
@@ -65,8 +66,9 @@ CARES_EXTERN ares_buf_t *ares_buf_create(void);
  *
  *  \return initialized buffer object or NULL if out of memory or misuse.
  */
-CARES_EXTERN ares_buf_t *ares_buf_create_const(const unsigned char *data,
-                                               size_t               data_len);
+CARES_EXTERN ares_buf_t *
+  ares_buf_create_const(const unsigned char * ARES_COUNTED_BY(data_len) data,
+                        size_t data_len);
 
 
 /*! Destroy an initialized buffer object.
@@ -83,9 +85,9 @@ CARES_EXTERN void ares_buf_destroy(ares_buf_t *buf);
  *  \param[in] data_len Length of data to copy to buffer object.
  *  \return ARES_SUCCESS or one of the c-ares error codes
  */
-CARES_EXTERN ares_status_t ares_buf_append(ares_buf_t          *buf,
-                                           const unsigned char *data,
-                                           size_t               data_len);
+CARES_EXTERN ares_status_t ares_buf_append(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(data_len) data,
+  size_t data_len);
 
 /*! Append a single byte to the dynamic buffer object
  *
@@ -179,9 +181,8 @@ CARES_EXTERN ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num,
  *  \return ARES_SUCCESS on success, ARES_EFORMERR on invalid arguments,
  *          ARES_ENOMEM on out of memory
  */
-CARES_EXTERN ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
-                                                    const unsigned char *data,
-                                                    size_t               len);
+CARES_EXTERN ares_status_t ares_buf_append_hexbytes(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) data, size_t len);
 
 /*! Keep the first len unconsumed bytes and discard the rest.
  *
@@ -205,7 +206,8 @@ CARES_EXTERN ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len);
  *                         returned.
  *  \return Pointer to writable buffer or NULL on failure (usage, out of mem)
  */
-CARES_EXTERN unsigned char *ares_buf_append_start(ares_buf_t *buf, size_t *len);
+CARES_EXTERN unsigned char * ARES_COUNTED_BY(*len)
+ares_buf_append_start(ares_buf_t *buf, size_t *len);
 
 /*! Finish a dynamic append operation.  Called after
  *  ares_buf_append_start() once desired data is written.
@@ -224,9 +226,8 @@ CARES_EXTERN void ares_buf_append_finish(ares_buf_t *buf, size_t len);
  *  \param[in] len      Length of data to hexdump
  *  \return ARES_SUCCESS on success.
  */
-CARES_EXTERN ares_status_t ares_buf_hexdump(ares_buf_t          *buf,
-                                            const unsigned char *data,
-                                            size_t               len);
+CARES_EXTERN ares_status_t ares_buf_hexdump(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) data, size_t len);
 
 /*! Clean up ares_buf_t and return allocated pointer to unprocessed data.  It
  *  is the responsibility of the  caller to ares_free() the returned buffer.
@@ -236,7 +237,8 @@ CARES_EXTERN ares_status_t ares_buf_hexdump(ares_buf_t          *buf,
  * \param[out] len    Length of data returned
  * \return pointer to unprocessed data (may be zero length) or NULL on error.
  */
-CARES_EXTERN unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len);
+CARES_EXTERN unsigned char * ARES_COUNTED_BY(*len)
+ares_buf_finish_bin(ares_buf_t *buf, size_t *len);
 
 /*! Clean up ares_buf_t and return allocated pointer to unprocessed data and
  *  return it as a string (null terminated).  It is the responsibility of the
@@ -252,7 +254,8 @@ CARES_EXTERN unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len);
  * \param[out] len    Optional. Length of data returned, or NULL if not needed.
  * \return pointer to unprocessed data or NULL on error.
  */
-CARES_EXTERN char *ares_buf_finish_str(ares_buf_t *buf, size_t *len);
+CARES_EXTERN char * ARES_NUL_TERMINATED ares_buf_finish_str(ares_buf_t *buf,
+                                                            size_t     *len);
 
 /*! Replace the given search byte sequence with the replacement byte sequence.
  *  This is only valid for allocated buffers, not const buffers.  Will replace
@@ -269,11 +272,10 @@ CARES_EXTERN char *ares_buf_finish_str(ares_buf_t *buf, size_t *len);
  *          memory allocation failure or misuse.  Will not return indication
  *          if any replacements occurred
  */
-CARES_EXTERN ares_status_t ares_buf_replace(ares_buf_t          *buf,
-                                            const unsigned char *srch,
-                                            size_t               srch_size,
-                                            const unsigned char *rplc,
-                                            size_t               rplc_size);
+CARES_EXTERN ares_status_t ares_buf_replace(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(srch_size) srch,
+  size_t srch_size, const unsigned char * ARES_COUNTED_BY(rplc_size) rplc,
+  size_t rplc_size);
 
 /*! Tag a position to save in the buffer in case parsing needs to rollback,
  *  such as if insufficient data is available, but more data may be added in
@@ -309,8 +311,8 @@ CARES_EXTERN ares_status_t ares_buf_tag_clear(ares_buf_t *buf);
  *  \return NULL on failure (such as no tag), otherwise pointer to start of
  *          buffer
  */
-CARES_EXTERN const unsigned char *ares_buf_tag_fetch(const ares_buf_t *buf,
-                                                     size_t           *len);
+CARES_EXTERN const unsigned char * ARES_COUNTED_BY(*len)
+ares_buf_tag_fetch(const ares_buf_t *buf, size_t *len);
 
 /*! Get the length of the current tag offset to the current position.
  *
@@ -328,9 +330,9 @@ CARES_EXTERN size_t ares_buf_tag_length(const ares_buf_t *buf);
  *                        buffer.
  *  \return ARES_SUCCESS if fetched, ARES_EFORMERR if insufficient buffer size
  */
-CARES_EXTERN ares_status_t ares_buf_tag_fetch_bytes(const ares_buf_t *buf,
-                                                    unsigned char    *bytes,
-                                                    size_t           *len);
+CARES_EXTERN ares_status_t ares_buf_tag_fetch_bytes(
+  const ares_buf_t *buf, unsigned char * ARES_COUNTED_BY(*len) bytes,
+  size_t *len);
 
 /*! Character set validation for string fetch operations */
 typedef enum {
@@ -357,7 +359,8 @@ typedef enum {
  *          ARES_EBADSTR if character set validation fails
  */
 CARES_EXTERN ares_status_t ares_buf_tag_fetch_string(
-  const ares_buf_t *buf, char *str, size_t len, ares_buf_charset_t charset);
+  const ares_buf_t *buf, char * ARES_COUNTED_BY(len) str, size_t len,
+  ares_buf_charset_t charset);
 
 /*! Fetch the bytes starting from the tagged position up to the _current_
  *  position as a NULL-terminated string and placed into a newly allocated
@@ -371,7 +374,8 @@ CARES_EXTERN ares_status_t ares_buf_tag_fetch_string(
  *          ARES_EBADSTR if character set validation fails
  */
 CARES_EXTERN ares_status_t ares_buf_tag_fetch_strdup(
-  const ares_buf_t *buf, char **str, ares_buf_charset_t charset);
+  const ares_buf_t *buf, char * ARES_NUL_TERMINATED *str,
+  ares_buf_charset_t charset);
 
 /*! Fetch the bytes starting from the tagged position up to the _current_
  *  position as const buffer.  Care must be taken to not append or destroy the
@@ -457,9 +461,8 @@ CARES_EXTERN ares_status_t ares_buf_fetch_codepoint(ares_buf_t   *buf,
  *  \param[in]  len     Requested number of bytes (must be > 0)
  *  \return ARES_SUCCESS or one of the c-ares error codes
  */
-CARES_EXTERN ares_status_t ares_buf_fetch_bytes(ares_buf_t    *buf,
-                                                unsigned char *bytes,
-                                                size_t         len);
+CARES_EXTERN ares_status_t ares_buf_fetch_bytes(
+  ares_buf_t *buf, unsigned char * ARES_COUNTED_BY(len) bytes, size_t len);
 
 
 /*! Fetch the requested number of bytes and return a new buffer that must be
@@ -500,9 +503,9 @@ CARES_EXTERN ares_status_t ares_buf_fetch_bytes_into_buf(ares_buf_t *buf,
  *  \param[in]  charset Character set validation to perform
  *  \return ARES_SUCCESS or one of the c-ares error codes
  */
-CARES_EXTERN ares_status_t ares_buf_fetch_str_dup(ares_buf_t *buf, size_t len,
-                                                  char             **str,
-                                                  ares_buf_charset_t charset);
+CARES_EXTERN ares_status_t ares_buf_fetch_str_dup(
+  ares_buf_t *buf, size_t len, char * ARES_NUL_TERMINATED *str,
+  ares_buf_charset_t charset);
 
 /*! Consume whitespace characters (0x09, 0x0B, 0x0C, 0x0D, 0x20, and optionally
  *  0x0A).
@@ -539,10 +542,9 @@ CARES_EXTERN size_t ares_buf_consume_nonwhitespace(ares_buf_t *buf);
  *          consumed and 0 (or SIZE_MAX if require_charset is ARES_TRUE) is
  *          returned.
  */
-CARES_EXTERN size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
-                                                   const unsigned char *charset,
-                                                   size_t               len,
-                                                   ares_bool_t require_charset);
+CARES_EXTERN size_t ares_buf_consume_until_charset(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) charset,
+  size_t len, ares_bool_t require_charset);
 
 /*! Search for the last character in the buffer matching the character set
  *  provided, and consume up to (but not including) that character.
@@ -559,10 +561,9 @@ CARES_EXTERN size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
  *          consumed and 0 (or SIZE_MAX if require_charset is ARES_TRUE) is
  *          returned.
  */
-CARES_EXTERN size_t ares_buf_consume_last_charset(ares_buf_t          *buf,
-                                                  const unsigned char *charset,
-                                                  size_t               len,
-                                                  ares_bool_t require_charset);
+CARES_EXTERN size_t ares_buf_consume_last_charset(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) charset,
+  size_t len, ares_bool_t require_charset);
 
 
 /*! Consume until a sequence of bytes is encountered.  Does not include the
@@ -579,10 +580,9 @@ CARES_EXTERN size_t ares_buf_consume_last_charset(ares_buf_t          *buf,
  *          consumed and 0 (or SIZE_MAX if require_seq is ARES_TRUE) is
  *          returned.
  */
-CARES_EXTERN size_t ares_buf_consume_until_seq(ares_buf_t          *buf,
-                                               const unsigned char *seq,
-                                               size_t               len,
-                                               ares_bool_t require_seq);
+CARES_EXTERN size_t ares_buf_consume_until_seq(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) seq, size_t len,
+  ares_bool_t require_seq);
 
 /*! Consume while the characters match the characters in the provided set.
  *
@@ -591,9 +591,9 @@ CARES_EXTERN size_t ares_buf_consume_until_seq(ares_buf_t          *buf,
  *  \param[in] len                length of character set
  *  \return number of characters consumed
  */
-CARES_EXTERN size_t ares_buf_consume_charset(ares_buf_t          *buf,
-                                             const unsigned char *charset,
-                                             size_t               len);
+CARES_EXTERN size_t ares_buf_consume_charset(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) charset,
+  size_t len);
 
 
 /*! Consume from the current position until the end of the line, and optionally
@@ -662,8 +662,9 @@ typedef enum {
  *  \return ARES_SUCCESS on success, or error like ARES_ENOMEM.
  */
 CARES_EXTERN ares_status_t ares_buf_split(
-  ares_buf_t *buf, const unsigned char *delims, size_t delims_len,
-  ares_buf_split_t flags, size_t max_sections, ares_array_t **arr);
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(delims_len) delims,
+  size_t delims_len, ares_buf_split_t flags, size_t max_sections,
+  ares_array_t **arr);
 
 /*! Split the provided buffer into an ares_array_t of C strings.
  *
@@ -682,8 +683,9 @@ CARES_EXTERN ares_status_t ares_buf_split(
  *  \return ARES_SUCCESS on success, or error like ARES_ENOMEM.
  */
 CARES_EXTERN ares_status_t ares_buf_split_str_array(
-  ares_buf_t *buf, const unsigned char *delims, size_t delims_len,
-  ares_buf_split_t flags, size_t max_sections, ares_array_t **arr);
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(delims_len) delims,
+  size_t delims_len, ares_buf_split_t flags, size_t max_sections,
+  ares_array_t **arr);
 
 /*! Split the provided buffer into a C array of C strings.
  *
@@ -703,8 +705,9 @@ CARES_EXTERN ares_status_t ares_buf_split_str_array(
  *  \return ARES_SUCCESS on success, or error like ARES_ENOMEM.
  */
 CARES_EXTERN ares_status_t ares_buf_split_str(
-  ares_buf_t *buf, const unsigned char *delims, size_t delims_len,
-  ares_buf_split_t flags, size_t max_sections, char ***strs, size_t *nstrs);
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(delims_len) delims,
+  size_t delims_len, ares_buf_split_t flags, size_t max_sections, char ***strs,
+  size_t *nstrs);
 
 /*! Check the unprocessed buffer to see if it begins with the sequence of
  *  characters provided.
@@ -714,9 +717,9 @@ CARES_EXTERN ares_status_t ares_buf_split_str(
  *  \param[in] data_len     Length of data to compare.
  *  \return ARES_TRUE on match, ARES_FALSE otherwise.
  */
-CARES_EXTERN ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
-                                              const unsigned char *data,
-                                              size_t               data_len);
+CARES_EXTERN ares_bool_t ares_buf_begins_with(
+  const ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(data_len) data,
+  size_t data_len);
 
 /*! Check the unprocessed buffer to see if it begins with the sequence of
  *  characters provided, compared case-insensitively.  Only the ASCII letters
@@ -730,9 +733,9 @@ CARES_EXTERN ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
  *          data is NULL, data_len is 0, or data_len is more than the
  *          unprocessed data remaining.
  */
-CARES_EXTERN ares_bool_t ares_buf_begins_with_ci(const ares_buf_t    *buf,
-                                                 const unsigned char *data,
-                                                 size_t               data_len);
+CARES_EXTERN ares_bool_t ares_buf_begins_with_ci(
+  const ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(data_len) data,
+  size_t data_len);
 
 /*! Check whether the unprocessed data of two buffers is byte-for-byte
  *  identical.  Only the data from each buffer's current position to its end
@@ -787,8 +790,8 @@ CARES_EXTERN ares_status_t ares_buf_len_utf8(const ares_buf_t *buf,
  *  \param[out] len    Length of available data
  *  \return Pointer to buffer of unprocessed data
  */
-CARES_EXTERN const unsigned char *ares_buf_peek(const ares_buf_t *buf,
-                                                size_t           *len);
+CARES_EXTERN const unsigned char * ARES_COUNTED_BY(*len)
+ares_buf_peek(const ares_buf_t *buf, size_t *len);
 
 /*! Retrieve the next byte in the buffer without moving forward.
  *
@@ -863,9 +866,8 @@ CARES_EXTERN size_t ares_buf_get_position(const ares_buf_t *buf);
  *                             ares_free()'d by the caller.
  *  \return ARES_SUCCESS on success
  */
-CARES_EXTERN ares_status_t ares_buf_parse_dns_str(ares_buf_t *buf,
-                                                  size_t      remaining_len,
-                                                  char      **str);
+CARES_EXTERN ares_status_t ares_buf_parse_dns_str(
+  ares_buf_t *buf, size_t remaining_len, char * ARES_NUL_TERMINATED *str);
 
 /*! Parse a character-string as defined in RFC1035, as binary, however for
  *  convenience this does guarantee a NULL terminator (that is not included
@@ -881,10 +883,9 @@ CARES_EXTERN ares_status_t ares_buf_parse_dns_str(ares_buf_t *buf,
  *  \param[out] bin_len        Length of returned string.
  *  \return ARES_SUCCESS on success
  */
-CARES_EXTERN ares_status_t ares_buf_parse_dns_binstr(ares_buf_t *buf,
-                                                     size_t      remaining_len,
-                                                     unsigned char **bin,
-                                                     size_t         *bin_len);
+CARES_EXTERN ares_status_t ares_buf_parse_dns_binstr(
+  ares_buf_t *buf, size_t                                  remaining_len,
+  unsigned char * ARES_COUNTED_BY(*bin_len) * bin, size_t *bin_len);
 
 /*! Load data from specified file path into provided buffer.  The entire file
  *  is loaded into memory.

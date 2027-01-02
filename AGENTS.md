@@ -71,6 +71,12 @@ ninja -C build
   Regions do not nest, and an `ARES_UNSAFE_BUFFERS()` inside one is a
   clang error.  The check is CMake-only (`configure.ac` has no
   equivalent); the CMake CI jobs built with clang enforce it.
+- Bounds safety: with `-DCARES_BOUNDS_SAFETY=ON`, the files listed for it
+  in `src/lib/CMakeLists.txt` are built with clang's `-fbounds-safety`,
+  which checks the accesses inside the regions at run time.  A macOS CI
+  step builds and tests this (Xcode's clang has the flag).  In these
+  files and their headers, annotate every pointer to a buffer with its
+  size, see `src/lib/include/ares_bounds_safety.h`.
 - Errors: return `ares_status_t`; single-exit `goto done` cleanup.
 - Strings/ctype: `ares_str.h` helpers (`ares_streq`, `ares_strcaseeq`,
   `ares_isdigit`, `ares_str_parse_uint`, ...).  libc `str*`, `atoi`,

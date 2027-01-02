@@ -49,6 +49,7 @@ OPTION (CARES_FORTIFY_SOURCE "Enable _FORTIFY_SOURCE for the library in optimize
 OPTION (CARES_RELRO         "Link the shared library with full RELRO on Linux"                      ON)
 OPTION (CARES_STACK_PROTECTOR "Enable strong stack protection for the library on Linux and Apple platforms" ON)
 OPTION (CARES_AUTO_VAR_INIT "Zero uninitialized local variables in the library on Linux and Apple platforms" ON)
+OPTION (CARES_BOUNDS_SAFETY "Check buffer accesses in the library at run time (needs clang with -fbounds-safety)" OFF)
 OPTION (CARES_CRYPTO        "Build with crypto support (needed for DoT)"                            OFF)
 SET (CARES_CRYPTO_BACKEND "auto" CACHE STRING "TLS backend for DoT: auto (Schannel on Windows, OpenSSL elsewhere), openssl, or schannel")
 SET_PROPERTY (CACHE CARES_CRYPTO_BACKEND PROPERTY STRINGS auto openssl schannel)

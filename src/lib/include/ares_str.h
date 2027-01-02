@@ -27,7 +27,9 @@
 #ifndef __ARES_STR_H
 #define __ARES_STR_H
 
-CARES_EXTERN char *ares_strdup(const char *s1);
+#include "ares_bounds_safety.h"
+
+CARES_EXTERN char * ARES_NUL_TERMINATED ares_strdup(const char *s1);
 
 /*! Scan up to maxlen bytes for the first NULL character and return
  *  its index, or maxlen if not found.  The function only returns
@@ -41,7 +43,8 @@ CARES_EXTERN char *ares_strdup(const char *s1);
  *  \param[in] maxlen The maximum number of bytes to scan
  *  \return Index of first NULL byte. Between 0 and maxlen (inclusive).
  */
-CARES_EXTERN size_t ares_strnlen(const char *str, size_t maxlen);
+CARES_EXTERN size_t ares_strnlen(const char * ARES_COUNTED_BY(maxlen) str,
+                                 size_t                               maxlen);
 
 CARES_EXTERN size_t ares_strlen(const char *str);
 
@@ -55,7 +58,8 @@ CARES_EXTERN size_t ares_strlen(const char *str);
  *  \param[in]  dest_size  Size of destination buffer
  *  \return String length.  Will be at most dest_size-1
  */
-CARES_EXTERN size_t ares_strcpy(char *dest, const char *src, size_t dest_size);
+CARES_EXTERN size_t ares_strcpy(char * ARES_COUNTED_BY(dest_size) dest,
+                                const char *src, size_t dest_size);
 
 CARES_EXTERN ares_bool_t ares_str_isnum(const char *str);
 CARES_EXTERN ares_bool_t ares_str_isalnum(const char *str);
@@ -77,10 +81,10 @@ CARES_EXTERN ares_bool_t ares_str_isalnum(const char *str);
 CARES_EXTERN ares_bool_t ares_str_parse_uint(const char *str, unsigned long max,
                                              unsigned int *out);
 
-CARES_EXTERN void ares_str_ltrim(char *str);
-CARES_EXTERN void ares_str_rtrim(char *str);
-CARES_EXTERN void ares_str_trim(char *str);
-CARES_EXTERN void ares_str_lower(char *str);
+CARES_EXTERN void ares_str_ltrim(char * ARES_NUL_TERMINATED str);
+CARES_EXTERN void ares_str_rtrim(char * ARES_NUL_TERMINATED str);
+CARES_EXTERN void ares_str_trim(char * ARES_NUL_TERMINATED str);
+CARES_EXTERN void ares_str_lower(char * ARES_NUL_TERMINATED str);
 
 CARES_EXTERN unsigned char ares_tolower(unsigned char c);
 
@@ -104,7 +108,8 @@ CARES_EXTERN const char *ares_strchr(const char *str, char c);
  *  \return pointer to the first occurrence of c in str, or NULL if not found,
  *          if str is NULL or if c is '\0'
  */
-CARES_EXTERN char *ares_strchr_mut(char *str, char c);
+CARES_EXTERN char * ARES_NUL_TERMINATED
+ares_strchr_mut(char * ARES_NUL_TERMINATED str, char c);
 
 /*! Get the value of a hexadecimal digit.  This does not depend on the locale
  *  and accepts both upper and lower case.
@@ -116,14 +121,15 @@ CARES_EXTERN char *ares_strchr_mut(char *str, char c);
  *          if val is NULL)
  */
 CARES_EXTERN ares_bool_t ares_xdigit_val(unsigned char c, unsigned int *val);
-CARES_EXTERN unsigned char *ares_memmem(const unsigned char *big,
-                                        size_t               big_len,
-                                        const unsigned char *little,
-                                        size_t               little_len);
-CARES_EXTERN ares_bool_t ares_memeq(const unsigned char *ptr,
-                                    const unsigned char *val, size_t len);
-CARES_EXTERN ares_bool_t ares_memeq_ci(const unsigned char *ptr,
-                                       const unsigned char *val, size_t len);
+CARES_EXTERN unsigned char *ares_memmem(
+  const unsigned char * ARES_COUNTED_BY(big_len) big, size_t big_len,
+  const unsigned char * ARES_COUNTED_BY(little_len) little, size_t little_len);
+CARES_EXTERN ares_bool_t
+  ares_memeq(const unsigned char * ARES_COUNTED_BY(len) ptr,
+             const unsigned char * ARES_COUNTED_BY(len) val, size_t len);
+CARES_EXTERN ares_bool_t
+  ares_memeq_ci(const unsigned char * ARES_COUNTED_BY(len) ptr,
+                const unsigned char * ARES_COUNTED_BY(len) val, size_t len);
 CARES_EXTERN ares_bool_t ares_is_hostname(const char *str);
 
 /*! Validate the string provided is printable.  The length specified must be
@@ -137,7 +143,8 @@ CARES_EXTERN ares_bool_t ares_is_hostname(const char *str);
  *                  If 0, will return TRUE since it did not hit an exception.
  *  \return ARES_TRUE if the entire string is printable, ARES_FALSE if not.
  */
-CARES_EXTERN ares_bool_t ares_str_isprint(const char *str, size_t len);
+CARES_EXTERN ares_bool_t ares_str_isprint(const char * ARES_COUNTED_BY(len) str,
+                                          size_t len);
 
 /* We only care about ASCII rules */
 #define ares_isascii(x) (((unsigned char)x) <= 127)
@@ -297,8 +304,8 @@ CARES_EXTERN ares_bool_t ares_str_caseendswith(const char *str,
  *  \return ARES_TRUE if the suffix was found and removed, ARES_FALSE if
  *          \p str was left unchanged.
  */
-CARES_EXTERN ares_bool_t ares_str_casestrip_suffix(char       *str,
-                                                   const char *suffix);
+CARES_EXTERN ares_bool_t
+  ares_str_casestrip_suffix(char * ARES_NUL_TERMINATED str, const char *suffix);
 
 /*! Append a string to the NULL-terminated string already in a fixed-size
  *  buffer, only if all of it fits.  Unlike a truncating copy, the
@@ -312,8 +319,8 @@ CARES_EXTERN ares_bool_t ares_str_casestrip_suffix(char       *str,
  *  \return ARES_TRUE if \p src was appended, ARES_FALSE if it did not fit
  *          (or \p dest is NULL, or not terminated within \p dest_size).
  */
-CARES_EXTERN ares_bool_t ares_str_append(char *dest, const char *src,
-                                         size_t dest_size);
+CARES_EXTERN ares_bool_t ares_str_append(char * ARES_COUNTED_BY(dest_size) dest,
+                                         const char *src, size_t dest_size);
 
 /*! Free a C array, each element in the array will be freed by the provided
  *  free function.  Both NULL-terminated arrays and known length arrays are

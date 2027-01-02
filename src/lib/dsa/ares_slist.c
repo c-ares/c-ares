@@ -36,32 +36,33 @@ ARES_UNSAFE_BUFFERS_BEGIN
 #define ARES__SLIST_START_LEVELS 4
 
 struct ares_slist {
-  ares_rand_state        *rand_state;
-  unsigned char           rand_data[8];
-  size_t                  rand_bits;
+  ares_rand_state                             *rand_state;
+  unsigned char                                rand_data[8];
+  size_t                                       rand_bits;
 
-  ares_slist_node_t     **head;
-  size_t                  levels;
-  ares_slist_node_t      *tail;
+  ares_slist_node_t ** ARES_COUNTED_BY(levels) head;
+  size_t                                       levels;
+  ares_slist_node_t                           *tail;
 
-  ares_slist_cmp_t        cmp;
-  ares_slist_destructor_t destruct;
-  size_t                  cnt;
+  ares_slist_cmp_t                             cmp;
+  ares_slist_destructor_t                      destruct;
+  size_t                                       cnt;
 };
 
 struct ares_slist_node {
-  void               *data;
-  ares_slist_node_t **prev;
-  ares_slist_node_t **next;
-  size_t              levels;
-  ares_slist_t       *parent;
+  void                                        *data;
+  ares_slist_node_t ** ARES_COUNTED_BY(levels) prev;
+  ares_slist_node_t ** ARES_COUNTED_BY(levels) next;
+  size_t                                       levels;
+  ares_slist_t                                *parent;
 };
 
 ares_slist_t *ares_slist_create(ares_rand_state        *rand_state,
                                 ares_slist_cmp_t        cmp,
                                 ares_slist_destructor_t destruct)
 {
-  ares_slist_t *list;
+  ares_slist_t       *list;
+  ares_slist_node_t **head;
 
   if (rand_state == NULL || cmp == NULL) {
     return NULL;
@@ -77,12 +78,13 @@ ares_slist_t *ares_slist_create(ares_rand_state        *rand_state,
   list->cmp        = cmp;
   list->destruct   = destruct;
 
-  list->levels = ARES__SLIST_START_LEVELS;
-  list->head   = ares_malloc_zero_array(list->levels, sizeof(*list->head));
-  if (list->head == NULL) {
+  head = ares_malloc_zero_array(ARES__SLIST_START_LEVELS, sizeof(*head));
+  if (head == NULL) {
     ares_free(list);
     return NULL;
   }
+  list->head   = head;
+  list->levels = ARES__SLIST_START_LEVELS;
 
   return list;
 }
@@ -199,7 +201,10 @@ static void ares_slist_node_push(ares_slist_t *list, ares_slist_node_t *node)
 
 ares_slist_node_t *ares_slist_insert(ares_slist_t *list, void *val)
 {
-  ares_slist_node_t *node = NULL;
+  ares_slist_node_t  *node = NULL;
+  ares_slist_node_t **next = NULL;
+  ares_slist_node_t **prev = NULL;
+  size_t              levels;
 
   if (list == NULL || val == NULL) {
     return NULL;
@@ -215,31 +220,35 @@ ares_slist_node_t *ares_slist_insert(ares_slist_t *list, void *val)
   node->parent = list;
 
   /* Randomly determine the number of levels we want to use */
-  node->levels = ares_slist_calc_level(list);
+  levels = ares_slist_calc_level(list);
 
   /* Allocate array of next and prev nodes for linking each level */
-  node->next = ares_malloc_zero_array(node->levels, sizeof(*node->next));
-  if (node->next == NULL) {
+  next = ares_malloc_zero_array(levels, sizeof(*next));
+  if (next == NULL) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  node->prev = ares_malloc_zero_array(node->levels, sizeof(*node->prev));
-  if (node->prev == NULL) {
+  prev = ares_malloc_zero_array(levels, sizeof(*prev));
+  if (prev == NULL) {
     goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* If the number of levels is greater than we currently support in the slist,
    * increase the count */
-  if (list->levels < node->levels) {
-    void *ptr = ares_realloc_zero_array(list->head, list->levels, node->levels,
+  if (list->levels < levels) {
+    void *ptr = ares_realloc_zero_array(list->head, list->levels, levels,
                                         sizeof(*list->head));
     if (ptr == NULL) {
       goto fail; /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
     list->head   = ptr;
-    list->levels = node->levels;
+    list->levels = levels;
   }
+
+  node->prev   = prev;
+  node->next   = next;
+  node->levels = levels;
 
   ares_slist_node_push(list, node);
 
@@ -249,11 +258,9 @@ ares_slist_node_t *ares_slist_insert(ares_slist_t *list, void *val)
 
 /* LCOV_EXCL_START: OutOfMemory */
 fail:
-  if (node) {
-    ares_free(node->prev);
-    ares_free(node->next);
-    ares_free(node);
-  }
+  ares_free(prev);
+  ares_free(next);
+  ares_free(node);
   return NULL;
   /* LCOV_EXCL_STOP */
 }
@@ -286,8 +293,8 @@ static void ares_slist_node_pop(ares_slist_node_t *node)
 
 void *ares_slist_node_claim(ares_slist_node_t *node)
 {
-  ares_slist_t *list;
-  void         *val;
+  ares_slist_t      *list;
+  void * ARES_SINGLE val;
 
   if (node == NULL) {
     return NULL;
@@ -452,7 +459,7 @@ void *ares_slist_last_val(const ares_slist_t *list)
 void ares_slist_node_destroy(ares_slist_node_t *node)
 {
   ares_slist_destructor_t destruct;
-  void                   *val;
+  void * ARES_SINGLE      val;
 
   if (node == NULL) {
     return;
