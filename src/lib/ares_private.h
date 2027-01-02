@@ -54,6 +54,7 @@
 #include "ares_htable_dict.h"
 #include "ares_htable_vpvp.h"
 #include "ares_htable_vpstr.h"
+#include "dsa/ares_htable.h"
 #include "record/ares_dns_multistring.h"
 #include "ares_buf.h"
 #include "record/ares_dns_private.h"
