@@ -68,7 +68,8 @@ static unsigned int ares_u32_from_ptr(void *addr)
 }
 
 /* initialize an rc4 key as the last possible fallback. */
-static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state, unsigned char *key,
+static void ares_rc4_generate_key(ares_rand_rc4 *rc4_state,
+                                  unsigned char * ARES_COUNTED_BY(key_len) key,
                                   size_t key_len)
 {
   /* LCOV_EXCL_START: FallbackCode */
@@ -144,8 +145,8 @@ static void ares_rc4_init(ares_rand_rc4 *rc4_state)
 
 /* Just outputs the key schedule, no need to XOR with any data since we have
  * none */
-static void ares_rc4_prng(ares_rand_rc4 *rc4_state, unsigned char *buf,
-                          size_t len)
+static void ares_rc4_prng(ares_rand_rc4                       *rc4_state,
+                          unsigned char * ARES_COUNTED_BY(len) buf, size_t len)
 {
   /* LCOV_EXCL_START: FallbackCode */
   unsigned char *S = rc4_state->S;
@@ -218,8 +219,9 @@ static ares_bool_t ares_init_rand_engine(ares_rand_state *state)
 #if defined(CARES_RANDOM_FILE)
   /* LCOV_EXCL_START: FallbackCode */
   if (!(state->bad_backends & ARES_RAND_FILE)) {
-    state->type            = ARES_RAND_FILE;
-    state->state.rand_file = fopen(CARES_RANDOM_FILE, "rb");
+    state->type = ARES_RAND_FILE;
+    state->state.rand_file =
+      ARES_SET_SINGLE(FILE *, fopen(CARES_RANDOM_FILE, "rb"));
     if (state->state.rand_file) {
       setvbuf(state->state.rand_file, NULL, _IONBF, 0);
       return ARES_TRUE;
@@ -291,8 +293,9 @@ void ares_destroy_rand_state(ares_rand_state *state)
   ares_free(state);
 }
 
-static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
-                                  size_t len)
+static void ares_rand_bytes_fetch(ares_rand_state                     *state,
+                                  unsigned char * ARES_COUNTED_BY(len) buf,
+                                  size_t                               len)
 {
   while (1) {
     size_t bytes_read = 0;
@@ -368,7 +371,8 @@ static void ares_rand_bytes_fetch(ares_rand_state *state, unsigned char *buf,
   }
 }
 
-void ares_rand_bytes(ares_rand_state *state, unsigned char *buf, size_t len)
+void ares_rand_bytes(ares_rand_state                     *state,
+                     unsigned char * ARES_COUNTED_BY(len) buf, size_t len)
 {
   /* See if we need to refill the cache to serve the request, but if len is
    * excessive, we're not going to update our cache or serve from cache */

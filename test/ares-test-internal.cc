@@ -8546,11 +8546,14 @@ TEST_F(LibraryTest, InitSortlistCountOverflow) {
  */
 TEST_F(LibraryTest, BufFetchDupNulOverflow)
 {
-  const unsigned char byte = 'A';
   ares_buf_t         *buf;
-  char               *str   = reinterpret_cast<char *>(1);
   unsigned char      *raw   = reinterpret_cast<unsigned char *>(1);
   const unsigned char abc[] = { 'a', 'b', 'c' };
+
+  /* See BoundsSafety for what happens to such a length with -fbounds-safety */
+#ifndef CARES_BOUNDS_SAFETY
+  const unsigned char byte = 'A';
+  char               *str  = reinterpret_cast<char *>(1);
 
   buf = ares_buf_create_const(&byte, SIZE_MAX);
   ASSERT_NE(nullptr, buf);
@@ -8597,6 +8600,7 @@ TEST_F(LibraryTest, BufFetchDupNulOverflow)
   EXPECT_EQ(nullptr, raw);
   EXPECT_FALSE(AllocSizeFailPending(SIZE_MAX));
   ares_buf_destroy(buf);
+#endif
 
   buf = ares_buf_create_const(abc, sizeof(abc));
   ASSERT_NE(nullptr, buf);
@@ -8628,6 +8632,24 @@ TEST_F(LibraryTest, BufFetchDupNulOverflow)
   ares_free(raw);
   ares_buf_destroy(buf);
 }
+
+#ifdef CARES_BOUNDS_SAFETY
+/* The library stops as soon as a length is larger than the memory behind it */
+TEST_F(LibraryTest, BoundsSafety)
+{
+  const unsigned char byte = 'A';
+  ares_buf_t         *buf  = ares_buf_create();
+  size_t              len  = 16;
+
+  ASSERT_NE(nullptr, buf);
+  ASSERT_NE(nullptr, ares_buf_append_start(buf, &len));
+  EXPECT_DEATH(ares_buf_append_finish(buf, len + 4096), "");
+  ares_buf_append_finish(buf, 0);
+  ares_buf_destroy(buf);
+
+  EXPECT_DEATH(ares_buf_create_const(&byte, SIZE_MAX), "");
+}
+#endif
 
 TEST_F(LibraryTest, BufParseEmptyDnsBinstrAllocFail)
 {

@@ -293,6 +293,7 @@ The values defined are all boolean and take values like On, Off, True, False.
 | CARES_RELRO                 | Link the shared library with `-z relro -z now` on Linux (GCC/Clang)   | On             |
 | CARES_STACK_PROTECTOR       | Enable `-fstack-protector-strong` (Linux and Apple, GCC/Clang)        | On             |
 | CARES_AUTO_VAR_INIT         | Zero uninitialized locals (Linux and Apple, GCC 12+/Clang 16+)        | On             |
+| CARES_BOUNDS_SAFETY         | Check buffer accesses at run time (needs clang with `-fbounds-safety`) | Off            |
 | CARES_MSVC_CFG              | Enable Control Flow Guard in optimized MSVC library builds            | On (MSVC)      |
 | CARES_CRYPTO                | Build with crypto support, needed for DNS over TLS                    | Off            |
 | CARES_CRYPTO_BACKEND        | TLS backend: `auto`, `openssl` or `schannel` (a string, see below)    | auto           |

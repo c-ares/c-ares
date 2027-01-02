@@ -55,8 +55,11 @@ ARES_UNSAFE_BUFFERS_BEGIN
  * sizeof(int) < 4.  sizeof(int) > 4 is fine; all the world's not a VAX.
  */
 
-static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size);
-static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size);
+static size_t inet_ntop4(const unsigned char * ARES_COUNTED_BY(NS_INADDRSZ) src,
+                         char * ARES_COUNTED_BY(size) dst, size_t size);
+static size_t
+  inet_ntop6(const unsigned char * ARES_COUNTED_BY(NS_IN6ADDRSZ) src,
+             char * ARES_COUNTED_BY(size) dst, size_t size);
 
 /* char *
  * inet_ntop(af, src, dst, size)
@@ -69,55 +72,72 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size);
 const char *ares_inet_ntop(int af, const void *src, char *dst,
                            ares_socklen_t size)
 {
+  char  *buf = ARES_SET_BOUNDS(char *, dst, (size_t)size);
+  size_t len;
+
   switch (af) {
     case AF_INET:
-      return inet_ntop4(src, dst, (size_t)size);
-    case AF_INET6:
-      return inet_ntop6(src, dst, (size_t)size);
-    default:
+      len = inet_ntop4(ARES_SET_BOUNDS(const unsigned char *, src, NS_INADDRSZ),
+                       buf, (size_t)size);
       break;
+    case AF_INET6:
+      len =
+        inet_ntop6(ARES_SET_BOUNDS(const unsigned char *, src, NS_IN6ADDRSZ),
+                   buf, (size_t)size);
+      break;
+    default:
+      SET_SOCKERRNO(EAFNOSUPPORT);
+      return NULL;
   }
-  SET_SOCKERRNO(EAFNOSUPPORT);
-  return NULL;
+
+  if (len == 0) {
+    return NULL;
+  }
+  return ARES_STR_FROM_BUF(buf, buf + len);
 }
 
-/* const char *
+/* size_t
  * inet_ntop4(src, dst, size)
  *     format an IPv4 address
  * return:
- *     `dst' (as a const)
+ *     length of the string in `dst', or 0 (see errno)
  * notes:
  *     (1) uses no statics
  *     (2) takes a unsigned char* not an in_addr as input
  * author:
  *     Paul Vixie, 1996.
  */
-static const char *inet_ntop4(const unsigned char *src, char *dst, size_t size)
+static size_t inet_ntop4(const unsigned char * ARES_COUNTED_BY(NS_INADDRSZ) src,
+                         char * ARES_COUNTED_BY(size) dst, size_t size)
 {
-  static const char fmt[] = "%u.%u.%u.%u";
-  char              tmp[sizeof("255.255.255.255")];
+  char   tmp[sizeof("255.255.255.255")];
+  size_t len;
 
   if (size < sizeof(tmp)) {
     SET_SOCKERRNO(ENOSPC);
-    return NULL;
+    return 0;
   }
 
-  if ((size_t)snprintf(tmp, sizeof(tmp), fmt, src[0], src[1], src[2], src[3]) >=
-      size) {
+  len = (size_t)snprintf(tmp, sizeof(tmp), "%u.%u.%u.%u", src[0], src[1],
+                         src[2], src[3]);
+  if (len >= size) {
     SET_SOCKERRNO(ENOSPC);
-    return NULL;
+    return 0;
   }
-  ares_strcpy(dst, tmp, size);
-  return dst;
+  return ares_strcpy(dst, ARES_STR_FROM_BUF(tmp, tmp + len), size);
 }
 
-/* const char *
+/* size_t
  * inet_ntop6(src, dst, size)
  *     convert IPv6 binary address into presentation (printable) format
+ * return:
+ *     length of the string in `dst', or 0 (see errno)
  * author:
  *     Paul Vixie, 1996.
  */
-static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
+static size_t
+  inet_ntop6(const unsigned char * ARES_COUNTED_BY(NS_IN6ADDRSZ) src,
+             char * ARES_COUNTED_BY(size) dst, size_t size)
 {
   /*
    * Note that int32_t and int16_t need only be "at least" large enough
@@ -136,6 +156,7 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
 
   unsigned int words[NS_IN6ADDRSZ / NS_INT16SZ];
   size_t       i;
+  size_t       len;
 
   /*
    * Preprocess:
@@ -197,10 +218,11 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
     if (i == 6 && best.base == 0 &&
         (best.len == 6 || (best.len == 7 && words[7] != 0x0001) ||
          (best.len == 5 && words[5] == 0xffff))) {
-      if (!inet_ntop4(src + 12, tp, sizeof(tmp) - (size_t)(tp - tmp))) {
-        return (NULL);
+      len = inet_ntop4(src + 12, tp, sizeof(tmp) - (size_t)(tp - tmp));
+      if (len == 0) {
+        return 0;
       }
-      tp += ares_strlen(tp);
+      tp += len;
       break;
     }
     tp += snprintf(tp, sizeof(tmp) - (size_t)(tp - tmp), "%x", words[i]);
@@ -210,17 +232,17 @@ static const char *inet_ntop6(const unsigned char *src, char *dst, size_t size)
       ((size_t)best.base + best.len) == (NS_IN6ADDRSZ / NS_INT16SZ)) {
     *tp++ = ':';
   }
-  *tp++ = '\0';
+  *tp = '\0';
 
   /*
    * Check for overflow, copy, and we're done.
    */
-  if ((size_t)(tp - tmp) > size) {
+  if ((size_t)(tp - tmp) >= size) {
     SET_SOCKERRNO(ENOSPC);
-    return NULL;
+    return 0;
   }
-  ares_strcpy(dst, tmp, size);
-  return dst;
+
+  return ares_strcpy(dst, ARES_STR_FROM_BUF(tmp, tp), size);
 }
 
 ARES_UNSAFE_BUFFERS_END

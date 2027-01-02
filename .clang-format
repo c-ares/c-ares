@@ -48,6 +48,12 @@ AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
 AlwaysBreakAfterReturnType: None
 AlwaysBreakBeforeMultilineStrings: false
+AttributeMacros:
+  - ARES_COUNTED_BY
+  - ARES_INDEXABLE
+  - ARES_NUL_TERMINATED
+  - ARES_SINGLE
+  - ARES_SIZED_BY
 BinPackArguments: true
 BinPackParameters: true
 BitFieldColonSpacing: Both

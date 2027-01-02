@@ -37,17 +37,33 @@
 ARES_UNSAFE_BUFFERS_BEGIN
 
 struct ares_buf {
-  const unsigned char *data;          /*!< pointer to start of data buffer */
-  size_t               data_len;      /*!< total size of data in buffer */
+  /*! pointer to start of data buffer */
+  const unsigned char * ARES_COUNTED_BY(data_len) data;
+  size_t data_len; /*!< total size of data in buffer */
 
-  unsigned char       *alloc_buf;     /*!< Pointer to allocated data buffer,
-                                       *   not used for const buffers */
-  size_t               alloc_buf_len; /*!< Size of allocated data buffer */
+  /*! Pointer to allocated data buffer, not used for const buffers */
+  unsigned char * ARES_COUNTED_BY(alloc_buf_len) alloc_buf;
+  size_t alloc_buf_len; /*!< Size of allocated data buffer */
 
-  size_t               offset;        /*!< Current working offset in buffer */
-  size_t               tag_offset;    /*!< Tagged offset in buffer. Uses
-                                       *   SIZE_MAX if not set. */
+  size_t offset;        /*!< Current working offset in buffer */
+  size_t tag_offset;    /*!< Tagged offset in buffer. Uses
+                         *   SIZE_MAX if not set. */
 };
+
+/*! Set the data of a buffer.  With bounds safety, the pointer and the length
+ *  can only be changed together.
+ *
+ *  \param[in] buf       Initialized buffer object
+ *  \param[in] data      Start of the data
+ *  \param[in] data_len  Length of the data */
+static void
+  ares_buf_set_data(ares_buf_t                                     *buf,
+                    const unsigned char * ARES_COUNTED_BY(data_len) data,
+                    size_t                                          data_len)
+{
+  buf->data     = data;
+  buf->data_len = data_len;
+}
 
 ares_buf_t *ares_buf_create(void)
 {
@@ -60,7 +76,9 @@ ares_buf_t *ares_buf_create(void)
   return buf;
 }
 
-ares_buf_t *ares_buf_create_const(const unsigned char *data, size_t data_len)
+ares_buf_t *
+  ares_buf_create_const(const unsigned char * ARES_COUNTED_BY(data_len) data,
+                        size_t data_len)
 {
   ares_buf_t *buf;
 
@@ -73,8 +91,7 @@ ares_buf_t *ares_buf_create_const(const unsigned char *data, size_t data_len)
     return NULL;
   }
 
-  buf->data     = data;
-  buf->data_len = data_len;
+  ares_buf_set_data(buf, data, data_len);
 
   return buf;
 }
@@ -133,9 +150,8 @@ void ares_buf_reclaim(ares_buf_t *buf)
   data_size = buf->data_len - prefix_size;
 
   memmove(buf->alloc_buf, buf->alloc_buf + prefix_size, data_size);
-  buf->data      = buf->alloc_buf;
-  buf->data_len  = data_size;
-  buf->offset   -= prefix_size;
+  ares_buf_set_data(buf, buf->alloc_buf, data_size);
+  buf->offset -= prefix_size;
   if (buf->tag_offset != SIZE_MAX) {
     buf->tag_offset -= prefix_size;
   }
@@ -209,7 +225,7 @@ static ares_status_t ares_buf_ensure_space(ares_buf_t *buf, size_t needed_size)
 
   buf->alloc_buf     = ptr;
   buf->alloc_buf_len = alloc_size;
-  buf->data          = ptr;
+  ares_buf_set_data(buf, buf->alloc_buf, buf->data_len);
 
   return ARES_SUCCESS;
 }
@@ -220,12 +236,14 @@ ares_status_t ares_buf_truncate(ares_buf_t *buf, size_t len)
     return ARES_EFORMERR;
   }
 
-  buf->data_len = len + buf->offset;
+  ares_buf_set_data(buf, buf->alloc_buf, len + buf->offset);
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_buf_append(ares_buf_t *buf, const unsigned char *data,
-                              size_t data_len)
+ares_status_t
+  ares_buf_append(ares_buf_t                                     *buf,
+                  const unsigned char * ARES_COUNTED_BY(data_len) data,
+                  size_t                                          data_len)
 {
   ares_status_t status;
 
@@ -243,7 +261,7 @@ ares_status_t ares_buf_append(ares_buf_t *buf, const unsigned char *data,
   }
 
   memcpy(buf->alloc_buf + buf->data_len, data, data_len);
-  buf->data_len += data_len;
+  ares_buf_set_data(buf, buf->alloc_buf, buf->data_len + data_len);
   return ARES_SUCCESS;
 }
 
@@ -389,7 +407,8 @@ ares_status_t ares_buf_append_codepoint(ares_buf_t *buf, unsigned int codepoint)
   return ARES_EBADSTR;
 }
 
-unsigned char *ares_buf_append_start(ares_buf_t *buf, size_t *len)
+unsigned char * ARES_COUNTED_BY(*len) ares_buf_append_start(ares_buf_t *buf,
+                                                            size_t     *len)
 {
   ares_status_t status;
 
@@ -413,10 +432,17 @@ void ares_buf_append_finish(ares_buf_t *buf, size_t len)
     return;
   }
 
-  buf->data_len += len;
+  ares_buf_set_data(buf, buf->alloc_buf, buf->data_len + len);
 }
 
-unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len)
+/*! Destroy the buffer and return its data, which is NUL-terminated.  The
+ *  terminator is not part of the length.
+ *
+ *  \param[in]  buf  Initialized buffer object
+ *  \param[out] len  Length of the data
+ *  \return pointer to the data, or NULL on failure */
+static unsigned char * ARES_INDEXABLE ares_buf_finish(ares_buf_t *buf,
+                                                      size_t     *len)
 {
   unsigned char *ptr = NULL;
   if (buf == NULL || len == NULL || ares_buf_is_const(buf)) {
@@ -432,15 +458,39 @@ unsigned char *ares_buf_finish_bin(ares_buf_t *buf, size_t *len)
   ptr  = buf->alloc_buf;
   *len = buf->data_len;
   ares_free(buf);
+
+  /* NOTE: ensured via ares_buf_ensure_space() that there is always at least
+   *       1 extra byte available for this specific use-case */
+  ptr[*len] = 0;
+
   return ptr;
 }
 
-char *ares_buf_finish_str(ares_buf_t *buf, size_t *len)
+unsigned char * ARES_COUNTED_BY(*len) ares_buf_finish_bin(ares_buf_t *buf,
+                                                          size_t     *len)
+{
+  unsigned char *ptr;
+  size_t         mylen = 0;
+
+  if (len == NULL) {
+    return NULL;
+  }
+
+  ptr = ares_buf_finish(buf, &mylen);
+  if (ptr == NULL) {
+    return NULL;
+  }
+
+  *len = mylen;
+  return ptr;
+}
+
+char * ARES_NUL_TERMINATED ares_buf_finish_str(ares_buf_t *buf, size_t *len)
 {
   char  *ptr;
   size_t mylen;
 
-  ptr = (char *)ares_buf_finish_bin(buf, &mylen);
+  ptr = (char *)ares_buf_finish(buf, &mylen);
   if (ptr == NULL) {
     return NULL;
   }
@@ -449,11 +499,7 @@ char *ares_buf_finish_str(ares_buf_t *buf, size_t *len)
     *len = mylen;
   }
 
-  /* NOTE: ensured via ares_buf_ensure_space() that there is always at least
-   *       1 extra byte available for this specific use-case */
-  ptr[mylen] = 0;
-
-  return ptr;
+  return ARES_STR_FROM_BUF(ptr, ptr + mylen);
 }
 
 void ares_buf_tag(ares_buf_t *buf)
@@ -486,7 +532,8 @@ ares_status_t ares_buf_tag_clear(ares_buf_t *buf)
   return ARES_SUCCESS;
 }
 
-const unsigned char *ares_buf_tag_fetch(const ares_buf_t *buf, size_t *len)
+const unsigned char * ARES_COUNTED_BY(*len)
+ares_buf_tag_fetch(const ares_buf_t *buf, size_t *len)
 {
   if (buf == NULL || buf->tag_offset == SIZE_MAX || len == NULL) {
     return NULL;
@@ -504,8 +551,10 @@ size_t ares_buf_tag_length(const ares_buf_t *buf)
   return buf->offset - buf->tag_offset;
 }
 
-ares_status_t ares_buf_tag_fetch_bytes(const ares_buf_t *buf,
-                                       unsigned char *bytes, size_t *len)
+ares_status_t
+  ares_buf_tag_fetch_bytes(const ares_buf_t                     *buf,
+                           unsigned char * ARES_COUNTED_BY(*len) bytes,
+                           size_t                               *len)
 {
   size_t               ptr_len = 0;
   const unsigned char *ptr     = ares_buf_tag_fetch(buf, &ptr_len);
@@ -569,11 +618,12 @@ ares_status_t ares_buf_tag_fetch_into_buf(const ares_buf_t *buf,
   return ares_buf_append(dest, ptr, ptr_len);
 }
 
-static ares_status_t ares_buf_validate_charset(const unsigned char *ptr,
-                                               size_t               len,
-                                               ares_buf_charset_t   charset);
+static ares_status_t
+  ares_buf_validate_charset(const unsigned char * ARES_COUNTED_BY(len) ptr,
+                            size_t len, ares_buf_charset_t charset);
 
-ares_status_t ares_buf_tag_fetch_string(const ares_buf_t *buf, char *str,
+ares_status_t ares_buf_tag_fetch_string(const ares_buf_t           *buf,
+                                        char * ARES_COUNTED_BY(len) str,
                                         size_t len, ares_buf_charset_t charset)
 {
   size_t        out_len;
@@ -598,12 +648,14 @@ ares_status_t ares_buf_tag_fetch_string(const ares_buf_t *buf, char *str,
                                    charset);
 }
 
-ares_status_t ares_buf_tag_fetch_strdup(const ares_buf_t *buf, char **str,
-                                        ares_buf_charset_t charset)
+ares_status_t ares_buf_tag_fetch_strdup(const ares_buf_t           *buf,
+                                        char * ARES_NUL_TERMINATED *str,
+                                        ares_buf_charset_t          charset)
 {
   size_t               ptr_len  = 0;
   size_t               alloclen = 0;
   const unsigned char *ptr      = ares_buf_tag_fetch(buf, &ptr_len);
+  char                *out;
   ares_status_t        status;
 
   if (ptr == NULL || str == NULL) {
@@ -621,19 +673,22 @@ ares_status_t ares_buf_tag_fetch_strdup(const ares_buf_t *buf, char **str,
     return status;
   }
 
-  *str = ares_malloc(alloclen);
-  if (*str == NULL) {
+  out = ares_malloc(alloclen);
+  if (out == NULL) {
+    *str = NULL;
     return ARES_ENOMEM;
   }
 
   if (ptr_len > 0) {
-    memcpy(*str, ptr, ptr_len);
+    memcpy(out, ptr, ptr_len);
   }
-  (*str)[ptr_len] = 0;
+  out[ptr_len] = 0;
+  *str         = ARES_STR_FROM_BUF(out, out + ptr_len);
   return ARES_SUCCESS;
 }
 
-static const unsigned char *ares_buf_fetch(const ares_buf_t *buf, size_t *len)
+static const unsigned char * ARES_COUNTED_BY(*len)
+ares_buf_fetch(const ares_buf_t *buf, size_t *len)
 {
   if (len != NULL) {
     *len = 0;
@@ -717,10 +772,10 @@ ares_status_t ares_buf_fetch_be32(ares_buf_t *buf, unsigned int *u32)
  *  malformed sequences, overlong encodings, UTF-16 surrogate halves, and
  *  codepoints beyond U+10FFFF so no invalid Unicode scalar value is ever
  *  emitted. */
-static ares_status_t ares_utf8_decode_cp(const unsigned char *ptr,
-                                         size_t               remaining_len,
-                                         unsigned int        *codepoint,
-                                         size_t              *len_used)
+static ares_status_t
+  ares_utf8_decode_cp(const unsigned char * ARES_COUNTED_BY(remaining_len) ptr,
+                      size_t remaining_len, unsigned int *codepoint,
+                      size_t *len_used)
 {
   unsigned int cp;
 
@@ -796,8 +851,9 @@ ares_status_t ares_buf_fetch_codepoint(ares_buf_t *buf, unsigned int *codepoint)
   return ares_buf_consume(buf, len_used);
 }
 
-ares_status_t ares_buf_fetch_bytes(ares_buf_t *buf, unsigned char *bytes,
-                                   size_t len)
+ares_status_t ares_buf_fetch_bytes(ares_buf_t                          *buf,
+                                   unsigned char * ARES_COUNTED_BY(len) bytes,
+                                   size_t                               len)
 {
   size_t               remaining_len;
   const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
@@ -817,6 +873,7 @@ ares_status_t ares_buf_fetch_bytes_dup(ares_buf_t *buf, size_t len,
   size_t               remaining_len;
   size_t               alloclen;
   const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
+  unsigned char       *out;
 
   /* Zero bytes is only meaningful when NUL terminating, since the result is
    * then an empty string rather than a zero-byte allocation. */
@@ -832,23 +889,25 @@ ares_status_t ares_buf_fetch_bytes_dup(ares_buf_t *buf, size_t len,
     return ARES_ENOMEM;
   }
 
-  *bytes = ares_malloc(alloclen);
-  if (*bytes == NULL) {
+  out    = ares_malloc(alloclen);
+  *bytes = out;
+  if (out == NULL) {
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   if (len > 0) {
-    memcpy(*bytes, ptr, len);
+    memcpy(out, ptr, len);
   }
   if (null_term) {
-    (*bytes)[len] = 0;
+    out[len] = 0;
   }
   return ares_buf_consume(buf, len);
 }
 
 /*! Validate data is printable ASCII or valid UTF-8 sequences */
-static ares_status_t ares_buf_validate_print_utf8(const unsigned char *ptr,
-                                                  size_t               len)
+static ares_status_t
+  ares_buf_validate_print_utf8(const unsigned char * ARES_COUNTED_BY(len) ptr,
+                               size_t                                     len)
 {
   size_t i;
 
@@ -870,9 +929,9 @@ static ares_status_t ares_buf_validate_print_utf8(const unsigned char *ptr,
   return ARES_SUCCESS;
 }
 
-static ares_status_t ares_buf_validate_charset(const unsigned char *ptr,
-                                               size_t               len,
-                                               ares_buf_charset_t   charset)
+static ares_status_t
+  ares_buf_validate_charset(const unsigned char * ARES_COUNTED_BY(len) ptr,
+                            size_t len, ares_buf_charset_t charset)
 {
   switch (charset) {
     case ARES_BUF_CHARSET_ASCII:
@@ -887,13 +946,15 @@ static ares_status_t ares_buf_validate_charset(const unsigned char *ptr,
   return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
 }
 
-ares_status_t ares_buf_fetch_str_dup(ares_buf_t *buf, size_t len, char **str,
-                                     ares_buf_charset_t charset)
+ares_status_t ares_buf_fetch_str_dup(ares_buf_t *buf, size_t len,
+                                     char * ARES_NUL_TERMINATED *str,
+                                     ares_buf_charset_t          charset)
 {
   size_t               remaining_len;
   size_t               alloclen;
   ares_status_t        status;
   const unsigned char *ptr = ares_buf_fetch(buf, &remaining_len);
+  char                *out;
 
   if (buf == NULL || str == NULL || len == 0 || remaining_len < len) {
     return ARES_EBADRESP;
@@ -910,13 +971,15 @@ ares_status_t ares_buf_fetch_str_dup(ares_buf_t *buf, size_t len, char **str,
     return status;
   }
 
-  *str = ares_malloc(alloclen);
-  if (*str == NULL) {
+  out = ares_malloc(alloclen);
+  if (out == NULL) {
+    *str = NULL;        /* LCOV_EXCL_LINE: OutOfMemory */
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  memcpy(*str, ptr, len);
-  (*str)[len] = 0;
+  memcpy(out, ptr, len);
+  out[len] = 0;
+  *str     = ARES_STR_FROM_BUF(out, out + len);
 
   return ares_buf_consume(buf, len);
 }
@@ -1030,9 +1093,9 @@ done:
   return i;
 }
 
-size_t ares_buf_consume_until_charset(ares_buf_t          *buf,
-                                      const unsigned char *charset, size_t len,
-                                      ares_bool_t require_charset)
+size_t ares_buf_consume_until_charset(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) charset,
+  size_t len, ares_bool_t require_charset)
 {
   size_t               remaining_len = 0;
   const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
@@ -1076,9 +1139,9 @@ done:
   return pos;
 }
 
-size_t ares_buf_consume_last_charset(ares_buf_t          *buf,
-                                     const unsigned char *charset, size_t len,
-                                     ares_bool_t require_charset)
+size_t ares_buf_consume_last_charset(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) charset,
+  size_t len, ares_bool_t require_charset)
 {
   size_t               remaining_len = 0;
   const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
@@ -1114,8 +1177,10 @@ done:
   return (size_t)pos;
 }
 
-size_t ares_buf_consume_until_seq(ares_buf_t *buf, const unsigned char *seq,
-                                  size_t len, ares_bool_t require_seq)
+size_t
+  ares_buf_consume_until_seq(ares_buf_t                                *buf,
+                             const unsigned char * ARES_COUNTED_BY(len) seq,
+                             size_t len, ares_bool_t require_seq)
 {
   size_t               remaining_len = 0;
   const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
@@ -1144,8 +1209,10 @@ size_t ares_buf_consume_until_seq(ares_buf_t *buf, const unsigned char *seq,
   return consume_len;
 }
 
-size_t ares_buf_consume_charset(ares_buf_t *buf, const unsigned char *charset,
-                                size_t len)
+size_t
+  ares_buf_consume_charset(ares_buf_t                                *buf,
+                           const unsigned char * ARES_COUNTED_BY(len) charset,
+                           size_t                                     len)
 {
   size_t               remaining_len = 0;
   const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
@@ -1176,23 +1243,23 @@ size_t ares_buf_consume_charset(ares_buf_t *buf, const unsigned char *charset,
 
 static void ares_buf_destroy_cb(void *arg)
 {
-  ares_buf_t **buf = arg;
+  ares_buf_t ** ARES_SINGLE buf = arg;
   ares_buf_destroy(*buf);
 }
 
-static ares_bool_t ares_buf_split_isduplicate(ares_array_t        *arr,
-                                              const unsigned char *val,
-                                              size_t               len,
-                                              ares_buf_split_t     flags)
+static ares_bool_t
+  ares_buf_split_isduplicate(ares_array_t                              *arr,
+                             const unsigned char * ARES_COUNTED_BY(len) val,
+                             size_t len, ares_buf_split_t flags)
 {
   size_t i;
   size_t num = ares_array_len(arr);
 
   for (i = 0; i < num; i++) {
-    ares_buf_t         **bufptr = ares_array_at(arr, i);
-    const ares_buf_t    *buf    = *bufptr;
-    size_t               plen   = 0;
-    const unsigned char *ptr    = ares_buf_peek(buf, &plen);
+    ares_buf_t ** ARES_SINGLE bufptr = ares_array_at(arr, i);
+    const ares_buf_t         *buf    = *bufptr;
+    size_t                    plen   = 0;
+    const unsigned char      *ptr    = ares_buf_peek(buf, &plen);
 
     /* Can't be duplicate if lengths mismatch */
     if (plen != len) {
@@ -1213,9 +1280,11 @@ static ares_bool_t ares_buf_split_isduplicate(ares_array_t        *arr,
   return ARES_FALSE;
 }
 
-ares_status_t ares_buf_split(ares_buf_t *buf, const unsigned char *delims,
-                             size_t delims_len, ares_buf_split_t flags,
-                             size_t max_sections, ares_array_t **arr)
+ares_status_t
+  ares_buf_split(ares_buf_t                                       *buf,
+                 const unsigned char * ARES_COUNTED_BY(delims_len) delims,
+                 size_t delims_len, ares_buf_split_t flags, size_t max_sections,
+                 ares_array_t **arr)
 {
   ares_status_t status = ARES_SUCCESS;
   ares_bool_t   first  = ARES_TRUE;
@@ -1318,16 +1387,15 @@ done:
   return status;
 }
 
-ares_status_t ares_buf_split_str_array(ares_buf_t          *buf,
-                                       const unsigned char *delims,
-                                       size_t               delims_len,
-                                       ares_buf_split_t     flags,
-                                       size_t max_sections, ares_array_t **arr)
+ares_status_t ares_buf_split_str_array(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(delims_len) delims,
+  size_t delims_len, ares_buf_split_t flags, size_t max_sections,
+  ares_array_t **arr)
 {
-  ares_status_t status;
-  ares_array_t *split = NULL;
-  size_t        i;
-  size_t        len;
+  ares_status_t              status;
+  ares_array_t * ARES_SINGLE split = NULL;
+  size_t                     i;
+  size_t                     len;
 
   if (arr == NULL) {
     return ARES_EFORMERR;
@@ -1348,9 +1416,9 @@ ares_status_t ares_buf_split_str_array(ares_buf_t          *buf,
 
   len = ares_array_len(split);
   for (i = 0; i < len; i++) {
-    ares_buf_t **bufptr = ares_array_at(split, i);
-    ares_buf_t  *lbuf   = *bufptr;
-    char        *str    = NULL;
+    ares_buf_t ** ARES_SINGLE  bufptr = ares_array_at(split, i);
+    ares_buf_t                *lbuf   = *bufptr;
+    char * ARES_NUL_TERMINATED str    = NULL;
 
     status = ares_buf_fetch_str_dup(lbuf, ares_buf_len(lbuf), &str,
                                     (flags & ARES_BUF_SPLIT_UTF8)
@@ -1362,7 +1430,7 @@ ares_status_t ares_buf_split_str_array(ares_buf_t          *buf,
 
     status = ares_array_insertdata_last(*arr, &str);
     if (status != ARES_SUCCESS) {
-      ares_free(str);
+      ares_free(ARES_STR_BOUNDS(str));
       goto done;
     }
   }
@@ -1376,13 +1444,14 @@ done:
   return status;
 }
 
-ares_status_t ares_buf_split_str(ares_buf_t *buf, const unsigned char *delims,
-                                 size_t delims_len, ares_buf_split_t flags,
-                                 size_t max_sections, char ***strs,
-                                 size_t *nstrs)
+ares_status_t
+  ares_buf_split_str(ares_buf_t                                       *buf,
+                     const unsigned char * ARES_COUNTED_BY(delims_len) delims,
+                     size_t delims_len, ares_buf_split_t flags,
+                     size_t max_sections, char ***strs, size_t *nstrs)
 {
-  ares_status_t status;
-  ares_array_t *arr = NULL;
+  ares_status_t              status;
+  ares_array_t * ARES_SINGLE arr = NULL;
 
   if (strs == NULL || nstrs == NULL) {
     return ARES_EFORMERR;
@@ -1407,8 +1476,10 @@ done:
   return status;
 }
 
-ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
-                                 const unsigned char *data, size_t data_len)
+ares_bool_t
+  ares_buf_begins_with(const ares_buf_t                               *buf,
+                       const unsigned char * ARES_COUNTED_BY(data_len) data,
+                       size_t                                          data_len)
 {
   size_t               remaining_len = 0;
   const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
@@ -1428,8 +1499,10 @@ ares_bool_t ares_buf_begins_with(const ares_buf_t    *buf,
   return ARES_TRUE;
 }
 
-ares_bool_t ares_buf_begins_with_ci(const ares_buf_t    *buf,
-                                    const unsigned char *data, size_t data_len)
+ares_bool_t
+  ares_buf_begins_with_ci(const ares_buf_t                               *buf,
+                          const unsigned char * ARES_COUNTED_BY(data_len) data,
+                          size_t data_len)
 {
   size_t               remaining_len = 0;
   const unsigned char *ptr           = ares_buf_fetch(buf, &remaining_len);
@@ -1521,14 +1594,16 @@ ares_status_t ares_buf_len_utf8(const ares_buf_t *buf, size_t *len)
   return ARES_SUCCESS;
 }
 
-const unsigned char *ares_buf_peek(const ares_buf_t *buf, size_t *len)
+const unsigned char * ARES_COUNTED_BY(*len) ares_buf_peek(const ares_buf_t *buf,
+                                                          size_t           *len)
 {
   return ares_buf_fetch(buf, len);
 }
 
-ares_status_t ares_buf_replace(ares_buf_t *buf, const unsigned char *srch,
-                               size_t srch_size, const unsigned char *rplc,
-                               size_t rplc_size)
+ares_status_t ares_buf_replace(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(srch_size) srch,
+  size_t srch_size, const unsigned char * ARES_COUNTED_BY(rplc_size) rplc,
+  size_t rplc_size)
 {
   size_t        processed_len = 0;
   ares_status_t status;
@@ -1578,11 +1653,8 @@ ares_status_t ares_buf_replace(ares_buf_t *buf, const unsigned char *srch,
       memcpy(ptr, rplc, rplc_size);
     }
 
-    if (rplc_size > srch_size) {
-      buf->data_len += rplc_size - srch_size;
-    } else {
-      buf->data_len -= srch_size - rplc_size;
-    }
+    ares_buf_set_data(buf, buf->alloc_buf,
+                      buf->data_len - srch_size + rplc_size);
 
     processed_len = found_offset + rplc_size;
   }
@@ -1628,10 +1700,18 @@ ares_status_t ares_buf_set_position(ares_buf_t *buf, size_t idx)
   return ARES_SUCCESS;
 }
 
+/*! Parse a length-prefixed character string (RFC 1035, section 3.3).
+ *
+ *  \param[in]  buf                 Initialized buffer object
+ *  \param[in]  remaining_len       Maximum length, including the prefix
+ *  \param[out] out                 Buffer with the data, to be destroyed by the
+ *                                  caller.  NULL to only skip the string.
+ *  \param[in]  validate_printable  Only allow printable ASCII
+ *  \return ARES_SUCCESS on success */
 static ares_status_t
   ares_buf_parse_dns_binstr_int(ares_buf_t *buf, size_t remaining_len,
-                                unsigned char **bin, size_t *bin_len,
-                                ares_bool_t validate_printable)
+                                ares_buf_t **out,
+                                ares_bool_t  validate_printable)
 {
   unsigned char len;
   ares_status_t status = ARES_EBADRESP;
@@ -1666,15 +1746,15 @@ static ares_status_t
     /* When used by the _str() parser, it really needs to be validated to
      * be a valid printable ascii string.  Do that here */
     if (validate_printable && ares_buf_len(buf) >= len) {
-      size_t      mylen;
-      const char *data = (const char *)ares_buf_peek(buf, &mylen);
-      if (!ares_str_isprint(data, len)) {
+      size_t               mylen;
+      const unsigned char *data = ares_buf_peek(buf, &mylen);
+      if (!ares_str_isprint((const char *)data, len)) {
         status = ARES_EBADSTR;
         goto done;
       }
     }
 
-    if (bin != NULL) {
+    if (out != NULL) {
       status = ares_buf_fetch_bytes_into_buf(buf, binbuf, len);
     } else {
       status = ares_buf_consume(buf, len);
@@ -1682,20 +1762,8 @@ static ares_status_t
   }
 
 done:
-  if (status == ARES_SUCCESS && bin != NULL) {
-    size_t         mylen = 0;
-    unsigned char *result;
-    /* NOTE: we use ares_buf_finish_str() here as we guarantee NULL
-     *       Termination even though we are technically returning binary data.
-     */
-    result = (unsigned char *)ares_buf_finish_str(binbuf, &mylen);
-    if (result == NULL) {
-      ares_buf_destroy(binbuf);
-      status = ARES_ENOMEM;
-    } else {
-      *bin     = result;
-      *bin_len = mylen;
-    }
+  if (status == ARES_SUCCESS && out != NULL) {
+    *out = binbuf;
   } else {
     ares_buf_destroy(binbuf);
   }
@@ -1703,20 +1771,59 @@ done:
   return status;
 }
 
-ares_status_t ares_buf_parse_dns_binstr(ares_buf_t *buf, size_t remaining_len,
-                                        unsigned char **bin, size_t *bin_len)
+ares_status_t
+  ares_buf_parse_dns_binstr(ares_buf_t *buf, size_t remaining_len,
+                            unsigned char * ARES_COUNTED_BY(*bin_len) * bin,
+                            size_t *bin_len)
 {
-  return ares_buf_parse_dns_binstr_int(buf, remaining_len, bin, bin_len,
-                                       ARES_FALSE);
+  ares_buf_t * ARES_SINGLE binbuf = NULL;
+  unsigned char           *result;
+  size_t                   len = 0;
+  ares_status_t            status;
+
+  status = ares_buf_parse_dns_binstr_int(
+    buf, remaining_len, bin != NULL ? &binbuf : NULL, ARES_FALSE);
+  if (status != ARES_SUCCESS || bin == NULL) {
+    return status;
+  }
+
+  /* NOTE: ares_buf_finish_bin() guarantees NULL termination */
+  result = ares_buf_finish_bin(binbuf, &len);
+  if (result == NULL) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    ares_buf_destroy(binbuf);
+    return ARES_ENOMEM;
+    /* LCOV_EXCL_STOP */
+  }
+
+  *bin     = result;
+  *bin_len = len;
+  return ARES_SUCCESS;
 }
 
 ares_status_t ares_buf_parse_dns_str(ares_buf_t *buf, size_t remaining_len,
-                                     char **str)
+                                     char * ARES_NUL_TERMINATED *str)
 {
-  size_t len;
+  ares_buf_t * ARES_SINGLE   binbuf = NULL;
+  char * ARES_NUL_TERMINATED result;
+  ares_status_t              status;
 
-  return ares_buf_parse_dns_binstr_int(buf, remaining_len,
-                                       (unsigned char **)str, &len, ARES_TRUE);
+  status = ares_buf_parse_dns_binstr_int(
+    buf, remaining_len, str != NULL ? &binbuf : NULL, ARES_TRUE);
+  if (status != ARES_SUCCESS || str == NULL) {
+    return status;
+  }
+
+  result = ares_buf_finish_str(binbuf, NULL);
+  if (result == NULL) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    ares_buf_destroy(binbuf);
+    return ARES_ENOMEM;
+    /* LCOV_EXCL_STOP */
+  }
+
+  *str = result;
+  return ARES_SUCCESS;
 }
 
 ares_status_t ares_buf_append_num_dec(ares_buf_t *buf, size_t num, size_t len)
@@ -1794,8 +1901,8 @@ ares_status_t ares_buf_append_num_hex(ares_buf_t *buf, size_t num, size_t len)
   return ARES_SUCCESS;
 }
 
-ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
-                                       const unsigned char *data, size_t len)
+ares_status_t ares_buf_append_hexbytes(
+  ares_buf_t *buf, const unsigned char * ARES_COUNTED_BY(len) data, size_t len)
 {
   size_t i;
 
@@ -1819,12 +1926,14 @@ ares_status_t ares_buf_append_hexbytes(ares_buf_t          *buf,
 
 ares_status_t ares_buf_append_str(ares_buf_t *buf, const char *str)
 {
-  return ares_buf_append(buf, (const unsigned char *)str, ares_strlen(str));
+  return ares_buf_append(buf, (const unsigned char *)ARES_STR_BOUNDS(str),
+                         ares_strlen(str));
 }
 
-static ares_status_t ares_buf_hexdump_line(ares_buf_t *buf, size_t idx,
-                                           const unsigned char *data,
-                                           size_t               len)
+static ares_status_t
+  ares_buf_hexdump_line(ares_buf_t *buf, size_t idx,
+                        const unsigned char * ARES_COUNTED_BY(len) data,
+                        size_t                                     len)
 {
   size_t        i;
   ares_status_t status;
@@ -1876,8 +1985,9 @@ static ares_status_t ares_buf_hexdump_line(ares_buf_t *buf, size_t idx,
   return ares_buf_append_byte(buf, '\n');
 }
 
-ares_status_t ares_buf_hexdump(ares_buf_t *buf, const unsigned char *data,
-                               size_t len)
+ares_status_t ares_buf_hexdump(ares_buf_t                                *buf,
+                               const unsigned char * ARES_COUNTED_BY(len) data,
+                               size_t                                     len)
 {
   size_t i;
 
@@ -1906,7 +2016,7 @@ ares_status_t ares_buf_load_file(const char *filename, ares_buf_t *buf)
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  fp = fopen(filename, "rb");
+  fp = ARES_SET_SINGLE(FILE *, fopen(filename, "rb"));
   if (fp == NULL) {
     int error = errno;
     switch (error) {

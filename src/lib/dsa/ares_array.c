@@ -34,13 +34,41 @@ ARES_UNSAFE_BUFFERS_BEGIN
 #define ARES__ARRAY_MIN 4
 
 struct ares_array {
-  ares_array_destructor_t destruct;
-  void                   *arr;
-  size_t                  member_size;
-  size_t                  cnt;
-  size_t                  offset;
-  size_t                  alloc_cnt;
+  ares_array_destructor_t                      destruct;
+  void * ARES_SIZED_BY(alloc_cnt *member_size) arr;
+  size_t                                       member_size;
+  size_t                                       cnt;
+  size_t                                       offset;
+  size_t                                       alloc_cnt;
 };
+
+/*! Set the allocation.  With bounds safety, the pointer and the values that
+ *  describe its size can only be changed together.
+ *
+ *  \param[in] arr          Initialized array object
+ *  \param[in] ptr          Allocated memory
+ *  \param[in] alloc_cnt    Number of elements ptr has room for
+ *  \param[in] member_size  Size of an element */
+static void ares_array_set_ptr(ares_array_t                                *arr,
+                               void * ARES_SIZED_BY(alloc_cnt *member_size) ptr,
+                               size_t alloc_cnt, size_t member_size)
+{
+  arr->arr         = ptr;
+  arr->alloc_cnt   = alloc_cnt;
+  arr->member_size = member_size;
+}
+
+/*! Fetch a pointer into the allocation.
+ *
+ *  \param[in] arr  Initialized array object
+ *  \param[in] idx  Index of the element in the allocation, NOT relative to
+ *                  arr->offset
+ *  \return pointer to the element */
+static unsigned char * ARES_INDEXABLE ares_array_ptr(const ares_array_t *arr,
+                                                     size_t              idx)
+{
+  return (unsigned char *)arr->arr + (idx * arr->member_size);
+}
 
 ares_array_t *ares_array_create(size_t                  member_size,
                                 ares_array_destructor_t destruct)
@@ -56,8 +84,8 @@ ares_array_t *ares_array_create(size_t                  member_size,
     return NULL;
   }
 
-  arr->member_size = member_size;
-  arr->destruct    = destruct;
+  ares_array_set_ptr(arr, NULL, 0, member_size);
+  arr->destruct = destruct;
   return arr;
 }
 
@@ -74,7 +102,7 @@ void *ares_array_at(ares_array_t *arr, size_t idx)
   if (arr == NULL || idx >= arr->cnt) {
     return NULL;
   }
-  return (unsigned char *)arr->arr + ((idx + arr->offset) * arr->member_size);
+  return ares_array_ptr(arr, idx + arr->offset);
 }
 
 const void *ares_array_at_const(const ares_array_t *arr, size_t idx)
@@ -82,7 +110,7 @@ const void *ares_array_at_const(const ares_array_t *arr, size_t idx)
   if (arr == NULL || idx >= arr->cnt) {
     return NULL;
   }
-  return (unsigned char *)arr->arr + ((idx + arr->offset) * arr->member_size);
+  return ares_array_ptr(arr, idx + arr->offset);
 }
 
 ares_status_t ares_array_sort(ares_array_t *arr, ares_array_cmp_t cmp)
@@ -96,13 +124,13 @@ ares_status_t ares_array_sort(ares_array_t *arr, ares_array_cmp_t cmp)
     return ARES_SUCCESS;
   }
 
-  qsort((unsigned char *)arr->arr + (arr->offset * arr->member_size), arr->cnt,
-        arr->member_size, cmp);
+  qsort(ares_array_ptr(arr, arr->offset), arr->cnt, arr->member_size, cmp);
   return ARES_SUCCESS;
 }
 
-const void *ares_bsearch(const void *key, const void *base, size_t nmemb,
-                         size_t size, ares_bsearch_cmp_t cmp)
+const void *ares_bsearch(const void                             *key,
+                         const void * ARES_SIZED_BY(nmemb *size) base,
+                         size_t nmemb, size_t size, ares_bsearch_cmp_t cmp)
 {
   const unsigned char *members = base;
   size_t               lo      = 0;
@@ -168,8 +196,8 @@ static ares_status_t ares_array_move(ares_array_t *arr, size_t dest_idx,
     return ARES_SUCCESS;
   }
 
-  dest_ptr = (unsigned char *)arr->arr + (dest_idx * arr->member_size);
-  src_ptr  = (unsigned char *)arr->arr + (src_idx * arr->member_size);
+  dest_ptr = ares_array_ptr(arr, dest_idx);
+  src_ptr  = ares_array_ptr(arr, src_idx);
 
   /* Check to make sure shifting to the right won't overflow our allocation
    * boundary */
@@ -235,8 +263,7 @@ ares_status_t ares_array_set_size(ares_array_t *arr, size_t size)
   if (temp == NULL) {
     return ARES_ENOMEM;
   }
-  arr->alloc_cnt = size;
-  arr->arr       = temp;
+  ares_array_set_ptr(arr, temp, size, arr->member_size);
   return ARES_SUCCESS;
 }
 
@@ -281,7 +308,7 @@ ares_status_t ares_array_insert_at(void **elem_ptr, ares_array_t *arr,
 
   /* Ok, we're guaranteed to have a gap where we need it, lets zero it out,
    * and return it */
-  ptr = (unsigned char *)arr->arr + ((idx + arr->offset) * arr->member_size);
+  ptr = ares_array_ptr(arr, idx + arr->offset);
   memset(ptr, 0, arr->member_size);
   arr->cnt++;
 
@@ -306,42 +333,27 @@ ares_status_t ares_array_insertdata_at(ares_array_t *arr, size_t idx,
                                        const void *data_ptr)
 {
   ares_status_t status;
-  void         *ptr = NULL;
 
-  status = ares_array_insert_at(&ptr, arr, idx);
+  status = ares_array_insert_at(NULL, arr, idx);
   if (status != ARES_SUCCESS) {
     return status;
   }
-  memcpy(ptr, data_ptr, arr->member_size);
+  memcpy(ares_array_ptr(arr, idx + arr->offset),
+         ARES_SET_BOUNDS(const void *, data_ptr, arr->member_size),
+         arr->member_size);
   return ARES_SUCCESS;
 }
 
 ares_status_t ares_array_insertdata_last(ares_array_t *arr,
                                          const void   *data_ptr)
 {
-  ares_status_t status;
-  void         *ptr = NULL;
-
-  status = ares_array_insert_last(&ptr, arr);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
-  memcpy(ptr, data_ptr, arr->member_size);
-  return ARES_SUCCESS;
+  return ares_array_insertdata_at(arr, ares_array_len(arr), data_ptr);
 }
 
 ares_status_t ares_array_insertdata_first(ares_array_t *arr,
                                           const void   *data_ptr)
 {
-  ares_status_t status;
-  void         *ptr = NULL;
-
-  status = ares_array_insert_first(&ptr, arr);
-  if (status != ARES_SUCCESS) {
-    return status;
-  }
-  memcpy(ptr, data_ptr, arr->member_size);
-  return ARES_SUCCESS;
+  return ares_array_insertdata_at(arr, 0, data_ptr);
 }
 
 void *ares_array_first(ares_array_t *arr)
@@ -372,8 +384,9 @@ const void *ares_array_last_const(const ares_array_t *arr)
   return ares_array_at_const(arr, cnt - 1);
 }
 
-ares_status_t ares_array_claim_at(void *dest, size_t dest_size,
-                                  ares_array_t *arr, size_t idx)
+ares_status_t ares_array_claim_at(void * ARES_SIZED_BY(dest_size) dest,
+                                  size_t dest_size, ares_array_t *arr,
+                                  size_t idx)
 {
   ares_status_t status;
 
@@ -386,7 +399,7 @@ ares_status_t ares_array_claim_at(void *dest, size_t dest_size,
   }
 
   if (dest) {
-    memcpy(dest, ares_array_at(arr, idx), arr->member_size);
+    memcpy(dest, ares_array_ptr(arr, idx + arr->offset), arr->member_size);
   }
 
   if (idx == 0) {
@@ -418,7 +431,7 @@ ares_status_t ares_array_claim_at(void *dest, size_t dest_size,
 
 ares_status_t ares_array_remove_at(ares_array_t *arr, size_t idx)
 {
-  void *ptr = ares_array_at(arr, idx);
+  void * ARES_SINGLE ptr = ares_array_at(arr, idx);
   if (arr == NULL || ptr == NULL) {
     return ARES_EFORMERR;
   }
@@ -446,9 +459,9 @@ ares_status_t ares_array_remove_last(ares_array_t *arr)
 
 ares_status_t ares_array_append_str(ares_array_t **arr, const char *str)
 {
-  ares_status_t status;
-  char         *copy;
-  ares_array_t *out;
+  ares_status_t              status;
+  char * ARES_NUL_TERMINATED copy;
+  ares_array_t              *out;
 
   out = *arr;
   if (out == NULL) {
@@ -461,7 +474,7 @@ ares_status_t ares_array_append_str(ares_array_t **arr, const char *str)
   copy   = ares_strdup(str);
   status = copy == NULL ? ARES_ENOMEM : ares_array_insertdata_last(out, &copy);
   if (status != ARES_SUCCESS) {
-    ares_free(copy);
+    ares_free(ARES_STR_BOUNDS(copy));
     if (*arr == NULL) {
       ares_array_destroy(out);
     }
@@ -473,15 +486,16 @@ ares_status_t ares_array_append_str(ares_array_t **arr, const char *str)
 
 const char *ares_array_at_str(const ares_array_t *arr, size_t idx)
 {
-  char * const *entry = ares_array_at_const(arr, idx);
+  char * ARES_NUL_TERMINATED const * ARES_SINGLE entry =
+    ares_array_at_const(arr, idx);
   return entry == NULL ? NULL : *entry;
 }
 
 ares_status_t ares_array_strsplit(const char *in, const char *delms,
                                   ares_array_t **arr)
 {
-  ares_status_t status;
-  ares_buf_t   *buf = NULL;
+  ares_status_t            status;
+  ares_buf_t * ARES_SINGLE buf = NULL;
 
   if (arr != NULL) {
     *arr = NULL;
@@ -496,7 +510,8 @@ ares_status_t ares_array_strsplit(const char *in, const char *delms,
     return ARES_SUCCESS;
   }
 
-  buf = ares_buf_create_const((const unsigned char *)in, ares_strlen(in));
+  buf = ares_buf_create_const((const unsigned char *)ARES_STR_BOUNDS(in),
+                              ares_strlen(in));
   if (buf == NULL) {
     return ARES_ENOMEM;
   }
@@ -505,7 +520,7 @@ ares_status_t ares_array_strsplit(const char *in, const char *delms,
    * lists, which may contain unicode (IDN) entries that are converted to
    * their punycode form after splitting */
   status = ares_buf_split_str_array(
-    buf, (const unsigned char *)delms, ares_strlen(delms),
+    buf, (const unsigned char *)ARES_STR_BOUNDS(delms), ares_strlen(delms),
     ARES_BUF_SPLIT_NO_DUPLICATES | ARES_BUF_SPLIT_CASE_INSENSITIVE |
       ARES_BUF_SPLIT_UTF8,
     0, arr);

@@ -37,6 +37,7 @@ void ares_destroy_rand_state(ares_rand_state *state);
  *  \param[in] state  Initialized random state
  */
 void ares_rand_state_reinit(ares_rand_state *state);
-void ares_rand_bytes(ares_rand_state *state, unsigned char *buf, size_t len);
+void ares_rand_bytes(ares_rand_state                     *state,
+                     unsigned char * ARES_COUNTED_BY(len) buf, size_t len);
 
 #endif
