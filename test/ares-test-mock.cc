@@ -9642,6 +9642,229 @@ TEST_P(ServerRecoveryNoProbeMultiMockTest, StickyRecoveryTieBreak) {
   EXPECT_EQ(ARES_SUCCESS, result3.status_);
 }
 
+/* Probes of a failed server over UDP.  The retry delay is 0, so a failed server
+ * is probed by the next query. */
+class ServerProbeMultiMockTest : public MockChannelOptsTest,
+                                 public ::testing::WithParamInterface<int> {
+public:
+  ServerProbeMultiMockTest()
+    : MockChannelOptsTest(2, GetParam(), false, false, FillOptions(&opts_),
+                          ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS |
+                            ARES_OPT_SERVER_FAILOVER | ARES_OPT_NOROTATE)
+  {
+    servfailrsp_.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+      new DNSQuestion("www.example.com", T_A));
+    okrsp_.set_response()
+      .set_aa()
+      .add_question(new DNSQuestion("www.example.com", T_A))
+      .add_answer(new DNSARR("www.example.com", 100, { 2, 3, 4, 5 }));
+  }
+
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(struct ares_options));
+    opts->flags                             = ARES_FLAG_EDNS;
+    opts->timeout                           = 5000;
+    opts->server_failover_opts.retry_chance = 1;
+    opts->server_failover_opts.retry_delay  = 0;
+    return opts;
+  }
+
+  void RemoveServer0()
+  {
+    struct ares_addr_port_node node;
+    memset(&node, 0, sizeof(node));
+    node.family   = GetParam();
+    node.udp_port = servers_[1]->udpport();
+    node.tcp_port = servers_[1]->tcpport();
+    if (node.family == AF_INET) {
+      node.addr.addr4.s_addr = htonl(0x7F000001);
+    } else {
+      node.addr.addr6._S6_un._S6_u8[15] = 1;
+    }
+    EXPECT_EQ(ARES_SUCCESS, ares_set_servers_ports(channel_, &node));
+  }
+
+  void RemoveServer0BeforeProbeRetry(const DNSPacket *probersp);
+  void CheckProbeTruncated(const std::vector<byte> &truncated);
+
+protected:
+  DNSPacket servfailrsp_;
+  DNSPacket okrsp_;
+
+private:
+  struct ares_options opts_;
+};
+
+/* A probe whose reply is truncated has to be retried over TCP with the server
+ * being probed, or that server is never seen to have recovered. */
+void ServerProbeMultiMockTest::CheckProbeTruncated(
+  const std::vector<byte> &truncated)
+{
+  /* #0 fails the first query and is probed by the second one.  As it recovers,
+   * the third one goes to it again and #1 is left alone. */
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &servfailrsp_))
+    .WillOnce(SetReplyData(servers_[0].get(), truncated))
+    .WillOnce(SetReply(servers_[0].get(), &okrsp_))
+    .WillOnce(SetReply(servers_[0].get(), &okrsp_));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &okrsp_))
+    .WillOnce(SetReply(servers_[1].get(), &okrsp_));
+
+  for (size_t i = 0; i < 3; i++) {
+    QueryResult result;
+    ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN,
+                      ARES_REC_TYPE_A, QueryCallback, &result, NULL);
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    /* Only the retry of the probe uses TCP */
+    EXPECT_EQ(i == 1, servers_[0]->LastRequestTCP());
+  }
+}
+
+TEST_P(ServerProbeMultiMockTest, TruncatedReply)
+{
+  DNSPacket truncatedrsp;
+  truncatedrsp.set_response().set_aa().set_tc().add_question(
+    new DNSQuestion("www.example.com", T_A));
+  CheckProbeTruncated(truncatedrsp.data());
+}
+
+/* Cut off in the middle of a record, so it does not parse */
+TEST_P(ServerProbeMultiMockTest, TruncatedReplyUnparsable)
+{
+  std::vector<byte> truncated;
+  okrsp_.set_tc();
+  truncated = okrsp_.data();
+  okrsp_.set_tc(false);
+  truncated.resize(truncated.size() - 2);
+  CheckProbeTruncated(truncated);
+}
+
+/* The same goes for any other query.  The server that sent the truncated reply
+ * has the answer, even if another query just failed there. */
+TEST_P(ServerProbeMultiMockTest, TruncatedReplyAfterFailure)
+{
+  QueryResult failed;
+  QueryResult result;
+  DNSPacket   truncatedrsp;
+  DNSPacket   failedrsp;
+  DNSPacket   failedok;
+  truncatedrsp.set_response().set_aa().set_tc().add_question(
+    new DNSQuestion("www.example.com", T_A));
+  failedrsp.set_response().set_aa().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("failed.example.com", T_A));
+  failedok.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("failed.example.com", T_A))
+    .add_answer(new DNSARR("failed.example.com", 100, { 1, 2, 3, 4 }));
+
+  EXPECT_CALL(*servers_[0], OnRequest("failed.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &failedrsp));
+  EXPECT_CALL(*servers_[1], OnRequest("failed.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &failedok));
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &truncatedrsp))
+    .WillOnce(SetReply(servers_[0].get(), &okrsp_));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A)).Times(0);
+
+  ares_query_dnsrec(channel_, "failed.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, QueryCallback, &failed, NULL);
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, NULL);
+  Process();
+  EXPECT_TRUE(failed.done_);
+  EXPECT_EQ(ARES_SUCCESS, failed.status_);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_TRUE(servers_[0]->LastRequestTCP());
+}
+
+struct ServerProbeQueryArg {
+  ServerProbeMultiMockTest *test;
+  ares_channel_t           *channel;
+  QueryResult               result;
+};
+
+static void RemoveServer0Callback(void *arg, ares_status_t status,
+                                  size_t                   timeouts,
+                                  const ares_dns_record_t *dnsrec)
+{
+  ServerProbeQueryArg *data = reinterpret_cast<ServerProbeQueryArg *>(arg);
+  QueryCallback(&data->result, status, timeouts, dnsrec);
+  data->test->RemoveServer0();
+}
+
+static void QueryAgainCallback(void *arg, ares_status_t status, size_t timeouts,
+                               const ares_dns_record_t *dnsrec)
+{
+  ServerProbeQueryArg *data = reinterpret_cast<ServerProbeQueryArg *>(arg);
+  EXPECT_EQ(ARES_SUCCESS, status);
+  (void)timeouts;
+  (void)dnsrec;
+  ares_query_dnsrec(data->channel, "www.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, QueryCallback, &data->result, NULL);
+}
+
+/* #0 answers the probe with probersp, which makes c-ares send the probe again.
+ * The callback of an answer received just before it removes #0.  The probe has
+ * to end then.  Moved on to #1, it would outlive #0, and its callback writes to
+ * the server that was probed. */
+void ServerProbeMultiMockTest::RemoveServer0BeforeProbeRetry(
+  const DNSPacket *probersp)
+{
+  std::vector<byte>   nothing;
+  unsigned short      held_qid = 0;
+  ServerProbeQueryArg held     = { this, channel_, QueryResult() };
+  ServerProbeQueryArg query    = { this, channel_, QueryResult() };
+  DNSPacket           heldrsp;
+  heldrsp.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("held.example.com", T_A))
+    .add_answer(new DNSARR("held.example.com", 100, { 1, 2, 3, 4 }));
+
+  EXPECT_CALL(*servers_[0], OnRequest("held.example.com", T_A))
+    .WillOnce(SetReplyData(servers_[0].get(), nothing));
+  EXPECT_CALL(*servers_[0], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[0].get(), &servfailrsp_))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() {
+                      servers_[0]->SendUnsolicited(&heldrsp, held_qid);
+                    }),
+                    SetReply(servers_[0].get(), probersp)));
+  EXPECT_CALL(*servers_[1], OnRequest("www.example.com", T_A))
+    .WillOnce(SetReply(servers_[1].get(), &okrsp_))
+    .WillOnce(SetReply(servers_[1].get(), &okrsp_));
+
+  ares_query_dnsrec(channel_, "held.example.com", ARES_CLASS_IN,
+                    ARES_REC_TYPE_A, RemoveServer0Callback, &held, &held_qid);
+  ares_query_dnsrec(channel_, "www.example.com", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryAgainCallback, &query, NULL);
+  Process();
+  EXPECT_TRUE(held.result.done_);
+  EXPECT_EQ(ARES_SUCCESS, held.result.status_);
+  EXPECT_TRUE(query.result.done_);
+  EXPECT_EQ(ARES_SUCCESS, query.result.status_);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
+}
+
+TEST_P(ServerProbeMultiMockTest, RemovedBeforeTCPRetry)
+{
+  DNSPacket truncatedrsp;
+  truncatedrsp.set_response().set_aa().set_tc().add_question(
+    new DNSQuestion("www.example.com", T_A));
+  RemoveServer0BeforeProbeRetry(&truncatedrsp);
+}
+
+TEST_P(ServerProbeMultiMockTest, RemovedBeforeRetryWithoutEDNS)
+{
+  DNSPacket formerrrsp;
+  formerrrsp.set_response().set_aa().set_rcode(FORMERR).add_question(
+    new DNSQuestion("www.example.com", T_A));
+  RemoveServer0BeforeProbeRetry(&formerrrsp);
+}
+
 const char *af_tostr(int af)
 {
   switch (af) {
@@ -9718,6 +9941,10 @@ INSTANTIATE_TEST_SUITE_P(TransportModes, ServerFailoverOptsMultiMockTest, ::test
 INSTANTIATE_TEST_SUITE_P(TransportModes, ServerRecoveryMultiMockTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
 
 INSTANTIATE_TEST_SUITE_P(TransportModes, ServerRecoveryNoProbeMultiMockTest, ::testing::ValuesIn(ares::test::families_modes), PrintFamilyMode);
+
+INSTANTIATE_TEST_SUITE_P(AddressFamilies, ServerProbeMultiMockTest,
+                         ::testing::ValuesIn(ares::test::families),
+                         PrintFamily);
 
 // An answer is only accepted on the connection its query was sent on
 // (RFC 5452 section 9.1).  Two servers: #0 is demoted by a SERVFAIL so a later

@@ -410,7 +410,8 @@ ares_status_t ares_requeue_query(ares_query_t *query, const ares_timeval_t *now,
 
 /*! Detach a query from its connection and queue it to be sent again.  Unlike
  *  ares_requeue_query() this always resends, it is not limited by the number of
- *  tries or query->no_retries.
+ *  tries or query->no_retries.  If \p server is removed before that, a query
+ *  with no_retries ends with ARES_ECONNREFUSED, any other is sent elsewhere.
  *
  *  \param[in,out] requeue Requeue list, created if it doesn't exist
  *  \param[in]     query   Query to send again

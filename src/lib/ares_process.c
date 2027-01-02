@@ -845,8 +845,13 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
        * that are absent from the new configuration, so it may already be
        * freed.  The query above is revalidated by qid for exactly this
        * reason; do the same for the server, falling back to ordinary
-       * selection when it has gone. */
+       * selection when it has gone.  A query that must not be retried, such as
+       * the probe of a failed server, ends instead. */
       if (!ares_server_in_channel(channel, entry.server)) {
+        if (entry.server != NULL && query->no_retries) {
+          end_query(channel, NULL, query, ARES_ECONNREFUSED, NULL, requeue);
+          continue;
+        }
         entry.server = NULL;
       }
 
@@ -1310,7 +1315,7 @@ static ares_status_t process_unparsable_udp(ares_channel_t      *channel,
   if (ares_dns_record_get_flags(qrec) & ARES_FLAG_TC &&
       !(channel->flags & ARES_FLAG_IGNTC)) {
     query->using_tcp = ARES_TRUE;
-    status           = ares_append_requeue(requeue, query, NULL);
+    status           = ares_append_requeue(requeue, query, conn->server);
     goto done;
   }
 
@@ -1469,13 +1474,13 @@ static ares_status_t process_answer(ares_channel_t      *channel,
 
   /* If we got a truncated UDP packet and are not ignoring truncation,
    * don't accept the packet, and switch the query to TCP if we hadn't
-   * done so already.
+   * done so already.  It is sent to the same server again.
    */
   if (ares_dns_record_get_flags(rdnsrec) & ARES_FLAG_TC &&
       !(conn->flags & ARES_CONN_FLAG_TCP) &&
       !(channel->flags & ARES_FLAG_IGNTC)) {
     query->using_tcp = ARES_TRUE;
-    status           = ares_append_requeue(requeue, query, NULL);
+    status           = ares_append_requeue(requeue, query, server);
     /* Status will reflect success except on memory error, which is good since
      * requeuing to TCP is ok */
     goto cleanup;
