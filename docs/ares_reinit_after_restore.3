@@ -35,7 +35,8 @@ is known to support cookies is kept.
 With the OpenSSL DNS-over-TLS backend, cached TLS sessions are discarded so
 restored copies do not reuse the same session tickets, retired TLS connections
 are prevented from caching new sessions, and the backend's private random
-number generator is reseeded.
+number generator is reseeded.  With the Schannel backend, the system's TLS
+session cache is not reset.
 .IP \(bu 2
 Cached query answers are flushed, as monotonic clocks used for TTL expiration
 may not advance while a snapshot is dormant.

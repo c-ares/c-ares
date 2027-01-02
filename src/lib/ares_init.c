@@ -562,9 +562,7 @@ ares_status_t ares_reinit_after_restore(ares_channel_t *channel)
 
   /* Monotonic timestamps used for cache expiration pause across a snapshot, so
    * drop any cached answers that may already be stale. */
-  if (channel->qcache != NULL) {
-    ares_qcache_flush(channel->qcache);
-  }
+  ares_qcache_flush(channel->qcache);
 
   ares_check_cleanup_conns(channel);
 

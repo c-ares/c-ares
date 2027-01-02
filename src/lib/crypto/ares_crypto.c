@@ -126,10 +126,6 @@ void ares_crypto_reinit_after_restore(ares_crypto_ctx_t *ctx,
 {
   unsigned char seed[32];
 
-  if (ctx == NULL) {
-    return; /* LCOV_EXCL_LINE: DefensiveCoding */
-  }
-
 #ifdef CARES_USE_CRYPTO
   /* Cached sessions carry tickets that every copy restored from the same
    * snapshot would otherwise reuse (RFC 8446 appendix C.4). */
@@ -447,7 +443,7 @@ ares_status_t ares_tls_dup_cadata(ares_crypto_ctx_t       *dest,
 ares_bool_t ares_tls_drbg_reseed_counter(const ares_crypto_ctx_t *crypto_ctx,
                                          unsigned int            *counter)
 {
-  if (crypto_ctx == NULL || crypto_ctx->imp_ctx == NULL || counter == NULL) {
+  if (crypto_ctx->imp_ctx == NULL) {
     return ARES_FALSE;
   }
   return ares_tlsimp_drbg_reseed_counter(crypto_ctx->imp_ctx, counter);

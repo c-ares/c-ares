@@ -2396,7 +2396,6 @@ TEST_F(MockDoTServerTest, ReInitAfterRestoreDropsSession)
 #  ifdef CARES_CRYPTO_OPENSSL
   unsigned int reseed_before = 0;
   unsigned int reseed_after  = 0;
-  EXPECT_FALSE(ares_tls_drbg_reseed_counter(nullptr, &reseed_before));
   ASSERT_TRUE(
     ares_tls_drbg_reseed_counter(channel_->crypto_ctx, &reseed_before));
   EXPECT_GT(reseed_before, 0u);
