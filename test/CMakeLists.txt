@@ -170,3 +170,59 @@ add_test(
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
   COMMAND $<TARGET_FILE:aresfuzzconfig> ${FUZZCONFIG_FILES}
 )
+
+IF (CARES_INSTALL AND NOT CMAKE_CROSSCOMPILING)
+  SET (CARES_PACKAGE_CONFIG_TEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/package-config")
+  FILE (MAKE_DIRECTORY "${CARES_PACKAGE_CONFIG_TEST_DIR}")
+  FILE (WRITE "${CMAKE_CURRENT_BINARY_DIR}/package-config-test.cmake" [==[
+if(NOT DEFINED BUILD_DIR OR NOT DEFINED TEST_DIR)
+  message(FATAL_ERROR "BUILD_DIR and TEST_DIR are required")
+endif()
+
+set(install_dir "${TEST_DIR}/install")
+file(REMOVE_RECURSE "${install_dir}" "${TEST_DIR}/build" "${TEST_DIR}/consumer")
+file(MAKE_DIRECTORY "${TEST_DIR}/consumer")
+file(WRITE "${TEST_DIR}/consumer/CMakeLists.txt" [=[
+cmake_minimum_required(VERSION 3.20)
+project(cares_config_consumer C)
+find_package(c-ares REQUIRED CONFIG PATHS "${CARES_INSTALL_DIR}" NO_DEFAULT_PATH)
+]=])
+
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --prefix "${install_dir}"
+  RESULT_VARIABLE install_result
+  OUTPUT_VARIABLE install_output
+  ERROR_VARIABLE install_error)
+if(NOT install_result EQUAL 0)
+  message(FATAL_ERROR "c-ares install failed:\n${install_output}\n${install_error}")
+endif()
+
+execute_process(
+  COMMAND "${CMAKE_COMMAND}"
+    -S "${TEST_DIR}/consumer"
+    -B "${TEST_DIR}/build"
+    "-DCARES_INSTALL_DIR=${install_dir}"
+    --warn-uninitialized
+    --check-system-vars
+  RESULT_VARIABLE configure_result
+  OUTPUT_VARIABLE configure_output
+  ERROR_VARIABLE configure_error)
+if(NOT configure_result EQUAL 0)
+  message(FATAL_ERROR "consumer configure failed:\n${configure_output}\n${configure_error}")
+endif()
+
+string(FIND "${configure_error}\n${configure_output}"
+  "_cmake_import_check_xcframework_for_c-ares" position)
+if(NOT position EQUAL -1)
+  message(FATAL_ERROR
+    "c-ares package config references an uninitialized XCFramework variable:\n${configure_error}\n${configure_output}")
+endif()
+]==])
+  add_test(
+    NAME cares_package_config
+    COMMAND "${CMAKE_COMMAND}"
+      "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
+      "-DTEST_DIR=${CARES_PACKAGE_CONFIG_TEST_DIR}"
+      -P "${CMAKE_CURRENT_BINARY_DIR}/package-config-test.cmake"
+  )
+ENDIF ()
